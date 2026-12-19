@@ -5444,6 +5444,8 @@ fn runModelPickerUi(
         }
 
         setHint(runtime_hint_buf, runtime_hint_len, "model picker: up/down + enter");
+        // The picker takes the composer's place under the transcript.
+        try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         const maybe_selected = try runModelPickerOverlayLoopWithBindings(picker, options.bottom_margin_rows, options.keybindings);
         setHint(runtime_hint_buf, runtime_hint_len, "idle: waiting for your input");
 
@@ -5467,7 +5469,9 @@ fn runModelPickerUi(
                 try transcript.appendLine(allocator, "model switched");
             }
         } else {
-            try transcript.appendLine(allocator, "model switch canceled");
+            var kept_buf: [320]u8 = undefined;
+            const kept = std.fmt.bufPrint(&kept_buf, "model unchanged: {s}", .{picker.active_model}) catch "model unchanged";
+            try transcript.appendLine(allocator, kept);
         }
 
         try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
@@ -9559,7 +9563,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     .command_lines = command_lines,
                     .custom_lines = custom_lines,
                 };
-                repl_overlay_mod.runHelpOverlayLoop(help_data, options.keybindings) catch {};
+                // The panel takes the composer's place under the transcript,
+                // which shows the /help just submitted.
+                try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
+                repl_overlay_mod.runHelpOverlayLoop(help_data, options.bottom_margin_rows, options.keybindings) catch {};
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else if (use_fullscreen) {
                 var help_buf = std_io.StringBuilder.init(allocator);

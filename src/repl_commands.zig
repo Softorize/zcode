@@ -15,6 +15,7 @@ const agent_color_mod = @import("core/agent_color.zig");
 const effort_level_mod = @import("core/effort_level.zig");
 const ui_theme = @import("core/ui_theme.zig");
 const cost_mod = @import("core/cost.zig");
+const text_report_mod = @import("core/text_report.zig");
 const memory_mod = @import("core/memory.zig");
 const hooks_mod = @import("core/hooks.zig");
 const output_styles_mod = @import("core/output_styles.zig");
@@ -4229,9 +4230,11 @@ const DoctorSeverity = enum {
     }
 };
 
-fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime, out: *std_io.StringBuilder) !void {
+/// The ranked checks /doctor reports, worst first: every failure, then every
+/// warning, then what passed. `out` collects them; `DoctorChecks.write` puts
+/// them in the report.
+fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime, out: *DoctorChecks) !void {
     var summary: DoctorSummary = .{};
-    try out.writer().writeAll("ranked checks:\n");
 
     const git_ok = which_mod.exists(allocator, "git");
     const curl_ok = which_mod.exists(allocator, "curl");
@@ -4266,8 +4269,7 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
         defer allocator.free(lint_buf);
         const shadows = shadow_detection_mod.detect(runtime.permission_rules.rules.items, lint_buf);
         if (shadows.len > 0) {
-            const shadow_status = try std.fmt.allocPrint(allocator, "{d} unreachable permission rule(s)", .{shadows.len});
-            defer allocator.free(shadow_status);
+            const shadow_status = try std.fmt.allocPrint(out.arena(), "{d} unreachable permission rule(s)", .{shadows.len});
             try writeDoctorCheck(out, &summary, .warn, "permissions", shadow_status, "Run `/permissions lint` to see which allow rules are shadowed by tool-wide deny/ask rules.");
         }
     }
@@ -4290,7 +4292,10 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
     }
 
     if (git_ok) try writeDoctorCheck(out, &summary, .pass, "git", "available", "");
-    if (rg_ok) try writeDoctorCheck(out, &summary, .pass, "ripgrep", "working", "");
+    if (rg_ok) {
+        const rg_status = try std.fmt.allocPrint(out.arena(), "working at {s} ({s})", .{ rg_snap.?.pathSlice(), rg_snap.?.mode.label() });
+        try writeDoctorCheck(out, &summary, .pass, "ripgrep", rg_status, "");
+    }
     if (curl_ok) try writeDoctorCheck(out, &summary, .pass, "curl", "available", "");
     if (shell_sandbox_ok and !std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
         // "ready" means the Bash children of this session really are wrapped.
@@ -4326,14 +4331,11 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
     if (runtime.permission_rules.rules.items.len > 0) try writeDoctorCheck(out, &summary, .pass, "permissions", "persistent rules configured", "");
     if (runtime.cfg.session_retention_days > 0) try writeDoctorCheck(out, &summary, .pass, "retention", "session cleanup configured", "");
 
-    try out.writer().print(
-        "summary: {d} pass, {d} warn, {d} fail\n\n",
-        .{ summary.pass, summary.warn, summary.fail },
-    );
+    out.summary = summary;
 }
 
 fn writeDoctorCheck(
-    out: *std_io.StringBuilder,
+    out: *DoctorChecks,
     summary: *DoctorSummary,
     severity: DoctorSeverity,
     area: []const u8,
@@ -4345,10 +4347,56 @@ fn writeDoctorCheck(
         .warn => summary.warn += 1,
         .fail => summary.fail += 1,
     }
-    try out.writer().print("[{s}] {s}: {s}", .{ severity.label(), area, status });
-    if (action.len > 0) try out.writer().print(" -- {s}", .{action});
-    try out.writer().writeByte('\n');
+    try out.items.append(.{ .severity = severity, .area = area, .status = status, .action = action });
 }
+
+/// The checks `writeRankedDoctorChecks` ran, in the order it ranked them.
+const DoctorCheck = struct {
+    severity: DoctorSeverity,
+    area: []const u8,
+    status: []const u8,
+    action: []const u8,
+};
+
+const DoctorChecks = struct {
+    items: std.array_list.Managed(DoctorCheck),
+    arena_state: std.heap.ArenaAllocator,
+    summary: DoctorSummary = .{},
+
+    fn init(allocator: std.mem.Allocator) DoctorChecks {
+        return .{
+            .items = std.array_list.Managed(DoctorCheck).init(allocator),
+            .arena_state = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    fn deinit(self: *DoctorChecks) void {
+        self.items.deinit();
+        self.arena_state.deinit();
+    }
+
+    /// Owns the strings a check builds on the fly.
+    fn arena(self: *DoctorChecks) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    /// One row per check: what passed reads as its status; a warning or a
+    /// failure says so first, with what to do on the line under it.
+    fn write(self: *const DoctorChecks, report: *text_report_mod.Report) !void {
+        for (self.items.items) |check| {
+            const lead: []const u8 = switch (check.severity) {
+                .pass => "",
+                .warn => "warn \xc2\xb7 ",
+                .fail => "fail \xc2\xb7 ",
+            };
+            if (check.action.len > 0) {
+                try report.rowFmt(check.area, "{s}{s}\n{s}", .{ lead, check.status, check.action });
+            } else {
+                try report.rowFmt(check.area, "{s}{s}", .{ lead, check.status });
+            }
+        }
+    }
+};
 
 /// Is there anything to report as broken about this session's shell sandbox?
 ///
@@ -4364,86 +4412,71 @@ fn shellSandboxReady(profile: []const u8) bool {
 fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     const metrics_mod = @import("core/metrics.zig");
     const format_mod_local = @import("core/format.zig");
+    const env = @import("core/env.zig");
 
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
+    var report = text_report_mod.Report.init(allocator);
+    defer report.deinit();
 
-    try out.writer().writeAll("=== zcode doctor ===\n\n");
+    var checks = DoctorChecks.init(allocator);
+    defer checks.deinit();
+    try writeRankedDoctorChecks(allocator, runtime, &checks);
 
-    // Runtime identity
-    try out.writer().print("zcode version: {s}\n", .{build_options.app_version});
-    try out.writer().print("platform: {s}\n", .{platform_mod.detect().toString()});
+    // Runtime identity, then the verdict.
+    try report.title("Doctor");
+    try report.row("version", build_options.app_version);
     var os_buf: [192]u8 = undefined;
-    try out.writer().print("os_version: {s}\n", .{platform_mod.writeOsVersion(&os_buf)});
-    try out.writer().print("shell: {s}\n", .{platform_mod.shellBasename()});
-    try out.writer().print("cwd: {s}\n", .{runtime.cwd});
-    try out.writer().print("provider: {s}\n", .{runtime.active_provider});
-    try out.writer().print("model: {s}\n\n", .{runtime.active_model});
+    try report.rowFmt("platform", "{s} \xc2\xb7 {s}", .{ platform_mod.detect().toString(), platform_mod.writeOsVersion(&os_buf) });
+    try report.row("shell", platform_mod.shellBasename());
+    try report.row("cwd", runtime.cwd);
+    try report.rowFmt("model", "{s}/{s}", .{ runtime.active_provider, runtime.active_model });
+    try report.rowFmt("result", "{d} pass \xc2\xb7 {d} warn \xc2\xb7 {d} fail", .{ checks.summary.pass, checks.summary.warn, checks.summary.fail });
 
-    try writeRankedDoctorChecks(allocator, runtime, &out);
+    try report.section("Checks");
+    try checks.write(&report);
 
-    // External tool probes. Previously spawned `<tool> --version` for
-    // every probe, which cost a subprocess-spawn per tool and, for
-    // things like `gh --version`, could hit the network via the
-    // tool's own auto-update / auth check path. Now we walk $PATH
-    // natively via core/which so /doctor is cheap and side-effect
-    // free. Ported from claude-code-main/src/utils/which.ts.
-    const git_ok = which_mod.exists(allocator, "git");
-    try out.writer().print("[{s}] git: {s}\n", .{ if (git_ok) "ok" else "MISSING", if (git_ok) "installed" else "not found - install git" });
-    // ripgrep gets the deeper probe: instead of just checking
-    // PATH, we run `rg --version` once and verify the banner so
-    // we catch broken installs (wrong arch, missing libc, name
-    // collision with a non-rg program) that a PATH-only check
-    // would happily pass. Result is cached process-wide so the
-    // probe runs at most once. Ported from claude-code-main/src/
-    // utils/ripgrep.ts testRipgrepOnFirstUse.
-    const rg_line = try ripgrep_status.formatForDoctor(allocator);
-    defer allocator.free(rg_line);
-    try out.writer().print("{s}\n", .{rg_line});
-    const curl_ok = which_mod.exists(allocator, "curl");
-    try out.writer().print("[{s}] curl: {s}\n", .{ if (curl_ok) "ok" else "MISSING", if (curl_ok) "installed" else "not found - install curl" });
+    // External tools the ranked checks do not cover. Walks $PATH natively
+    // via core/which so /doctor is cheap and side-effect free (no
+    // `<tool> --version` spawn that could hit the network). Ported from
+    // claude-code-main/src/utils/which.ts.
+    try report.section("Tools");
     const gh_ok = which_mod.exists(allocator, "gh");
     if (gh_ok) {
         // gh is on PATH; surface the auth state too. The check uses
         // `gh auth token` (local-only, no network) and discards the
         // token. See tools/git_extra.zig ghAuthStatus.
         const gh_status = git_extra.ghAuthStatus(allocator);
-        const gh_desc = switch (gh_status) {
+        try report.row("gh", switch (gh_status) {
             .authenticated => "installed, authenticated",
-            .not_authenticated => "installed, not authenticated - run `gh auth login` for /pr, /issue",
+            .not_authenticated => "warn \xc2\xb7 installed, not authenticated\nrun `gh auth login` for /pr and /issue",
             .not_installed => "installed", // unreachable in practice (which found it)
-        };
-        const gh_tag = if (gh_status == .authenticated) "ok" else "warn";
-        try out.writer().print("[{s}] gh CLI: {s}\n", .{ gh_tag, gh_desc });
+        });
     } else {
-        try out.writer().print("[optional] gh CLI: not found - install gh for /pr, /issue\n", .{});
+        try report.row("gh", "not found (optional) \xc2\xb7 install gh for /pr and /issue");
     }
 
     // Repo freshness: when the working repo last fetched > 7 days ago, the
     // checked-out tree (and any committed CLAUDE.md context) may be stale.
     // Reads `.git/FETCH_HEAD` mtime directly (no git subprocess). See
-    // core/git_fs.zig lastFetchAgeSeconds. The full deep-link provenance banner
-    // is deferred; only this FETCH_HEAD-age note is surfaced here.
+    // core/git_fs.zig lastFetchAgeSeconds.
     if (git_fs.resolveGitDir(allocator, runtime.cwd)) |git_dir| {
         defer allocator.free(git_dir);
         if (git_fs.lastFetchAgeSeconds(allocator, git_dir)) |age_seconds| {
             const seven_days_seconds: i64 = 7 * 24 * 60 * 60;
             if (age_seconds > seven_days_seconds) {
                 const days = @divFloor(age_seconds, 24 * 60 * 60);
-                try out.writer().print("[warn] repo freshness: last fetch was {d} days ago - repo may be stale; CLAUDE.md context could be outdated\n", .{days});
+                try report.rowFmt("repo freshness", "warn \xc2\xb7 last fetch was {d} days ago\nthe repo may be stale; CLAUDE.md context could be outdated", .{days});
             }
         }
     }
 
     // Model connectivity
-    try out.writer().writeAll("\nmodel connectivity:\n");
     if (std.mem.eql(u8, runtime.active_provider, "local") or std.mem.eql(u8, runtime.active_provider, "ollama")) {
         const ollama_url = try std.fmt.allocPrint(allocator, "{s}/api/tags", .{runtime.cfg.local_base_url});
         defer allocator.free(ollama_url);
         const ollama_ok = checkCommand(allocator, &.{ "curl", "-s", "--max-time", "3", ollama_url });
-        try out.writer().print("[{s}] Ollama: {s}\n", .{ if (ollama_ok) "ok" else "FAIL", if (ollama_ok) "reachable" else "not reachable - check ollama serve" });
+        try report.row("ollama", if (ollama_ok) "reachable" else "fail \xc2\xb7 not reachable\ncheck that `ollama serve` is running");
     } else {
-        try out.writer().print("[skip] cloud provider ({s}) - check API key env var\n", .{runtime.active_provider});
+        try report.rowFmt("connectivity", "not probed for the cloud provider {s}; check its API key env var", .{runtime.active_provider});
     }
 
     // TLS / custom CA bundle status. Enterprise users behind
@@ -4455,25 +4488,13 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     // without having to guess. Ported in spirit from
     // claude-code-main/src/utils/caCerts.ts + caCertsConfig.ts
     // which does the same job via Node's NODE_EXTRA_CA_CERTS.
-    try out.writer().writeAll("\nTLS / CA bundle:\n");
-    const curl_ca = @import("core/env.zig").getenv("CURL_CA_BUNDLE");
-    const ssl_cert = @import("core/env.zig").getenv("SSL_CERT_FILE");
-    const node_extra = @import("core/env.zig").getenv("NODE_EXTRA_CA_CERTS");
-    if (curl_ca) |val| {
-        try out.writer().print("  CURL_CA_BUNDLE: {s}\n", .{val});
-    } else {
-        try out.writer().writeAll("  CURL_CA_BUNDLE: (not set)\n");
-    }
-    if (ssl_cert) |val| {
-        try out.writer().print("  SSL_CERT_FILE: {s}\n", .{val});
-    } else {
-        try out.writer().writeAll("  SSL_CERT_FILE: (not set)\n");
-    }
-    if (node_extra) |val| {
-        try out.writer().print("  NODE_EXTRA_CA_CERTS: {s}\n", .{val});
-    } else {
-        try out.writer().writeAll("  NODE_EXTRA_CA_CERTS: (not set)\n");
-    }
+    try report.section("TLS");
+    const curl_ca = env.getenv("CURL_CA_BUNDLE");
+    const ssl_cert = env.getenv("SSL_CERT_FILE");
+    const node_extra = env.getenv("NODE_EXTRA_CA_CERTS");
+    try report.row("CURL_CA_BUNDLE", curl_ca orelse "not set");
+    try report.row("SSL_CERT_FILE", ssl_cert orelse "not set");
+    try report.row("NODE_EXTRA_CA_CERTS", node_extra orelse "not set");
     // Say which variable is actually in effect. Listing all three under one
     // heading made an operator who had set only NODE_EXTRA_CA_CERTS believe
     // they were done, and curl does not read that one.
@@ -4489,201 +4510,168 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     // file to concatenate. So the honest report is that the variable is
     // inert, with the curl-native variable named.
     if (curl_ca != null) {
-        try out.writer().writeAll("  in effect: CURL_CA_BUNDLE\n");
+        try report.row("in effect", "CURL_CA_BUNDLE");
     } else if (ssl_cert != null) {
-        try out.writer().writeAll("  in effect: SSL_CERT_FILE\n");
+        try report.row("in effect", "SSL_CERT_FILE");
     } else if (node_extra != null) {
-        try out.writer().writeAll("  in effect: none (system trust store)\n");
-        try out.writer().writeAll("  [hint] NODE_EXTRA_CA_CERTS is a Node variable and curl ignores it; it ADDS a root, where curl's equivalent REPLACES the trust store. To use that CA: export CURL_CA_BUNDLE=/path/to/bundle-including-it.pem\n");
+        try report.row("in effect", "none (system trust store)\nNODE_EXTRA_CA_CERTS is a Node variable and curl ignores it; it ADDS a root, where curl's equivalent REPLACES the trust store. To use that CA: export CURL_CA_BUNDLE=/path/to/bundle-including-it.pem");
     } else {
-        try out.writer().writeAll("  in effect: none (system trust store)\n");
-        try out.writer().writeAll("  [hint] behind a corporate TLS proxy? export CURL_CA_BUNDLE=/path/to/ca.pem\n");
+        try report.row("in effect", "none (system trust store)\nbehind a corporate TLS proxy? export CURL_CA_BUNDLE=/path/to/ca.pem");
     }
 
     // Mutual TLS. Reported next to the CA bundle because a gateway that wants
     // a client certificate fails with the same opaque SslError when it is
     // missing.
-    const client_cert = @import("core/env.zig").getenv("ZCODE_CLIENT_CERT") orelse
-        @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_CERT");
+    const client_cert = env.getenv("ZCODE_CLIENT_CERT") orelse env.getenv("CLAUDE_CODE_CLIENT_CERT");
     if (client_cert) |val| {
-        const client_key = @import("core/env.zig").getenv("ZCODE_CLIENT_KEY") orelse
-            @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_KEY");
-        try out.writer().print("  client cert (mTLS): {s}\n", .{val});
-        if (client_key) |kv| {
-            try out.writer().print("  client key: {s}\n", .{kv});
-        } else {
-            try out.writer().writeAll("  client key: (not set -- set ZCODE_CLIENT_KEY, or the cert file must contain the key)\n");
-        }
+        const client_key = env.getenv("ZCODE_CLIENT_KEY") orelse env.getenv("CLAUDE_CODE_CLIENT_KEY");
+        try report.row("client cert", val);
+        try report.row("client key", client_key orelse "not set \xc2\xb7 set ZCODE_CLIENT_KEY, or the cert file must contain the key");
         // The scope matters for debugging: an operator whose MCP server also
         // wants this identity will see a handshake failure there and nothing
         // in the provider leg. The identity is withheld from model-chosen
         // URLs on purpose -- `http_request` fetches whatever host the model
         // names, and presenting a corporate client certificate to it hands
         // that host an authenticated connection.
-        try out.writer().writeAll("  client cert scope: provider + control-plane requests only (not http_request, not MCP; put cert/key in ~/.curlrc for those)\n");
+        try report.row("client cert scope", "provider and control-plane requests only\nnot http_request, not MCP; put cert/key in ~/.curlrc for those");
     } else {
-        try out.writer().writeAll("  client cert (mTLS): (not set)\n");
+        try report.row("client cert", "not set (mTLS)");
     }
 
     // HTTP proxy status. Same ergonomics rationale as the TLS block
     // above -- curl inherits HTTPS_PROXY / HTTP_PROXY / NO_PROXY
-    // automatically from the environment, so zcode's HTTP path
-    // "just works" through a corporate proxy when the user has the
-    // env vars set in their shell. Surfacing them here lets users
-    // confirm the proxy is active and see which URLs will bypass it.
-    // Ported in spirit from claude-code-main/src/utils/proxy.ts
-    // getProxyUrl / getNoProxy, with curl-honouring lowercase
-    // variants checked first (curl's own precedence order).
-    try out.writer().writeAll("\nHTTP proxy:\n");
-    const https_proxy_lc = @import("core/env.zig").getenv("https_proxy");
-    const https_proxy_uc = @import("core/env.zig").getenv("HTTPS_PROXY");
-    const http_proxy_lc = @import("core/env.zig").getenv("http_proxy");
-    const http_proxy_uc = @import("core/env.zig").getenv("HTTP_PROXY");
-    const no_proxy_lc = @import("core/env.zig").getenv("no_proxy");
-    const no_proxy_uc = @import("core/env.zig").getenv("NO_PROXY");
-    // Matches proxy.ts getProxyUrl precedence: lowercase https wins
-    // first, then uppercase, then http variants. curl honours the
-    // same order internally so this reflects reality.
-    const active_proxy: ?[]const u8 = https_proxy_lc orelse https_proxy_uc orelse http_proxy_lc orelse http_proxy_uc;
-    const active_no_proxy: ?[]const u8 = no_proxy_lc orelse no_proxy_uc;
-    if (active_proxy) |val| {
-        try out.writer().print("  active proxy: {s}\n", .{val});
-        if (active_no_proxy) |np| {
-            try out.writer().print("  no_proxy:     {s}\n", .{np});
-        } else {
-            try out.writer().writeAll("  no_proxy:     (not set)\n");
-        }
-    } else {
-        try out.writer().writeAll("  active proxy: (none)\n");
-    }
+    // automatically from the environment. Ported in spirit from
+    // claude-code-main/src/utils/proxy.ts getProxyUrl / getNoProxy, with
+    // curl-honouring lowercase variants checked first (curl's own
+    // precedence order).
+    try report.section("Proxy");
+    const active_proxy: ?[]const u8 = env.getenv("https_proxy") orelse env.getenv("HTTPS_PROXY") orelse env.getenv("http_proxy") orelse env.getenv("HTTP_PROXY");
+    const active_no_proxy: ?[]const u8 = env.getenv("no_proxy") orelse env.getenv("NO_PROXY");
+    try report.row("active proxy", active_proxy orelse "none");
+    if (active_proxy != null) try report.row("no_proxy", active_no_proxy orelse "not set");
 
-    // Onboarding checklist (pass 88)
-    try out.writer().writeAll("\nworkspace onboarding:\n");
+    // Onboarding checklist (pass 88): "  [x] text" / "  [ ] text" rows.
+    try report.section("Workspace");
     const checklist = onboarding_mod.renderChecklist(allocator, runtime.cwd, .{
         .active_provider = runtime.active_provider,
         .active_model = runtime.active_model,
     }) catch "";
     defer if (checklist.len > 0) allocator.free(checklist);
-    if (checklist.len > 0) {
-        try out.writer().writeAll(checklist);
-    } else {
-        try out.writer().writeAll("  (up to date)\n");
+    var any_step = false;
+    var steps = std.mem.splitScalar(u8, checklist, '\n');
+    while (steps.next()) |raw_step| {
+        const step = std.mem.trim(u8, raw_step, " \t\r");
+        if (step.len == 0) continue;
+        any_step = true;
+        if (std.mem.startsWith(u8, step, "[x] ")) {
+            try report.row("done", step[4..]);
+        } else if (std.mem.startsWith(u8, step, "[ ] ")) {
+            try report.row("to do", step[4..]);
+        } else {
+            try report.text(step);
+        }
     }
+    if (!any_step) try report.row("onboarding", "up to date");
 
     // Instruction file size warnings. Pass 135. Ported from
     // claude-code-main/src/utils/doctorContextWarnings.ts
     // checkClaudeMdFiles. ZCODE.md / CLAUDE.md / AGENTS.md and
     // their .local / .claude variants ride along on EVERY prompt
-    // and eat input tokens. When one grows past 40 000 bytes the
-    // user usually doesn't realise they're paying that cost on
-    // every turn. The warning surfaces the file path and size so
-    // they can split it via @include or trim it.
-    try out.writer().writeAll("\ninstruction files:\n");
+    // and eat input tokens.
     const instr_warning = instructions_mod.formatLargeInstructionWarning(allocator, runtime.cwd) catch "";
     defer if (instr_warning.len > 0) allocator.free(instr_warning);
     if (instr_warning.len > 0) {
-        try out.writer().writeAll(instr_warning);
+        var warn_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, instr_warning, "\n"), '\n');
+        var first = true;
+        while (warn_lines.next()) |warn_line| {
+            const trimmed = std.mem.trim(u8, warn_line, " ");
+            const body = if (std.mem.startsWith(u8, trimmed, "[warn] ")) trimmed["[warn] ".len..] else trimmed;
+            if (first) {
+                try report.rowFmt("instruction files", "warn \xc2\xb7 {s}", .{body});
+                first = false;
+            } else {
+                try report.text(body);
+            }
+        }
     } else {
-        try out.writer().print("  (all under {d} bytes)\n", .{instructions_mod.MAX_INSTRUCTION_FILE_CHARS});
-    }
-
-    try out.writer().writeAll("\nprompt context:\n");
-    const prompt_context = runtime.promptContextReport("(doctor diagnostic probe)") catch "";
-    defer if (prompt_context.len > 0) allocator.free(prompt_context);
-    if (prompt_context.len > 0) {
-        try out.writer().writeAll(prompt_context);
-        if (!std.mem.endsWith(u8, prompt_context, "\n")) try out.writer().writeByte('\n');
-    } else {
-        try out.writer().writeAll("  prompt context analysis unavailable\n");
+        try report.rowFmt("instruction files", "all under {d} bytes", .{instructions_mod.MAX_INSTRUCTION_FILE_CHARS});
     }
 
     // Session storage footprint
-    try out.writer().writeAll("\nsession storage:\n");
+    try report.section("Sessions");
     const sessions_dir = runtime.store.sessions_dir;
     const stats = sessionStorageStats(allocator, sessions_dir) catch SessionStats{};
     var size_buf: [32]u8 = undefined;
-    try out.writer().print(
-        "  {d} file(s), {s} on disk at {s}\n",
-        .{ stats.file_count, format_mod_local.formatFileSize(&size_buf, stats.total_bytes), sessions_dir },
-    );
+    try report.rowFmt("on disk", "{d} file(s), {s}", .{ stats.file_count, format_mod_local.formatFileSize(&size_buf, stats.total_bytes) });
+    try report.row("directory", sessions_dir);
     if (runtime.cfg.session_retention_days == 0) {
-        try out.writer().writeAll("  [warn] session_retention_days = 0 -- sessions never expire. Set in ~/.zcode/config.toml to auto-prune.\n");
+        try report.row("retention", "warn \xc2\xb7 sessions never expire\nset session_retention_days in ~/.zcode/config.toml to prune them");
     } else {
-        try out.writer().print("  retention_days = {d}\n", .{runtime.cfg.session_retention_days});
+        try report.rowFmt("retention", "{d} days", .{runtime.cfg.session_retention_days});
     }
 
-    try out.writer().writeAll("\nAPI / daemon access control:\n");
-    try out.writer().print("  api_profile: {s}\n", .{if (runtime.cfg.api_profile.len == 0) "read-only (default)" else runtime.cfg.api_profile});
-    try out.writer().print("  api_role: {s}\n", .{if (runtime.cfg.api_role.len == 0) "(not fixed; token/OIDC may provide role)" else runtime.cfg.api_role});
-    try out.writer().print("  api_auth_required: {}\n", .{runtime.cfg.api_auth_required});
+    try report.section("API and daemon access");
+    try report.row("api profile", if (runtime.cfg.api_profile.len == 0) "read-only (default)" else runtime.cfg.api_profile);
+    try report.row("api role", if (runtime.cfg.api_role.len == 0) "not fixed; a token or OIDC may provide it" else runtime.cfg.api_role);
     if (runtime.cfg.api_auth_required) {
-        if (runtime.cfg.api_bearer_token.len > 0) {
-            try out.writer().writeAll("  api_bearer_token: <set>\n");
-        } else {
-            try out.writer().writeAll("  api_bearer_token: (not set)\n");
-        }
+        try report.row("api auth", "required");
+        try report.row("bearer token", if (runtime.cfg.api_bearer_token.len > 0) "set" else "not set");
         const oidc_ready = runtime.cfg.api_oidc_issuer.len > 0 and
             runtime.cfg.api_oidc_audience.len > 0 and
             (runtime.cfg.api_oidc_hs256_secret.len > 0 or
                 runtime.cfg.api_oidc_jwks_json.len > 0 or
                 runtime.cfg.api_oidc_jwks_file.len > 0 or
                 runtime.cfg.api_oidc_jwks_url.len > 0);
-        try out.writer().print("  api_oidc: {s}\n", .{if (oidc_ready) "configured" else "not configured"});
+        try report.row("oidc", if (oidc_ready) "configured" else "not configured");
         if (oidc_ready) {
-            try out.writer().print("  api_oidc_hs256: {s}\n", .{if (runtime.cfg.api_oidc_hs256_secret.len > 0) "configured" else "not configured"});
-            try out.writer().print("  api_oidc_rs256_jwks: {s}\n", .{if (runtime.cfg.api_oidc_jwks_json.len > 0 or runtime.cfg.api_oidc_jwks_file.len > 0 or runtime.cfg.api_oidc_jwks_url.len > 0) "configured" else "not configured"});
+            try report.row("oidc hs256", if (runtime.cfg.api_oidc_hs256_secret.len > 0) "configured" else "not configured");
+            try report.row("oidc rs256 jwks", if (runtime.cfg.api_oidc_jwks_json.len > 0 or runtime.cfg.api_oidc_jwks_file.len > 0 or runtime.cfg.api_oidc_jwks_url.len > 0) "configured" else "not configured");
         }
     } else {
-        try out.writer().writeAll("  [warn] API auth is optional; set api_auth_required = true for managed API hosts.\n");
+        try report.row("api auth", "warn \xc2\xb7 optional\nset api_auth_required = true for managed API hosts");
     }
-    if (@import("core/env.zig").getenv("ZCODE_DAEMON_ROLE")) |role| {
-        try out.writer().print("  daemon_role: {s}\n", .{role});
-    } else {
-        try out.writer().writeAll("  daemon_role: owner (default for local bearer-token daemon)\n");
-    }
+    try report.row("daemon role", env.getenv("ZCODE_DAEMON_ROLE") orelse "owner (default for a local bearer-token daemon)");
 
     // Process metrics from the global counters
-    try out.writer().writeAll("\nprocess metrics (this session):\n");
-    const lines_added = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_added_total);
-    const lines_removed = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_removed_total);
-    try out.writer().print("  lines added: {d}\n", .{lines_added});
-    try out.writer().print("  lines removed: {d}\n", .{lines_removed});
-    const api_ms = metrics_mod.getTotalApiDurationMs();
-    const wall_ms = metrics_mod.getSessionWallDurationMs();
-    var dur_buf1: [32]u8 = undefined;
-    var dur_buf2: [32]u8 = undefined;
-    try out.writer().print("  api duration: {s}\n", .{format_mod_local.formatDuration(&dur_buf1, api_ms)});
-    try out.writer().print("  wall duration: {s}\n", .{format_mod_local.formatDuration(&dur_buf2, wall_ms)});
+    try report.section("This session");
+    try report.rowFmt("lines added", "{d}", .{metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_added_total)});
+    try report.rowFmt("lines removed", "{d}", .{metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_removed_total)});
+    var dur_buf: [32]u8 = undefined;
+    try report.row("api time", format_mod_local.formatDuration(&dur_buf, metrics_mod.getTotalApiDurationMs()));
+    try report.row("wall time", format_mod_local.formatDuration(&dur_buf, metrics_mod.getSessionWallDurationMs()));
 
     // Keybinding validation. Surfaces structured warnings produced while
     // loading ~/.zcode/keybindings.json (invalid_context / invalid_action /
     // duplicate / parse_error) plus reserved-conflict counts so users see
     // why a binding they configured was silently ignored. Ported in spirit
     // from claude-code-main validate.ts formatWarnings.
-    try out.writer().writeAll("\nkeybindings:\n");
+    try report.section("Files");
     {
         const keybindings_mod = @import("cli/keybindings.zig");
-        var report = keybindings_mod.loadRuntimeKeybindingsReport(allocator);
-        defer report.deinit(allocator);
-        switch (report.status) {
-            .defaults_missing_file => try out.writer().writeAll("  no keybindings.json; using defaults\n"),
-            .defaults_parse_error => try out.writer().writeAll("  [warn] keybindings.json failed to parse; using defaults\n"),
+        var kb_report = keybindings_mod.loadRuntimeKeybindingsReport(allocator);
+        defer kb_report.deinit(allocator);
+        switch (kb_report.status) {
+            .defaults_missing_file => try report.row("keybindings", "no keybindings.json; using defaults"),
+            .defaults_parse_error => try report.row("keybindings", "warn \xc2\xb7 keybindings.json failed to parse; using defaults"),
             .loaded_file => {
-                if (report.warning_count == 0 and report.warnings.items.len == 0) {
-                    try out.writer().writeAll("  loaded; no validation issues\n");
+                if (kb_report.warning_count == 0 and kb_report.warnings.items.len == 0) {
+                    try report.row("keybindings", "loaded; no validation issues");
                 } else {
-                    if (report.warning_count > 0) {
-                        try out.writer().print(
-                            "  [warn] {d} reserved-binding conflict{s} (see log)\n",
-                            .{ report.warning_count, if (report.warning_count == 1) "" else "s" },
+                    if (kb_report.warning_count > 0) {
+                        try report.rowFmt(
+                            "keybindings",
+                            "warn \xc2\xb7 {d} reserved-binding conflict{s} (see the log)",
+                            .{ kb_report.warning_count, if (kb_report.warning_count == 1) "" else "s" },
                         );
+                    } else {
+                        try report.row("keybindings", "loaded with issues");
                     }
-                    for (report.warnings.items) |w| {
+                    for (kb_report.warnings.items) |w| {
                         const tag = switch (w.severity) {
                             .@"error" => "fail",
                             .warning => "warn",
                         };
-                        try out.writer().print("  [{s}] {s}: {s}\n", .{ tag, @tagName(w.kind), w.message });
+                        try report.textFmt("{s} \xc2\xb7 {s}: {s}", .{ tag, @tagName(w.kind), w.message });
                     }
                 }
             },
@@ -4691,7 +4679,6 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     }
 
     // Config files
-    try out.writer().writeAll("\nconfig files:\n");
     const path_utils = @import("core/path_utils.zig");
     const home_owned: ?[]u8 = path_utils.getHomeDir(allocator) catch null;
     defer if (home_owned) |h| allocator.free(h);
@@ -4699,40 +4686,35 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     const user_cfg = try std.fmt.allocPrint(allocator, "{s}/.zcode/config.toml", .{home});
     defer allocator.free(user_cfg);
     const user_exists = std.Io.Dir.cwd().access(rt.io, user_cfg, .{}) != error.FileNotFound;
-    try out.writer().print("[{s}] {s}\n", .{ if (user_exists) "found" else "none", user_cfg });
+    try report.rowFmt("user config", "{s} \xc2\xb7 {s}", .{ user_cfg, if (user_exists) "found" else "none" });
 
     // XDG base directories. Ported from claude-code-main/src/
     // utils/xdg.ts (pass 142). Shows where XDG-honouring
     // features store caches, state, and data so enterprise users
     // who set XDG_CACHE_HOME etc. can confirm zcode picked them
     // up instead of silently falling back to ~/.cache.
-    try out.writer().writeAll("\nXDG base directories:\n");
     const xdg_mod = @import("core/xdg.zig");
     if (xdg_mod.getCacheHome(allocator)) |cache_path| {
         defer allocator.free(cache_path);
-        const cache_src = if (@import("core/env.zig").getenv("XDG_CACHE_HOME")) |_| "XDG_CACHE_HOME" else "default";
-        try out.writer().print("  cache:  {s} ({s})\n", .{ cache_path, cache_src });
+        try report.rowFmt("xdg cache", "{s} \xc2\xb7 {s}", .{ cache_path, if (env.getenv("XDG_CACHE_HOME")) |_| "XDG_CACHE_HOME" else "default" });
     } else |_| {
-        try out.writer().writeAll("  cache:  (unavailable -- HOME not set)\n");
+        try report.row("xdg cache", "unavailable; HOME is not set");
     }
     if (xdg_mod.getConfigHome(allocator)) |config_path| {
         defer allocator.free(config_path);
-        const config_src = if (@import("core/env.zig").getenv("XDG_CONFIG_HOME")) |_| "XDG_CONFIG_HOME" else "default";
-        try out.writer().print("  config: {s} ({s})\n", .{ config_path, config_src });
+        try report.rowFmt("xdg config", "{s} \xc2\xb7 {s}", .{ config_path, if (env.getenv("XDG_CONFIG_HOME")) |_| "XDG_CONFIG_HOME" else "default" });
     } else |_| {}
     if (xdg_mod.getDataHome(allocator)) |data_path| {
         defer allocator.free(data_path);
-        const data_src = if (@import("core/env.zig").getenv("XDG_DATA_HOME")) |_| "XDG_DATA_HOME" else "default";
-        try out.writer().print("  data:   {s} ({s})\n", .{ data_path, data_src });
+        try report.rowFmt("xdg data", "{s} \xc2\xb7 {s}", .{ data_path, if (env.getenv("XDG_DATA_HOME")) |_| "XDG_DATA_HOME" else "default" });
     } else |_| {}
     if (xdg_mod.getStateHome(allocator)) |state_path| {
         defer allocator.free(state_path);
-        const state_src = if (@import("core/env.zig").getenv("XDG_STATE_HOME")) |_| "XDG_STATE_HOME" else "default";
-        try out.writer().print("  state:  {s} ({s})\n", .{ state_path, state_src });
+        try report.rowFmt("xdg state", "{s} \xc2\xb7 {s}", .{ state_path, if (env.getenv("XDG_STATE_HOME")) |_| "XDG_STATE_HOME" else "default" });
     } else |_| {}
 
-    try out.writer().writeAll("\n=== diagnostics complete ===\n");
-    return out.toOwnedSlice();
+    try report.hint("/context for what fills the context window \xc2\xb7 /prompt inspect for the full prompt diagnostic");
+    return report.toOwnedText(allocator);
 }
 
 const SessionStats = struct {
@@ -6716,18 +6698,17 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
         levels_len += 1;
     }
     const levels = levels_buf[0..levels_len];
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-    try out.writer().print(
-        "reasoning effort: {s} {s}\n  {s}\n\n",
-        .{ current.glyph(), current.toString(), current.description() },
-    );
+    var report = text_report_mod.Report.init(allocator);
+    defer report.deinit();
+    try report.title("Effort");
+    try report.row("current", current.toString());
+    try report.section("Levels");
     for (levels) |level| {
-        const marker = if (level == current) "\xe2\x86\x92" else " ";
-        try out.writer().print(
-            "  {s} {s} {s: <7}  {s}\n",
-            .{ marker, level.glyph(), level.toString(), level.description() },
-        );
+        if (level == current) {
+            try report.rowFmt(level.toString(), "{s} \xc2\xb7 current", .{level.description()});
+        } else {
+            try report.row(level.toString(), level.description());
+        }
     }
     // commands-sweep-08: when CLAUDE_CODE_EFFORT_LEVEL is set, surface that it
     // overrides the session value (it wins at apply time). The current level
@@ -6737,15 +6718,17 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
         .none => {},
         .force_auto => {
             const raw = @import("core/env.zig").getenv(effort_level_mod.ENV_VAR) orelse "auto";
-            try out.writer().print(
-                "\n{s}={s} forces auto (clears any persisted level) for this session.\n",
+            try report.blank();
+            try report.textFmt(
+                "{s}={s} forces auto (clears any persisted level) for this session.",
                 .{ effort_level_mod.ENV_VAR, raw },
             );
         },
         .level => |lvl| {
             const raw = @import("core/env.zig").getenv(effort_level_mod.ENV_VAR) orelse lvl.toString();
-            try out.writer().print(
-                "\n{s}={s} overrides this session (resolved to {s}); clear it to use the /effort setting.\n",
+            try report.blank();
+            try report.textFmt(
+                "{s}={s} overrides this session (resolved to {s}); clear it to use the /effort setting.",
                 .{ effort_level_mod.ENV_VAR, raw, lvl.toString() },
             );
         },
@@ -6754,8 +6737,9 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     // ladder no longer shows the levels it removed, so without this line a
     // user would see `max` simply missing with no stated reason.
     if (runtime.effort_cap) |cap| {
-        try out.writer().print(
-            "\nmaxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.\n",
+        try report.blank();
+        try report.textFmt(
+            "maxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.",
             .{cap.toString()},
         );
     }
@@ -6769,14 +6753,15 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     // parameter whatever the session chose, and the ladder above has already
     // said what the session chose.
     if (current == .auto and effort_level_mod.modelLevels(runtime.active_model) != .none) {
+        try report.blank();
         if (effort_level_mod.resolveWireEffort(
             .auto,
             runtime.effort_cap,
             runtime.active_model,
             effort_level_mod.sendsNoEffortLevel(),
         )) |sent| {
-            try out.writer().print(
-                "\nAt auto a level is still sent: {s} ({s}'s own default{s}).\n",
+            try report.textFmt(
+                "At auto a level is still sent: {s} ({s}'s own default{s}).",
                 .{
                     sent.toString(),
                     runtime.active_model,
@@ -6784,19 +6769,22 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
                 },
             );
         } else {
-            try out.writer().print(
-                "\nAt auto no effort level is sent: the API applies its own default for {s}.\n",
+            try report.textFmt(
+                "At auto no effort level is sent: the API applies its own default for {s}.",
                 .{runtime.active_model},
             );
         }
     }
-    try out.writer().writeAll("\nUsage: /effort <");
+    var usage = std_io.StringBuilder.init(allocator);
+    defer usage.deinit();
+    try usage.writer().writeAll("/effort <");
     for (levels, 0..) |level, idx| {
-        if (idx > 0) try out.writer().writeAll("|");
-        try out.writer().writeAll(level.toString());
+        if (idx > 0) try usage.writer().writeAll("|");
+        try usage.writer().writeAll(level.toString());
     }
-    try out.writer().writeAll(">");
-    return out.toOwnedSlice();
+    try usage.writer().writeAll("> to change it");
+    try report.hint(usage.items());
+    return report.toOwnedText(allocator);
 }
 
 /// Handle the palette form of `/color <name|reset>` (commands-sweep-03).
@@ -7032,6 +7020,10 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
 /// (build failed to read CHANGELOG.md, or the installed binary
 /// predates this feature) so existing users never regress to
 /// "no release notes available".
+/// Versions and notes per version /release-notes shows.
+const RELEASE_NOTES_VERSIONS: usize = 5;
+const RELEASE_NOTES_PER_VERSION: usize = 6;
+
 fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
 
@@ -7049,13 +7041,22 @@ fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
         defer changelog_mod.freeEntries(allocator, entries);
 
         if (entries.len > 0) {
-            var out = std_io.StringBuilder.init(allocator);
-            errdefer out.deinit();
-            try out.writer().print("Recent changes ({s}):\n\n", .{build_options.app_version});
-            const formatted = try changelog_mod.formatRecent(allocator, entries, 5);
-            defer allocator.free(formatted);
-            try out.writer().writeAll(formatted);
-            return out.toOwnedSlice();
+            // A short block, not the changelog: the newest versions, a few
+            // notes each, and where the rest is.
+            var report = text_report_mod.Report.init(allocator);
+            defer report.deinit();
+            try report.title("Release notes");
+            try report.row("version", build_options.app_version);
+            for (entries[0..@min(entries.len, RELEASE_NOTES_VERSIONS)]) |entry| {
+                try report.section(entry.version);
+                const shown = @min(entry.notes.len, RELEASE_NOTES_PER_VERSION);
+                for (entry.notes[0..shown]) |note| try report.bullet(note);
+                if (entry.notes.len > shown) {
+                    try report.textFmt("{s} {d} more", .{ "\xe2\x80\xa6", entry.notes.len - shown });
+                }
+            }
+            try report.hint("CHANGELOG.md has every note of every version");
+            return report.toOwnedText(allocator);
         }
     }
 
@@ -7085,7 +7086,7 @@ fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
 
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
-    try out.writer().print("Recent changes ({s}):\n", .{build_options.app_version});
+    try out.writer().print("Recent changes in {s}\n", .{build_options.app_version});
     var line_iter = std.mem.splitScalar(u8, result.stdout, '\n');
     var shown: usize = 0;
     while (line_iter.next()) |line| {
@@ -7095,7 +7096,7 @@ fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
         shown += 1;
         if (shown >= 20) break;
     }
-    if (shown == 0) try out.writer().writeAll("  (no commits found)\n");
+    if (shown == 0) try out.writer().writeAll("  no commits found\n");
     return out.toOwnedSlice();
 }
 
@@ -7808,46 +7809,36 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     else
         0.0;
 
-    // Render a Unicode usage bar like `[████████░░░░░░░░░░░░] 42%` so
-    // the user gets an at-a-glance view of context utilisation. Ported
-    // from claude-code-main/src/components/ContextVisualization.tsx
-    // with the React/Ink chrome stripped down to a flat byte buffer.
+    // A Unicode usage bar (`████████░░░░░░░░░░░░`) so the user gets an
+    // at-a-glance view of context utilisation. Ported from
+    // claude-code-main/src/components/ContextVisualization.tsx with the
+    // React/Ink chrome stripped down to a flat byte buffer; it sits under
+    // the percentage, on the value column.
     const pct_u8: u8 = @intCast(@min(100, @as(usize, @intFromFloat(pct))));
-    var bar_buf: [256]u8 = undefined;
-    const bar = format_mod.renderUsageBar(&bar_buf, pct_u8, 24);
+    var bar_buf: [24 * 3]u8 = undefined;
+    var bar_len: usize = 0;
+    {
+        const bar_cells: usize = 24;
+        const filled = (bar_cells * @as(usize, pct_u8)) / 100;
+        var i: usize = 0;
+        while (i < bar_cells) : (i += 1) {
+            const glyph = if (i < filled) "\xe2\x96\x88" else "\xe2\x96\x91";
+            @memcpy(bar_buf[bar_len..][0..glyph.len], glyph);
+            bar_len += glyph.len;
+        }
+    }
+    const bar = bar_buf[0..bar_len];
 
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-    try out.writer().print(
-        "Session usage\n" ++
-            "  model            {s}/{s}\n" ++
-            "  context window   {d} tokens\n" ++
-            "  last turn        in {d}, out {d}, total {d}\n" ++
-            "  last turn cache  read {d}, write {d}\n" ++
-            "  session total    in {d}, out {d}, total {d}\n" ++
-            "  session cache    read {d}, write {d}\n" ++
-            "  context used     {d:.1}% of window ({d} tokens in the last prompt)\n" ++
-            "  {s}\n\n" ++
-            "Tip: /compact to shrink history in place, /clear to start a fresh conversation.",
-        .{
-            runtime.active_provider,
-            runtime.active_model,
-            ctx_window,
-            metrics.last_input_tokens,
-            metrics.last_output_tokens,
-            last_total,
-            metrics.last_cache_read_tokens,
-            metrics.last_cache_creation_tokens,
-            metrics.total_input_tokens,
-            metrics.total_output_tokens,
-            session_total,
-            metrics.total_cache_read_tokens,
-            metrics.total_cache_creation_tokens,
-            pct,
-            last_prompt_total,
-            bar,
-        },
-    );
+    var report = text_report_mod.Report.init(allocator);
+    defer report.deinit();
+    try report.title("Usage");
+    try report.rowFmt("model", "{s}/{s}", .{ runtime.active_provider, runtime.active_model });
+    try report.rowFmt("context window", "{d} tokens", .{ctx_window});
+    try report.rowFmt("last turn", "in {d}, out {d}, total {d}", .{ metrics.last_input_tokens, metrics.last_output_tokens, last_total });
+    try report.rowFmt("last turn cache", "read {d}, write {d}", .{ metrics.last_cache_read_tokens, metrics.last_cache_creation_tokens });
+    try report.rowFmt("session total", "in {d}, out {d}, total {d}", .{ metrics.total_input_tokens, metrics.total_output_tokens, session_total });
+    try report.rowFmt("session cache", "read {d}, write {d}", .{ metrics.total_cache_read_tokens, metrics.total_cache_creation_tokens });
+    try report.rowFmt("context used", "{d:.1}% of window ({d} tokens in the last prompt)\n{s}", .{ pct, last_prompt_total, bar });
 
     // Append actionable suggestions when context usage is high enough
     // to matter. Ported from claude-code-main/src/utils/contextSuggestions.ts
@@ -7873,13 +7864,15 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     };
     const suggestions = try context_suggestions.generate(allocator, data);
     defer context_suggestions.freeSuggestions(allocator, suggestions);
-    const rendered = try context_suggestions.renderSuggestionList(allocator, suggestions);
-    defer allocator.free(rendered);
-    if (rendered.len > 0) {
-        try out.writer().writeAll(rendered);
+    if (suggestions.len > 0) {
+        try report.section("Suggestions");
+        for (suggestions) |suggestion| {
+            try report.textFmt("{s}: {s}", .{ suggestion.title, suggestion.detail });
+        }
     }
+    try report.hint("/compact shrinks the history in place \xc2\xb7 /clear starts a fresh conversation");
 
-    return out.toOwnedSlice();
+    return report.toOwnedText(allocator);
 }
 
 /// Claude Code's /rewind (alias /checkpoint): drops the last N
@@ -8508,7 +8501,7 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, fast_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode: on (switched to {s}, context: {d}k)", .{ fast_model, ctx_win / 1000 }));
+        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode on: switched to {s} ({d}k context)", .{ fast_model, ctx_win / 1000 }));
     } else if (!should_enable and is_fast) {
         // Switch to quality model for the current provider
         const quality_model = qualityModelForProvider(runtime.active_provider);
@@ -8516,10 +8509,10 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, quality_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode: off (switched to {s}, context: {d}k)", .{ quality_model, ctx_win / 1000 }));
+        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode off: switched to {s} ({d}k context)", .{ quality_model, ctx_win / 1000 }));
     }
 
-    return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode: {s} (model: {s})", .{ if (is_fast) "on" else "off", runtime.active_model }));
+    return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode {s}: {s}", .{ if (is_fast) "on" else "off", runtime.active_model }));
 }
 
 fn fastModelForProvider(provider: []const u8) []const u8 {
@@ -8761,23 +8754,23 @@ fn buildStatusSections(arena: std.mem.Allocator, runtime: *AgentRuntime) ![]repl
     const model_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
         .{ .label = "Provider", .value = runtime.active_provider },
         .{ .label = "Model", .value = runtime.active_model },
-        .{ .label = "Active Agent", .value = runtime.activeAgentName() orelse "<none>" },
-        .{ .label = "Default Provider", .value = runtime.cfg.default_provider },
-        .{ .label = "Default Model", .value = runtime.cfg.default_model },
-        .{ .label = "Fallback Provider", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_provider, "<none>") },
-        .{ .label = "Fallback Model", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_model, "<none>") },
+        .{ .label = "Active agent", .value = runtime.activeAgentName() orelse "<none>" },
+        .{ .label = "Default provider", .value = runtime.cfg.default_provider },
+        .{ .label = "Default model", .value = runtime.cfg.default_model },
+        .{ .label = "Fallback provider", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_provider, "<none>") },
+        .{ .label = "Fallback model", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_model, "<none>") },
     });
     const safety_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Approval Mode", .value = runtime.cfg.approval_mode },
+        .{ .label = "Approval mode", .value = runtime.cfg.approval_mode },
         .{ .label = "Sandbox", .value = runtime.cfg.sandbox },
         .{ .label = "Strict", .value = boolStr(runtime.strict) },
-        .{ .label = "Yolo Mode", .value = boolStr(runtime.yolo_mode) },
+        .{ .label = "Yolo mode", .value = boolStr(runtime.yolo_mode) },
     });
     const provider_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
         .{ .label = "Base URL", .value = agent_runtime.displayValueOr(runtime.cfg.provider_base_url, "<env/default>") },
-        .{ .label = "API Key Configured", .value = boolStr(runtime.cfg.provider_api_key.len > 0) },
+        .{ .label = "API key configured", .value = boolStr(runtime.cfg.provider_api_key.len > 0) },
         .{ .label = "Timeout (ms)", .value = numStr(arena, runtime.cfg.provider_timeout_ms) },
-        .{ .label = "Retry Count", .value = numStr(arena, runtime.cfg.provider_retry_count) },
+        .{ .label = "Retry count", .value = numStr(arena, runtime.cfg.provider_retry_count) },
     });
     const preprocessor_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
         .{ .label = "Enabled", .value = boolStr(runtime.preprocessor_enabled) },
@@ -8788,17 +8781,17 @@ fn buildStatusSections(arena: std.mem.Allocator, runtime: *AgentRuntime) ![]repl
         .{ .label = "Fullscreen", .value = boolStr(runtime.cfg.ui_fullscreen) },
         .{ .label = "Theme", .value = runtime.cfg.ui_theme },
         .{ .label = "Color", .value = boolStr(runtime.cfg.ui_color_enabled) },
-        .{ .label = "Vim Mode", .value = boolStr(runtime.cfg.ui_vim_mode) },
-        .{ .label = "Brief Mode", .value = boolStr(runtime.cfg.ui_brief_mode) },
+        .{ .label = "Vim mode", .value = boolStr(runtime.cfg.ui_vim_mode) },
+        .{ .label = "Brief mode", .value = boolStr(runtime.cfg.ui_brief_mode) },
     });
     const session_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Last Prompt Tokens", .value = numStr(arena, metrics.last_prompt_tokens) },
-        .{ .label = "Total Input Tokens", .value = numStr(arena, metrics.total_input_tokens) },
-        .{ .label = "Total Output Tokens", .value = numStr(arena, metrics.total_output_tokens) },
+        .{ .label = "Last prompt tokens", .value = numStr(arena, metrics.last_prompt_tokens) },
+        .{ .label = "Total input tokens", .value = numStr(arena, metrics.total_input_tokens) },
+        .{ .label = "Total output tokens", .value = numStr(arena, metrics.total_output_tokens) },
     });
 
     return arena.dupe(repl_render_mod.StatusSection, &[_]repl_render_mod.StatusSection{
-        .{ .title = "Version", .fields = version_fields },
+        .{ .title = "", .fields = version_fields },
         .{ .title = "Model", .fields = model_fields },
         .{ .title = "Safety", .fields = safety_fields },
         .{ .title = "Provider", .fields = provider_fields },
@@ -8821,8 +8814,8 @@ fn renderStatusSectionedText(allocator: std.mem.Allocator, runtime: *AgentRuntim
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
-    try repl_render_mod.renderStatusPanel(out.writer(), "zcode status", sections, runtime.cfg.ui_color_enabled);
-    try out.writer().writeAll("(full machine-readable dump: /status raw)\n");
+    try repl_render_mod.renderStatusPanel(allocator, out.writer(), "Status", sections, "/status raw for every field as key=value");
+    while (out.items().len > 0 and out.items()[out.items().len - 1] == '\n') _ = out.pop();
     return out.toOwnedSlice();
 }
 
@@ -8842,24 +8835,50 @@ fn renderConfigSectionedText(allocator: std.mem.Allocator, runtime: *AgentRuntim
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
-    try repl_render_mod.renderStatusPanel(out.writer(), "zcode config", sections, runtime.cfg.ui_color_enabled);
-    try out.writer().writeAll("(edit a value: /config set <key> <value>; full machine-readable dump: /config raw)\n");
+    try repl_render_mod.renderStatusPanel(allocator, out.writer(), "Config", sections, "/config set <key> <value> to change one" ++ " \xc2\xb7 " ++ "/config raw for every key");
+    while (out.items().len > 0 and out.items()[out.items().len - 1] == '\n') _ = out.pop();
     return out.toOwnedSlice();
 }
 
 fn handleContextCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime) !?[]u8 {
-    const inspection = try runtime.promptContextReport("(context diagnostic probe)");
-    // commands-33 (verifier follow-up): renderPromptInspection is a
-    // tool-schema/prompt-inspection report with no reference to the
-    // auto-compact threshold, so a /autocompact override was only ever
-    // confirmable by re-invoking /autocompact itself. Append the same
-    // autocompactReport() line /autocompact renders so the effective
+    // commands-33 (verifier follow-up): the report carries the same
+    // auto-compact threshold /autocompact renders, so the effective
     // threshold -- including any session override -- is externally
     // verifiable from /context too, without needing a second command.
-    const compact_line = try autocompactReport(allocator, runtime.cfg);
-    defer allocator.free(compact_line);
-    defer allocator.free(inspection);
-    return @as(?[]u8, try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ inspection, compact_line }));
+    const compact = autocompactNumbers(runtime.cfg);
+    _ = allocator;
+    return @as(?[]u8, try runtime.inspectPromptWithOptions("(context diagnostic probe)", .{
+        .include_prompt_packets = false,
+        .context_report = true,
+        .auto_compact_threshold = compact.threshold,
+        .auto_compact_window = compact.window,
+        .auto_compact_override = compact.overridden,
+    }));
+}
+
+const AutocompactNumbers = struct {
+    threshold: usize,
+    window: usize,
+    overridden: bool,
+};
+
+/// The auto-compact threshold the trigger will actually use, and the window
+/// it is a share of. Reads the resolved `sessionWindowOverride` rather than
+/// the env var alone: a real `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks a
+/// `/autocompact <N>` typed after it.
+fn autocompactNumbers(cfg: *const config_mod.Config) AutocompactNumbers {
+    const window_override = autocompact_threshold_mod.sessionWindowOverride(cfg.auto_compact_window);
+    const effective = autocompact_threshold_mod.effectiveContextWindow(
+        cfg.model_context_window,
+        cfg.reserved_output_tokens,
+        window_override,
+    );
+    const pct_override = autocompact_threshold_mod.pctOverrideFromEnv();
+    return .{
+        .threshold = autocompact_threshold_mod.autoCompactThreshold(effective, pct_override),
+        .window = effective,
+        .overridden = window_override != null,
+    };
 }
 
 /// commands-33: render the currently effective auto-compact threshold using
@@ -10641,7 +10660,7 @@ test "/status renders a sectioned Title-Case panel, not a snake_case dump" {
     defer allocator.free(out.?);
 
     try testing.expect(std.mem.indexOf(u8, out.?, "Version") != null);
-    try testing.expect(std.mem.indexOf(u8, out.?, "Provider:") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "\n  Provider  ") != null);
     try testing.expect(std.mem.indexOf(u8, out.?, "/status raw") != null);
     // No leftover snake_case dump keys on the human-readable path.
     try testing.expect(std.mem.indexOf(u8, out.?, "provider=") == null);
@@ -10823,15 +10842,15 @@ test "bare /config shares the /status panel heading style" {
     try testing.expect(config_out != null);
     defer allocator.free(config_out.?);
 
-    try testing.expect(std.mem.indexOf(u8, status_out.?, "zcode status") != null);
-    try testing.expect(std.mem.indexOf(u8, config_out.?, "zcode config") != null);
+    try testing.expect(std.mem.startsWith(u8, status_out.?, "Status\n"));
+    try testing.expect(std.mem.startsWith(u8, config_out.?, "Config\n"));
 
     // repl-ux-07: the two commands must share the actual PANEL BODY, not
-    // just a title prefix -- Title-Case "Label: value" rows and named
+    // just a title prefix -- aligned "  Label  value" rows and named
     // section headers, not the old `cfg.renderAll` snake_case-with-
     // comment-header dump (`# GroupName` + `snake_case_key={value}`).
-    try testing.expect(std.mem.indexOf(u8, config_out.?, "Version:") != null);
-    try testing.expect(std.mem.indexOf(u8, config_out.?, "Provider:") != null);
+    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  Version  ") != null);
+    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  Provider  ") != null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "Model") != null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "version=") == null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "# ") == null);
@@ -10841,6 +10860,9 @@ test "bare /config shares the /status panel heading style" {
         try testing.expect(std.mem.indexOf(u8, status_out.?, section_title) != null);
         try testing.expect(std.mem.indexOf(u8, config_out.?, section_title) != null);
     }
+    // Neither ends with the other's hint.
+    try testing.expect(std.mem.endsWith(u8, status_out.?, "/status raw for every field as key=value"));
+    try testing.expect(std.mem.indexOf(u8, config_out.?, "/config set <key> <value>") != null);
 }
 
 test "/config raw preserves the original snake_case key=value dump for scripting" {
@@ -11145,7 +11167,7 @@ test "bench-r15: a capped session runs /effort at the cap and stops offering mor
         const out = try replCommandCallback(runtime, allocator, "/effort");
         try testing.expect(out != null);
         defer allocator.free(out.?);
-        try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium>") != null);
+        try testing.expect(std.mem.indexOf(u8, out.?, "/effort <auto|low|medium> to change it") != null);
         try testing.expect(std.mem.indexOf(u8, out.?, "xhigh") == null);
         try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel caps this session at medium") != null);
     }
@@ -11217,7 +11239,7 @@ test "bench-r15: an uncapped /effort picker offers every documented level" {
     const out = try replCommandCallback(runtime, allocator, "/effort");
     try testing.expect(out != null);
     defer allocator.free(out.?);
-    try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium|high|xhigh|max|ultracode>") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "/effort <auto|low|medium|high|xhigh|max|ultracode> to change it") != null);
     try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel") == null);
 }
 
@@ -11499,9 +11521,9 @@ test "commands-07: /checkup is an alias for /doctor" {
     // fraction of a millisecond between the two calls, so compare the
     // stable header/identity lines rather than requiring byte-identical
     // output.
-    try testing.expect(std.mem.indexOf(u8, via_doctor.?, "=== zcode doctor ===") != null);
-    try testing.expect(std.mem.indexOf(u8, via_checkup.?, "=== zcode doctor ===") != null);
-    try testing.expect(std.mem.indexOf(u8, via_checkup.?, "git:") != null);
+    try testing.expect(std.mem.startsWith(u8, via_doctor.?, "Doctor\n"));
+    try testing.expect(std.mem.startsWith(u8, via_checkup.?, "Doctor\n"));
+    try testing.expect(std.mem.indexOf(u8, via_checkup.?, "\n  git ") != null);
 }
 
 test "bench-r23: DISABLE_DOCTOR_COMMAND makes /doctor and /checkup unrecognized" {
@@ -11917,8 +11939,8 @@ test "commands-33: /context surfaces the session /autocompact override" {
     const context_before = try replCommandCallback(runtime, allocator, "/context");
     try testing.expect(context_before != null);
     defer allocator.free(context_before.?);
-    try testing.expect(std.mem.indexOf(u8, context_before.?, "auto-compact threshold:") != null);
-    try testing.expect(std.mem.indexOf(u8, context_before.?, "[session/env window override active]") == null);
+    try testing.expect(std.mem.indexOf(u8, context_before.?, "\n  auto-compact  ") != null);
+    try testing.expect(std.mem.indexOf(u8, context_before.?, "session override active") == null);
 
     // Set a session override via /autocompact (no restart).
     const set_out = try replCommandCallback(runtime, allocator, "/autocompact 50000");
@@ -11929,7 +11951,7 @@ test "commands-33: /context surfaces the session /autocompact override" {
     const context_after = try replCommandCallback(runtime, allocator, "/context");
     try testing.expect(context_after != null);
     defer allocator.free(context_after.?);
-    try testing.expect(std.mem.indexOf(u8, context_after.?, "[session/env window override active]") != null);
+    try testing.expect(std.mem.indexOf(u8, context_after.?, "session override active") != null);
 }
 
 // ============================================================================
@@ -12447,9 +12469,9 @@ test "provider-5: /cost prices the session's prompt-cache tokens into session_co
     const out = (try replCommandCallback(runtime, allocator, "/cost")).?;
     defer allocator.free(out);
 
-    try testing.expect(std.mem.indexOf(u8, out, "session_cost=$3.15") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "session_cache_read_tokens=1m (1000000)") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "session_cache_write_tokens=40k (40000)") != null);
+    try testing.expectEqualStrings("$3.15", text_report_mod.rowValue(out, "session", 0).?);
+    try testing.expectEqualStrings("1m (1000000)", text_report_mod.rowValue(out, "cache read", 0).?);
+    try testing.expectEqualStrings("40k (40000)", text_report_mod.rowValue(out, "cache write", 0).?);
 }
 
 test "provider-4: /usage measures the context window against the whole prompt, cache included" {

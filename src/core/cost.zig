@@ -5,6 +5,7 @@ const clock = @import("clock.zig");
 const format = @import("format.zig");
 const metrics = @import("metrics.zig");
 const model_usage = @import("model_usage.zig");
+const text_report = @import("text_report.zig");
 
 /// Anthropic's published cache pricing multipliers relative to the input rate:
 /// cache-read tokens are billed at 10% of input, cache-creation (write) tokens
@@ -155,9 +156,21 @@ pub const CacheTokens = struct {
     total_write: usize = 0,
 };
 
-/// Render a full cost report string for the /cost command.
-/// `per_model` is the optional per-model usage breakdown (cost-limits-01); when
-/// non-null and non-empty a "Usage by model:" block is appended.
+/// The token count as the report shows it: abbreviated, with the exact
+/// count after it when the abbreviation hides digits ("900k (900000)").
+fn tokensValue(buf: []u8, tokens: usize) []const u8 {
+    var short_buf: [32]u8 = undefined;
+    const short = format.formatTokens(&short_buf, tokens);
+    var exact_buf: [32]u8 = undefined;
+    const exact = std.fmt.bufPrint(&exact_buf, "{d}", .{tokens}) catch return short;
+    if (std.mem.eql(u8, short, exact)) return std.fmt.bufPrint(buf, "{s}", .{short}) catch short;
+    return std.fmt.bufPrint(buf, "{s} ({s})", .{ short, exact }) catch short;
+}
+
+/// Render the /cost report (`text_report` shape: a title, aligned key/value
+/// rows under section labels, a muted hint). `per_model` is the optional
+/// per-model usage breakdown (cost-limits-01); when non-null and non-empty a
+/// "By model" section is appended.
 pub fn renderCostReport(
     allocator: std.mem.Allocator,
     provider: []const u8,
@@ -169,63 +182,41 @@ pub fn renderCostReport(
     cache: CacheTokens,
     per_model: ?*const model_usage.ModelUsageMap,
 ) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
-    const w = out.writer();
+    var report = text_report.Report.init(allocator);
+    defer report.deinit();
 
     const last_cost = estimateCostWithCache(provider, model, last_input, last_output, cache.last_read, cache.last_write);
     const session_cost = estimateCostWithCache(provider, model, total_input, total_output, cache.total_read, cache.total_write);
 
-    var buf1: [32]u8 = undefined;
-    var buf2: [32]u8 = undefined;
+    var buf: [64]u8 = undefined;
 
-    var tok_buf1: [32]u8 = undefined;
-    var tok_buf2: [32]u8 = undefined;
-    var tok_buf3: [32]u8 = undefined;
-    var tok_buf4: [32]u8 = undefined;
-    var tok_buf5: [32]u8 = undefined;
-    var tok_buf6: [32]u8 = undefined;
-    var tok_buf7: [32]u8 = undefined;
-    var tok_buf8: [32]u8 = undefined;
+    // Duration rows: "Total duration (API)" + "Total duration (wall)" from
+    // bootstrap/state.ts. API duration is the running counter populated in
+    // providers/common.zig; wall duration is elapsed since
+    // metrics.initSessionStart captured the start ns.
+    const api_ms = metrics.getTotalApiDurationMs();
+    const wall_ms = metrics.getSessionWallDurationMs();
 
-    try w.print("provider={s}\n", .{provider});
-    try w.print("model={s}\n", .{model});
-    try w.print("last_turn_input_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf1, last_input),
-        last_input,
-    });
-    try w.print("last_turn_output_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf2, last_output),
-        last_output,
-    });
+    try report.title("Cost");
+    try report.row("session", formatCost(&buf, session_cost));
+    try report.row("last turn", formatCost(&buf, last_cost));
+    try report.rowFmt("model", "{s}/{s}", .{ provider, model });
+    try report.row("api time", format.formatDuration(&buf, api_ms));
+    try report.row("wall time", format.formatDuration(&buf, wall_ms));
+
     // The cache counters sit next to the input/output counts they are missing
     // from, so the reader can see where the priced dollars came from.
-    try w.print("last_turn_cache_read_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf5, cache.last_read),
-        cache.last_read,
-    });
-    try w.print("last_turn_cache_write_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf6, cache.last_write),
-        cache.last_write,
-    });
-    try w.print("last_turn_cost={s}\n", .{formatCost(&buf1, last_cost)});
-    try w.print("session_input_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf3, total_input),
-        total_input,
-    });
-    try w.print("session_output_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf4, total_output),
-        total_output,
-    });
-    try w.print("session_cache_read_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf7, cache.total_read),
-        cache.total_read,
-    });
-    try w.print("session_cache_write_tokens={s} ({d})\n", .{
-        format.formatTokens(&tok_buf8, cache.total_write),
-        cache.total_write,
-    });
-    try w.print("session_cost={s}\n", .{formatCost(&buf2, session_cost)});
+    try report.section("Session tokens");
+    try report.row("input", tokensValue(&buf, total_input));
+    try report.row("output", tokensValue(&buf, total_output));
+    try report.row("cache read", tokensValue(&buf, cache.total_read));
+    try report.row("cache write", tokensValue(&buf, cache.total_write));
+
+    try report.section("Last turn tokens");
+    try report.row("input", tokensValue(&buf, last_input));
+    try report.row("output", tokensValue(&buf, last_output));
+    try report.row("cache read", tokensValue(&buf, cache.last_read));
+    try report.row("cache write", tokensValue(&buf, cache.last_write));
 
     // Surface running lines-added/-removed totals so /cost matches
     // Claude Code's "Total code changes: X lines added, Y lines removed"
@@ -233,24 +224,34 @@ pub fn renderCostReport(
     const lines_added = metrics.globalMetrics().getCounter(metrics.Names.lines_added_total);
     const lines_removed = metrics.globalMetrics().getCounter(metrics.Names.lines_removed_total);
     if (lines_added > 0 or lines_removed > 0) {
-        try w.print("lines_added={d}\nlines_removed={d}\n", .{ lines_added, lines_removed });
+        try report.section("Code changes");
+        try report.rowFmt("lines added", "{d}", .{lines_added});
+        try report.rowFmt("lines removed", "{d}", .{lines_removed});
     }
 
-    // Duration lines: "Total duration (API)" + "Total duration (wall)"
-    // from bootstrap/state.ts. API duration is the running counter
-    // populated in providers/common.zig; wall duration is elapsed
-    // since metrics.initSessionStart captured the start ns.
-    const api_ms = metrics.getTotalApiDurationMs();
-    const wall_ms = metrics.getSessionWallDurationMs();
-    var dur_buf1: [32]u8 = undefined;
-    var dur_buf2: [32]u8 = undefined;
-    try w.print("api_duration={s}\n", .{format.formatDuration(&dur_buf1, api_ms)});
-    try w.print("wall_duration={s}\n", .{format.formatDuration(&dur_buf2, wall_ms)});
-
-    // Per-model usage breakdown (cost-limits-01). renderInto is a no-op when
-    // the map is empty, so a fresh session does not get a dangling header.
+    // Per-model usage breakdown (cost-limits-01): only when a model was used,
+    // so a fresh session does not get a dangling label.
     if (per_model) |pm| {
-        try pm.renderInto(w);
+        if (pm.map.count() > 0) {
+            try report.section("By model");
+            var it = pm.map.iterator();
+            while (it.next()) |entry| {
+                const u = entry.value_ptr.*;
+                var line = std_io.StringBuilder.init(allocator);
+                defer line.deinit();
+                const lw = line.writer();
+                var tb: [32]u8 = undefined;
+                try lw.print("{s} in, ", .{format.formatTokens(&tb, u.input_tokens)});
+                try lw.print("{s} out", .{format.formatTokens(&tb, u.output_tokens)});
+                if (u.cache_read_tokens > 0) try lw.print(", {s} cache read", .{format.formatTokens(&tb, u.cache_read_tokens)});
+                if (u.cache_write_tokens > 0) try lw.print(", {s} cache write", .{format.formatTokens(&tb, u.cache_write_tokens)});
+                if (u.web_search_requests > 0) try lw.print(", {s} web search", .{format.formatTokens(&tb, u.web_search_requests)});
+                try lw.print(" \xc2\xb7 {s}", .{formatCost(&buf, u.cost_usd)});
+                // A text row, not a keyed one: a model name is long, and the
+                // other sections' values should not move right to make room.
+                try report.textFmt("{s}  {s}", .{ entry.key_ptr.*, line.items() });
+            }
+        }
     }
 
     // Unknown-model cost warning (cost-limits-04). Only warn when tokens were
@@ -260,12 +261,14 @@ pub fn renderCostReport(
     // counters count as usage too: a session served entirely from cache has no
     // billable input at all and must still be flagged.
     if ((total_input + total_output + cache.total_read + cache.total_write) > 0 and !isKnownModel(provider, model)) {
-        try w.print("cost_inaccurate=true\n", .{});
-        try w.print("cost_inaccurate_note=costs may be inaccurate due to usage of unknown models\n", .{});
+        try report.hint(COST_INACCURATE_NOTE);
     }
 
-    return out.toOwnedSlice();
+    return report.toOwnedText(allocator);
 }
+
+/// The hint /cost ends with when the model has no known price.
+pub const COST_INACCURATE_NOTE = "costs may be inaccurate: zcode has no price for this model";
 
 /// Append one session cost record to ~/.zcode/cost_log.jsonl.
 /// Each line is a self-contained JSON object for easy post-processing with jq.
@@ -530,7 +533,7 @@ test "renderCostReport includes Usage by model when map non-empty" {
     const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, &pm);
     defer testing.allocator.free(report);
 
-    try testing.expect(std.mem.indexOf(u8, report, "Usage by model:") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "\nBy model\n") != null);
     try testing.expect(std.mem.indexOf(u8, report, "gpt-4.1") != null);
 }
 
@@ -540,11 +543,11 @@ test "renderCostReport omits Usage by model when map empty or null" {
 
     const with_empty = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, &pm);
     defer testing.allocator.free(with_empty);
-    try testing.expect(std.mem.indexOf(u8, with_empty, "Usage by model:") == null);
+    try testing.expect(std.mem.indexOf(u8, with_empty, "By model") == null);
 
     const with_null = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(with_null);
-    try testing.expect(std.mem.indexOf(u8, with_null, "Usage by model:") == null);
+    try testing.expect(std.mem.indexOf(u8, with_null, "By model") == null);
 }
 
 test "provider-5: renderCostReport prices the cache tokens into both cost figures" {
@@ -571,20 +574,19 @@ test "provider-5: renderCostReport prices the cache tokens into both cost figure
     );
     defer testing.allocator.free(report);
 
-    try testing.expect(std.mem.indexOf(u8, report, "session_cost=$0.68") != null);
-    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cost=$0.68") != null);
-    // The counters behind that number are printed too, so it is explicable.
-    try testing.expect(std.mem.indexOf(u8, report, "session_cache_read_tokens=900k (900000)") != null);
-    try testing.expect(std.mem.indexOf(u8, report, "session_cache_write_tokens=60k (60000)") != null);
-    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cache_read_tokens=900k (900000)") != null);
-    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cache_write_tokens=60k (60000)") != null);
+    try testing.expectEqualStrings("$0.68", text_report.rowValue(report, "session", 0).?);
+    try testing.expectEqualStrings("$0.68", text_report.rowValue(report, "last turn", 0).?);
+    // The counters behind that number are printed too, so it is explicable:
+    // once for the session, once for the last turn.
+    try testing.expectEqualStrings("900k (900000)", text_report.rowValue(report, "cache read", 0).?);
+    try testing.expectEqualStrings("900k (900000)", text_report.rowValue(report, "cache read", 1).?);
+    try testing.expectEqualStrings("60k (60000)", text_report.rowValue(report, "cache write", 0).?);
+    try testing.expectEqualStrings("60k (60000)", text_report.rowValue(report, "cache write", 1).?);
 }
 
 test "provider-5: renderCostReport agrees with estimateCostWithCache, which prices the status line and the budget cap" {
     const expected = estimateCostWithCache("anthropic", "claude-sonnet-4-20250514", 20_000, 8_000, 900_000, 60_000);
     var buf: [32]u8 = undefined;
-    var line_buf: [64]u8 = undefined;
-    const line = try std.fmt.bufPrint(&line_buf, "session_cost={s}", .{formatCost(&buf, expected)});
 
     const report = try renderCostReport(
         testing.allocator,
@@ -599,7 +601,7 @@ test "provider-5: renderCostReport agrees with estimateCostWithCache, which pric
     );
     defer testing.allocator.free(report);
 
-    try testing.expect(std.mem.indexOf(u8, report, line) != null);
+    try testing.expectEqualStrings(formatCost(&buf, expected), text_report.rowValue(report, "session", 0).?);
 }
 
 test "provider-5: a cache-only unknown model is still flagged as inaccurate" {
@@ -618,7 +620,7 @@ test "provider-5: a cache-only unknown model is still flagged as inaccurate" {
         null,
     );
     defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") != null);
+    try testing.expect(std.mem.indexOf(u8, report, COST_INACCURATE_NOTE) != null);
 }
 
 test "isKnownModel" {
@@ -630,14 +632,13 @@ test "isKnownModel" {
 test "renderCostReport warns for unknown model with tokens" {
     const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") != null);
-    try testing.expect(std.mem.indexOf(u8, report, "costs may be inaccurate due to usage of unknown models") != null);
+    try testing.expect(std.mem.endsWith(u8, report, "\n\n" ++ COST_INACCURATE_NOTE));
 }
 
 test "renderCostReport no warning for known model" {
     const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") == null);
+    try testing.expect(std.mem.indexOf(u8, report, COST_INACCURATE_NOTE) == null);
 }
 
 test "renderCostReport no warning for unknown model with zero tokens" {
@@ -645,7 +646,7 @@ test "renderCostReport no warning for unknown model with zero tokens" {
     // usage should not be flagged even for an unknown model.
     const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 0, 0, 0, 0, .{}, null);
     defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") == null);
+    try testing.expect(std.mem.indexOf(u8, report, COST_INACCURATE_NOTE) == null);
 }
 
 test "session cost sidecar round-trips totals for the same session id" {
