@@ -37,6 +37,7 @@ const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
 const env = @import("../core/env.zig");
 const figures = @import("../core/figures.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 const termios_safe = @import("../core/termios_safe.zig");
 const repl_input = @import("repl_input.zig");
 const repl_render = @import("repl_render.zig");
@@ -228,16 +229,45 @@ fn stepBack(held: Held, notice: ?[]const u8) void {
 /// below it.
 fn announce(request: Request) void {
     var buf: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "editing {s} in {s}; zcode resumes when the editor exits", .{
-        std.fs.path.basename(request.path),
-        displayName(request.editor),
-    }) catch return;
-    const cols = repl_spinner.terminalCols();
-    var end = @min(text.len, if (cols > 1) cols - 1 else 0);
-    while (end > 0 and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+    const text = announceLine(&buf, request.path, request.editor, repl_spinner.terminalCols());
     const out = std_io.stdoutWriter();
-    out.writeAll(text[0..end]) catch {};
+    out.writeAll(text) catch {};
     out.writeAll("\r\n") catch {};
+}
+
+/// The announcement, made safe to write raw to the terminal and cut to fit
+/// one row. The file name comes from the workspace (quick open), so a control
+/// byte in it -- an escape sequence planted in a file name -- is shown as `?`
+/// rather than sent to the terminal; and the cut is in cells, short of the
+/// last column so the line never wraps (the step back erases exactly one
+/// row).
+fn announceLine(buf: []u8, path: []const u8, editor: []const u8, cols: usize) []const u8 {
+    var raw_buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&raw_buf);
+    w.print("editing {s} in {s}; zcode resumes when the editor exits", .{
+        std.fs.path.basename(path),
+        displayName(editor),
+    }) catch {};
+    const raw = w.buffered();
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len and len < buf.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+        const end = @min(raw.len, i + seq_len);
+        const cp: ?u21 = std.unicode.utf8Decode(raw[i..end]) catch null;
+        const control = if (cp) |c| c < 0x20 or (c >= 0x7f and c < 0xa0) else true;
+        if (control) {
+            buf[len] = '?';
+            len += 1;
+            i = if (cp == null) i + 1 else end;
+            continue;
+        }
+        if (len + (end - i) > buf.len) break;
+        @memcpy(buf[len..][0 .. end - i], raw[i..end]);
+        len += end - i;
+        i = end;
+    }
+    return wcwidth.truncateToWidth(buf[0..len], if (cols > 1) cols - 1 else 0);
 }
 
 /// Run `command` through the shell with the terminal as its stdin, stdout and
@@ -337,6 +367,15 @@ fn waitFlagFor(program: []const u8) ?WaitFlag {
     return null;
 }
 
+/// True when `editor`, run as configured, is a GUI editor that hands the file
+/// to a window and returns at once ("code", "open -e"): its exit says nothing
+/// about the file being closed, which is still open in the window.
+pub fn returnsAtOnce(editor: []const u8) bool {
+    const command = std.mem.trim(u8, editor, " \t");
+    const flag = waitFlagFor(programName(command)) orelse return false;
+    return !hasAnyArg(command, flag.present);
+}
+
 fn hasAnyArg(command: []const u8, wanted: []const []const u8) bool {
     var it = std.mem.tokenizeAny(u8, command, " \t");
     _ = it.next(); // the program itself
@@ -402,6 +441,7 @@ fn appendQuotedBody(out: *std_io.StringBuilder, text: []const u8) !void {
 }
 
 const testing = std.testing;
+const comptime_str = @import("../core/comptime_str.zig");
 
 fn expectCommand(expected: []const u8, editor: []const u8, path: []const u8, line: ?usize, wait: Wait) !void {
     const command = try buildCommand(testing.allocator, editor, path, line, wait);
@@ -436,6 +476,38 @@ test "a GUI editor that returns at once is told to wait only when the file must 
     // A file that stays on disk: the GUI may take it and return.
     try expectCommand("code '/tmp/keybindings.json'", "code", "/tmp/keybindings.json", null, .as_configured);
     try expectCommand("open -e '/tmp/keybindings.json'", "open -e", "/tmp/keybindings.json", null, .as_configured);
+}
+
+test "returnsAtOnce: a GUI editor run without its wait flag" {
+    try testing.expect(returnsAtOnce("code"));
+    try testing.expect(returnsAtOnce("/usr/local/bin/subl"));
+    try testing.expect(returnsAtOnce("open -e"));
+    try testing.expect(!returnsAtOnce("code --wait"));
+    try testing.expect(!returnsAtOnce("open -W -e"));
+    try testing.expect(!returnsAtOnce("vim"));
+    try testing.expect(!returnsAtOnce("nano -w"));
+}
+
+test "the announcement fits one row in cells and never carries a control byte" {
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings(
+        "editing notes.md in vi; zcode resumes when the editor exits",
+        announceLine(&buf, "/w/notes.md", "vi", 120),
+    );
+    // Cut short of the last column, counted in cells, not bytes: each CJK
+    // character is two cells (and three bytes), so the 79 cells left on an
+    // 80-column row hold "editing " and 35 of them, 78 cells in all.
+    const wide = announceLine(&buf, "/w/" ++ comptime_str.repeat("\u{6587}", 60) ++ ".md", "vi", 80);
+    try testing.expectEqual(@as(usize, 78), wcwidth.displayWidth(wide));
+    try testing.expect(std.unicode.utf8ValidateSlice(wide));
+    // A file name carrying an escape sequence (OSC 52, a clipboard write)
+    // is shown, not obeyed.
+    const planted = announceLine(&buf, "/w/a\x1b]52;c;aGk=\x07b\xc2\x9bc.md", "vi", 200);
+    try testing.expect(std.mem.findAny(u8, planted, "\x1b\x07") == null);
+    try testing.expect(std.mem.find(u8, planted, "\xc2\x9b") == null);
+    try testing.expect(std.mem.startsWith(u8, planted, "editing a?]52;c;aGk=?b?c.md in vi"));
+    // No room at all: nothing but the line break the caller adds.
+    try testing.expectEqualStrings("", announceLine(&buf, "/w/notes.md", "vi", 0));
 }
 
 test "the failure notice names what was run and what happened" {

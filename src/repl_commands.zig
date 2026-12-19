@@ -7486,7 +7486,15 @@ fn openKeybindingsInEditor(allocator: std.mem.Allocator) ![]u8 {
     const outcome = external_editor.open(allocator, .{ .editor = editor, .path = path });
     const shown_editor = external_editor.displayName(editor);
     switch (outcome) {
-        .closed => return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file closed", shown, shown_editor, "/reload applies your changes"),
+        .closed => {
+            // A GUI editor run without its wait flag ("code", "open -e")
+            // hands the file to a window and exits at once: the file is
+            // still open there, not closed, and not yet saved.
+            const still_open = external_editor.returnsAtOnce(editor);
+            const title = if (created) "Keybindings file created" else if (still_open) "Keybindings file opened" else "Keybindings file closed";
+            const next = if (still_open) "save it in your editor, then /reload applies your changes" else "/reload applies your changes";
+            return keybindingsAnswer(allocator, title, shown, shown_editor, next);
+        },
         .start_failed => return keybindingsAnswer(allocator, "Could not start the editor", shown, shown_editor, "set $VISUAL or $EDITOR to your editor, then run /keybindings again"),
         // The shell's "not found" (127) and "not executable" (126).
         .exited => |code| if (code == 126 or code == 127) {

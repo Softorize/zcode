@@ -5481,7 +5481,9 @@ fn runExternalEditorUi(
     clearHint(runtime_hint_len);
 
     var hint_buf: [160]u8 = undefined;
-    const hint = std.fmt.bufPrint(&hint_buf, "edited in {s}", .{edit_result.editor}) catch "edited in external editor";
+    // Named as the failure notice names it ("code --wait", not its install
+    // path), so the one-line notice is not crowded out by a long path.
+    const hint = std.fmt.bufPrint(&hint_buf, "edited in {s}", .{repl_external_editor_mod.displayName(edit_result.editor)}) catch "edited in external editor";
     setHint(input_hint_buf, input_hint_len, hint);
     try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset.*, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
 }

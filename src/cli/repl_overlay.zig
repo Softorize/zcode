@@ -3924,7 +3924,10 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bottom_margin_rows: usize, bind
 // ── Command palette --------------------------------------------------------
 
 fn commandPaletteOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
+    // `usize`, not inferred: @min with a comptime-known bound narrows its
+    // result to the smallest type that holds the bound (u4 for 8), and
+    // `visible * 2` then overflowed it -- the palette panicked on open.
+    const visible: usize = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
     return 7 + (visible * 2);
 }
 
@@ -4113,7 +4116,8 @@ fn clearCommandPaletteOverlay(item_count: usize, bottom_margin_rows: usize) void
 }
 
 fn runtimePanelOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 6));
+    // `usize` for the reason given in `commandPaletteOverlayRows` (u3 here).
+    const visible: usize = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 6));
     return 7 + (visible * 2);
 }
 
@@ -8036,4 +8040,15 @@ test "the transcript viewer's v hands the saved transcript to the editor, and sa
     defer allocator.free(failed);
     try testing.expect(std.mem.startsWith(u8, failed, "transcript saved to "));
     try testing.expect(std.mem.find(u8, failed, "opened") == null);
+}
+
+test "the command palette and runtime panel size themselves without overflowing" {
+    // Both used to panic ("integer overflow") the moment they opened with a
+    // full list: @min had narrowed the visible-row count to a u4/u3.
+    try testing.expectEqual(@as(usize, 9), commandPaletteOverlayRows(0));
+    try testing.expectEqual(@as(usize, 23), commandPaletteOverlayRows(8));
+    try testing.expectEqual(@as(usize, 23), commandPaletteOverlayRows(40));
+    try testing.expectEqual(@as(usize, 9), runtimePanelOverlayRows(0));
+    try testing.expectEqual(@as(usize, 19), runtimePanelOverlayRows(6));
+    try testing.expectEqual(@as(usize, 19), runtimePanelOverlayRows(40));
 }
