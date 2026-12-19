@@ -3254,10 +3254,8 @@ fn styleScopeLabel(scope: output_styles.StyleScope) []const u8 {
     };
 }
 
-fn stylePickerOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 10));
-    return visible + 7;
-}
+/// Most styles the picker lists at once.
+const STYLE_PICKER_VISIBLE: usize = 10;
 
 fn initialStylePickerSelection(data: StylePickerData) usize {
     for (data.items, 0..) |item, idx| {
@@ -3278,6 +3276,7 @@ pub fn runStylePickerOverlayLoop(
     var filter_len: usize = 0;
     var selected: usize = initialStylePickerSelection(data);
     const contexts = [_]keybindings.BindingContext{.Select};
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         var filtered_indices: [64]usize = undefined;
@@ -3296,11 +3295,11 @@ pub fn runStylePickerOverlayLoop(
 
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
 
-        renderStylePickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        renderStylePickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -3309,12 +3308,12 @@ pub fn runStylePickerOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -3335,96 +3334,108 @@ pub fn runStylePickerOverlayLoop(
     }
 }
 
-fn renderStylePickerOverlay(data: StylePickerData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-
-    const visible = @min(filtered.len, @as(usize, 10));
-    const overlay_rows = stylePickerOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 64) cols else if (cols < 104) cols else 104;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
-
-    var seq: [12288]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    var clear_row: usize = 0;
-    while (clear_row < overlay_rows) : (clear_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + clear_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-
-    appendSimpleOverlayBorder(&seq, &pos, top_row, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = if (filter.len == 0)
-        std.fmt.bufPrint(&title_buf, " Preferred output style  •  current: {s}", .{data.current_style}) catch " Preferred output style"
-    else
-        std.fmt.bufPrint(&title_buf, " Preferred output style  •  filter: {s}", .{filter}) catch " Preferred output style";
-    appendSimpleOverlayLine(&seq, &pos, top_row + 1, inner, title);
-
-    var row: usize = 0;
-    while (row < visible) : (row += 1) {
-        const item = data.items[filtered[start + row]];
-        var line_buf: [512]u8 = undefined;
-        const current_marker = if (std.ascii.eqlIgnoreCase(item.name, data.current_style)) "*" else " ";
-        const select_marker = if (start + row == selected) ">" else " ";
-        const line = std.fmt.bufPrint(
-            &line_buf,
-            " {s}{s} {s} [{s}] - {s}",
-            .{ select_marker, current_marker, item.name, styleScopeLabel(item.scope), item.description },
-        ) catch item.name;
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2 + row, inner, line);
-    }
-
-    const empty_row = top_row + 2 + visible;
-    if (visible == 0) {
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2, inner, " No output styles matched this filter");
-    }
-
-    const footer_row = if (visible == 0) top_row + 3 else empty_row;
-    const footer_text = if (filtered.len > visible)
-        " Enter select  •  Esc cancel  •  Type to filter"
-    else
-        " Enter select  •  Esc cancel";
-    appendSimpleOverlayLine(&seq, &pos, footer_row, inner, footer_text);
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+fn renderStylePickerOverlay(data: StylePickerData, filtered: []const usize, selected: usize, filter: []const u8, surface: *repl_panel.Surface) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildStylePickerPanel(&panel, data, filtered, selected, filter, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-fn clearStylePickerOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = stylePickerOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+/// The output-style picker: a mint rule, the "Output style" title, the
+/// current style (or the filter being typed) as the subject, a window of up
+/// to ten styles as an option list -- each with its scope, or "current",
+/// and the first sentence of its description -- the keys, and the mint-dim
+/// rule.
+fn buildStylePickerPanel(
+    panel: *repl_panel.Panel,
+    data: StylePickerData,
+    filtered: []const usize,
+    selected: usize,
+    filter: []const u8,
+    room: usize,
+) void {
+    const want = @max(@min(filtered.len, STYLE_PICKER_VISIBLE), 1);
+    var left = room -| 3;
+    const visible = @min(want, left);
+    left -= visible;
+    const show_hint = takeRows(&left, 1);
+    const show_subject = takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+    const blank_after_subject = show_subject and takeRows(&left, 1);
 
-    var seq: [2048]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
+    panel.rule(.accent);
+    panel.title("Output style", .plain);
+    if (show_subject) {
+        var subject_buf: [160]u8 = undefined;
+        const subject = if (filter.len == 0)
+            std.fmt.bufPrint(&subject_buf, "current: {s}", .{data.current_style}) catch "current"
+        else
+            std.fmt.bufPrint(&subject_buf, "filter: {s}", .{filter}) catch "filter";
+        panel.subject(subject);
     }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    if (blank_after_subject) panel.blank();
+
+    if (filtered.len == 0) {
+        panel.line(2, "no style matches the filter", .muted);
+    } else {
+        var start: usize = 0;
+        if (filtered.len > visible) {
+            const half = visible / 2;
+            if (selected > half) start = selected - half;
+            if (start + visible > filtered.len) start = filtered.len - visible;
+        }
+        var label_cells: usize = 0;
+        for (filtered) |idx| label_cells = @max(label_cells, wcwidth.displayWidth(data.items[idx].name));
+        var row: usize = 0;
+        while (row < visible and start + row < filtered.len) : (row += 1) {
+            const item = data.items[filtered[start + row]];
+            const is_current = std.ascii.eqlIgnoreCase(item.name, data.current_style);
+            var summary_buf: [256]u8 = undefined;
+            var desc_buf: [320]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "{s}" ++ repl_panel.HINT_SEP ++ "{s}", .{
+                if (is_current) "current" else styleScopeLabel(item.scope),
+                repl_answer.summary(&summary_buf, item.description, 200),
+            }) catch item.description;
+            panel.option(.{ .label = item.name, .description = desc, .label_cells = label_cells, .selected = start + row == selected });
+        }
+    }
+
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "type to filter");
+    panel.rule(.accent_dim);
+}
+
+const repl_answer = @import("repl_answer.zig");
+
+test "style picker panel: title, current style, aligned options with scope, keys" {
+    var items = [_]output_styles.OutputStyle{
+        .{ .name = @constCast("default"), .description = @constCast("Default style. More words."), .prompt = @constCast(""), .scope = .builtin, .source_path = @constCast("") },
+        .{ .name = @constCast("explanatory"), .description = @constCast("Explains choices."), .prompt = @constCast(""), .scope = .user, .source_path = @constCast("") },
+    };
+    const data = StylePickerData{ .allocator = std.testing.allocator, .current_style = "default", .items = items[0..] };
+    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    const filtered = [_]usize{ 0, 1 };
+    buildStylePickerPanel(&panel, data, &filtered, 1, "", 30);
+    var buf: [4096]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try std.testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Output style\n" ++
+            "current: default\n" ++
+            "\n" ++
+            "  default      current" ++ repl_panel.HINT_SEP ++ "Default style.\n" ++
+            repl_panel.POINTER ++ " explanatory  user" ++ repl_panel.HINT_SEP ++ "Explains choices.\n" ++
+            "\n" ++
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "type to filter\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // A filter that matches nothing says so in place of the list.
+    var empty = repl_panel.Panel.init(.{ .color = false }, 80);
+    buildStylePickerPanel(&empty, data, &.{}, 0, "zz", 30);
+    const text = panelText(&buf, &empty);
+    try std.testing.expect(std.mem.indexOf(u8, text, "filter: zz\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  no style matches the filter\n") != null);
 }
 
 // ── /help dialog (r4-help-01) ──────────────────────────────────────────────
@@ -4228,13 +4239,13 @@ const ThemePickerEntry = struct {
 };
 
 const theme_picker_entries = [_]ThemePickerEntry{
-    .{ .setting = .auto, .label = "Auto", .desc = "Follow terminal" },
-    .{ .setting = .dark, .label = "Dark", .desc = "Default" },
-    .{ .setting = .light, .label = "Light", .desc = "Bright" },
-    .{ .setting = .dark_daltonized, .label = "Dark Daltonized", .desc = "Colorblind-friendly" },
-    .{ .setting = .light_daltonized, .label = "Light Daltonized", .desc = "Colorblind-friendly" },
-    .{ .setting = .dark_ansi, .label = "Dark ANSI", .desc = "16-color" },
-    .{ .setting = .light_ansi, .label = "Light ANSI", .desc = "16-color" },
+    .{ .setting = .auto, .label = "Auto", .desc = "follow the terminal" },
+    .{ .setting = .dark, .label = "Dark", .desc = "default" },
+    .{ .setting = .light, .label = "Light", .desc = "bright" },
+    .{ .setting = .dark_daltonized, .label = "Dark Daltonized", .desc = "colorblind-friendly" },
+    .{ .setting = .light_daltonized, .label = "Light Daltonized", .desc = "colorblind-friendly" },
+    .{ .setting = .dark_ansi, .label = "Dark ANSI", .desc = "16 colors" },
+    .{ .setting = .light_ansi, .label = "Light ANSI", .desc = "16 colors" },
 };
 
 fn initialThemePickerSelection(data: ThemePickerData) usize {
@@ -4242,10 +4253,6 @@ fn initialThemePickerSelection(data: ThemePickerData) usize {
         if (entry.setting == data.current_setting) return idx;
     }
     return 1;
-}
-
-fn themePickerOverlayRows() usize {
-    return 20;
 }
 
 pub fn runThemePickerOverlayLoop(
@@ -4257,13 +4264,14 @@ pub fn runThemePickerOverlayLoop(
     var selected = initialThemePickerSelection(data);
     var syntax_highlighting = data.syntax_highlighting;
     const contexts = [_]keybindings.BindingContext{ .ThemePicker, .Select };
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        renderThemePickerOverlay(data, selected, syntax_highlighting, bottom_margin_rows);
+        renderThemePickerOverlay(data, selected, syntax_highlighting, &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearThemePickerOverlay(bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4273,14 +4281,14 @@ pub fn runThemePickerOverlayLoop(
             .down, .next => selected = (selected + 1) % theme_picker_entries.len,
             .toggle => syntax_highlighting = !syntax_highlighting,
             .select => {
-                clearThemePickerOverlay(bottom_margin_rows);
+                surface.clear();
                 return .{
                     .setting = theme_picker_entries[selected].setting,
                     .syntax_highlighting = syntax_highlighting,
                 };
             },
             .cancel => {
-                clearThemePickerOverlay(bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .tab, .shift_tab, .backspace, .char, .none => {},
@@ -4288,276 +4296,153 @@ pub fn runThemePickerOverlayLoop(
     }
 }
 
-fn renderThemePickerOverlay(data: ThemePickerData, selected: usize, syntax_highlighting: bool, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = themePickerOverlayRows();
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 60) cols else if (cols < 96) cols else 96;
-    if (box_w < 8) box_w = 8;
-    const inner = box_w - 2;
-
+fn renderThemePickerOverlay(data: ThemePickerData, selected: usize, syntax_highlighting: bool, surface: *repl_panel.Surface) void {
+    // The whole panel is painted in the theme under the pointer, so moving
+    // through the list previews each one.
     const preview_theme = ui_theme.resolveSetting(theme_picker_entries[selected].setting);
-    const current_resolved = ui_theme.resolveSetting(data.current_setting);
-
-    const border = ui_theme.ansi(preview_theme, .overlay_border);
-    const header = ui_theme.ansi(preview_theme, .overlay_header);
-    const label = ui_theme.ansi(preview_theme, .overlay_label);
-    const value = ui_theme.ansi(preview_theme, .overlay_value);
-    const active = ui_theme.ansi(preview_theme, .overlay_active);
-    const sel_bg = ui_theme.ansi(preview_theme, .overlay_selection_bg);
-    const sel_fg = ui_theme.ansi(preview_theme, .overlay_selection_fg);
-    const hint = ui_theme.ansi(preview_theme, .overlay_hint);
-    const search = ui_theme.ansi(preview_theme, .overlay_search);
-    const reset = ui_theme.ansi(preview_theme, .reset);
-
-    var seq: [32768]u8 = undefined;
-    var pos: usize = 0;
-
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x8c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, header);
-    appendLiteral(&seq, &pos, "THEME PICKER");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 12, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "current: ");
-    appendLiteral(&seq, &pos, value);
-    appendLiteral(&seq, &pos, ui_theme.formatThemeSetting(data.current_setting));
-    if (data.current_setting == .auto) {
-        appendLiteral(&seq, &pos, hint);
-        appendLiteral(&seq, &pos, " -> ");
-        appendLiteral(&seq, &pos, value);
-        appendLiteral(&seq, &pos, ui_theme.formatThemeName(current_resolved));
-    }
-    appendLiteral(&seq, &pos, reset);
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, "  |  ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "syntax: ");
-    appendLiteral(&seq, &pos, if (syntax_highlighting) active else hint);
-    appendLiteral(&seq, &pos, if (syntax_highlighting) "on" else "off");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 48, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    for (theme_picker_entries, 0..) |entry, row_idx| {
-        appendCursorTo(&seq, &pos, top_row + 4 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-
-        const is_selected = row_idx == selected;
-        if (is_selected) {
-            appendLiteral(&seq, &pos, sel_bg);
-            appendLiteral(&seq, &pos, sel_fg);
-            appendLiteral(&seq, &pos, " \xe2\x96\xb6 ");
-        } else {
-            appendLiteral(&seq, &pos, reset);
-            appendLiteral(&seq, &pos, "   ");
-        }
-
-        appendLiteral(&seq, &pos, if (is_selected) sel_fg else value);
-        appendLiteral(&seq, &pos, entry.label);
-        appendLiteral(&seq, &pos, reset);
-        appendLiteral(&seq, &pos, hint);
-        appendLiteral(&seq, &pos, "  ");
-        appendLiteral(&seq, &pos, entry.desc);
-        if (entry.setting == data.current_setting) {
-            appendLiteral(&seq, &pos, active);
-            appendLiteral(&seq, &pos, "  \xe2\x9c\x93 current");
-        }
-        appendLiteral(&seq, &pos, reset);
-        padToWidth(&seq, &pos, 44, inner);
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82");
-        appendLiteral(&seq, &pos, reset);
-    }
-
-    appendCursorTo(&seq, &pos, top_row + 11);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    var preview_row: usize = 0;
-    while (preview_row < 5) : (preview_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + 12 + preview_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-        appendThemePreviewLine(&seq, &pos, preview_theme, syntax_highlighting, preview_row, theme_picker_entries[selected].setting);
-        appendLiteral(&seq, &pos, reset);
-        padToWidth(&seq, &pos, 42, inner);
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82");
-        appendLiteral(&seq, &pos, reset);
-    }
-
-    appendCursorTo(&seq, &pos, top_row + 17);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 18);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, "Enter select  ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "Esc");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, " cancel  ");
-    appendLiteral(&seq, &pos, search);
-    appendLiteral(&seq, &pos, "Ctrl+T");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, " syntax preview");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 43, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 19);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98");
-    appendLiteral(&seq, &pos, reset);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    const style = repl_panel.Style{ .theme = preview_theme, .color = repl_panel.activeStyle().color };
+    var panel = repl_panel.Panel.init(style, terminalCols());
+    buildThemePickerPanel(&panel, data, selected, syntax_highlighting, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-fn appendThemePreviewLine(
-    seq: []u8,
-    pos: *usize,
-    theme: ui_theme.ThemeName,
+const figures = @import("../core/figures.zig");
+
+/// Most rows the theme preview takes.
+const THEME_PREVIEW_ROWS: usize = 5;
+
+/// The theme picker: a mint rule, the "Theme" title, the current setting as
+/// the subject, the seven themes as an option list (the one in use says
+/// so), a few transcript rows painted in the theme under the pointer, the
+/// keys, and the mint-dim rule. The title, the options and the rules always
+/// show; the rest is fitted into `room`.
+fn buildThemePickerPanel(
+    panel: *repl_panel.Panel,
+    data: ThemePickerData,
+    selected: usize,
     syntax_highlighting: bool,
-    row_idx: usize,
-    selected_setting: ui_theme.ThemeSetting,
+    room: usize,
 ) void {
-    const reset = ui_theme.ansi(theme, .reset);
-    switch (row_idx) {
-        0 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_label));
-            appendLiteral(seq, pos, "preview: ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_value));
-            appendLiteral(seq, pos, ui_theme.formatThemeSetting(selected_setting));
-            if (selected_setting == .auto) {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_hint));
-                appendLiteral(seq, pos, " -> ");
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_value));
-                appendLiteral(seq, pos, ui_theme.formatThemeName(theme));
-            }
-        },
-        1 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .prompt));
-            appendLiteral(seq, pos, ">");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, " /theme ");
-            appendLiteral(seq, pos, ui_theme.formatThemeSetting(selected_setting));
-        },
-        2 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .heading1));
-            appendLiteral(seq, pos, "Heading");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .heading2));
-            appendLiteral(seq, pos, "Section");
-        },
-        3 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .link));
-            appendLiteral(seq, pos, "https://example.com");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .path));
-            appendLiteral(seq, pos, "src/main.zig");
-        },
-        4 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .status_bg));
-            appendLiteral(seq, pos, " theme ");
-            appendLiteral(seq, pos, ui_theme.formatThemeName(theme));
-            appendLiteral(seq, pos, " ");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            if (syntax_highlighting) {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .code_keyword));
-                appendLiteral(seq, pos, "fn");
-                appendLiteral(seq, pos, reset);
-                appendLiteral(seq, pos, " greet() { return ");
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .code_number));
-                appendLiteral(seq, pos, "42");
-                appendLiteral(seq, pos, reset);
-                appendLiteral(seq, pos, "; }");
-            } else {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_hint));
-                appendLiteral(seq, pos, "syntax highlighting disabled");
-            }
-        },
-        else => {},
+    var left = room -| (3 + theme_picker_entries.len);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+    const blank_after_subject = show_subject and takeRows(&left, 1);
+    // The preview rows are a fixed sample, at most 40 cells wide.
+    const show_preview = panel.width >= 40 and takeRows(&left, THEME_PREVIEW_ROWS + 1);
+
+    panel.rule(.accent);
+    panel.title("Theme", .plain);
+    if (show_subject) {
+        var subject_buf: [128]u8 = undefined;
+        const current_name = ui_theme.formatThemeSetting(data.current_setting);
+        const subject = if (data.current_setting == .auto)
+            std.fmt.bufPrint(&subject_buf, "current: auto ({s})" ++ repl_panel.HINT_SEP ++ "syntax highlighting {s}", .{
+                ui_theme.formatThemeName(ui_theme.resolveSetting(data.current_setting)),
+                if (syntax_highlighting) "on" else "off",
+            }) catch current_name
+        else
+            std.fmt.bufPrint(&subject_buf, "current: {s}" ++ repl_panel.HINT_SEP ++ "syntax highlighting {s}", .{
+                current_name,
+                if (syntax_highlighting) "on" else "off",
+            }) catch current_name;
+        panel.subject(subject);
     }
+    if (blank_after_subject) panel.blank();
+
+    var label_cells: usize = 0;
+    for (theme_picker_entries) |entry| label_cells = @max(label_cells, entry.label.len);
+    for (theme_picker_entries, 0..) |entry, i| {
+        var desc_buf: [64]u8 = undefined;
+        const desc = if (entry.setting == data.current_setting)
+            std.fmt.bufPrint(&desc_buf, "{s}" ++ repl_panel.HINT_SEP ++ "current", .{entry.desc}) catch entry.desc
+        else
+            entry.desc;
+        panel.option(.{ .label = entry.label, .description = desc, .label_cells = label_cells, .selected = i == selected });
+    }
+
+    if (show_preview) {
+        panel.blank();
+        appendThemePreview(panel, theme_picker_entries[selected].setting, syntax_highlighting);
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "ctrl+t syntax highlighting");
+    panel.rule(.accent_dim);
 }
 
-fn clearThemePickerOverlay(bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = themePickerOverlayRows();
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+test "theme picker panel: title, current theme, seven options in order, preview, keys" {
+    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    buildThemePickerPanel(&panel, .{ .current_setting = .dark, .syntax_highlighting = true }, 2, true, 38);
+    var buf: [4096]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try std.testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Theme\n" ++
+            "current: dark" ++ repl_panel.HINT_SEP ++ "syntax highlighting on\n" ++
+            "\n" ++
+            "  Auto              follow the terminal\n" ++
+            "  Dark              default" ++ repl_panel.HINT_SEP ++ "current\n" ++
+            repl_panel.POINTER ++ " Light             bright\n" ++
+            "  Dark Daltonized   colorblind-friendly\n" ++
+            "  Light Daltonized  colorblind-friendly\n" ++
+            "  Dark ANSI         16 colors\n" ++
+            "  Light ANSI        16 colors\n" ++
+            "\n" ++
+            "  " ++ repl_panel.POINTER ++ " /theme light\n" ++
+            "  " ++ figures.BLACK_CIRCLE ++ " Edit(src/main.zig)\n" ++
+            "    " ++ figures.CONNECTOR ++ "  +1 \xe2\x88\x921\n" ++
+            "       12 - return 41;\n" ++
+            "       12 + return 42;\n" ++
+            "\n" ++
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "ctrl+t syntax highlighting\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
 
-    var seq: [1024]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    // A short terminal keeps the title, the options and the rules.
+    var short = repl_panel.Panel.init(.{ .color = false }, 80);
+    buildThemePickerPanel(&short, .{ .current_setting = .dark, .syntax_highlighting = true }, 1, true, 10);
+    try std.testing.expectEqual(@as(usize, 10), short.rowCount());
+}
+
+/// `THEME_PREVIEW_ROWS` rows of transcript in the panel's theme: the
+/// prompt, a tool call, an edit's counts and changed lines, and a line of
+/// code (keywords and numbers coloured only with syntax highlighting on).
+fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, syntax_highlighting: bool) void {
+    const st = panel.style;
+    const reset = if (st.color) "\x1b[0m" else "";
+    var buf: [512]u8 = undefined;
+
+    const prompt = std.fmt.bufPrint(&buf, "  {s}" ++ repl_panel.POINTER ++ "{s} /theme {s}", .{
+        st.sgr(.brand_accent), reset, ui_theme.formatThemeSetting(setting),
+    }) catch "";
+    panel.painted(prompt);
+
+    const call = std.fmt.bufPrint(&buf, "  {s}" ++ figures.BLACK_CIRCLE ++ "{s} {s}Edit{s}{s}(src/main.zig){s}", .{
+        st.sgr(.brand_accent), reset, st.sgr(.bold), reset, st.sgr(.dim), reset,
+    }) catch "";
+    panel.painted(call);
+
+    const counts = std.fmt.bufPrint(&buf, "  {s}  " ++ figures.CONNECTOR ++ "  {s}{s}+1{s} {s}\xe2\x88\x921{s}", .{
+        st.sgr(.dim), reset, st.sgr(.added), reset, st.sgr(.removed), reset,
+    }) catch "";
+    panel.painted(counts);
+
+    const removed = std.fmt.bufPrint(&buf, "  {s}     12{s} {s}- return 41;{s}", .{ st.sgr(.dim), reset, st.sgr(.removed), reset }) catch "";
+    panel.painted(removed);
+
+    const code = if (syntax_highlighting)
+        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ {s}{s}return{s}{s} {s}42{s}{s};{s}", .{
+            st.sgr(.dim),          reset,
+            st.sgr(.added),        reset,
+            st.sgr(.code_keyword), reset,
+            st.sgr(.added),        st.sgr(.code_number),
+            reset,                 st.sgr(.added),
+            reset,
+        }) catch ""
+    else
+        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ return 42;{s}", .{ st.sgr(.dim), reset, st.sgr(.added), reset }) catch "";
+    panel.painted(code);
 }
 
 pub fn runModelPickerOverlayLoop(

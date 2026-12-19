@@ -4359,6 +4359,7 @@ comptime {
     _ = @import("api_server.zig");
     _ = @import("update.zig");
     _ = @import("repl_commands.zig");
+    _ = @import("repl_answers.zig");
     _ = @import("session_mgmt.zig");
     _ = @import("session_cmds.zig");
     _ = @import("provider_cmds.zig");
@@ -4378,6 +4379,7 @@ comptime {
     _ = @import("cli/repl_panel.zig");
     _ = @import("cli/repl_report.zig");
     _ = @import("core/text_report.zig");
+    _ = @import("cli/repl_answer.zig");
     _ = @import("cli/repl_agent.zig");
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_history.zig");

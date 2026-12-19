@@ -717,6 +717,7 @@ fn renderAssistantWrappedLineRows(
 const repl_edit = @import("repl_edit.zig");
 const repl_report = @import("repl_report.zig");
 const text_report = @import("../core/text_report.zig");
+const repl_answer = @import("repl_answer.zig");
 
 /// Brand styling for the plain transcript rows that can be told apart by
 /// shape: the startup banner (mint mark, bold name, muted details) and a
@@ -809,7 +810,11 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
         return true;
     }
 
-    // A slash command's text answer: bold title, muted keys, muted hints.
+    // A slash command's text answer: bold title, muted key column, muted
+    // notes. `repl_answer` reads the answers built with it (only right under
+    // a slash-command echo); `repl_report` reads `core/text_report.zig`'s
+    // reports wherever they are.
+    if (try repl_answer.paintRow(writer, lines, idx, line, options)) return true;
     if (try repl_report.paintRow(writer, line, lines, idx)) return true;
 
     // A result row: the first hangs off the connector, the rest line up

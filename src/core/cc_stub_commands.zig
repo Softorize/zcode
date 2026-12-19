@@ -36,7 +36,9 @@ const entries = [_]Entry{
     .{ .name = "/perf-issue", .message = "Use /feedback to file an issue; attach /stats output for performance context." },
     .{ .name = "/mock-limits", .message = "Rate-limit mocking is a testing-only command; not applicable to zcode's local provider config." },
     .{ .name = "/extra-usage", .message = "Extended usage/billing breakdown requires Anthropic account data; see /usage and /cost for zcode's local token/cost tracking." },
-    .{ .name = "/privacy-settings", .message = "Privacy/telemetry is local-only in zcode (no phone-home). See /config for the telemetry and audit settings." },
+    .{ .name = "/privacy-settings", .message = "Privacy\n" ++
+        "  telemetry  stays on this machine; zcode does not phone home\n" ++
+        "  settings   /config, under telemetry and audit" },
     .{ .name = "/rate-limit-options", .message = "Rate-limit tuning is provider-side; configure provider_base_url / timeouts via /config." },
     .{ .name = "/reset-limits", .message = "Rate limits are enforced by your provider; zcode has nothing local to reset." },
     .{ .name = "/backfill-sessions", .message = "Session backfill imports cloud history; zcode sessions are local. Use /resume to pick an existing local session." },
