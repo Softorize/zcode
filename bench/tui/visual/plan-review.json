@@ -28,7 +28,7 @@
   },
   {
    "op": "expect",
-   "value": "mode switched to planning",
+   "value": "Switched to planning mode",
    "timeout_sec": 30
   },
   {
