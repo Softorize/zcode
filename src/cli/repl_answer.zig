@@ -299,11 +299,11 @@ fn hasMarkdown(line: []const u8) bool {
 /// the row) as a row of a slash command's answer, followed by a newline.
 /// Returns false, having written nothing, when it is not one.
 pub fn paintRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
-    if (!repl_markdown.shouldUseColor(options)) return false;
+    if (!repl_markdown.shouldStyle(options)) return false;
     return paintStyledRow(writer, lines, idx, line, options);
 }
 
-/// `paintRow` once colour is known to be on.
+/// `paintRow` once styling is known to be on.
 fn paintStyledRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
     if (line.len == 0 or hasMarkdown(line)) return false;
     const start = answerStart(lines, idx) orelse return false;

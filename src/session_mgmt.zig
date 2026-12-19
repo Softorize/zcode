@@ -139,11 +139,15 @@ pub const cmdMcpAuthLogin = mcp_cmds.cmdMcpAuthLogin;
 pub const cmdMcpAuthStatus = mcp_cmds.cmdMcpAuthStatus;
 pub const cmdMcpAuthLogout = mcp_cmds.cmdMcpAuthLogout;
 
-/// Whether the interactive session paints colour at all: off for NO_COLOR,
-/// FORCE_COLOR=0, TERM=dumb and `ui_color_enabled = false`. Feeds
-/// `ui_theme.setColorEnabled`, so every theme role resolves to "" when off.
-fn sessionColorEnabled(cfg: *const config_mod.Config) bool {
-    return cfg.ui_color_enabled and color_level_mod.resolveFromEnv() != .none;
+/// What the interactive session paints with (`ui_theme.setActiveStyle`):
+/// nothing at all on TERM=dumb; text attributes without colour for
+/// NO_COLOR, FORCE_COLOR=0 and `ui_color_enabled = false`; the resolved
+/// theme otherwise. Every theme role resolves within it.
+fn sessionStyle(options: *const repl.Options, cfg: *const config_mod.Config) ui_theme.Style {
+    var style = color_level_mod.sessionStyleFromEnv(options.theme, cfg.ui_color_enabled);
+    // `options.theme` is already downgraded for the terminal's depth.
+    style.theme = options.theme;
+    return style;
 }
 
 pub fn replOptionsFromConfig(cfg: *const config_mod.Config, yolo_mode: bool, cwd: []const u8, branch: []const u8) repl.Options {
@@ -348,7 +352,7 @@ pub fn runInteractive(
     defer allocator.free(git_branch);
 
     var options = replOptionsFromConfig(cfg, yolo_mode, cwd, git_branch);
-    ui_theme.setColorEnabled(sessionColorEnabled(cfg));
+    ui_theme.setActiveStyle(sessionStyle(&options, cfg));
     options.status_metrics_provider = .{
         .ctx = &runtime,
         .get = replStatusMetricsProvider,
@@ -1039,7 +1043,7 @@ pub fn resumeSessionInteractive(
     defer allocator.free(git_branch);
 
     var options = replOptionsFromConfig(cfg, yolo_mode, cwd, git_branch);
-    ui_theme.setColorEnabled(sessionColorEnabled(cfg));
+    ui_theme.setActiveStyle(sessionStyle(&options, cfg));
     options.initial_prompt = initial_prompt;
     options.status_metrics_provider = .{
         .ctx = &runtime,

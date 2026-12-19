@@ -15,9 +15,21 @@ const command_list_format = @import("../core/command_list_format.zig");
 const ANSI_RESET = repl_markdown.ANSI_RESET;
 const ANSI_DIM = repl_markdown.ANSI_DIM;
 const ANSI_BOLD = repl_markdown.ANSI_BOLD;
-const ANSI_BRAND_ACCENT = repl_markdown.ANSI_BRAND_ACCENT;
-const ANSI_BRAND_ACCENT_BOLD = repl_markdown.ANSI_BRAND_ACCENT_BOLD;
-const ANSI_BRAND_ACCENT_DIM = repl_markdown.ANSI_BRAND_ACCENT_DIM;
+const ui_theme = @import("../core/ui_theme.zig");
+
+// The help screens have no options value; they paint the brand roles in the
+// session's active style (its theme, and attributes only under NO_COLOR).
+fn accent() []const u8 {
+    return ui_theme.activeAnsi(.brand_accent);
+}
+
+fn accentBold() []const u8 {
+    return ui_theme.activeAnsi(.brand_accent_bold);
+}
+
+fn accentDim() []const u8 {
+    return ui_theme.activeAnsi(.brand_accent_dim);
+}
 
 /// One command shown on the /help screen.
 pub const HelpEntry = struct {
@@ -433,14 +445,14 @@ pub fn descriptionForUsagePrefix(prefix_raw: []const u8) ?[]const u8 {
 fn writeHelpHeader(writer: anytype, use_color: bool, title: []const u8, subtitle: []const u8) !void {
     if (use_color) {
         try writer.print("\n  {s}{s}{s}  {s}\xe2\x80\x94 {s}{s}\n", .{
-            ANSI_BRAND_ACCENT_BOLD,
+            accentBold(),
             title,
             ANSI_RESET,
             ANSI_DIM,
             subtitle,
             ANSI_RESET,
         });
-        try writer.print("  {s}" ++ (comptime_str.repeat("\xe2\x94\x80", 28)) ++ "{s}\n", .{ ANSI_BRAND_ACCENT_DIM, ANSI_RESET });
+        try writer.print("  {s}" ++ (comptime_str.repeat("\xe2\x94\x80", 28)) ++ "{s}\n", .{ accentDim(), ANSI_RESET });
     } else {
         try writer.print("\n{s} -- {s}\n", .{ title, subtitle });
         try writer.writeAll("  " ++ (comptime_str.repeat("-", 28)) ++ "\n");
@@ -460,10 +472,10 @@ fn writeHelpGroups(writer: anytype, groups: []const HelpGroup, use_color: bool, 
             try writer.print(
                 "  {s}{s}{s} {s}{s}{s}\n",
                 .{
-                    ANSI_BRAND_ACCENT,
+                    accent(),
                     section_bar,
                     ANSI_RESET,
-                    ANSI_BRAND_ACCENT_BOLD,
+                    accentBold(),
                     group.title,
                     ANSI_RESET,
                 },
@@ -567,7 +579,7 @@ fn writeDynamicGroupHeader(writer: anytype, title: []const u8, use_color: bool) 
     if (use_color) {
         try writer.print(
             "\n  {s}{s}{s} {s}{s}{s}\n",
-            .{ ANSI_BRAND_ACCENT, section_bar, ANSI_RESET, ANSI_BRAND_ACCENT_BOLD, title, ANSI_RESET },
+            .{ accent(), section_bar, ANSI_RESET, accentBold(), title, ANSI_RESET },
         );
     } else {
         try writer.print("\n  {s} {s}\n", .{ section_bar, title });
@@ -1423,7 +1435,7 @@ test "help colored output contains ANSI escapes" {
     try writeHelpScreen(buf.writer(), true);
 
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\x1b[") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items(), ANSI_BRAND_ACCENT_BOLD) != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), comptime ui_theme.ansi(.dark, .brand_accent_bold)) != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), ANSI_DIM) != null);
 }
 

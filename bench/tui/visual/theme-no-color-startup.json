@@ -1,0 +1,37 @@
+{
+ "id": "theme-no-color-startup",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 120,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "idle"
+  },
+  {
+   "op": "type",
+   "text": "hello world"
+  },
+  {
+   "op": "snapshot",
+   "label": "typed"
+  }
+ ],
+ "cli": {
+  "env": {
+   "NO_COLOR": "1"
+  }
+ }
+}

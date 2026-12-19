@@ -1,0 +1,43 @@
+{
+ "id": "theme-no-color-slash-model",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/model"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "closed",
+   "quiet": 1.0
+  }
+ ],
+ "cli": {
+  "env": {
+   "NO_COLOR": "1"
+  }
+ }
+}

@@ -38,10 +38,13 @@ const MAX_LINES_PER_HUNK: usize = 12;
 
 const Tone = enum {
     neutral,
-    success,
     warning,
     failure,
     accent,
+    /// An added line of a diff.
+    added,
+    /// A removed line of a diff.
+    removed,
 };
 
 const DiffStats = struct {
@@ -133,7 +136,7 @@ pub fn formatPendingToolCall(out: []u8, tool_name: []const u8, tool_detail: []co
     writeCallRowNoNewline(&fbs, name, args, room, if (is_path) .middle else .end, .pending) catch return out[0..fbs.end];
     fbs.writeAll(toneColor(.warning)) catch {};
     fbs.writeAll(APPROVAL_PENDING_SUFFIX) catch {};
-    fbs.writeAll(repl_markdown.ANSI_RESET) catch {};
+    fbs.writeAll(sgr(.reset)) catch {};
     return out[0..fbs.end];
 }
 
@@ -1290,14 +1293,14 @@ fn writeCallRowNoNewline(w: *std.Io.Writer, name_raw: []const u8, args: []const 
     const name = displayLine(&name_buf, name_raw, 48);
     // Start from a clean slate: whatever was written before this row may
     // have left an attribute on.
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeAll(toneColor(switch (state) {
         .ok => .accent,
         .failed => .failure,
         .pending => .warning,
     }));
     try w.writeAll(figures.toolCallGlyph());
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     // "Name(args)" stays one run of plain text, so it can be found as it
     // reads; the repaint gives the name and arguments their weights.
     try w.writeByte(' ');
@@ -1334,9 +1337,9 @@ const Results = struct {
     }
 
     fn prefix(self: *Results) !void {
-        try self.w.writeAll(repl_markdown.ANSI_DIM);
+        try self.w.writeAll(sgr(.dim));
         try self.w.writeAll(if (self.rows == 0) RESULT_FIRST_PREFIX else RESULT_NEXT_PREFIX);
-        try self.w.writeAll(repl_markdown.ANSI_RESET);
+        try self.w.writeAll(sgr(.reset));
     }
 
     /// One row of tool-derived text: sanitised and cut to the row.
@@ -1348,9 +1351,9 @@ const Results = struct {
     /// One row of text that is already clean and short.
     fn rowClean(self: *Results, clean: []const u8, tone: Tone) !void {
         try self.prefix();
-        try self.w.writeAll(if (tone == .neutral) repl_markdown.ANSI_DIM else toneColor(tone));
+        try self.w.writeAll(if (tone == .neutral) sgr(.dim) else toneColor(tone));
         try self.w.writeAll(clean);
-        try self.w.writeAll(repl_markdown.ANSI_RESET);
+        try self.w.writeAll(sgr(.reset));
         try self.w.writeByte('\n');
         self.rows += 1;
     }
@@ -1389,19 +1392,19 @@ const Results = struct {
         try self.prefix();
         switch (status) {
             .done => {
-                try self.w.writeAll(repl_markdown.ANSI_DIM);
+                try self.w.writeAll(sgr(.dim));
                 try self.w.writeAll(TODO_DONE_MARK ++ " ");
             },
             .active => {
                 try self.w.writeAll(toneColor(.accent));
                 try self.w.writeAll(TODO_ACTIVE_MARK);
-                try self.w.writeAll(repl_markdown.ANSI_RESET);
+                try self.w.writeAll(sgr(.reset));
                 try self.w.writeByte(' ');
             },
             .pending => try self.w.writeAll(TODO_PENDING_MARK ++ " "),
         }
         try self.w.writeAll(clean);
-        try self.w.writeAll(repl_markdown.ANSI_RESET);
+        try self.w.writeAll(sgr(.reset));
         try self.w.writeByte('\n');
         self.rows += 1;
     }
@@ -1750,7 +1753,7 @@ fn renderFallbackDiff(w: *std.Io.Writer, diff_text: []const u8, cols: usize) !vo
     while (line_iter.next()) |line| {
         if (shown >= show) break;
         if (line.len == 0) continue;
-        const tone: Tone = if (line[0] == '+') .success else if (line[0] == '-') .failure else .neutral;
+        const tone: Tone = if (line[0] == '+') .added else if (line[0] == '-') .removed else .neutral;
         try r.row(line, tone);
         shown += 1;
     }
@@ -1875,7 +1878,7 @@ fn writeDiffCodeLine(
         .context => if (syntax_on) {
             try writeCodeContent(w, display, lang, true);
         } else {
-            try w.writeAll(repl_markdown.ANSI_DIM);
+            try w.writeAll(sgr(.dim));
             try w.writeAll(display);
         },
         .add, .remove => {
@@ -1883,15 +1886,15 @@ fn writeDiffCodeLine(
             try w.writeAll(display);
         },
     }
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte('\n');
     r.rows += 1;
 }
 
 fn diffTone(kind: DiffLineKind) Tone {
     return switch (kind) {
-        .add => .success,
-        .remove => .failure,
+        .add => .added,
+        .remove => .removed,
         .context => .neutral,
     };
 }
@@ -1899,14 +1902,14 @@ fn diffTone(kind: DiffLineKind) Tone {
 /// "     <n> <sign> ": the indent every later result row has, the line
 /// number, then the sign in the line's colour (left set for the text).
 fn writeDiffGutter(w: *std.Io.Writer, num: ?usize, width: usize, kind: DiffLineKind) !void {
-    try w.writeAll(repl_markdown.ANSI_DIM);
+    try w.writeAll(sgr(.dim));
     try w.writeAll(RESULT_NEXT_PREFIX);
     var num_buf: [24]u8 = undefined;
     const digits = if (num) |n| std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch "" else "";
     var pad = digits.len;
     while (pad < width) : (pad += 1) try w.writeByte(' ');
     try w.writeAll(digits);
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte(' ');
     try w.writeAll(toneColor(diffTone(kind)));
     try w.writeByte(switch (kind) {
@@ -1915,7 +1918,7 @@ fn writeDiffGutter(w: *std.Io.Writer, num: ?usize, width: usize, kind: DiffLineK
         .context => ' ',
     });
     try w.writeByte(' ');
-    if (kind == .context) try w.writeAll(repl_markdown.ANSI_RESET);
+    if (kind == .context) try w.writeAll(sgr(.reset));
 }
 
 /// Emit one line of diff content, applying language syntax highlighting
@@ -1984,16 +1987,16 @@ fn writeDiffCodePairSegments(
         switch (seg.tag) {
             .common => try w.writeAll(seg.text),
             .removed => {
-                // Brighter red background, white foreground for the run.
-                try w.writeAll("\x1b[41;97m");
+                // The changed words, filled in the line's own colour.
+                try w.writeAll(sgr(.removed_word));
                 try w.writeAll(seg.text);
-                try w.writeAll(repl_markdown.ANSI_RESET);
-                try w.writeAll(toneColor(.failure));
+                try w.writeAll(sgr(.reset));
+                try w.writeAll(toneColor(.removed));
             },
             .added => {},
         }
     }
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte('\n');
     r.rows += 1;
 
@@ -2003,15 +2006,15 @@ fn writeDiffCodePairSegments(
         switch (seg.tag) {
             .common => try w.writeAll(seg.text),
             .added => {
-                try w.writeAll("\x1b[42;30m");
+                try w.writeAll(sgr(.added_word));
                 try w.writeAll(seg.text);
-                try w.writeAll(repl_markdown.ANSI_RESET);
-                try w.writeAll(toneColor(.success));
+                try w.writeAll(sgr(.reset));
+                try w.writeAll(toneColor(.added));
             },
             .removed => {},
         }
     }
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte('\n');
     r.rows += 1;
 }
@@ -2034,14 +2037,14 @@ fn writeDiffCodePairAffix(
     try w.writeAll(old_display[0..af.prefix]);
     const old_middle_end = old_display.len - af.suffix;
     if (old_middle_end > af.prefix) {
-        // Brighter red background, white foreground for the changed run.
-        try w.writeAll("\x1b[41;97m");
+        // The changed run, filled in the line's own colour.
+        try w.writeAll(sgr(.removed_word));
         try w.writeAll(old_display[af.prefix..old_middle_end]);
-        try w.writeAll(repl_markdown.ANSI_RESET);
-        try w.writeAll(toneColor(.failure));
+        try w.writeAll(sgr(.reset));
+        try w.writeAll(toneColor(.removed));
     }
     try w.writeAll(old_display[old_middle_end..]);
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte('\n');
     r.rows += 1;
 
@@ -2050,13 +2053,13 @@ fn writeDiffCodePairAffix(
     try w.writeAll(new_display[0..af.prefix]);
     const new_middle_end = new_display.len - af.suffix;
     if (new_middle_end > af.prefix) {
-        try w.writeAll("\x1b[42;30m");
+        try w.writeAll(sgr(.added_word));
         try w.writeAll(new_display[af.prefix..new_middle_end]);
-        try w.writeAll(repl_markdown.ANSI_RESET);
-        try w.writeAll(toneColor(.success));
+        try w.writeAll(sgr(.reset));
+        try w.writeAll(toneColor(.added));
     }
     try w.writeAll(new_display[new_middle_end..]);
-    try w.writeAll(repl_markdown.ANSI_RESET);
+    try w.writeAll(sgr(.reset));
     try w.writeByte('\n');
     r.rows += 1;
 }
@@ -2269,21 +2272,30 @@ fn ansiEscapeByteLength(text: []const u8) usize {
     return @min(text.len, @as(usize, 2));
 }
 
-/// Colour for text written straight to the terminal mid-turn. The
-/// formatter has no session options, so these come from the default
-/// palette's roles; the next full repaint paints the same rows again in the
-/// session's own theme (`repl_render.renderBrandTranscriptRow`).
+/// An escape for text written straight to the terminal mid-turn. The
+/// formatter has no session options, so it paints in the session's active
+/// style: its theme, attributes only under NO_COLOR, nothing on a dumb
+/// terminal. The next full repaint paints the same rows again from their
+/// shape (`repl_render.renderBrandTranscriptRow`).
+fn sgr(comptime role: ui_theme.Role) []const u8 {
+    return ui_theme.activeAnsi(role);
+}
+
+/// The colour of a tone, in the active style.
 fn toneColor(tone: Tone) []const u8 {
     return switch (tone) {
         .neutral => "",
-        .success => ui_theme.ansi(.dark, .path),
-        .warning => ui_theme.ansi(.dark, .warning),
-        .failure => ui_theme.ansi(.dark, .error_prefix),
-        .accent => ui_theme.ansi(.dark, .brand_accent),
+        .warning => sgr(.warning),
+        .failure => sgr(.error_prefix),
+        .accent => sgr(.brand_accent),
+        .added => sgr(.added),
+        .removed => sgr(.removed),
     };
 }
 
 const testing = std.testing;
+const removed_word_sgr = ui_theme.ansi(.dark, .removed_word);
+const added_word_sgr = ui_theme.ansi(.dark, .added_word);
 
 test "extractDiffPath prefers b path" {
     const path = extractDiffPath("diff --git a/src/old.zig b/src/new.zig\n@@ -1 +1 @@\n").?;
@@ -2439,8 +2451,8 @@ test "formatDiffBlock word-highlights a small-change -/+ pair" {
         "+the quick brave fox\n";
     const rendered = formatDiffBlock(&out, diff);
     // Bright remove + add word-span SGR codes are present.
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[41;97m") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[42;30m") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, removed_word_sgr) != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, added_word_sgr) != null);
 }
 
 test "formatDiffBlock falls back to solo lines on near-total rewrite" {
@@ -2453,8 +2465,8 @@ test "formatDiffBlock falls back to solo lines on near-total rewrite" {
         "-old line text\n" ++
         "+totally different content here\n";
     const rendered = formatDiffBlock(&out, diff);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[41;97m") == null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[42;30m") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, removed_word_sgr) == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, added_word_sgr) == null);
 }
 
 test "formatDiffBlock highlights two separated edits with the middle plain" {
@@ -2470,13 +2482,13 @@ test "formatDiffBlock highlights two separated edits with the middle plain" {
         "+rename baz to qux\n";
     const rendered = formatDiffBlock(&out, diff);
     // Two bright remove spans (foo, bar) and two bright add spans (baz, qux).
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "\x1b[41;97m"));
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "\x1b[42;30m"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, removed_word_sgr));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, added_word_sgr));
     // The shared interior " to " must appear plain (not inside a span):
     // there is no bright-span opener immediately preceding the literal
     // " to " run on either line.
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[41;97m to ") == null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[42;30m to ") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, removed_word_sgr ++ " to ") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, added_word_sgr ++ " to ") == null);
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -2515,14 +2527,14 @@ test "writeCodeContent with syntax off writes the raw line and no keyword SGR" {
     try writeCodeContent(&fbs, line, .zig, false);
     const out = buf[0..fbs.end];
     try testing.expectEqualStrings(line, out);
-    try testing.expect(std.mem.indexOf(u8, out, repl_markdown.ANSI_CODE_KEYWORD) == null);
+    try testing.expect(std.mem.indexOf(u8, out, (comptime ui_theme.ansi(.dark, .code_keyword))) == null);
 }
 
 test "writeDiffCodeLine context line with syntax off emits no keyword SGR" {
     // End-to-end through the diff-line renderer: a context line carrying
     // a zig keyword renders without the keyword highlight when the gate
     // is off. (With the gate on, highlighting still depends on the
-    // shouldUseColor isatty check, so the on-path SGR is not asserted
+    // shouldStyle isatty check, so the on-path SGR is not asserted
     // here -- it is exercised in the existing render tests on a TTY.)
     var buf: [512]u8 = undefined;
     var fbs = std.Io.Writer.fixed(&buf);
@@ -2530,7 +2542,7 @@ test "writeDiffCodeLine context line with syntax off emits no keyword SGR" {
     try writeDiffCodeLine(&r, .context, 1, 1, "const x = 1;", .zig, false);
     const out = buf[0..fbs.end];
     try testing.expect(std.mem.indexOf(u8, out, "const x = 1;") != null);
-    try testing.expect(std.mem.indexOf(u8, out, repl_markdown.ANSI_CODE_KEYWORD) == null);
+    try testing.expect(std.mem.indexOf(u8, out, (comptime ui_theme.ansi(.dark, .code_keyword))) == null);
 }
 
 test "formatToolOutputBlock renders a flat bullet-and-connector transcript, not a bordered card" {
@@ -2983,7 +2995,7 @@ test "a call waiting for approval ends its row with the pending suffix" {
     var plain_buf: [256]u8 = undefined;
     try testing.expectEqualStrings(test_bullet ++ " Bash(zig build test)" ++ APPROVAL_PENDING_SUFFIX, testPlainRows(&plain_buf, row));
     // Sand: a decision is needed.
-    try testing.expect(std.mem.startsWith(u8, row, repl_markdown.ANSI_RESET ++ (comptime toneColor(.warning)) ++ test_bullet));
+    try testing.expect(std.mem.startsWith(u8, row, repl_markdown.ANSI_RESET ++ (comptime ui_theme.ansi(.dark, .warning)) ++ test_bullet));
 }
 
 test "lineDiff keeps removed lines ahead of added ones within a change" {

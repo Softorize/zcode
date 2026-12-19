@@ -10,29 +10,12 @@ pub const ANSI_ITALIC = "\x1b[3m";
 pub const ANSI_BOLD_ITALIC = "\x1b[1;3m";
 pub const ANSI_DIM = "\x1b[2m";
 pub const ANSI_UNDERLINE = "\x1b[4m";
-// Dark-palette copies of a few theme roles, for the handful of call sites
-// that have no options to resolve a theme from. They hold the brand's dark
-// tokens (see `core/ui_theme.zig`); anything that has options should call
-// the role accessors below instead so the light, daltonized and 16-colour
-// themes apply.
-pub const ANSI_BRAND_ACCENT = "\x1b[38;2;95;212;160m"; // #5FD4A0 mint
-pub const ANSI_BRAND_ACCENT_BOLD = "\x1b[1;38;2;95;212;160m";
-pub const ANSI_BRAND_ACCENT_DIM = "\x1b[38;2;58;128;98m"; // #3A8062 mint-dim, for rules
-pub const ANSI_LINK = "\x1b[38;5;75m\x1b[4m"; // sky, links only
-pub const ANSI_PATH = "\x1b[38;5;114m"; // leaf
-pub const ANSI_LIST = "\x1b[38;2;138;154;165m"; // muted
-pub const ANSI_CODE_FENCE = "\x1b[38;2;42;57;66m"; // border
-pub const ANSI_CODE_COMMENT = "\x1b[38;2;138;154;165m"; // muted
-pub const ANSI_CODE_KEYWORD = "\x1b[38;5;176m"; // orchid, code keywords only
-pub const ANSI_CODE_STRING = "\x1b[38;5;114m"; // leaf
-pub const ANSI_CODE_NUMBER = "\x1b[38;5;180m"; // sand
-pub const ANSI_STATUS_BG = "\x1b[48;2;26;38;46m\x1b[38;2;230;237;241m"; // raised bar, text
-pub const ANSI_ERROR_PREFIX = "\x1b[38;2;217;95;114m"; // rose: failure, denial
-pub const ANSI_PROMPT = "\x1b[38;2;95;212;160m\x1b[1m"; // mint, bold
-pub const ANSI_HEADING_RULE = "\x1b[38;2;42;57;66m"; // border
-pub const ANSI_APPROVE_HL = "\x1b[38;2;95;212;160m\x1b[1m"; // mint, bold
-pub const ANSI_DENY_HL = "\x1b[38;2;217;95;114m\x1b[1m"; // rose, bold
+// Text attributes only: a painter writes these only when `shouldStyle`
+// says it may. Every colour comes from a theme role (`themeAnsi` and the
+// accessors below, or `styleFor(options).sgr(role)`), never from a literal
+// here, so every theme -- and NO_COLOR -- applies.
 
+/// `role` in `options`' theme, within the session's styling.
 pub fn themeAnsi(options: anytype, comptime role: ui_theme.Role) []const u8 {
     return ui_theme.ansiForOptions(options, role);
 }
@@ -57,14 +40,6 @@ pub fn pathAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .path);
 }
 
-pub fn listAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .list);
-}
-
-pub fn codeFenceAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .code_fence);
-}
-
 pub fn codeCommentAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .code_comment);
 }
@@ -77,10 +52,6 @@ pub fn codeStringAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .code_string);
 }
 
-pub fn codeNumberAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .code_number);
-}
-
 pub fn statusBgAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .status_bg);
 }
@@ -91,18 +62,6 @@ pub fn errorPrefixAnsi(options: anytype) []const u8 {
 
 pub fn promptAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .prompt);
-}
-
-pub fn headingRuleAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .heading_rule);
-}
-
-pub fn approveHighlightAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .approve_hl);
-}
-
-pub fn denyHighlightAnsi(options: anytype) []const u8 {
-    return themeAnsi(options, .deny_hl);
 }
 
 pub fn warningAnsi(options: anytype) []const u8 {
@@ -144,17 +103,6 @@ pub fn removedAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .removed);
 }
 
-/// Headings are bold plain text in every theme, never coloured: H1 is also
-/// underlined, H3 and below are muted.
-pub fn headingAnsi(options: anytype, level: u8) []const u8 {
-    _ = options;
-    return switch (level) {
-        1 => "\x1b[1;4m",
-        2 => ANSI_BOLD,
-        else => "\x1b[1;2m",
-    };
-}
-
 // Unicode box-drawing characters for professional borders.
 pub const BOX_H = "\xe2\x94\x80"; // horizontal line
 pub const BOX_V = "\xe2\x94\x82"; // vertical line
@@ -188,26 +136,28 @@ pub const MarkdownRenderState = struct {
     table_widths: [TABLE_MAX_COLUMNS]usize = @splat(0),
 };
 
-// Use a generic Options type that accepts any struct with the right fields
-// This avoids circular dependencies
+/// The style `options` paint with: its theme, and whether colour and text
+/// attributes may be emitted (`ui_theme.Style.fromOptions` -- NO_COLOR and a
+/// config that turns colour off keep the attributes, TERM=dumb and output
+/// that is not a terminal get nothing). Every painter asks this, not the
+/// environment.
+pub fn styleFor(options: anytype) ui_theme.Style {
+    return ui_theme.Style.fromOptions(options);
+}
+
+/// Whether a painter may write any escape sequence at all: false on a dumb
+/// terminal and when stdout is not a terminal. With colour off (NO_COLOR)
+/// this stays true and the theme roles resolve to their attribute-only
+/// forms, so bold, dim, underline and inverse keep carrying the structure.
+pub fn shouldStyle(options: anytype) bool {
+    return styleFor(options).styled();
+}
+
+/// Whether a painter may write colour. Only a painter that does something
+/// different without colour (not merely the same thing unstyled) asks this;
+/// everything else asks `shouldStyle` and lets the roles resolve.
 pub fn shouldUseColor(options: anytype) bool {
-    if (!options.color_enabled) return false;
-    // The session-wide switch (NO_COLOR, FORCE_COLOR=0, TERM=dumb,
-    // `ui_color_enabled = false`), so every surface agrees with the
-    // theme roles, which resolve to "" while it is off.
-    if (!ui_theme.colorEnabled()) return false;
-    // Honour the NO_COLOR informal standard (https://no-color.org).
-    // Any non-empty value disables colour, regardless of the
-    // --color CLI flag or config, so users relying on NO_COLOR in
-    // their shell environment aren't second-guessed.
-    if (@import("../core/env.zig").getenv("NO_COLOR")) |v| {
-        if (v.len > 0) return false;
-    }
-    // A dumb terminal cannot show SGR at all.
-    if (@import("../core/env.zig").getenv("TERM")) |term| {
-        if (std.mem.eql(u8, term, "dumb")) return false;
-    }
-    return std.c.isatty(std.Io.File.stdout().handle) != 0;
+    return styleFor(options).colored();
 }
 
 /// Copy `src` into `dest` with ANSI escape sequences stripped. Tool
@@ -494,7 +444,7 @@ pub const RenderFlags = struct {
 };
 
 pub fn renderFlags(options: anytype) RenderFlags {
-    const color = shouldUseColor(options);
+    const color = shouldStyle(options);
     return .{
         .color = color,
         .code = color and options.highlight_code_blocks,
@@ -1663,7 +1613,7 @@ pub fn writeCodeFenceMarker(writer: anytype, fence_tag: []const u8, entering: bo
     const tag = std.mem.trim(u8, fence_tag, " \t");
     const label = tag[0 .. std.mem.findAny(u8, tag, " \t{") orelse tag.len];
     if (label.len == 0) return;
-    const use_color = shouldUseColor(options);
+    const use_color = shouldStyle(options);
     if (use_color) try writer.writeAll(ANSI_DIM);
     try writer.writeAll(label);
     if (use_color) try writer.writeAll(ANSI_RESET);
@@ -1940,7 +1890,7 @@ pub fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
 /// strings and comments in their theme roles, numbers and everything else
 /// plain. Code in no known language is written as it is.
 pub fn writeCodeLine(writer: anytype, line: []const u8, lang: CodeLang, options: anytype) !void {
-    const color = shouldUseColor(options);
+    const color = shouldStyle(options);
     const flags = RenderFlags{ .color = color, .code = color and options.highlight_code_blocks };
     if (!flags.code or lang == .plain or line.len == 0) return writer.writeAll(line);
     var buf: StyledBuf(8 * 1024) = .{};

@@ -3361,20 +3361,20 @@ fn renderTranscriptOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "TRANSCRIPT" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "TRANSCRIPT", ovl(.reset) });
     var title_meta_buf: [160]u8 = undefined;
     const title_meta = std.fmt.bufPrint(
         &title_meta_buf,
         "{s}{s}{s}  {d} lines",
         .{
-            CLR_LABEL,
+            ovl(.overlay_label),
             if (show_all) "expanded" else "compact",
-            CLR_VALUE,
+            ovl(.overlay_value),
             lines.len,
         },
     ) catch "";
@@ -3386,41 +3386,44 @@ fn renderTranscriptOverlay(
         const meta_visible = visibleLenAnsi(clipped_meta);
         if (title_meta_inner > meta_visible) appendRepeatByte(&seq, &pos, " ", title_meta_inner - meta_visible);
     }
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: " ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: ", ovl(.reset) });
     const search_inner = if (inner > 10) inner - 9 else 0;
     if (query.len > 0 or search_open) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const clipped_query = if (query.len > search_inner) query[0..search_inner] else query;
         appendLiteral(&seq, &pos, clipped_query);
-        appendLiteral(&seq, &pos, CLR_RESET);
+        appendLiteral(&seq, &pos, ovl(.reset));
         if (search_inner > clipped_query.len) appendRepeatByte(&seq, &pos, " ", search_inner - clipped_query.len);
     } else {
-        const hint = CLR_HINT ++ "type / to search, n/N to jump matches" ++ CLR_RESET;
+        var hint_buf: [128]u8 = undefined;
+        var hint_len: usize = 0;
+        appendParts(&hint_buf, &hint_len, .{ ovl(.overlay_hint), "type / to search, n/N to jump matches", ovl(.reset) });
+        const hint = hint_buf[0..hint_len];
         const clipped_hint = clipAnsiByVisibleWidth(hint, search_inner);
         appendLiteral(&seq, &pos, clipped_hint);
         const hint_visible = visibleLenAnsi(clipped_hint);
         if (search_inner > hint_visible) appendRepeatByte(&seq, &pos, " ", search_inner - hint_visible);
     }
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var row_idx: usize = 0;
     while (row_idx < visible_rows) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 4 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
         const text_width = if (inner > 3) inner - 3 else 0;
         if (lines.len == 0) {
-            appendLiteral(&seq, &pos, CLR_HINT ++ "transcript: empty" ++ CLR_RESET);
+            appendParts(&seq, &pos, .{ ovl(.overlay_hint), "transcript: empty", ovl(.reset) });
             if (text_width > 17) appendRepeatByte(&seq, &pos, " ", text_width - 17);
-            appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+            appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
             continue;
         }
 
@@ -3430,9 +3433,9 @@ fn renderTranscriptOverlay(
         const is_match = query.len > 0 and @import("../core/parse_helpers.zig").containsIgnoreCase(line_text, query);
 
         if (is_current_match) {
-            appendLiteral(&seq, &pos, CLR_ACTIVE ++ ">" ++ CLR_RESET ++ " ");
+            appendParts(&seq, &pos, .{ ovl(.overlay_active), ">", ovl(.reset), " " });
         } else if (is_match) {
-            appendLiteral(&seq, &pos, CLR_SEARCH ++ "•" ++ CLR_RESET ++ " ");
+            appendParts(&seq, &pos, .{ ovl(.overlay_search), "•", ovl(.reset), " " });
         } else {
             appendLiteral(&seq, &pos, "  ");
         }
@@ -3445,27 +3448,27 @@ fn renderTranscriptOverlay(
             var highlight_buf: [2048]u8 = undefined;
             var stream = std.Io.Writer.fixed(&highlight_buf);
             format.writeHighlightedMatch(&stream, clipped, query) catch {
-                appendLiteral(&seq, &pos, CLR_VALUE);
+                appendLiteral(&seq, &pos, ovl(.overlay_value));
                 appendLiteral(&seq, &pos, clipped);
-                appendLiteral(&seq, &pos, CLR_RESET);
+                appendLiteral(&seq, &pos, ovl(.reset));
                 if (text_width > clipped.len) appendRepeatByte(&seq, &pos, " ", text_width - clipped.len);
-                appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+                appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
                 continue;
             };
-            appendLiteral(&seq, &pos, CLR_VALUE);
+            appendLiteral(&seq, &pos, ovl(.overlay_value));
             appendLiteral(&seq, &pos, stream.buffered());
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
         } else {
-            appendLiteral(&seq, &pos, CLR_VALUE);
+            appendLiteral(&seq, &pos, ovl(.overlay_value));
             appendLiteral(&seq, &pos, clipped);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
         }
         if (text_width > clipped.len) appendRepeatByte(&seq, &pos, " ", text_width - clipped.len);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + 4 + visible_rows);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var footer_text: []const u8 = "";
     if (status) |msg| {
         footer_text = msg;
@@ -3491,12 +3494,12 @@ fn renderTranscriptOverlay(
     appendLiteral(&seq, &pos, clipped_footer);
     const footer_visible = visibleLenAnsi(clipped_footer);
     if (footer_inner > footer_visible) appendRepeatByte(&seq, &pos, " ", footer_inner - footer_visible);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 5 + visible_rows);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -3722,7 +3725,7 @@ test "style picker panel: title, current style, aligned options, keys" {
         .{ .name = @constCast("explanatory"), .description = @constCast("Explains choices."), .prompt = @constCast(""), .scope = .user, .source_path = @constCast("") },
     };
     const data = StylePickerData{ .allocator = std.testing.allocator, .current_style = "default", .items = items[0..] };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     const filtered = [_]usize{ 0, 1 };
     buildStylePickerPanel(&panel, data, &filtered, 1, "", 30);
     var buf: [4096]u8 = undefined;
@@ -3741,7 +3744,7 @@ test "style picker panel: title, current style, aligned options, keys" {
     );
 
     // A filter that matches nothing says so in place of the list.
-    var empty = repl_panel.Panel.init(.{ .color = false }, 80);
+    var empty = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildStylePickerPanel(&empty, data, &.{}, 0, "zz", 30);
     const text = panelText(&buf, &empty);
     try std.testing.expect(std.mem.indexOf(u8, text, "filter: zz\n") != null);
@@ -3819,21 +3822,24 @@ fn helpOverlayBodyRows(room: usize, data: HelpOverlayData, active: HelpOverlayTa
     // as one row would push the last line (the docs link) out of the panel.
     var rows: usize = 0;
     for (helpOverlayLinesForTab(data, active)) |line| {
-        var probe = repl_panel.Panel.init(.{ .color = false }, cols);
+        var probe = repl_panel.Panel.init(repl_panel.Style.plain, cols);
         rows += appendHelpLine(&probe, line, 8);
     }
     return @max(@min(room -| HELP_PANEL_CHROME_ROWS, rows), 1);
 }
 
 /// The tab row: the open tab in the accent, the others muted, no brackets.
+/// Without colour the accent cannot say which tab is open, so the open tab
+/// is behind the pointer instead, as a selected option is.
 fn helpOverlayTabRow(out: []u8, style: repl_panel.Style, active: HelpOverlayTab) []const u8 {
     var pos: usize = 0;
     const tabs = [_]HelpOverlayTab{ .general, .commands, .custom };
     for (tabs, 0..) |tab, i| {
         if (i > 0) appendLiteral(out, &pos, "   ");
+        if (!style.colored()) appendLiteral(out, &pos, if (tab == active) repl_panel.POINTER ++ " " else "  ");
         appendLiteral(out, &pos, if (tab == active) style.sgr(.brand_accent) else style.sgr(.dim));
         appendLiteral(out, &pos, tab.label());
-        if (style.color) appendLiteral(out, &pos, "\x1b[0m");
+        appendLiteral(out, &pos, style.sgr(.reset));
     }
     return out[0..pos];
 }
@@ -3862,7 +3868,7 @@ fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max
             appendLiteral(&row_buf, &pos, rest[0..url_at]);
             appendLiteral(&row_buf, &pos, panel.style.sgr(.link));
             appendLiteral(&row_buf, &pos, rest[url_at..url_end]);
-            if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+            appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
             appendLiteral(&row_buf, &pos, rest[url_end..]);
             panel.painted(row_buf[0..pos]);
             return 1;
@@ -3893,11 +3899,11 @@ fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpO
     var title_pos: usize = 0;
     appendLiteral(&title_buf, &title_pos, panel.style.sgr(.bold));
     appendLiteral(&title_buf, &title_pos, data.app_name);
-    if (panel.style.color) appendLiteral(&title_buf, &title_pos, "\x1b[0m");
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.reset));
     appendLiteral(&title_buf, &title_pos, panel.style.sgr(.dim));
     appendLiteral(&title_buf, &title_pos, " v");
     appendLiteral(&title_buf, &title_pos, wcwidth.truncateToWidth(data.app_version, panel.width -| (data.app_name.len + 2)));
-    if (panel.style.color) appendLiteral(&title_buf, &title_pos, "\x1b[0m");
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.reset));
     panel.painted(title_buf[0..title_pos]);
     var tab_buf: [256]u8 = undefined;
     panel.painted(helpOverlayTabRow(&tab_buf, panel.style, active));
@@ -4596,7 +4602,8 @@ fn renderThemePickerOverlay(data: ThemePickerData, selected: usize, syntax_highl
     // The whole panel is painted in the theme under the pointer, so moving
     // through the list previews each one.
     const preview_theme = ui_theme.resolveSetting(theme_picker_entries[selected].setting);
-    const style = repl_panel.Style{ .theme = preview_theme, .color = repl_panel.activeStyle().color };
+    var style = repl_panel.activeStyle();
+    style.theme = preview_theme;
     var panel = repl_panel.Panel.init(style, terminalCols());
     buildThemePickerPanel(&panel, data, selected, syntax_highlighting, approvalRoom(surface.bottom_margin_rows));
     surface.paint(&panel);
@@ -4664,7 +4671,7 @@ fn buildThemePickerPanel(
 }
 
 test "theme picker panel: title, current theme, seven options in order, preview, keys" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildThemePickerPanel(&panel, .{ .current_setting = .dark, .syntax_highlighting = true }, 2, true, 38);
     var buf: [4096]u8 = undefined;
     const rule = comptime_str.repeat(repl_panel.RULE, 80);
@@ -4693,7 +4700,7 @@ test "theme picker panel: title, current theme, seven options in order, preview,
     );
 
     // A short terminal keeps the title, the options and the rules.
-    var short = repl_panel.Panel.init(.{ .color = false }, 80);
+    var short = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildThemePickerPanel(&short, .{ .current_setting = .dark, .syntax_highlighting = true }, 1, true, 10);
     try std.testing.expectEqual(@as(usize, 10), short.rowCount());
 }
@@ -4703,7 +4710,7 @@ test "theme picker panel: title, current theme, seven options in order, preview,
 /// code (keywords and numbers coloured only with syntax highlighting on).
 fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, syntax_highlighting: bool) void {
     const st = panel.style;
-    const reset = if (st.color) "\x1b[0m" else "";
+    const reset = st.sgr(.reset);
     var buf: [512]u8 = undefined;
 
     // The user's message as the transcript paints it: the raised bar with a
@@ -4713,7 +4720,7 @@ fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, 
     const pad = (panel.width -| 2) -| bar_cells;
     var pad_buf: [256]u8 = @splat(' ');
     const prompt = std.fmt.bufPrint(buf[0..256], "  {s}{s}" ++ repl_panel.POINTER ++ "{s}{s}{s}{s}", .{
-        st.sgr(.status_bg), st.sgr(.dim), if (st.color) "\x1b[22m" else "", prompt_text, if (st.color) pad_buf[0..@min(pad, pad_buf.len)] else "", reset,
+        st.sgr(.status_bg), st.sgr(.dim), if (st.styled()) "\x1b[22m" else "", prompt_text, if (st.colored()) pad_buf[0..@min(pad, pad_buf.len)] else "", reset,
     }) catch "";
     panel.painted(prompt);
 
@@ -4881,20 +4888,18 @@ fn writeHighlightedMatchToBuf(buf: []u8, pos: *usize, text: []const u8, query: [
     }
 }
 
-// ANSI color constants for model picker
-const CLR_RESET = "\x1b[0m";
-const CLR_BOLD = "\x1b[1m";
-const CLR_DIM = "\x1b[2m";
-const CLR_BORDER = "\x1b[38;5;240m"; // dark gray
-const CLR_HEADER = "\x1b[38;5;75m\x1b[1m"; // bright blue bold
-const CLR_LABEL = "\x1b[38;5;245m"; // gray
-const CLR_VALUE = "\x1b[38;5;252m"; // bright white
-const CLR_ACTIVE = "\x1b[38;5;220m"; // yellow
-const CLR_CTX = "\x1b[38;5;245m"; // dim gray
-const CLR_SEL_BG = "\x1b[48;5;24m"; // dark blue bg
-const CLR_SEL_FG = "\x1b[38;5;15m\x1b[1m"; // white bold
-const CLR_SEARCH = "\x1b[38;5;114m"; // green
-const CLR_HINT = "\x1b[38;5;240m\x1b[3m"; // dim italic
+/// An escape for an overlay painted straight to the terminal (the
+/// transcript viewer, quick open, global search, message actions): a theme
+/// role in the session's active style, so the theme, NO_COLOR (attributes
+/// only) and a dumb terminal (nothing) all apply.
+fn ovl(comptime role: ui_theme.Role) []const u8 {
+    return repl_panel.activeStyle().sgr(role);
+}
+
+/// Append every string of the tuple `parts`, in order.
+fn appendParts(buf: []u8, pos: *usize, parts: anytype) void {
+    inline for (parts) |part| appendLiteral(buf, pos, part);
+}
 
 /// Whether model `id` is `provider`'s: an id with no "provider/" prefix is
 /// the active provider's own; "<provider>/name" is the named provider's.
@@ -4943,16 +4948,16 @@ fn buildModelPickerPanel(panel: *repl_panel.Panel, data: ModelPickerData, filter
         var pos: usize = 0;
         appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
         appendLiteral(&row_buf, &pos, "filter ");
-        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
         appendLiteral(&row_buf, &pos, wcwidth.truncateToWidth(clean, panel.width -| 12));
         appendLiteral(&row_buf, &pos, panel.style.sgr(.brand_accent));
         appendLiteral(&row_buf, &pos, "\xe2\x96\x8c");
-        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
         var count_buf: [48]u8 = undefined;
         const count = std.fmt.bufPrint(&count_buf, "  {d} of {d}", .{ filtered.len, data.items.len }) catch "";
         appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
         appendLiteral(&row_buf, &pos, count);
-        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
         panel.painted(row_buf[0..pos]);
     }
     panel.blank();
@@ -5736,18 +5741,18 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x95\xad");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x95\xad" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x95\xae" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x95\xae", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "Message Actions" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "Message Actions", ovl(.reset) });
     padToWidth(&seq, &pos, "Message Actions".len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const selected_item = data.items[selected];
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var action_buf: [160]u8 = undefined;
     const action_line = std.fmt.bufPrint(
         &action_buf,
@@ -5755,9 +5760,9 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
         .{primaryActionLabel(selected_item.kind)},
     ) catch "message actions";
     appendLiteral(&seq, &pos, action_line);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, action_line.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     var start: usize = 0;
     if (visible > 0) {
@@ -5769,40 +5774,46 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
     var row_idx: usize = 0;
     while (row_idx < MESSAGE_ACTIONS_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 3 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
         if (row_idx < visible) {
             const item_idx = start + row_idx;
             const item = data.items[item_idx];
             const is_selected = item_idx == selected;
-            const marker = if (is_selected) "> " else "  ";
-            appendLiteral(&seq, &pos, if (is_selected) CLR_SEL_BG ++ CLR_SEL_FG else CLR_RESET);
+            // The pointer marks the selected row with or without colour.
+            const marker = if (is_selected) repl_panel.POINTER ++ " " else "  ";
+            const marker_cells: usize = 2;
+            if (is_selected) {
+                appendParts(&seq, &pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg) });
+            } else {
+                appendLiteral(&seq, &pos, ovl(.reset));
+            }
             appendLiteral(&seq, &pos, marker);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
 
-            appendLiteral(&seq, &pos, CLR_LABEL);
+            appendLiteral(&seq, &pos, ovl(.overlay_label));
             appendLiteral(&seq, &pos, messageActionKindLabel(item.kind));
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
             appendLiteral(&seq, &pos, "  ");
 
             const preview = previewLineAt(item.content, 0);
             const preview_budget = if (inner > 18) inner - 18 else 0;
             const clipped_preview = if (preview.len > preview_budget) preview[0..preview_budget] else preview;
-            appendLiteral(&seq, &pos, if (is_selected) CLR_SEL_FG else CLR_VALUE);
+            appendLiteral(&seq, &pos, if (is_selected) ovl(.overlay_selection_fg) else ovl(.overlay_value));
             appendLiteral(&seq, &pos, clipped_preview);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
 
-            const content_used = marker.len + messageActionKindLabel(item.kind).len + 2 + clipped_preview.len;
+            const content_used = marker_cells + messageActionKindLabel(item.kind).len + 2 + clipped_preview.len;
             padToWidth(&seq, &pos, content_used, inner);
         } else {
             padToWidth(&seq, &pos, 0, inner);
         }
 
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + 3 + MESSAGE_ACTIONS_LIST_ROWS);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header) });
     var preview_header_buf: [160]u8 = undefined;
     const preview_header = std.fmt.bufPrint(
         &preview_header_buf,
@@ -5810,36 +5821,36 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
         .{selected_item.label},
     ) catch "Preview";
     appendLiteral(&seq, &pos, preview_header);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, preview_header.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     row_idx = 0;
     while (row_idx < preview_rows) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 4 + MESSAGE_ACTIONS_LIST_ROWS + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_VALUE);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_value) });
         const line = previewLineAt(selected_item.content, row_idx);
         const preview_budget = if (inner > 2) inner - 2 else 0;
         const clipped = if (line.len > preview_budget) line[0..preview_budget] else line;
         appendLiteral(&seq, &pos, clipped);
-        appendLiteral(&seq, &pos, CLR_RESET);
+        appendLiteral(&seq, &pos, ovl(.reset));
         padToWidth(&seq, &pos, clipped.len, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + overlay_rows - 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var footer_buf: [128]u8 = undefined;
     const footer = std.fmt.bufPrint(&footer_buf, "{d}/{d} messages", .{ selected + 1, data.items.len }) catch "messages";
     appendLiteral(&seq, &pos, footer);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, footer.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + overlay_rows - 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x95\xb0");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x95\xb0" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x95\xaf" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x95\xaf", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -6236,37 +6247,37 @@ fn renderQuickOpenOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "QUICK OPEN");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "QUICK OPEN" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 11, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_label), "scope: ", ovl(.overlay_value), "current workspace" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: " });
     if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const available = if (inner > 12) inner - 12 else 0;
         const clipped_filter = if (filter.len > available) filter[0..available] else filter;
         appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
+        appendParts(&seq, &pos, .{ ovl(.dim), "\xe2\x96\x8e" });
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to search files...");
+        appendParts(&seq, &pos, .{ ovl(.overlay_hint), "type to search files..." });
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 23;
     padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     if (wide) {
         renderQuickOpenWideBody(&seq, &pos, top_row, inner, data, filtered, selected, filter, preview_text);
@@ -6276,7 +6287,7 @@ fn renderQuickOpenOverlay(
 
     const footer_row = if (wide) top_row + 13 else top_row + 16;
     appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var count_buf: [128]u8 = undefined;
     const count_str = std.fmt.bufPrint(
         &count_buf,
@@ -6284,14 +6295,14 @@ fn renderQuickOpenOverlay(
         .{ filtered_total, data.items.len },
     ) catch "quick open";
     appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -6309,9 +6320,9 @@ fn renderQuickOpenWideBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var left_w: usize = if (inner > 72) 36 else inner / 2;
     if (left_w < 24) left_w = 24;
@@ -6328,16 +6339,16 @@ fn renderQuickOpenWideBody(
     var row_idx: usize = 0;
     while (row_idx < QUICK_OPEN_WIDE_BODY_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
 
         const match_idx = start + row_idx;
         const left_used = appendQuickOpenListCell(seq, pos, left_w, data, filtered, selected, match_idx, filter);
         padCellToWidth(seq, pos, left_used, left_w);
 
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
         const right_used = appendQuickOpenPreviewWideCell(seq, pos, right_w, data, filtered, selected, row_idx, filter, preview_text);
         padCellToWidth(seq, pos, right_used, right_w);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6353,9 +6364,9 @@ fn renderQuickOpenNarrowBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var start: usize = 0;
     if (filtered.len > QUICK_OPEN_NARROW_LIST_ROWS) {
@@ -6367,23 +6378,23 @@ fn renderQuickOpenNarrowBody(
     var row_idx: usize = 0;
     while (row_idx < QUICK_OPEN_NARROW_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const match_idx = start + row_idx;
         const used = appendQuickOpenListCell(seq, pos, inner, data, filtered, selected, match_idx, filter);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(seq, pos, top_row + 10);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     appendCursorTo(seq, pos, top_row + 11);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
     const header_used = appendQuickOpenPreviewHeader(seq, pos, inner, data, filtered, selected);
     padCellToWidth(seq, pos, header_used, inner);
-    appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const narrow_lang = if (selected < filtered.len)
         langFromPath(data.items[filtered[selected]].path)
@@ -6392,10 +6403,10 @@ fn renderQuickOpenNarrowBody(
     row_idx = 0;
     while (row_idx < QUICK_OPEN_NARROW_PREVIEW_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 12 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const used = appendQuickOpenPreviewLineCell(seq, pos, inner, preview_text, row_idx, filter, narrow_lang);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6415,13 +6426,13 @@ fn appendQuickOpenListCell(
     if (left_pad > 0) appendLiteral(seq, pos, " ");
 
     if (filter.len == 0 and row_idx == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "start typing to search" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "start typing to search", ovl(.reset) });
         return left_pad + 22;
     }
 
     if (row_idx >= filtered.len) {
         if (filtered.len == 0 and row_idx == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "no matching files" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "no matching files", ovl(.reset) });
             return left_pad + 17;
         }
         return left_pad;
@@ -6431,21 +6442,21 @@ fn appendQuickOpenListCell(
     const is_selected = row_idx == selected;
 
     if (is_selected) {
-        appendLiteral(seq, pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
+        appendParts(seq, pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg), " \xe2\x96\xb6 " });
     } else {
-        appendLiteral(seq, pos, CLR_RESET ++ "   ");
+        appendParts(seq, pos, .{ ovl(.reset), "   " });
     }
 
     var path_buf: [256]u8 = undefined;
     const name_budget = if (width > 6) width - 6 else 0;
     const clipped = format.truncatePathMiddle(&path_buf, item.path, name_budget);
-    if (!is_selected) appendLiteral(seq, pos, CLR_VALUE);
+    if (!is_selected) appendLiteral(seq, pos, ovl(.overlay_value));
     if (filter.len > 0 and !is_selected) {
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendLiteral(seq, pos, clipped);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return left_pad + 3 + clipped.len;
 }
 
@@ -6485,16 +6496,16 @@ fn appendQuickOpenPreviewHeader(
     appendLiteral(seq, pos, " ");
 
     if (filtered.len == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "preview" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "preview", ovl(.reset) });
         return 8;
     }
 
     var path_buf: [256]u8 = undefined;
     const path = data.items[filtered[selected]].path;
     const clipped = format.truncatePathMiddle(&path_buf, path, if (width > 1) width - 1 else 0);
-    appendLiteral(seq, pos, CLR_LABEL);
+    appendLiteral(seq, pos, ovl(.overlay_label));
     appendLiteral(seq, pos, clipped);
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6514,7 +6525,7 @@ fn appendQuickOpenPreviewLineCell(
     const line = previewLineAt(text, line_idx);
     if (line.len == 0) {
         if (line_idx == 0 and text.len == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "type to search files..." ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "type to search files...", ovl(.reset) });
             return 24;
         }
         return 1;
@@ -6523,12 +6534,12 @@ fn appendQuickOpenPreviewLineCell(
     const budget = if (width > 1) width - 1 else 0;
     const clipped = if (line.len > budget) line[0..budget] else line;
     if (filter.len > 0) {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendHighlightedPreviewLine(seq, pos, clipped, lang);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6740,37 +6751,37 @@ fn renderGlobalSearchOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "GLOBAL SEARCH");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "GLOBAL SEARCH" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 13, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_label), "scope: ", ovl(.overlay_value), "current workspace" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: " });
     if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const available = if (inner > 12) inner - 12 else 0;
         const clipped_filter = if (filter.len > available) filter[0..available] else filter;
         appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
+        appendParts(&seq, &pos, .{ ovl(.dim), "\xe2\x96\x8e" });
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to search the workspace...");
+        appendParts(&seq, &pos, .{ ovl(.overlay_hint), "type to search the workspace..." });
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 29;
     padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     if (wide) {
         renderGlobalSearchWideBody(&seq, &pos, top_row, inner, results, selected, filter, search_error, preview_text);
@@ -6780,7 +6791,7 @@ fn renderGlobalSearchOverlay(
 
     const footer_row = if (wide) top_row + 13 else top_row + 16;
     appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var count_buf: [160]u8 = undefined;
     const plus = if (results.truncated) "+" else "";
     const count_str = std.fmt.bufPrint(
@@ -6789,14 +6800,14 @@ fn renderGlobalSearchOverlay(
         .{ results.items.len, plus },
     ) catch "global search";
     appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -6814,9 +6825,9 @@ fn renderGlobalSearchWideBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var left_w: usize = if (inner > 72) 44 else inner / 2;
     if (left_w < 28) left_w = 28;
@@ -6833,16 +6844,16 @@ fn renderGlobalSearchWideBody(
     var row_idx: usize = 0;
     while (row_idx < GLOBAL_SEARCH_WIDE_BODY_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
 
         const match_idx = start + row_idx;
         const left_used = appendGlobalSearchListCell(seq, pos, left_w, results, selected, match_idx, filter, search_error);
         padCellToWidth(seq, pos, left_used, left_w);
 
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
         const right_used = appendGlobalSearchPreviewWideCell(seq, pos, right_w, results, selected, row_idx, filter, preview_text);
         padCellToWidth(seq, pos, right_used, right_w);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6858,9 +6869,9 @@ fn renderGlobalSearchNarrowBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var start: usize = 0;
     if (results.items.len > GLOBAL_SEARCH_NARROW_LIST_ROWS) {
@@ -6872,23 +6883,23 @@ fn renderGlobalSearchNarrowBody(
     var row_idx: usize = 0;
     while (row_idx < GLOBAL_SEARCH_NARROW_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const match_idx = start + row_idx;
         const used = appendGlobalSearchListCell(seq, pos, inner, results, selected, match_idx, filter, search_error);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(seq, pos, top_row + 10);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     appendCursorTo(seq, pos, top_row + 11);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
     const header_used = appendGlobalSearchPreviewHeader(seq, pos, inner, results, selected);
     padCellToWidth(seq, pos, header_used, inner);
-    appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const narrow_lang = if (selected < results.items.len)
         langFromPath(results.items[selected].path)
@@ -6897,10 +6908,10 @@ fn renderGlobalSearchNarrowBody(
     row_idx = 0;
     while (row_idx < GLOBAL_SEARCH_NARROW_PREVIEW_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 12 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const used = appendGlobalSearchPreviewLineCell(seq, pos, inner, preview_text, row_idx, filter, narrow_lang);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6920,21 +6931,21 @@ fn appendGlobalSearchListCell(
     appendLiteral(seq, pos, " ");
 
     if (filter.len == 0 and row_idx == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "type to search the workspace" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "type to search the workspace", ovl(.reset) });
         return left_pad + 28;
     }
 
     if (row_idx >= results.items.len) {
         if (results.items.len == 0 and row_idx == 0) {
             if (search_error) |msg| {
-                appendLiteral(seq, pos, CLR_ACTIVE);
+                appendLiteral(seq, pos, ovl(.overlay_active));
                 const budget = if (width > left_pad) width - left_pad else 0;
                 const clipped = if (msg.len > budget) msg[0..budget] else msg;
                 appendLiteral(seq, pos, clipped);
-                appendLiteral(seq, pos, CLR_RESET);
+                appendLiteral(seq, pos, ovl(.reset));
                 return left_pad + clipped.len;
             }
-            appendLiteral(seq, pos, CLR_HINT ++ "no matches" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "no matches", ovl(.reset) });
             return left_pad + 10;
         }
         return left_pad;
@@ -6944,9 +6955,9 @@ fn appendGlobalSearchListCell(
     const is_selected = row_idx == selected;
 
     if (is_selected) {
-        appendLiteral(seq, pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
+        appendParts(seq, pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg), " \xe2\x96\xb6 " });
     } else {
-        appendLiteral(seq, pos, CLR_RESET ++ "   ");
+        appendParts(seq, pos, .{ ovl(.reset), "   " });
     }
 
     var location_buf: [320]u8 = undefined;
@@ -6964,14 +6975,14 @@ fn appendGlobalSearchListCell(
             appendLiteral(seq, pos, clipped_text);
         }
     } else {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         if (filter.len > 0) {
             writeHighlightedMatchToBuf(seq, pos, clipped_location, filter);
         } else {
             appendLiteral(seq, pos, clipped_location);
         }
         if (clipped_text.len > 0) {
-            appendLiteral(seq, pos, CLR_RESET ++ "  " ++ CLR_CTX);
+            appendParts(seq, pos, .{ ovl(.reset), "  ", ovl(.overlay_context) });
             if (filter.len > 0) {
                 writeHighlightedMatchToBuf(seq, pos, clipped_text, filter);
             } else {
@@ -6980,7 +6991,7 @@ fn appendGlobalSearchListCell(
         }
     }
 
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return left_pad + 3 + clipped_location.len + if (clipped_text.len > 0) @as(usize, 2 + clipped_text.len) else 0;
 }
 
@@ -7014,7 +7025,7 @@ fn appendGlobalSearchPreviewHeader(
     appendLiteral(seq, pos, " ");
 
     if (results.items.len == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "preview" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "preview", ovl(.reset) });
         return 8;
     }
 
@@ -7023,9 +7034,9 @@ fn appendGlobalSearchPreviewHeader(
     const location = std.fmt.bufPrint(&location_buf, "{s}:{d}", .{ item.path, item.line }) catch item.path;
     var path_buf: [256]u8 = undefined;
     const clipped = format.truncatePathMiddle(&path_buf, location, if (width > 1) width - 1 else 0);
-    appendLiteral(seq, pos, CLR_LABEL);
+    appendLiteral(seq, pos, ovl(.overlay_label));
     appendLiteral(seq, pos, clipped);
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -7045,7 +7056,7 @@ fn appendGlobalSearchPreviewLineCell(
     const line = previewLineAt(text, line_idx);
     if (line.len == 0) {
         if (line_idx == 0 and text.len == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "select a match to preview" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "select a match to preview", ovl(.reset) });
             return 27;
         }
         return 1;
@@ -7054,12 +7065,12 @@ fn appendGlobalSearchPreviewLineCell(
     const budget = if (width > 1) width - 1 else 0;
     const clipped = if (line.len > budget) line[0..budget] else line;
     if (filter.len > 0) {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendHighlightedPreviewLine(seq, pos, clipped, lang);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -7126,37 +7137,37 @@ fn clearQuickOpenOverlay(bottom_margin_rows: usize) void {
 }
 fn appendSimpleOverlayBorder(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\x90", ovl(.reset) });
 }
 
 fn appendSimpleOverlayDivider(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 }
 
 fn appendSimpleOverlayBottomBorder(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\x98", ovl(.reset) });
 }
 
 fn appendSimpleOverlayLine(buf: []u8, pos: *usize, row: usize, inner: usize, content: []const u8) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
     const inner_content = if (inner > 2) inner - 2 else 0;
     const clipped = if (content.len > inner_content) content[0..inner_content] else content;
-    appendLiteral(buf, pos, CLR_VALUE);
+    appendLiteral(buf, pos, ovl(.overlay_value));
     appendLiteral(buf, pos, clipped);
-    appendLiteral(buf, pos, CLR_RESET);
+    appendLiteral(buf, pos, ovl(.reset));
     if (inner_content > clipped.len) appendRepeatByte(buf, pos, " ", inner_content - clipped.len);
 
-    appendLiteral(buf, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(buf, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 }
 
 // ── Plan action helpers ──
@@ -7220,14 +7231,15 @@ test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
     };
     const commands = [_]repl_help.HelpOverlayLine{.{ .text = "/help                 Show this screen" }};
     const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1.2.3", .general_lines = &general, .command_lines = &commands, .custom_lines = &commands };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildHelpPanel(&panel, data, .commands, 0, 2);
     var buf: [2048]u8 = undefined;
     const rule = comptime_str.repeat(repl_panel.RULE, 60);
     try testing.expectEqualStrings(
         rule ++ "\n" ++
             "zcode v1.2.3\n" ++
-            "general   commands   custom-commands\n" ++
+            // Without colour the open tab is the one behind the pointer.
+            "  general   " ++ repl_panel.POINTER ++ " commands     custom-commands\n" ++
             "\n" ++
             "  /help                 Show this screen\n" ++
             "\n" ++
@@ -7304,7 +7316,7 @@ test "approval panel: rules, sand title, subject, command, numbered options, hin
         "one or more command segments require approval\nBash [MEDIUM]: Create a marker file -- mkdir -p out\nSuggested allow-rules: Bash(mkdir -p out)",
         .{ .tool_name = "Bash", .args = "command=mkdir -p out;description=Create a marker file" },
     );
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildApprovalPanel(&panel, &view, 2, .default, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -7352,7 +7364,7 @@ test "approval panel in colour: sand title, mint pointer and rules, no rail or b
 test "approval panel keeps the title, all three options and both rules when room is tight" {
     var view: ApprovalView = undefined;
     view.init("Bash [MEDIUM]: Create a marker file -- mkdir -p out", null);
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildApprovalPanel(&panel, &view, 2, null, 6);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -7488,7 +7500,7 @@ test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped lab
 }
 
 test "plan review panel lists approve, discuss and cancel in that order" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildPlanReviewPanel(&panel, "/plans/p.md", 1, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -7539,7 +7551,7 @@ test "model picker subject names the provider only when every model is its" {
     };
     const data = ModelPickerData{ .allocator = testing.allocator, .active_provider = "anthropic", .active_model = "claude-sonnet-4-5", .items = &items };
     const all = [_]usize{ 0, 1 };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildModelPickerPanel(&panel, data, &all, 0, "");
     var buf: [2048]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, panelText(&buf, &panel), "\n2 models" ++ repl_panel.HINT_SEP ++ "type to filter\n") != null);
@@ -7552,7 +7564,7 @@ test "model picker panel: title, provider, pointer on the selection, current mar
     };
     const data = ModelPickerData{ .allocator = testing.allocator, .active_provider = "openai", .active_model = "gpt-4.1-mini", .items = &items };
     const all = [_]usize{ 0, 1 };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildModelPickerPanel(&panel, data, &all, 1, "");
     var buf: [2048]u8 = undefined;
     const rule = comptime_str.repeat(repl_panel.RULE, 60);
@@ -7571,11 +7583,11 @@ test "model picker panel: title, provider, pointer on the selection, current mar
 
     // Filtering keeps the list's height and says what matched.
     const one = [_]usize{0};
-    var filtered = repl_panel.Panel.init(.{ .color = false }, 60);
+    var filtered = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildModelPickerPanel(&filtered, data, &one, 0, "4.1");
     try testing.expectEqual(panel.rowCount(), filtered.rowCount());
     try testing.expectEqualStrings("filter 4.1\xe2\x96\x8c  1 of 2", filtered.row(2));
-    var none = repl_panel.Panel.init(.{ .color = false }, 60);
+    var none = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildModelPickerPanel(&none, data, &.{}, 0, "zz");
     try testing.expectEqual(panel.rowCount(), none.rowCount());
     try testing.expectEqualStrings("  no model matches the filter", none.row(4));
@@ -7816,7 +7828,7 @@ test "readPickerKey reports y and n as char events for one-key answers" {
 }
 
 test "ask panel: a short question is the title and the choices a vertical list" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     const choices = [_][]const u8{ "Alpha", "Beta" };
     buildAskUserPanel(&panel, "Which library should we use?", &choices, null, 1, 30);
     var buf: [4096]u8 = undefined;
@@ -7836,7 +7848,7 @@ test "ask panel: a short question is the title and the choices a vertical list" 
 }
 
 test "trust gate panel: decision title, body lines, vertical choices, +N more past the cap" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     var body: [TRUST_GATE_MAX_BODY_ROWS + 2][]const u8 = undefined;
     for (&body) |*line| line.* = "hooks: .claude/settings.json";
     const choices = [_][]const u8{ "No, exit", "Yes, I trust this folder" };
@@ -7850,7 +7862,7 @@ test "trust gate panel: decision title, body lines, vertical choices, +N more pa
 }
 
 test "ask panel wraps a long question under a Question title" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 40);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 40);
     const choices = [_][]const u8{ "Yes", "No" };
     buildAskUserPanel(&panel, "This question is a good deal longer than the forty columns this terminal has.", &choices, null, 0, 30);
     try testing.expectEqualStrings("Question", panel.row(1));
@@ -7907,7 +7919,7 @@ test "appendHighlightedPreviewLine preserves content and passes plain through ve
     try testing.expectEqualStrings("pub fn main() void {}", buf[0..pos_plain]);
 
     // A highlighted language never drops the source identifiers. (Whether
-    // SGR escapes are emitted depends on shouldUseColor / isatty, which is
+    // SGR escapes are emitted depends on shouldStyle / isatty, which is
     // false under the headless test runner, so the actual colouring is a
     // manual check; here we only assert content preservation.)
     var pos_zig: usize = 0;
@@ -7940,7 +7952,7 @@ test "history search row: the match is in the accent, a long prompt keeps it on 
 
 test "tasks panel: empty list says how to start one and names the keys" {
     const data = BackgroundTasksData{ .allocator = testing.allocator, .items = &.{} };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildBackgroundTasksPanel(&panel, data, 0, 30);
     var buf: [4096]u8 = undefined;
     const rule = comptime_str.repeat(repl_panel.RULE, 80);
@@ -7963,7 +7975,7 @@ test "tasks panel: the selected task carries the pointer and its details show as
         .{ .id = @constCast("t2"), .title = @constCast("lint"), .status = @constCast("done"), .summary = @constCast(""), .command = @constCast(""), .owner = @constCast(""), .priority = @constCast(""), .detail = @constCast(""), .progress = 100, .run_pid = 0, .updated_ts = 0 },
     };
     const data = BackgroundTasksData{ .allocator = testing.allocator, .items = &items };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildBackgroundTasksPanel(&panel, data, 0, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -7986,7 +7998,7 @@ test "resume panel: sessions are options with a muted line of age, messages and 
     };
     const data = SessionSwitcherData{ .allocator = testing.allocator, .items = &items };
     const filtered = [_]usize{ 0, 1 };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildSessionSwitcherPanel(&panel, data, &filtered, 1, "", 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -8003,7 +8015,7 @@ test "rewind panels: numbered prompts, then a sand question answered with y or n
     };
     const data = MessageSelectorData{ .allocator = testing.allocator, .items = &items };
     const filtered = [_]usize{ 0, 1 };
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     buildMessageSelectorPanel(&panel, data, &filtered, 1, "", 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -8020,7 +8032,7 @@ test "rewind panels: numbered prompts, then a sand question answered with y or n
 }
 
 test "feedback panel: the rating list labels its ends, the note reads as input" {
-    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildFeedbackPanel(&panel, .{ .rating = 4 });
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -8028,7 +8040,7 @@ test "feedback panel: the rating list labels its ends, the note reads as input" 
     try testing.expect(std.mem.indexOf(u8, text, "\n  1  poor\n  2\n  3\n  4\n" ++ repl_panel.POINTER ++ " 5  great\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "1-5 or enter to pick" ++ repl_panel.HINT_SEP ++ "esc to cancel") != null);
 
-    var note = repl_panel.Panel.init(.{ .color = false }, 60);
+    var note = repl_panel.Panel.init(repl_panel.Style.plain, 60);
     buildFeedbackPanel(&note, .{ .note = .{ .rating = 4, .text = "fast" } });
     const note_text = panelText(&buf, &note);
     try testing.expect(std.mem.indexOf(u8, note_text, "Add a note\noptional" ++ repl_panel.HINT_SEP ++ "rating 4 of 5\n") != null);

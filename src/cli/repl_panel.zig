@@ -19,8 +19,10 @@
 //!     ──────────────────────────  rule(.accent_dim)  mint-dim
 //!     <status line>               (not part of the panel)
 //!
-//! No box, no side rails, no bracket tags. Colours come only from
-//! `ui_theme` roles through a `Style`, so every theme keeps working.
+//! No box, no side rails, no bracket tags. Every escape comes from a
+//! `ui_theme` role through a `Style`, so every theme keeps working, and with
+//! colour off (NO_COLOR) the rows keep their bold, dim and inverse while a
+//! dumb terminal gets plain text.
 //!
 //! Usage: build the rows into a `Panel`, then show them with a `Surface`,
 //! which remembers how many rows it painted so a shorter repaint or `clear`
@@ -62,40 +64,21 @@ pub const HINT_SEP = " \xc2\xb7 ";
 /// rows past it are dropped.
 pub const MAX_ROWS: usize = 96;
 
-/// The theme and colour switch a panel paints with.
-pub const Style = struct {
-    theme: ui_theme.ThemeName = .dark,
-    /// False under NO_COLOR, `--color never` or a non-tty: rows carry no SGR.
-    color: bool = true,
+/// The theme and the styling a panel paints with: `ui_theme.Style`, which
+/// knows whether colour and text attributes may be emitted (NO_COLOR keeps
+/// the attributes, TERM=dumb drops everything).
+pub const Style = ui_theme.Style;
 
-    /// The style a REPL `Options`-like value asks for (`theme` or
-    /// `theme_setting`, plus `color_enabled`).
-    pub fn fromOptions(options: anytype) Style {
-        return .{
-            .theme = ui_theme.themeFromOptions(options),
-            .color = repl_markdown.shouldUseColor(options),
-        };
-    }
-
-    /// The escape sequence for `role`, or "" when colour is off.
-    pub fn sgr(self: Style, comptime role: ui_theme.Role) []const u8 {
-        if (!self.color) return "";
-        return ui_theme.ansi(self.theme, role);
-    }
-};
-
-// The style dialogs paint with when the code drawing them has no options
-// value at hand (overlay loops are called with a bottom margin, not the
-// REPL's options). The REPL sets it at startup and whenever the theme
-// changes; dialogs are modal, so there is never more than one reader.
-var active_style: Style = .{};
-
+/// The style dialogs paint with when the code drawing them has no options
+/// value at hand (overlay loops are called with a bottom margin, not the
+/// REPL's options): the session's active style. The REPL sets it at startup
+/// and whenever the theme changes.
 pub fn setActiveStyle(style: Style) void {
-    active_style = style;
+    ui_theme.setActiveStyle(style);
 }
 
 pub fn activeStyle() Style {
-    return active_style;
+    return ui_theme.activeStyle();
 }
 
 pub const RuleTone = enum {
@@ -330,7 +313,7 @@ pub const Panel = struct {
     }
 
     fn end(self: *Panel) void {
-        if (self.row_styled) self.raw("\x1b[0m");
+        if (self.row_styled) self.raw(self.style.sgr(.reset));
         self.starts[self.count] = self.row_start;
         self.ends[self.count] = self.len;
         self.count += 1;
@@ -350,7 +333,7 @@ pub const Panel = struct {
 
     fn styleOff(self: *Panel) void {
         if (!self.row_styled) return;
-        self.raw("\x1b[0m");
+        self.raw(self.style.sgr(.reset));
     }
 
     fn toneOn(self: *Panel, tone: TextTone) void {
@@ -592,13 +575,13 @@ test "rows are clipped one cell short of the terminal with an ellipsis" {
 }
 
 test "text is stripped of escapes and control bytes" {
-    var p = Panel.init(.{ .color = false }, 80);
+    var p = Panel.init(Style.plain, 80);
     p.text(2, "rm\x1b[31m -rf\x07 x");
     try testing.expectEqualStrings("  rm -rf x", p.row(0));
 }
 
-test "no colour means no escape sequences at all" {
-    var p = Panel.init(.{ .color = false }, 40);
+test "no styling (a dumb terminal) means no escape sequences at all" {
+    var p = Panel.init(Style.plain, 40);
     p.rule(.accent);
     p.title("Edit file", .decision);
     p.subject("calc.py");
@@ -608,10 +591,48 @@ test "no colour means no escape sequences at all" {
     while (i < p.rowCount()) : (i += 1) {
         try testing.expect(std.mem.indexOfScalar(u8, p.row(i), 0x1b) == null);
     }
+    // The selected option is still the one behind the pointer.
+    var buf: [256]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, plain(&buf, p.row(3)), POINTER ++ " 1. Yes"));
+}
+
+test "no colour (NO_COLOR) keeps bold and dim but emits no colour" {
+    var p = Panel.init(.{ .color = false }, 40);
+    p.rule(.accent);
+    p.title("Edit file", .decision);
+    p.subject("calc.py");
+    p.option(.{ .label = "Yes", .number = 1, .selected = true, .description = "go" });
+    p.option(.{ .label = "No", .number = 2 });
+    p.hint("enter to confirm");
+    p.rule(.accent_dim);
+    var i: usize = 0;
+    while (i < p.rowCount()) : (i += 1) {
+        var it = std.mem.splitSequence(u8, p.row(i), "\x1b[");
+        _ = it.first();
+        while (it.next()) |part| {
+            const end_at = std.mem.indexOfScalar(u8, part, 'm').?;
+            var params = std.mem.splitScalar(u8, part[0..end_at], ';');
+            while (params.next()) |piece| {
+                const v = std.fmt.parseInt(u16, piece, 10) catch continue;
+                try testing.expect(!((v >= 30 and v <= 49) or (v >= 90 and v <= 107)));
+            }
+        }
+    }
+    // The title is bold (a decision title too), the subject, numbers and
+    // hint dim, the lower rule dim.
+    try testing.expect(std.mem.indexOf(u8, p.row(1), "\x1b[1mEdit file") != null);
+    try testing.expect(std.mem.indexOf(u8, p.row(2), "\x1b[2mcalc.py") != null);
+    try testing.expect(std.mem.indexOf(u8, p.row(3), "\x1b[2m1. ") != null);
+    try testing.expect(std.mem.indexOf(u8, p.row(5), "\x1b[2menter to confirm") != null);
+    try testing.expect(std.mem.startsWith(u8, p.row(6), "\x1b[2m" ++ RULE));
+    // The selected option is the one behind the pointer; the other is not.
+    var buf: [256]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, plain(&buf, p.row(3)), POINTER ++ " 1. Yes"));
+    try testing.expect(std.mem.startsWith(u8, plain(&buf, p.row(4)), "  2. No"));
 }
 
 test "wrapped breaks at spaces, honours newlines and marks a cut" {
-    var p = Panel.init(.{ .color = false }, 13); // 12 usable cells
+    var p = Panel.init(Style.plain, 13); // 12 usable cells
     const added = p.wrapped(0, "one two three four\nfive six seven eight nine", .plain, 3);
     try testing.expectEqual(@as(usize, 3), added);
     try testing.expectEqualStrings("one two", p.row(0));
@@ -621,7 +642,7 @@ test "wrapped breaks at spaces, honours newlines and marks a cut" {
 }
 
 test "wrapped breaks a word longer than the row" {
-    var p = Panel.init(.{ .color = false }, 6);
+    var p = Panel.init(Style.plain, 6);
     const added = p.wrapped(1, "abcdefghij", .plain, 4);
     try testing.expectEqual(@as(usize, 3), added);
     try testing.expectEqualStrings(" abcd", p.row(0));
@@ -630,7 +651,7 @@ test "wrapped breaks a word longer than the row" {
 }
 
 test "writeFrame anchors the panel on the row above the status line" {
-    var p = Panel.init(.{ .color = false }, 20);
+    var p = Panel.init(Style.plain, 20);
     p.rule(.accent);
     p.title("T", .plain);
     p.rule(.accent_dim);
@@ -649,7 +670,7 @@ test "writeFrame anchors the panel on the row above the status line" {
 }
 
 test "writeFrame blanks the rows of a taller earlier paint" {
-    var p = Panel.init(.{ .color = false }, 20);
+    var p = Panel.init(Style.plain, 20);
     p.title("T", .plain);
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -661,7 +682,7 @@ test "writeFrame blanks the rows of a taller earlier paint" {
 }
 
 test "writeFrame keeps the bottom rows when the panel is taller than the room" {
-    var p = Panel.init(.{ .color = false }, 20);
+    var p = Panel.init(Style.plain, 20);
     p.text(0, "top");
     p.text(0, "middle");
     p.text(0, "bottom");

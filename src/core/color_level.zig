@@ -123,15 +123,7 @@ pub fn resolve(e: Env) ColorLevel {
 /// Read the real process environment and resolve the color level. Thin wrapper
 /// over `resolve` -- all the logic lives in the pure function.
 pub fn resolveFromEnv() ColorLevel {
-    return resolve(.{
-        .no_color = env.getenv("NO_COLOR"),
-        .force_color = env.getenv("FORCE_COLOR"),
-        .colorterm = env.getenv("COLORTERM"),
-        .term = env.getenv("TERM"),
-        .term_program = env.getenv("TERM_PROGRAM"),
-        .tmux = env.getenv("TMUX"),
-        .claude_code_tmux_truecolor = env.getenv("CLAUDE_CODE_TMUX_TRUECOLOR"),
-    });
+    return resolve(envSnapshot());
 }
 
 /// Auto-select route: given a configured theme and a resolved color level,
@@ -156,7 +148,68 @@ pub fn applyLevelToTheme(theme: ui_theme.ThemeName, level: ColorLevel) ui_theme.
     };
 }
 
+/// The style the interactive session paints with, from the theme, the
+/// config's colour switch and the environment snapshot:
+///
+///   * TERM=dumb: nothing -- the terminal cannot interpret SGR at all.
+///   * NO_COLOR, FORCE_COLOR=0, or `ui_color_enabled = false`: no colour,
+///     but text attributes (bold, dim, underline, inverse) still carry the
+///     structure, as the NO_COLOR convention allows.
+///   * otherwise: the theme, downgraded to its 16-colour form when the
+///     terminal cannot show truecolor (`applyLevelToTheme`).
+pub fn sessionStyle(theme: ui_theme.ThemeName, config_color_enabled: bool, e: Env) ui_theme.Style {
+    const level = resolve(e);
+    const resolved = applyLevelToTheme(theme, level);
+    if (e.term) |t| {
+        if (std.mem.eql(u8, t, "dumb")) return .{ .theme = resolved, .color = false, .attributes = false };
+    }
+    return .{ .theme = resolved, .color = config_color_enabled and level != .none, .attributes = true };
+}
+
+/// `sessionStyle` for the real process environment.
+pub fn sessionStyleFromEnv(theme: ui_theme.ThemeName, config_color_enabled: bool) ui_theme.Style {
+    return sessionStyle(theme, config_color_enabled, envSnapshot());
+}
+
+fn envSnapshot() Env {
+    return .{
+        .no_color = env.getenv("NO_COLOR"),
+        .force_color = env.getenv("FORCE_COLOR"),
+        .colorterm = env.getenv("COLORTERM"),
+        .term = env.getenv("TERM"),
+        .term_program = env.getenv("TERM_PROGRAM"),
+        .tmux = env.getenv("TMUX"),
+        .claude_code_tmux_truecolor = env.getenv("CLAUDE_CODE_TMUX_TRUECOLOR"),
+    };
+}
+
 // -- Tests ----------------------------------------------------------------
+
+test "session style: TERM=dumb paints nothing, NO_COLOR paints attributes only" {
+    const dumb = sessionStyle(.dark, true, .{ .term = "dumb", .no_color = "1" });
+    try testing.expect(!dumb.styled());
+    try testing.expectEqualStrings("", dumb.sgr(.bold));
+
+    const no_color = sessionStyle(.dark, true, .{ .no_color = "1", .colorterm = "truecolor", .term = "xterm-256color" });
+    try testing.expect(no_color.styled());
+    try testing.expect(!no_color.colored());
+    try testing.expectEqualStrings("\x1b[1m", no_color.sgr(.bold));
+    try testing.expectEqualStrings("\x1b[2m", no_color.sgr(.muted));
+
+    const force_off = sessionStyle(.dark, true, .{ .force_color = "0", .colorterm = "truecolor" });
+    try testing.expect(force_off.styled() and !force_off.colored());
+
+    const config_off = sessionStyle(.dark, false, .{ .colorterm = "truecolor" });
+    try testing.expect(config_off.styled() and !config_off.colored());
+
+    const full = sessionStyle(.light, true, .{ .colorterm = "truecolor" });
+    try testing.expect(full.colored());
+    try testing.expectEqual(ui_theme.ThemeName.light, full.theme);
+
+    // tmux without truecolor gets the 16-colour palette.
+    const tmux = sessionStyle(.dark, true, .{ .colorterm = "truecolor", .tmux = "/tmp/t,1,0" });
+    try testing.expectEqual(ui_theme.ThemeName.dark_ansi, tmux.theme);
+}
 
 const testing = std.testing;
 
@@ -279,7 +332,7 @@ test "resolved palette under tmux carries no truecolor escapes" {
     const accent = ui_theme.ansi(resolved, .brand_accent);
     try testing.expect(std.mem.indexOf(u8, accent, "38;2") == null);
     try testing.expect(std.mem.indexOf(u8, accent, "48;2") == null);
-    const fill = ui_theme.ansi(resolved, .approval_accept_fill);
+    const fill = ui_theme.ansi(resolved, .raised_bg);
     try testing.expect(std.mem.indexOf(u8, fill, "38;2") == null);
     try testing.expect(std.mem.indexOf(u8, fill, "48;2") == null);
 }

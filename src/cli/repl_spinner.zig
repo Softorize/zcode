@@ -311,7 +311,7 @@ pub const SpinnerState = struct {
     /// options at turn start (`applyUiOptions`): the spinner thread has no
     /// options of its own.
     theme: ui_theme.ThemeName = .dark,
-    use_color: bool = true,
+    styled: bool = true,
     /// The legacy footer keeps two gutters and a separate status row, which
     /// moves the composer up. See `composerTopRowFor`.
     legacy_chrome: bool = false,
@@ -592,7 +592,7 @@ pub const SpinnerState = struct {
     /// colour switch and which composer layout the renderer draws.
     pub fn applyUiOptions(self: *SpinnerState, options: anytype) void {
         self.theme = ui_theme.themeFromOptions(options);
-        self.use_color = repl_markdown.shouldUseColor(options);
+        self.styled = repl_markdown.shouldStyle(options);
         // Mirrors repl_render's `compact_chrome` test.
         const compact = @hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer;
         self.legacy_chrome = !compact;
@@ -993,7 +993,7 @@ pub fn paintIndicatorLocked(state: *SpinnerState) void {
         .queued = queued_count,
         .queue_full = queued_count >= SpinnerState.MAX_QUEUED_PROMPTS and draft_len > 0,
         .hint = if (cancelling) "ctrl+c to force quit" else "esc to interrupt",
-    }, state.theme, state.use_color);
+    }, state.theme, state.styled);
 
     const stdout_handle = std.Io.File.stdout().handle;
     var seq_buf: [2048]u8 = undefined;
@@ -1020,8 +1020,8 @@ pub fn paintIndicatorLocked(state: *SpinnerState) void {
     } else if (queued_count > 0) {
         var hint_buf: [96]u8 = undefined;
         const hint = queuedMessagesHint(&hint_buf, queued_count);
-        const dim = if (state.use_color) ui_theme.ansi(state.theme, .dim) else "";
-        const reset = if (state.use_color) ui_theme.ansi(state.theme, .reset) else "";
+        const dim = if (state.styled) ui_theme.ansi(state.theme, .dim) else "";
+        const reset = if (state.styled) ui_theme.ansi(state.theme, .reset) else "";
         w.print("\x1b[{d};3H\x1b[K{s}{s}{s}", .{ input_row, dim, hint, reset }) catch return;
         state.input_row_painted = true;
     } else if (state.input_row_painted) {
@@ -1613,7 +1613,7 @@ pub const IndicatorRow = struct {
 /// the last column is never written: what does not fit goes in order of
 /// importance -- the detail and the queue count, then the hint, then the
 /// end of the phrase. Colour comes from the theme roles only.
-pub fn buildIndicatorRow(out: []u8, cols: usize, row: IndicatorRow, theme: ui_theme.ThemeName, use_color: bool) []const u8 {
+pub fn buildIndicatorRow(out: []u8, cols: usize, row: IndicatorRow, theme: ui_theme.ThemeName, styled: bool) []const u8 {
     const max_cells = if (cols > 1) cols - 1 else cols;
     var time_buf: [32]u8 = undefined;
     const time = formatElapsed(&time_buf, row.elapsed_ms);
@@ -1648,9 +1648,9 @@ pub fn buildIndicatorRow(out: []u8, cols: usize, row: IndicatorRow, theme: ui_th
     else
         row.phrase;
 
-    const accent = if (use_color) ui_theme.ansi(theme, .brand_accent) else "";
-    const dim = if (use_color) ui_theme.ansi(theme, .dim) else "";
-    const reset = if (use_color) ui_theme.ansi(theme, .reset) else "";
+    const accent = if (styled) ui_theme.ansi(theme, .brand_accent) else "";
+    const dim = if (styled) ui_theme.ansi(theme, .dim) else "";
+    const reset = if (styled) ui_theme.ansi(theme, .reset) else "";
     var w = std.Io.Writer.fixed(out);
     w.writeAll(accent) catch return w.buffered();
     if (row.glyph_dim) w.writeAll(dim) catch return w.buffered();
