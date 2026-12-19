@@ -2060,6 +2060,8 @@ const command_semantics = @import("../core/command_semantics.zig");
 /// note that the shell's directory was reset. None of them is output.
 fn isFooterLine(line: []const u8) bool {
     if (std.mem.startsWith(u8, line, "[shell_result]")) return true;
+    // Advice addressed to the model ("prefer the Read tool over `tail`").
+    if (std.mem.startsWith(u8, line, "[tool_advice]")) return true;
     if (std.mem.startsWith(u8, line, "Shell cwd was reset to ")) return true;
     if (line.len < 2) return false;
     if (!(line[0] == '[' and line[line.len - 1] == ']')) return false;
@@ -2851,4 +2853,12 @@ test "env_registry lists CLAUDE_CODE_SYNTAX_HIGHLIGHT" {
         }
     }
     try testing.expect(found);
+}
+
+test "advice addressed to the model is not shown as a Bash result" {
+    var out: [8192]u8 = undefined;
+    const block = formatToolOutputBlock(&out, "Bash", "tail -5 app.log", "last line\n[exit_code=0]\n[tool_advice] prefer the Read tool with `offset=N` over `tail`.\n");
+    try testing.expect(std.mem.indexOf(u8, block, "tool_advice") == null);
+    try testing.expect(std.mem.indexOf(u8, block, "prefer the Read tool") == null);
+    try testing.expect(std.mem.indexOf(u8, block, "last line") != null);
 }
