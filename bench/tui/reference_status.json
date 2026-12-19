@@ -56,6 +56,9 @@
     "ctrl-d-with-text-deletes-the-character-after-the-cursor": {
       "status": "pass"
     },
+    "ctrl-g-keeps-the-draft-when-the-editor-exits-non-zero": {
+      "status": "pass"
+    },
     "ctrl-g-opens-the-prompt-in-the-external-editor": {
       "status": "pass"
     },
@@ -210,6 +213,9 @@
       "status": "pass"
     },
     "slash-init-writes-the-project-instructions-file": {
+      "status": "pass"
+    },
+    "slash-keybindings-opens-the-file-in-the-editor-on-the-terminal": {
       "status": "pass"
     },
     "slash-mcp-lists-a-configured-server": {

@@ -1,0 +1,71 @@
+{
+ "id": "editor-quick-open",
+ "term": {
+  "cols": 100,
+  "rows": 30
+ },
+ "timeout_sec": 240,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "notes.md": {
+    "text": "first line\nsecond line\n"
+   }
+  }
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "key",
+   "name": "ctrl-p"
+  },
+  {
+   "op": "snapshot",
+   "label": "picker",
+   "quiet": 2.0
+  },
+  {
+   "op": "type",
+   "text": "notes"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "in-vi",
+   "quiet": 2.5
+  },
+  {
+   "op": "type",
+   "text": ":q!"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "back",
+   "quiet": 2.5
+  }
+ ],
+ "cli": {
+  "env": {
+   "EDITOR": "vi",
+   "VISUAL": ""
+  }
+ },
+ "notes": "Quick open (ctrl+p) starts vi on the terminal (the first shot is vi itself, not a frozen frame); :q! brings zcode back with the whole frame repainted and the opened file named in the transcript."
+}
