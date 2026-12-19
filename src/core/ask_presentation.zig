@@ -16,6 +16,11 @@ pub const MAX_OPTIONS: usize = 8;
 /// be this, so the tool tells it apart from an answer.
 pub const DECLINED: []const u8 = "\x00declined";
 
+/// What the model is told for a dismissed question (an `error=` line after
+/// its `question=` line). The transcript finds it to say "not answered"
+/// rather than show the tool's raw lines.
+pub const DECLINED_NOTE: []const u8 = "the user declined to answer; do not assume an answer";
+
 /// How the question being asked sits in its call: whether more than one
 /// option may be picked, and which of how many questions it is.
 pub const Shape = struct {

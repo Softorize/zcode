@@ -8,6 +8,7 @@ const env = @import("../core/env.zig");
 const figures = @import("../core/figures.zig");
 const ui_theme = @import("../core/ui_theme.zig");
 const wcwidth = @import("../core/wcwidth.zig");
+const ask_presentation = @import("../core/ask_presentation.zig");
 
 /// Whether diff-content syntax highlighting is enabled, gated by
 /// CLAUDE_CODE_SYNTAX_HIGHLIGHT (parity with the reference's
@@ -180,6 +181,16 @@ pub fn refusalReason(buf: []u8, output: []const u8) []const u8 {
     }
     // ExitPlanMode outside plan mode.
     if (std.mem.indexOf(u8, text, "only valid while planning") != null) return "not in planning mode";
+    // An AskUserQuestion question dismissed with esc: its `question=` line
+    // comes right before the note, and is what was left unanswered.
+    if (std.mem.indexOf(u8, text, ask_presentation.DECLINED_NOTE)) |at| {
+        const marker = "question=";
+        if (std.mem.lastIndexOf(u8, text[0..at], marker)) |q_at| {
+            const question = firstLine(text[q_at + marker.len .. at]);
+            if (question.len > 0) return std.fmt.bufPrint(buf, "not answered: {s}", .{question}) catch "not answered";
+        }
+        return "not answered";
+    }
     var line = firstLine(text);
     if (repl_markdown.startsWithIgnoreCase(line, "error: ")) line = line["error: ".len..];
     const sentence = firstSentence(line);
@@ -196,7 +207,8 @@ const MAX_EDIT_ROWS: usize = 16;
 const MAX_WRITE_ROWS: usize = 10;
 const EDIT_CONTEXT_LINES: usize = 2;
 const MAX_EDIT_LINES: usize = 256;
-const LCS_MAX_LINES: usize = 96;
+/// Most lines a side `lineDiff` diffs exactly (see there).
+pub const LCS_MAX_LINES: usize = 96;
 
 pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) []const u8 {
     var fbs = std.Io.Writer.fixed(out);
@@ -2864,9 +2876,24 @@ test "a refused call: rose call row and why it did not run" {
     );
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("not run: the workspace has no source files", refusalReason(&buf, "[BLOCKED] tool=Bash cannot run: the workspace has no source files. Exploration tools are blocked."));
-    try testing.expectEqualStrings("missing required 'items' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'items' argument for TodoWrite"));
+    try testing.expectEqualStrings("missing required 'todos' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'todos' argument for TodoWrite"));
     try testing.expectEqualStrings("not in planning mode", refusalReason(&buf, "ExitPlanMode is only valid while planning. Enter planning mode first."));
     try testing.expectEqualStrings("not run", refusalReason(&buf, "  "));
+}
+
+test "a dismissed AskUserQuestion reads as the question not answered, not as the tool's raw lines" {
+    var out: [8192]u8 = undefined;
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " AskUserQuestion\n" ++ RESULT_FIRST_PREFIX ++ FAILED_MARK ++ " not answered: Which library should we use?\n",
+        testPlainRows(&plain_buf, formatRefusedToolBlock(&out, "AskUserQuestion", "", "question=Which library should we use?\nerror=" ++ ask_presentation.DECLINED_NOTE)),
+    );
+    // Dismissed at the second question: that one is named.
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "not answered: Which features should ship?",
+        refusalReason(&buf, "question=Which library should we use?\nanswer=Beta\nquestion=Which features should ship?\nerror=" ++ ask_presentation.DECLINED_NOTE),
+    );
 }
 
 test "Edit: the lines around the change come from the file, numbered as in the file" {

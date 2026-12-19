@@ -23,6 +23,7 @@ const repl_edit = @import("repl_edit.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 const ask_presentation = @import("../core/ask_presentation.zig");
 const bash_segment_permission = @import("../core/bash_segment_permission.zig");
+const permission_grant_store = @import("../core/permission_grant_store.zig");
 const termios_safe = @import("../core/termios_safe.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 const fuzzy = @import("../core/parse_helpers.zig");
@@ -668,33 +669,45 @@ fn dialogTitleForTool(name: []const u8) []const u8 {
 ///     fix is to give those two a row naming `permission_grant_store.
 ///     ruleFor`'s output, the way Bash has one.
 ///
-/// The rule is named in plain words, not in its own syntax, and only as
-/// long as it has to be. A `Bash(...)` rule that is the whole command reads
-/// "this command" -- the dialog shows the command right above it. A rule
-/// that is a prefix of it (`npm run` from `npm run build`) reads "npm run
-/// commands". A compound command saves one rule per segment
-/// (`permission_grant_store.bashRuleContents`), and each is named: "mkdir
-/// -p out and touch out/marker.txt". The saved rules live in the project's
-/// local settings, which the row says ("in this project").
-/// `WebFetch(domain:<host>)` reads as the host.
-fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8, command: []const u8) []const u8 {
+/// The rule is named in plain words, not in its own syntax. Every
+/// glob-free `Bash(<x>)` rule is a word-aligned PREFIX grant
+/// (`permission_rules.hasWordPrefix`): `Bash(rm -rf build)` also admits
+/// `rm -rf build /`. So each saved rule reads "<x> commands" -- "npm run
+/// commands", "rm -rf build commands" -- and never "this command", which
+/// would claim a narrower grant than the one written. A compound command
+/// saves one rule per segment (`permission_grant_store.bashRuleContents`),
+/// named together: "mkdir -p out and touch out/marker.txt commands". The
+/// saved rules live in the project's local settings, which the row says
+/// ("in this project"). `WebFetch(domain:<host>)` reads as the host.
+fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8) []const u8 {
     const fallback = "Yes, and don't ask again for this tool this session";
     if (rule.len > 0) {
-        if (bashRuleLabel(out, rule, command)) |label| return label;
+        if (bashRulesInLine(rule)) |parsed| return bashRulesLabel(out, parsed.contents[0..parsed.count]);
         if (ruleBody(rule, "WebFetch(domain:")) |host| {
             return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{host}) catch fallback;
         }
         return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{rule}) catch fallback;
     }
+    return sessionDontAskAgainLabel(out, tool_name);
+}
+
+/// The row for a grant that lasts only for this session: the runtime then
+/// approves the whole tool until zcode exits, and saves nothing.
+fn sessionDontAskAgainLabel(out: []u8, tool_name: []const u8) []const u8 {
+    const fallback = "Yes, and don't ask again for this tool this session";
     if (tool_name.len == 0) return fallback;
     return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} this session", .{tool_name}) catch fallback;
 }
 
-/// The label for a list of shell rules ("Bash(a) Bash(b)"), or null when
+const BashRuleList = struct {
+    contents: [8][]const u8 = undefined,
+    count: usize = 0,
+};
+
+/// The contents of a line of shell rules ("Bash(a) Bash(b)"), or null when
 /// `rules` is not one.
-fn bashRuleLabel(out: []u8, rules: []const u8, command_in: []const u8) ?[]const u8 {
-    var contents: [8][]const u8 = undefined;
-    var count: usize = 0;
+fn bashRulesInLine(rules: []const u8) ?BashRuleList {
+    var list: BashRuleList = .{};
     var rest = std.mem.trim(u8, rules, " ");
     while (rest.len > 0) {
         const open = std.mem.indexOfScalar(u8, rest, '(') orelse return null;
@@ -702,43 +715,31 @@ fn bashRuleLabel(out: []u8, rules: []const u8, command_in: []const u8) ?[]const 
         if (!isToolNamed(name, &.{ "Bash", "bash", "shell" })) return null;
         const close = std.mem.indexOfScalarPos(u8, rest, open, ')') orelse return null;
         const body = rest[open + 1 .. close];
-        if (body.len == 0 or count == contents.len) return null;
-        contents[count] = body;
-        count += 1;
+        if (body.len == 0 or list.count == list.contents.len) return null;
+        list.contents[list.count] = body;
+        list.count += 1;
         rest = std.mem.trimStart(u8, rest[close + 1 ..], " ");
     }
-    if (count == 0) return null;
-    const command = std.mem.trim(u8, command_in, " \t\r\n");
-
-    var w = std.Io.Writer.fixed(out);
-    w.writeAll("Yes, and don't ask again for ") catch return null;
-    if (count == 1 and std.mem.eql(u8, contents[0], command)) {
-        w.writeAll("this command") catch return null;
-    } else {
-        for (contents[0..count], 0..) |content, i| {
-            if (i > 0) w.writeAll(if (i + 1 == count) " and " else ", ") catch return null;
-            w.writeAll(content) catch return null;
-            if (isPrefixRule(content, command)) w.writeAll(" commands") catch return null;
-        }
-    }
-    w.writeAll(" in this project") catch return null;
-    return w.buffered();
+    if (list.count == 0) return null;
+    return list;
 }
 
-/// Whether a saved rule's `content` stands for every command starting with
-/// it, rather than for one command (or one segment) of `command` as
-/// written: it is a prefix when `command` does not hold it as a whole
-/// segment, i.e. followed by the end or by a shell operator.
-fn isPrefixRule(content: []const u8, command: []const u8) bool {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, command, from, content)) |at| : (from = at + 1) {
-        const before = std.mem.trimEnd(u8, command[0..at], " \t");
-        const starts_segment = before.len == 0 or std.mem.indexOfScalar(u8, "&|;", before[before.len - 1]) != null;
-        const after = std.mem.trimStart(u8, command[at + content.len ..], " \t");
-        const ends_segment = after.len == 0 or std.mem.indexOfScalar(u8, "&|;", after[0]) != null;
-        if (starts_segment and ends_segment) return false;
+/// "Yes, and don't ask again for a, b and c commands in this project" for
+/// the saved rules' contents. When the names do not fit the row's buffer
+/// the row still tells the truth -- the grant is saved to the project --
+/// without naming each rule.
+fn bashRulesLabel(out: []u8, contents: []const []const u8) []const u8 {
+    const too_long = "Yes, and don't ask again for these commands in this project";
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll("Yes, and don't ask again for ") catch return too_long;
+    for (contents, 0..) |content_raw, i| {
+        // `x:*` is the documented spelling of the same prefix grant.
+        const content = if (std.mem.endsWith(u8, content_raw, ":*")) content_raw[0 .. content_raw.len - 2] else content_raw;
+        if (i > 0) w.writeAll(if (i + 1 == contents.len) " and " else ", ") catch return too_long;
+        w.writeAll(content) catch return too_long;
     }
-    return true;
+    w.writeAll(" commands in this project") catch return too_long;
+    return w.buffered();
 }
 
 /// The text inside `<open>...)`, or null when `rule` is not that shape.
@@ -1061,7 +1062,10 @@ const ApprovalView = struct {
     dont_ask: []const u8,
     subject_buf: [512]u8,
     diff_buf: [APPROVAL_CONTENT_MAX_ROWS * 256]u8,
-    dont_ask_buf: [200]u8,
+    /// Room for a label naming several rules; the option wraps onto the
+    /// rows under it (`repl_panel.OPTION_WRAP_MAX_ROWS`) and is cut with
+    /// `…` on the last.
+    dont_ask_buf: [600]u8,
     segment_note_buf: [256]u8,
 
     fn init(self: *ApprovalView, message: []const u8, call_in: ?ApprovalCall) void {
@@ -1080,7 +1084,6 @@ const ApprovalView = struct {
         self.diff_count = 0;
         self.diff_used = 0;
         self.diff_more = 0;
-        self.dont_ask = dontAskAgainLabel(&self.dont_ask_buf, self.lines.tool_name, self.lines.allow_rule, if (call_in) |c| arg_parse.getArg(c.args, "command") orelse self.lines.summary else self.lines.summary);
 
         // The stamp is trusted only when it names the tool the message is
         // about: a prompt raised outside a dispatch would otherwise show the
@@ -1090,6 +1093,31 @@ const ApprovalView = struct {
         else
             null;
         const name = self.lines.tool_name;
+
+        self.dont_ask = dontAskAgainLabel(&self.dont_ask_buf, name, self.lines.allow_rule);
+        if (call) |c| {
+            if (isToolNamed(name, &.{ "Bash", "bash", "shell" })) {
+                // The row names what the keypress saves, worked out the
+                // way `permission_grant_store.record` works it out. The
+                // message's first "Suggested allow-rules:" line is not
+                // that when no rule can be saved: a split command's ask
+                // then carries only the segment checker's suggestions,
+                // which nothing writes -- the grant is the session-wide one.
+                const command = arg_parse.getArg(c.args, "command") orelse "";
+                if (permission_grant_store.bashRuleContents(rt.gpa, command) catch null) |contents| {
+                    defer permission_grant_store.freeRules(rt.gpa, contents);
+                    var views: [8][]const u8 = undefined;
+                    const n = @min(contents.len, views.len);
+                    for (contents[0..n], 0..) |content, i| views[i] = content;
+                    self.dont_ask = if (contents.len <= views.len)
+                        bashRulesLabel(&self.dont_ask_buf, views[0..n])
+                    else
+                        "Yes, and don't ask again for these commands in this project";
+                } else {
+                    self.dont_ask = sessionDontAskAgainLabel(&self.dont_ask_buf, name);
+                }
+            }
+        }
 
         if (isToolNamed(name, &.{ "Bash", "bash", "shell" })) {
             self.preview = .command;
@@ -1173,9 +1201,11 @@ const ApprovalView = struct {
             self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
             var full_buf: [4096]u8 = undefined;
             const full = absoluteToolPath(&full_buf, path, c.cwd);
-            const source = arg_parse.getArg(c.args, "new_source") orelse arg_parse.getArg(c.args, "source") orelse arg_parse.getArg(c.args, "content") orelse "";
+            // The same precedence as the dispatch (`tool_dispatch`'s notebook
+            // handler), so the preview is of the edit that will be made.
+            const source = arg_parse.getArg(c.args, "source") orelse arg_parse.getArg(c.args, "new_source") orelse arg_parse.getArg(c.args, "content") orelse "";
             const edit_mode = std.mem.trim(u8, arg_parse.getArg(c.args, "edit_mode") orelse "", " \t\r\n");
-            const target = arg_parse.getArg(c.args, "cell_id") orelse arg_parse.getArg(c.args, "cell_number");
+            const target = arg_parse.getArg(c.args, "cell_number") orelse arg_parse.getArg(c.args, "cell_id");
             // The cell's lines as they are now, for a replace or a delete;
             // a new cell has none. Line numbers count within the cell.
             const adds_cell = std.ascii.eqlIgnoreCase(edit_mode, "insert") or std.ascii.eqlIgnoreCase(edit_mode, "append");
@@ -1265,11 +1295,16 @@ const MultiEditOutcome = struct { before: []u8, after: []u8 };
 
 /// The file at `path` now, and as a MultiEdit's `edits` leave it (each
 /// applied in order to the result of the one before). Null when the file
-/// cannot be read, is longer than an edit preview shows whole, or an edit's
+/// cannot be read, is longer than the line diff takes exactly, or an edit's
 /// text is not in it -- the edit will fail and say so.
+///
+/// The bound is `repl_edit.LCS_MAX_LINES`, on both sides: past it the
+/// line diff keeps only the common first and last lines and shows the
+/// whole middle as removed and re-added, so two edits far apart in a long
+/// file would preview every unchanged line between them as changed.
 fn multiEditOutcome(allocator: std.mem.Allocator, path: []const u8, edits: []const std.json.Value) ?MultiEditOutcome {
     const before = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1 << 20)) catch return null;
-    if (std.mem.count(u8, before, "\n") > 200) {
+    if (std.mem.count(u8, before, "\n") >= repl_edit.LCS_MAX_LINES) {
         allocator.free(before);
         return null;
     }
@@ -1300,6 +1335,11 @@ fn multiEditOutcome(allocator: std.mem.Allocator, path: []const u8, edits: []con
             allocator.free(after);
             return null;
         }
+    }
+    if (std.mem.count(u8, after, "\n") >= repl_edit.LCS_MAX_LINES) {
+        allocator.free(before);
+        allocator.free(after);
+        return null;
     }
     return .{ .before = before, .after = after };
 }
@@ -1417,6 +1457,10 @@ fn buildApprovalPanel(
     const labels = [_][]const u8{ "Yes", view.dont_ask, "No, and tell zcode what to do differently" };
     var option_rows: usize = 0;
     for (labels, 0..) |label, i| option_rows += panel.optionRows(.{ .label = label, .number = i + 1, .wrap = true });
+    // On a terminal too short for the extra row the label is cut instead:
+    // the title and both rules come first.
+    const wrap = room >= 3 + option_rows;
+    if (!wrap) option_rows = labels.len;
 
     // Title, the options and the two rules always show.
     var left = room -| (3 + option_rows);
@@ -1454,7 +1498,7 @@ fn buildApprovalPanel(
     if (blank_before_question) panel.blank();
     if (show_question) panel.text(0, "Do you want to proceed?");
     for (labels, 0..) |label, i| {
-        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected, .wrap = true });
+        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected, .wrap = wrap });
     }
     if (blank_before_hint) panel.blank();
     if (show_hint) {
@@ -1862,8 +1906,8 @@ fn buildAskUserPanel(
 
 /// A multiSelect option's mark: filled when marked, the same squares the
 /// checklist uses.
-const MULTI_SELECT_ON = "\xe2\x96\xa0"; // ■
-const MULTI_SELECT_OFF = "\xe2\x96\xa1"; // □
+const MULTI_SELECT_ON = repl_edit.TODO_ACTIVE_MARK;
+const MULTI_SELECT_OFF = repl_edit.TODO_PENDING_MARK;
 
 // ── Trust-gate overlay (ui-dialogs-01) ──
 
@@ -2432,7 +2476,8 @@ pub fn runInlinePlanExitPrompt(plan_path: []const u8) !PlanExitChoice {
     const stdout = std_io.stdoutWriter();
     const stdin = std_io.stdinReader();
 
-    try stdout.print("plan saved: {s}\n", .{plan_path});
+    // The REPL has just printed "plan saved: <path>" above this prompt.
+    _ = plan_path;
     try stdout.print("Select: 1) {s}  2) {s}  3) {s} [default: 3] > ", .{ PLAN_EXIT_LABELS[0], PLAN_EXIT_LABELS[1], PLAN_EXIT_LABELS[2] });
 
     var buf: [24]u8 = undefined;
@@ -7761,7 +7806,7 @@ test "approval panel: rules, sand title, subject, command, numbered options, hin
             "\n" ++
             "Do you want to proceed?\n" ++
             "  1. Yes\n" ++
-            "  2. Yes, and don't ask again for this command in this project\n" ++
+            "  2. Yes, and don't ask again for mkdir -p out commands in this project\n" ++
             repl_panel.POINTER ++ " 3. No, and tell zcode what to do differently\n" ++
             "\n" ++
             "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now default)\n" ++
@@ -7882,6 +7927,36 @@ test "approval view previews every hunk of a MultiEdit, not only its path" {
     try testing.expect(saw_second);
 }
 
+test "approval view previews a MultiEdit far apart in a long file without showing unchanged lines as changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file_buf: [4096]u8 = undefined;
+    var fw = std.Io.Writer.fixed(&file_buf);
+    for (1..151) |i| try fw.print("line {d}\n", .{i});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "long.txt", .data = fw.buffered() });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    const edits =
+        \\[{"old_string":"line 5\n","new_string":"LINE 5\n"},{"old_string":"line 140\n","new_string":"LINE 140\n"}]
+    ;
+    var args_buf: [1024]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "file_path={s}/long.txt;edits#{d}={s};", .{ dir, edits.len, edits });
+    var view: ApprovalView = undefined;
+    view.init("MultiEdit [MEDIUM]: edit file", .{ .tool_name = "MultiEdit", .args = args, .cwd = dir });
+    try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+    var saw_first = false;
+    var saw_second = false;
+    for (view.diff_rows[0..view.diff_count]) |row| {
+        // Lines 6 to 139 are unchanged: none may read as removed or added.
+        try testing.expect(std.mem.indexOf(u8, row, "- line 6") == null);
+        try testing.expect(std.mem.indexOf(u8, row, "+ line 6") == null);
+        if (std.mem.endsWith(u8, row, "5 + LINE 5")) saw_first = true;
+        if (std.mem.endsWith(u8, row, "140 + LINE 140")) saw_second = true;
+    }
+    try testing.expect(saw_first);
+    try testing.expect(saw_second);
+}
+
 test "approval view previews a NotebookEdit's cell change" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7973,55 +8048,126 @@ test "parseApprovalMessage does not re-truncate a long body back down to ~256 by
 }
 
 // repl-ux-03: when a concrete allow-rule was derived upstream, the "don't
-// ask again" label names it directly ("for: <rule>") instead of the
-// generic tool-scoped wording.
+// ask again" label names it directly instead of the generic tool-scoped
+// wording.
 test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped label" {
     var buf: [200]u8 = undefined;
     try testing.expectEqualStrings(
         "Yes, and don't ask again for npm run commands in this project",
-        dontAskAgainLabel(&buf, "Bash", "Bash(npm run)", "npm run build"),
+        dontAskAgainLabel(&buf, "Bash", "Bash(npm run)"),
     );
 
     var buf2: [200]u8 = undefined;
     try testing.expectEqualStrings(
         "Yes, and don't ask again for Bash this session",
-        dontAskAgainLabel(&buf2, "Bash", "", "npm run build"),
+        dontAskAgainLabel(&buf2, "Bash", ""),
     );
 }
 
-test "dontAskAgainLabel names the saved rule briefly: this command, or each segment's rule" {
+// A glob-free `Bash(x)` rule admits every command starting with `x`
+// (`permission_rules.hasWordPrefix`), so the row never says "this command":
+// `Bash(rm -rf build)` also lets `rm -rf build /` run unasked.
+test "dontAskAgainLabel names every saved shell rule as the prefix grant it is" {
     var buf: [300]u8 = undefined;
-    // The rule is the whole command: the dialog shows it right above.
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for this command in this project",
-        dontAskAgainLabel(&buf, "Bash", "Bash(sh ./benchtui-grant.sh)", "sh ./benchtui-grant.sh"),
+        "Yes, and don't ask again for sh ./benchtui-grant.sh commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(sh ./benchtui-grant.sh)"),
     );
     // A compound command saves a rule per segment, and the row names them
-    // instead of repeating the whole command.
+    // together instead of repeating the whole command.
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for mkdir -p out and touch out/marker.txt in this project",
-        dontAskAgainLabel(&buf, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)", "mkdir -p out && touch out/marker.txt"),
+        "Yes, and don't ask again for mkdir -p out and touch out/marker.txt commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)"),
     );
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for git status commands, npm run commands and make in this project",
-        dontAskAgainLabel(&buf, "Bash", "Bash(git status) Bash(npm run) Bash(make)", "git -C /repo status --short && npm run build && make"),
+        "Yes, and don't ask again for git status, npm run and make commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(git status) Bash(npm run) Bash(make)"),
     );
+    // The documented `x:*` spelling is the same grant.
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for rm commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(rm:*)"),
+    );
+    // Names that do not fit still say where the grant is saved, never
+    // "this session" for a rule that outlives it.
+    var small: [40]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for these commands in this project",
+        dontAskAgainLabel(&small, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)"),
+    );
+}
+
+test "approval view names the rules a persisting answer saves, not the segment checker's suggestions" {
+    {
+        // No rule can be saved for this command (a `)` cannot sit inside a
+        // `Bash(...)` rule), so the answer is the session-wide grant -- the
+        // segment checker's "Suggested allow-rules:" line names rules
+        // nothing writes.
+        const args = "command=printf ')' > f && mkdir x";
+        try testing.expect((try permission_grant_store.rulesFor(testing.allocator, "Bash", args)) == null);
+        var view: ApprovalView = undefined;
+        view.init(
+            bash_segment_permission.REASON_PER_SEGMENT_ASK ++ "\nBash [MEDIUM]: printf ')' > f && mkdir x\nSuggested allow-rules: Bash(printf) Bash(mkdir)",
+            .{ .tool_name = "Bash", .args = args },
+        );
+        try testing.expectEqualStrings("Yes, and don't ask again for Bash this session", view.dont_ask);
+    }
+    {
+        // The rules `permission_grant_store.record` writes, named.
+        const args = "command=mkdir -p out && touch out/marker.txt";
+        const rules = (try permission_grant_store.rulesFor(testing.allocator, "Bash", args)).?;
+        defer permission_grant_store.freeRules(testing.allocator, rules);
+        try testing.expectEqual(@as(usize, 2), rules.len);
+        var view: ApprovalView = undefined;
+        view.init(
+            bash_segment_permission.REASON_PER_SEGMENT_ASK ++ "\nBash [MEDIUM]: mkdir -p out && touch out/marker.txt\nSuggested allow-rules: Bash(mkdir) Bash(touch)",
+            .{ .tool_name = "Bash", .args = args },
+        );
+        try testing.expectEqualStrings("Yes, and don't ask again for mkdir -p out and touch out/marker.txt commands in this project", view.dont_ask);
+    }
 }
 
 test "approval panel wraps a long don't-ask-again label onto a second row" {
     var view: ApprovalView = undefined;
     view.init(
-        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt\nSuggested allow-rules: Bash(mkdir -p some/rather/long/output/directory) Bash(touch some/rather/long/output/directory/marker.txt)",
+        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
         .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
     );
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(.{ .color = false }, 100);
     buildApprovalPanel(&panel, &view, 0, null, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
     // Nothing of the rule is cut: its end is on the row under the option.
-    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory\n" ++
-        "     and touch some/rather/long/output/directory/marker.txt in this project\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory" ++ repl_panel.ELLIPSIS) == null);
+    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory and touch\n" ++
+        "     some/rather/long/output/directory/marker.txt commands in this project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.ELLIPSIS) == null);
+
+    // A 50-column terminal takes a third row for two rules' names.
+    var narrow_view: ApprovalView = undefined;
+    narrow_view.init("Bash [MEDIUM]: mkdir -p out && touch out/marker.txt", .{ .tool_name = "Bash", .args = "command=mkdir -p out && touch out/marker.txt" });
+    var narrow = repl_panel.Panel.init(.{ .color = false }, 50);
+    buildApprovalPanel(&narrow, &narrow_view, 2, null, 30);
+    var narrow_buf: [4096]u8 = undefined;
+    const narrow_text = panelText(&narrow_buf, &narrow);
+    try testing.expect(std.mem.indexOf(u8, narrow_text, "  2. Yes, and don't ask again for mkdir -p out\n" ++
+        "     and touch out/marker.txt commands in this\n" ++
+        "     project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, narrow_text, repl_panel.ELLIPSIS) == null);
+}
+
+test "approval panel cuts the label rather than wrap it when the room has no row to spare" {
+    var view: ApprovalView = undefined;
+    view.init(
+        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
+        .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
+    );
+    var panel = repl_panel.Panel.init(.{ .color = false }, 100);
+    buildApprovalPanel(&panel, &view, 0, null, 6);
+    // The rows the dialog has, all of them: the top rule and the title are
+    // not pushed off by the label's second row.
+    try testing.expectEqual(@as(usize, 6), panel.rowCount());
+    try testing.expectEqualStrings("Bash command", panel.row(1));
+    try testing.expect(std.mem.endsWith(u8, panel.row(3), repl_panel.ELLIPSIS));
 }
 
 test "plan review panel lists approve, discuss and cancel in that order" {

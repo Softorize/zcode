@@ -6593,7 +6593,7 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         if (std.mem.eql(u8, answer, ask_presentation.DECLINED)) {
             // Dismissed: the questions after it are not asked either, and
             // the model is told so rather than handed an answer.
-            try out_sb.writer().print("question={s}\nerror=the user declined to answer; do not assume an answer", .{q.question});
+            try out_sb.writer().print("question={s}\nerror=" ++ ask_presentation.DECLINED_NOTE, .{q.question});
             const end = clock.nowSeconds();
             const output = try out_sb.toOwnedSlice();
             const trace = try buildToolTrace(ctx.allocator, name, args, .LOW, .denied, false, (end - start) * 1000, output);
