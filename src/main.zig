@@ -4472,6 +4472,7 @@ comptime {
     _ = @import("core/messages.zig");
     _ = @import("core/onboarding.zig");
     _ = @import("core/figures.zig");
+    _ = @import("core/answer_text.zig");
     _ = @import("core/spinner_glyph.zig");
     _ = @import("core/fs_errors.zig");
     _ = @import("core/notifier.zig");

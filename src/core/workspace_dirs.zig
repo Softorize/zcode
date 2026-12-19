@@ -18,6 +18,7 @@ const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("rng.zig");
 const xdg = @import("xdg.zig");
+const answer_text = @import("answer_text.zig");
 const paths = @import("paths.zig");
 const permission_rules = @import("permission_rules.zig");
 
@@ -222,15 +223,21 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
+    const w = out.writer();
+    // The answer's shape is `answer_text`'s: a title, the rows, a note.
     if (list.len == 0) {
-        try out.appendSlice("no additional workspace directories registered.\nuse `/add-dir <path>` to register one.");
+        try answer_text.title(w, "No additional workspace directories");
+        try answer_text.note(w, "add one with /add-dir <path>");
         return out.toOwnedSlice();
     }
-    try out.appendSlice("additional workspace directories:\n");
+    try answer_text.title(w, "Additional workspace directories");
+    // The key column is the list's numbers; the widest is the last.
+    const cells = std.fmt.count("{d}", .{list.len});
     for (list, 0..) |path_str, i| {
-        try out.writer().print("  {d}. {s}\n", .{ i + 1, path_str });
+        var num_buf: [24]u8 = undefined;
+        try answer_text.row(w, std.fmt.bufPrint(&num_buf, "{d}", .{i + 1}) catch "", cells, path_str);
     }
-    try out.appendSlice("\nremove with `/add-dir remove <index|path>`.");
+    try answer_text.note(w, "remove one with /add-dir remove <number|path>");
     return out.toOwnedSlice();
 }
 
@@ -322,7 +329,8 @@ test "render output lists a registered directory by number" {
     const rendered = try render(testing.allocator);
     defer testing.allocator.free(rendered);
     try testing.expect(std.mem.indexOf(u8, rendered, tmp_path) != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "additional workspace directories:") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Additional workspace directories\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "  1  ") != null);
 }
 
 test "config-layout-13: loadWithSettings unions the persisted list with settings.json additionalDirectories" {

@@ -12,6 +12,7 @@ const ui_theme = @import("../core/ui_theme.zig");
 const sandbox_mod = @import("../core/sandbox.zig");
 const terminal_caps = @import("../core/terminal_caps.zig");
 const permission_decision = @import("../core/permission_decision.zig");
+const answer_text = @import("../core/answer_text.zig");
 
 const UiTranscript = repl_spinner.UiTranscript;
 const TRANSCRIPT_DIVIDER_PREFIX = "[[divider:";
@@ -816,6 +817,9 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
         return true;
     }
 
+    // A slash command's answer: bold title, muted key column, muted notes.
+    if (try paintSlashAnswerRow(writer, lines, idx, line, options)) return true;
+
     // A result row: the first hangs off the connector, the rest line up
     // under its text. A first row is styled on its own; a later one only
     // inside a tool block, since an indented row elsewhere is someone
@@ -871,6 +875,95 @@ fn toolBlockFailed(lines: []const []const u8, call_idx: usize) bool {
     if (call_idx + 1 >= lines.len) return false;
     const first = lines[call_idx + 1];
     return std.mem.startsWith(u8, first, repl_edit.RESULT_FIRST_PREFIX ++ repl_edit.FAILED_MARK);
+}
+
+/// A row of a slash command's answer (`core/answer_text.zig`), painted:
+/// the title bold, a row's key column muted and its value plain, a note
+/// muted. Only rows under a slash-command echo are answers; anything else
+/// is left to the caller. `line` is `lines[idx]` with escapes stripped.
+fn paintSlashAnswerRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
+    const shape = answer_text.classify(line) orelse return false;
+    switch (shape) {
+        .title => {
+            if (!slashAnswerTitleAt(lines, idx)) return false;
+            try paintRun(writer, repl_markdown.ANSI_BOLD, line);
+        },
+        .row, .note => {
+            const head = slashAnswerHeadOf(lines, idx) orelse return false;
+            if (!slashAnswerTitleAt(lines, head)) return false;
+            try writer.writeAll(answer_text.INDENT);
+            switch (shape) {
+                .row => |r| {
+                    try paintRun(writer, repl_markdown.ANSI_DIM, line[answer_text.INDENT.len..r.value_start]);
+                    const value = line[r.value_start..];
+                    // "+12 −3": what was added in leaf, what was removed in rose.
+                    if (changeSummarySplit(value)) |split| {
+                        try paintRun(writer, repl_markdown.addedAnsi(options), value[0..split]);
+                        try writer.writeByte(' ');
+                        try paintRun(writer, repl_markdown.removedAnsi(options), value[split + 1 ..]);
+                    } else {
+                        try writer.writeAll(value);
+                    }
+                },
+                else => try paintRun(writer, repl_markdown.ANSI_DIM, line[answer_text.INDENT.len..]),
+            }
+        },
+    }
+    try writer.writeByte('\n');
+    return true;
+}
+
+/// The line a run of answer rows hangs from: the nearest line above `idx`
+/// that is not a row or a note.
+fn slashAnswerHeadOf(lines: []const []const u8, idx: usize) ?usize {
+    var k = idx;
+    var steps: usize = 0;
+    while (k > 0 and steps < 256) : (steps += 1) {
+        k -= 1;
+        const shape = answer_text.classify(lines[k]) orelse return null;
+        if (shape == .title) return k;
+    }
+    return null;
+}
+
+/// Whether `lines[i]` is an answer's title: not indented, a row or note
+/// right under it, first in the answer or after a blank line, and the
+/// answer is to a slash command.
+fn slashAnswerTitleAt(lines: []const []const u8, i: usize) bool {
+    const shape = answer_text.classify(lines[i]) orelse return false;
+    if (shape != .title) return false;
+    if (i + 1 >= lines.len) return false;
+    const below = answer_text.classify(lines[i + 1]) orelse return false;
+    if (below == .title) return false;
+    const start = slashAnswerStart(lines, i) orelse return false;
+    return i == start or lines[i - 1].len == 0;
+}
+
+/// The first line after the slash-command echo `lines[i]` answers, or null
+/// when `lines[i]` is not in the answer to one.
+fn slashAnswerStart(lines: []const []const u8, i: usize) ?usize {
+    var k = i;
+    var steps: usize = 0;
+    while (k > 0 and steps < 512) : (steps += 1) {
+        k -= 1;
+        const above = lines[k];
+        if (isTranscriptUserBlockEnd(above)) {
+            // The echo is the user block's text: a slash command.
+            var s = k;
+            var up: usize = 0;
+            while (s > 0 and up < 64) : (up += 1) {
+                s -= 1;
+                if (isTranscriptUserBlockStart(lines[s])) {
+                    if (s + 1 >= k or !std.mem.startsWith(u8, lines[s + 1], "/")) return null;
+                    return k + 1;
+                }
+            }
+            return null;
+        }
+        if (isTranscriptUserBlockStart(above) or isTranscriptAssistantBlockStart(above) or
+            isTranscriptAssistantBlockEnd(above) or parseTranscriptDividerLabel(above) != null) return null;
+    }
+    return null;
 }
 
 fn paintToolCallRow(writer: anytype, line: []const u8, lines: []const []const u8, idx: usize, options: anytype) !void {
@@ -1008,6 +1101,71 @@ test "brand rows: a call's bullet is mint, rose when the call failed, sand while
     const pending = buf[0..fbs.end];
     try testing.expect(std.mem.startsWith(u8, pending, (comptime repl_markdown.decisionAnsi(opts)) ++ bullet));
     try testing.expect(std.mem.indexOf(u8, pending, (comptime repl_markdown.decisionAnsi(opts)) ++ "needs approval") != null);
+}
+
+test "brand rows: a slash command's answer has a bold title, a muted key column and muted notes" {
+    const opts = .{ .color_enabled = true };
+    const minus = "\xe2\x88\x92";
+    const answer = [_][]const u8{
+        TRANSCRIPT_USER_BLOCK_START,
+        "/diff",
+        TRANSCRIPT_USER_BLOCK_END,
+        "",
+        "Unstaged changes",
+        "  src/main.zig  +3 " ++ minus ++ "1",
+        "  /diff <path> shows the changed lines",
+    };
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expect(try paintSlashAnswerRow(&w, &answer, 4, answer[4], opts));
+    try testing.expectEqualStrings(repl_markdown.ANSI_BOLD ++ "Unstaged changes" ++ repl_markdown.ANSI_RESET ++ "\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try testing.expect(try paintSlashAnswerRow(&w, &answer, 5, answer[5], opts));
+    try testing.expectEqualStrings(
+        "  " ++ repl_markdown.ANSI_DIM ++ "src/main.zig  " ++ repl_markdown.ANSI_RESET ++
+            (comptime repl_markdown.addedAnsi(opts)) ++ "+3" ++ repl_markdown.ANSI_RESET ++ " " ++
+            (comptime repl_markdown.removedAnsi(opts)) ++ minus ++ "1" ++ repl_markdown.ANSI_RESET ++ "\n",
+        w.buffered(),
+    );
+
+    w = std.Io.Writer.fixed(&buf);
+    try testing.expect(try paintSlashAnswerRow(&w, &answer, 6, answer[6], opts));
+    try testing.expectEqualStrings("  " ++ repl_markdown.ANSI_DIM ++ "/diff <path> shows the changed lines" ++ repl_markdown.ANSI_RESET ++ "\n", w.buffered());
+}
+
+test "brand rows: the same shape under a prompt that is not a slash command is left alone" {
+    const opts = .{ .color_enabled = true };
+    const lines = [_][]const u8{
+        TRANSCRIPT_USER_BLOCK_START,
+        "show me the files",
+        TRANSCRIPT_USER_BLOCK_END,
+        "",
+        "Files",
+        "  a.zig  12 lines",
+    };
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expect(!try paintSlashAnswerRow(&w, &lines, 4, lines[4], opts));
+    try testing.expect(!try paintSlashAnswerRow(&w, &lines, 5, lines[5], opts));
+    // A slash answer's later section needs a blank line above its title.
+    const sections = [_][]const u8{
+        TRANSCRIPT_USER_BLOCK_START,
+        "/terminal-setup",
+        TRANSCRIPT_USER_BLOCK_END,
+        "Terminal setup",
+        "  TERM  xterm",
+        "",
+        "Newline keys",
+        "  Ctrl+J  always works",
+        "not a title",
+        "  orphan row",
+    };
+    try testing.expect(try paintSlashAnswerRow(&w, &sections, 3, sections[3], opts));
+    try testing.expect(try paintSlashAnswerRow(&w, &sections, 6, sections[6], opts));
+    try testing.expect(try paintSlashAnswerRow(&w, &sections, 7, sections[7], opts));
+    try testing.expect(!try paintSlashAnswerRow(&w, &sections, 8, sections[8], opts));
+    try testing.expect(!try paintSlashAnswerRow(&w, &sections, 9, sections[9], opts));
 }
 
 test "brand rows: an indented row is a result only under a call" {

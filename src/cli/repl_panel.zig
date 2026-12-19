@@ -303,6 +303,22 @@ pub const Panel = struct {
         self.line(0, text_in, .muted);
     }
 
+    /// One row of a key/value list, two cells in: the key muted and padded
+    /// to `key_cells` (the widest key of the list, so the values line up),
+    /// two spaces, then the value plain.
+    pub fn keyValue(self: *Panel, key: []const u8, key_cells: usize, value: []const u8) void {
+        if (!self.begin()) return;
+        self.pad(2);
+        self.styleOn(self.style.sgr(.dim));
+        const key_start = self.row_cells;
+        self.clipped(key);
+        self.pad((key_start + key_cells) -| self.row_cells);
+        self.styleOff();
+        self.pad(2);
+        self.clipped(value);
+        self.end();
+    }
+
     // ── row building ──
 
     fn begin(self: *Panel) bool {
@@ -404,6 +420,16 @@ fn nextWrapPiece(text_in: []const u8, width: usize) WrapPiece {
     // One word longer than the row: break inside it.
     const end = if (fit.len == 0) @min(line_text.len, std.unicode.utf8ByteSequenceLength(line_text[0]) catch 1) else fit.len;
     return .{ .end = end, .next = end };
+}
+
+/// The first of `visible` rows to show of a `count`-long list so the
+/// `selected` row stays in view, centred when it can be.
+pub fn windowStart(count: usize, selected: usize, visible: usize) usize {
+    if (visible == 0 or count <= visible) return 0;
+    const half = visible / 2;
+    var start: usize = if (selected > half) selected - half else 0;
+    if (start + visible > count) start = count - visible;
+    return start;
 }
 
 // ── placement ──
@@ -655,6 +681,27 @@ test "writeClear blanks exactly the painted rows" {
     try writeClear(&w, 2, 24, 0);
     const out = w.buffered();
     try testing.expectEqualStrings("\x1b7\x1b[22;1H\x1b[2K\x1b[23;1H\x1b[2K\x1b8", out);
+}
+
+test "keyValue rows line their values up behind a muted key column" {
+    var p = Panel.init(.{}, 80);
+    p.keyValue("status", 8, "running");
+    p.keyValue("priority", 8, "high");
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    try testing.expectEqualStrings("  status    running", plain(&a, p.row(0)));
+    try testing.expectEqualStrings("  priority  high", plain(&b, p.row(1)));
+    // The key is muted, the value is not.
+    try testing.expect(std.mem.indexOf(u8, p.row(0), "\x1b[2mstatus") != null);
+    const value_at = std.mem.indexOf(u8, p.row(0), "running").?;
+    try testing.expect(std.mem.lastIndexOf(u8, p.row(0)[0..value_at], "\x1b[0m") != null);
+}
+
+test "windowStart keeps the selected row in view" {
+    try testing.expectEqual(@as(usize, 0), windowStart(5, 4, 8));
+    try testing.expectEqual(@as(usize, 0), windowStart(20, 2, 8));
+    try testing.expectEqual(@as(usize, 6), windowStart(20, 10, 8));
+    try testing.expectEqual(@as(usize, 12), windowStart(20, 19, 8));
 }
 
 test "capacity is every row above the status line" {

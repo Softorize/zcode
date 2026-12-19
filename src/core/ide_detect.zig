@@ -7,6 +7,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const xdg = @import("xdg.zig");
+const answer_text = @import("answer_text.zig");
 
 pub const IdeKind = enum {
     vscode,
@@ -110,24 +111,20 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
     errdefer out.deinit();
     const w = out.writer();
 
-    try w.print("detected: {s}\n", .{det.label});
-    if (det.matched_env.len > 0) {
-        try w.print("  via env: {s}\n", .{det.matched_env});
-    }
+    // The answer's shape is `answer_text`'s: a title, the rows, a note.
+    try answer_text.title(w, "IDE integration");
+    const keys = [_][]const u8{ "detected", "via" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.row(w, "detected", cells, det.label);
+    if (det.matched_env.len > 0) try answer_text.row(w, "via", cells, det.matched_env);
 
-    switch (det.kind) {
-        .vscode, .cursor, .windsurf => {
-            try w.writeAll("\nthe packaged VS Code extension can pick up zcode sessions. see `docs/ide-extension.md`.\n");
-        },
-        .jetbrains => {
-            try w.writeAll("\nJetBrains IDEs are not yet natively integrated. the JSON-lines API is available for plugin authors.\n");
-        },
-        .zed, .warp, .iterm, .apple_terminal, .wezterm, .kitty, .alacritty, .ghostty => {
-            try w.writeAll("\nno IDE handshake needed. running in a pure terminal emulator.\n");
-        },
-        .tmux => try w.writeAll("\ntmux detected. truecolor requires `set -g default-terminal 'tmux-256color'` and `tmux -2`.\n"),
-        .ssh => try w.writeAll("\nremote session over SSH. the remote daemon (`zcode daemon`) can expose sessions for browser handoff.\n"),
-        .unknown => try w.writeAll("\nno recognised editor/terminal env vars set.\n"),
-    }
+    try answer_text.note(w, switch (det.kind) {
+        .vscode, .cursor, .windsurf => "the packaged VS Code extension can pick up zcode sessions, see docs/ide-extension.md",
+        .jetbrains => "JetBrains IDEs are not integrated yet; plugin authors can use the JSON-lines API",
+        .zed, .warp, .iterm, .apple_terminal, .wezterm, .kitty, .alacritty, .ghostty => "a plain terminal emulator: no IDE handshake is needed",
+        .tmux => "truecolor needs set -g default-terminal 'tmux-256color' and tmux -2",
+        .ssh => "a remote session: zcode daemon can expose sessions for a browser handoff",
+        .unknown => "no editor or terminal environment variable zcode knows is set",
+    });
     return out.toOwnedSlice();
 }

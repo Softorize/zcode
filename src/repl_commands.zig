@@ -59,6 +59,7 @@ const session_registry_mod = @import("core/session_registry.zig");
 const workspace_dirs_mod = @import("core/workspace_dirs.zig");
 const stats_report = @import("core/stats_report.zig");
 const ide_detect = @import("core/ide_detect.zig");
+const answer_text = @import("core/answer_text.zig");
 const terminal_caps = @import("core/terminal_caps.zig");
 const heap_diag = @import("core/heap_diag.zig");
 const ctx_viz = @import("core/ctx_viz.zig");
@@ -1358,26 +1359,23 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // otherwise the command would return the styled compaction boundary
         // below and claim a compaction that did not happen.
         if (autocompact_threshold_mod.compactionDisabledByEnv()) {
-            return @as(?[]u8, try allocator.dupe(
-                u8,
-                "compaction is disabled for this session (DISABLE_COMPACT); nothing was compacted",
-            ));
+            var out = std_io.StringBuilder.init(allocator);
+            errdefer out.deinit();
+            try answer_text.title(out.writer(), "Nothing was compacted");
+            try answer_text.note(out.writer(), "compaction is disabled for this session (DISABLE_COMPACT)");
+            return @as(?[]u8, try out.toOwnedSlice());
         }
         const instructions = parseCompactInstructions(command);
         try runtime.forceCompactionWithInstructions("manual", instructions);
-        // ui-render-05: surface the styled compaction boundary instead of the
-        // bare "compaction complete" note. The text is emitted color-agnostic
-        // (no SGR) here -- the REPL's transcript sanitizer strips color in
-        // fullscreen, and the non-fullscreen markdown render path does not
-        // expect raw escape bytes. The dim styling lives in the pure
-        // `renderCompactBoundary` render unit for callers that own a color
-        // decision; the load-bearing visible change is the ✻ glyph + the new
-        // body + the ctrl+o-for-history hint.
-        var boundary_buf: [128]u8 = undefined;
-        var bw = std.Io.Writer.fixed(&boundary_buf);
-        compaction_mod.renderCompactBoundary(&bw, false) catch
-            return @as(?[]u8, try allocator.dupe(u8, "compaction complete"));
-        return @as(?[]u8, try allocator.dupe(u8, bw.buffered()));
+        // ui-render-05 + brand book: say what happened ("Conversation
+        // compacted") and where the earlier turns went, as a plain answer
+        // the transcript styles (no SGR here: the REPL's sanitizer strips it,
+        // and the non-fullscreen path prints it as written).
+        var out = std_io.StringBuilder.init(allocator);
+        errdefer out.deinit();
+        try answer_text.title(out.writer(), compaction_mod.COMPACT_BOUNDARY_BODY);
+        try answer_text.note(out.writer(), "a summary now stands in for the earlier turns \xc2\xb7 ctrl+o for history");
+        return @as(?[]u8, try out.toOwnedSlice());
     }
 
     if (std.mem.eql(u8, command, "/brief") or std.mem.startsWith(u8, command, "/brief ")) {
@@ -2526,7 +2524,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         else
             std.mem.trim(u8, command["/name ".len..], " \t");
         if (new_name.len == 0) {
-            return @as(?[]u8, try allocator.dupe(u8, "usage: /rename <new-session-name>"));
+            return @as(?[]u8, try renameUsageAnswer(allocator));
         }
         // Persist the label in a sidecar file next to the session's
         // jsonl so /session list can render it alongside the id.
@@ -2534,11 +2532,11 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // invisible in the session listing -- a functional no-op
         // from the user's point of view.
         try runtime.store.setLabel(runtime.session_id, new_name);
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "session {s} renamed to: {s}", .{ runtime.session_id, new_name }));
+        return @as(?[]u8, try renamedAnswer(allocator, runtime.session_id, new_name));
     }
 
     if (std.mem.eql(u8, command, "/rename") or std.mem.eql(u8, command, "/name")) {
-        return @as(?[]u8, try allocator.dupe(u8, "usage: /rename <new-session-name>"));
+        return @as(?[]u8, try renameUsageAnswer(allocator));
     }
 
     // ── /add-dir ──────────────────────────────────────────────────
@@ -2680,18 +2678,10 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // for common auth lifecycle ops. The heavy lifting still lives
     // in the provider CLI path so this is a thin routing hint.
     if (std.mem.eql(u8, command, "/login")) {
-        return @as(?[]u8, try std.fmt.allocPrint(
-            allocator,
-            "run `zcode provider login {s}` in a separate terminal to sign in.\nfor Anthropic OAuth specifically: `zcode provider login anthropic`.\ncurrent active provider: {s}",
-            .{ runtime.active_provider, runtime.active_provider },
-        ));
+        return @as(?[]u8, try providerAuthAnswer(allocator, runtime.active_provider, .login));
     }
     if (std.mem.eql(u8, command, "/logout")) {
-        return @as(?[]u8, try std.fmt.allocPrint(
-            allocator,
-            "run `zcode provider logout {s}` in a separate terminal to clear stored credentials.",
-            .{runtime.active_provider},
-        ));
+        return @as(?[]u8, try providerAuthAnswer(allocator, runtime.active_provider, .logout));
     }
 
     // ── /ide ──────────────────────────────────────────────────────
@@ -2951,7 +2941,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // ── Git shortcut commands ──
 
     if (std.mem.eql(u8, command, "/diff")) {
-        return @as(?[]u8, try runGitCommand(allocator, runtime.cwd, &.{ "git", "diff", "--stat", "--summary" }));
+        return @as(?[]u8, try diffSummaryAnswer(allocator, runtime.cwd));
     }
     if (std.mem.startsWith(u8, command, "/diff ")) {
         const raw_args = std.mem.trim(u8, command["/diff ".len..], " \t");
@@ -3989,12 +3979,12 @@ fn exportSession(allocator: std.mem.Allocator, runtime: *AgentRuntime, filename:
     // path-containment check. Exports must land inside the current
     // workspace.
     if (std.fs.path.isAbsolute(filename)) {
-        return allocator.dupe(u8, "export failed: output path must be inside the workspace (absolute paths rejected)");
+        return exportFailedAnswer(allocator, filename, "the file has to be inside the workspace: give a path relative to it");
     }
     var segs = std.mem.splitAny(u8, filename, "/\\");
     while (segs.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) {
-            return allocator.dupe(u8, "export failed: output path must stay inside the workspace (.. segments rejected)");
+            return exportFailedAnswer(allocator, filename, "the file has to stay inside the workspace: leave out the .. parts");
         }
     }
 
@@ -4025,7 +4015,169 @@ fn exportSession(allocator: std.mem.Allocator, runtime: *AgentRuntime, filename:
     defer file.close(rt.io);
     try file.writeStreamingAll(rt.io, content);
 
-    return std.fmt.allocPrint(allocator, "session exported to {s} ({d} turns)", .{ filename, runtime.history.len() });
+    return exportedAnswer(allocator, filename, runtime.history.len());
+}
+
+// ── Slash-command answers ──
+//
+// The text a command answers with, in `core/answer_text.zig`'s shape: a
+// title that says what happened, aligned rows, and a muted note that says
+// what to do next. Plain text: the fullscreen transcript styles it.
+
+/// Bare /diff: the files with unstaged changes and how many lines each
+/// gained and lost, from `git diff --numstat`. When git cannot answer (not
+/// a repository, no git), the `git diff --stat` path says why.
+fn diffSummaryAnswer(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const fallback = [_][]const u8{ "git", "diff", "--stat", "--summary" };
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "diff", "--numstat" },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return runGitCommand(allocator, cwd, &fallback);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) return runGitCommand(allocator, cwd, &fallback);
+    return formatDiffSummaryAnswer(allocator, result.stdout);
+}
+
+const DIFF_ANSWER_MAX_FILES: usize = 40;
+const DIFF_ANSWER_PATH_CELLS: usize = 56;
+
+/// `git diff --numstat` output ("added<TAB>removed<TAB>path" per file, "-"
+/// for a binary file) as an answer.
+fn formatDiffSummaryAnswer(allocator: std.mem.Allocator, numstat: []const u8) ![]u8 {
+    const Entry = struct { path: []const u8, added: ?usize, removed: ?usize };
+    var entries: [DIFF_ANSWER_MAX_FILES]Entry = undefined;
+    var shown: usize = 0;
+    var files: usize = 0;
+    var total_added: usize = 0;
+    var total_removed: usize = 0;
+    var lines = std.mem.splitScalar(u8, numstat, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const added_text = fields.next() orelse continue;
+        const removed_text = fields.next() orelse continue;
+        const path = fields.rest();
+        if (path.len == 0) continue;
+        const added = std.fmt.parseInt(usize, added_text, 10) catch null;
+        const removed = std.fmt.parseInt(usize, removed_text, 10) catch null;
+        files += 1;
+        total_added += added orelse 0;
+        total_removed += removed orelse 0;
+        if (shown < entries.len) {
+            entries[shown] = .{ .path = path, .added = added, .removed = removed };
+            shown += 1;
+        }
+    }
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    if (files == 0) {
+        try answer_text.title(w, "No changes");
+        try answer_text.note(w, "the working tree has no unstaged changes \xc2\xb7 /diff --staged shows staged ones");
+        return out.toOwnedSlice();
+    }
+
+    var files_buf: [32]u8 = undefined;
+    const files_key = std.fmt.bufPrint(&files_buf, "{d} file{s}", .{ files, if (files == 1) "" else "s" }) catch "files";
+    var cells: usize = @import("core/wcwidth.zig").displayWidth(files_key);
+    for (entries[0..shown]) |e| cells = @max(cells, @min(@import("core/wcwidth.zig").displayWidth(e.path), DIFF_ANSWER_PATH_CELLS));
+
+    try answer_text.title(w, "Unstaged changes");
+    var value_buf: [64]u8 = undefined;
+    for (entries[0..shown]) |e| {
+        const value = if (e.added == null and e.removed == null)
+            "binary"
+        else
+            std.fmt.bufPrint(&value_buf, "+{d} \xe2\x88\x92{d}", .{ e.added orelse 0, e.removed orelse 0 }) catch "";
+        try answer_text.row(w, e.path, cells, value);
+    }
+    if (files > shown) {
+        var more_buf: [64]u8 = undefined;
+        try answer_text.note(w, std.fmt.bufPrint(&more_buf, "\xe2\x80\xa6 {d} more", .{files - shown}) catch "\xe2\x80\xa6");
+    }
+    if (files > 1) {
+        try answer_text.row(w, files_key, cells, std.fmt.bufPrint(&value_buf, "+{d} \xe2\x88\x92{d}", .{ total_added, total_removed }) catch "");
+    }
+    try answer_text.note(w, "/diff <path> shows the changed lines");
+    return out.toOwnedSlice();
+}
+
+fn exportedAnswer(allocator: std.mem.Allocator, filename: []const u8, turns: usize) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    var turns_buf: [32]u8 = undefined;
+    const keys = [_][]const u8{ "file", "turns" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.title(w, "Conversation exported");
+    try answer_text.row(w, "file", cells, filename);
+    try answer_text.row(w, "turns", cells, std.fmt.bufPrint(&turns_buf, "{d}", .{turns}) catch "?");
+    return out.toOwnedSlice();
+}
+
+fn exportFailedAnswer(allocator: std.mem.Allocator, filename: []const u8, why: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    try answer_text.title(w, "Export failed");
+    try answer_text.row(w, "file", 4, filename);
+    try answer_text.note(w, why);
+    return out.toOwnedSlice();
+}
+
+fn renameUsageAnswer(allocator: std.mem.Allocator) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    try answer_text.title(w, "Rename the session");
+    try answer_text.row(w, "usage", 5, "/rename <new-session-name>");
+    try answer_text.note(w, "the name shows in /resume and in the session list");
+    return out.toOwnedSlice();
+}
+
+fn renamedAnswer(allocator: std.mem.Allocator, session_id: []const u8, name: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    const keys = [_][]const u8{ "renamed to", "session" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.title(w, "Session renamed");
+    try answer_text.row(w, "renamed to", cells, name);
+    try answer_text.row(w, "session", cells, session_id);
+    return out.toOwnedSlice();
+}
+
+const ProviderAuthAction = enum { login, logout };
+
+fn providerAuthAnswer(allocator: std.mem.Allocator, provider: []const u8, action: ProviderAuthAction) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    var note_buf: [256]u8 = undefined;
+    switch (action) {
+        .login => {
+            try answer_text.title(w, "Sign in");
+            try answer_text.row(w, "provider", 8, provider);
+            try answer_text.note(w, std.fmt.bufPrint(&note_buf, "run zcode provider login {s} in another terminal to sign in", .{provider}) catch "run zcode provider login in another terminal to sign in");
+            if (!std.ascii.eqlIgnoreCase(provider, "anthropic")) {
+                try answer_text.note(w, "for Anthropic OAuth, run zcode provider login anthropic");
+            }
+        },
+        .logout => {
+            try answer_text.title(w, "Sign out");
+            try answer_text.row(w, "provider", 8, provider);
+            try answer_text.note(w, std.fmt.bufPrint(&note_buf, "run zcode provider logout {s} in another terminal to clear the stored credentials", .{provider}) catch "run zcode provider logout in another terminal to clear the stored credentials");
+        },
+    }
+    return out.toOwnedSlice();
 }
 
 /// Write a skeleton `ZCODE.md` in the current shell cwd. Refuses
@@ -6107,11 +6259,19 @@ fn handleRewindToHistoryIndex(allocator: std.mem.Allocator, runtime: *AgentRunti
 
     runtime.history.truncateFrom(history_index);
 
-    return std.fmt.allocPrint(
-        allocator,
-        "rewound to before the selected prompt; dropped {d} assistant turn(s) and {d} history entries. Session snapshot on disk is unchanged.",
-        .{ dropped_assistant, dropped_total },
-    );
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    var dropped_buf: [96]u8 = undefined;
+    try answer_text.title(w, "Conversation rewound");
+    try answer_text.row(w, "dropped", 7, std.fmt.bufPrint(&dropped_buf, "{d} repl{s}, {d} history entr{s}", .{
+        dropped_assistant,
+        if (dropped_assistant == 1) "y" else "ies",
+        dropped_total,
+        if (dropped_total == 1) "y" else "ies",
+    }) catch "");
+    try answer_text.note(w, "it went back to before the prompt you picked; the session snapshot on disk is unchanged");
+    return out.toOwnedSlice();
 }
 
 /// Claude Code's /rewind can restore the CODE as well as the
@@ -6652,11 +6812,7 @@ fn handleVimCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comman
     const mutable_cfg: *config_mod.Config = @constCast(runtime.cfg);
     const current = runtime.cfg.ui_vim_mode;
     if (std.mem.eql(u8, command, "/vim current")) {
-        return @as(?[]u8, try std.fmt.allocPrint(
-            allocator,
-            "vim mode: {s}\nediting: insert/normal prompt controls in the fullscreen REPL",
-            .{if (current) "on" else "off"},
-        ));
+        return @as(?[]u8, try vimAnswer(allocator, current, false));
     }
 
     const next = blk: {
@@ -6666,7 +6822,11 @@ fn handleVimCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comman
             if (std.mem.eql(u8, arg, "on")) break :blk true;
             if (std.mem.eql(u8, arg, "off")) break :blk false;
         }
-        return @as(?[]u8, try allocator.dupe(u8, "usage: /vim [on|off|current]"));
+        var out = std_io.StringBuilder.init(allocator);
+        errdefer out.deinit();
+        try answer_text.title(out.writer(), "Vim mode");
+        try answer_text.row(out.writer(), "usage", 5, "/vim [on|off|current]");
+        return @as(?[]u8, try out.toOwnedSlice());
     };
 
     mutable_cfg.ui_vim_mode = next;
@@ -6674,11 +6834,21 @@ fn handleVimCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comman
         std.log.warn("failed to persist vim mode setting: {s}", .{@errorName(err)});
     };
 
-    return @as(?[]u8, try std.fmt.allocPrint(
-        allocator,
-        "vim mode: {s} (saved to config)\nediting: Esc normal, i/a insert, dd delete line, yy yank line, p paste",
-        .{if (next) "on" else "off"},
-    ));
+    return @as(?[]u8, try vimAnswer(allocator, next, true));
+}
+
+/// /vim's answer: the mode, the keys it brings when it is on, and whether
+/// the setting was saved.
+fn vimAnswer(allocator: std.mem.Allocator, on: bool, saved: bool) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    try answer_text.title(w, if (on) "Vim mode on" else "Vim mode off");
+    if (on) {
+        try answer_text.row(w, "keys", 4, "esc normal \xc2\xb7 i or a insert \xc2\xb7 dd delete line \xc2\xb7 yy yank line \xc2\xb7 p paste");
+    }
+    if (saved) try answer_text.note(w, "saved to your config; /vim switches it back");
+    return out.toOwnedSlice();
 }
 
 fn renderFormatStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -7007,20 +7177,34 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
         std.Io.File.stdout().writeStreamingAll(rt.io, format_mod.clearTerminalSequence()) catch {};
     }
 
-    if (std.mem.eql(u8, old_session_id, runtime.session_id)) {
-        // regenerateSessionForClear failed; fall back to the pre-08 message
-        // rather than claiming a new session that was never actually minted.
-        return std.fmt.allocPrint(
-            allocator,
-            "cleared {d} in-memory turn(s); session {s} on disk is untouched",
-            .{ cleared_count, runtime.session_id },
-        );
+    return clearedAnswer(allocator, cleared_count, old_session_id, runtime.session_id);
+}
+
+/// /clear's answer. When no new session could be minted (`old_id` is still
+/// the live one), it says the conversation was cleared and the saved
+/// session left alone, rather than claim a new session.
+fn clearedAnswer(allocator: std.mem.Allocator, cleared_turns: usize, old_id: []const u8, new_id: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    var turns_buf: [32]u8 = undefined;
+    const turns = std.fmt.bufPrint(&turns_buf, "{d}", .{cleared_turns}) catch "?";
+    try answer_text.title(w, "Conversation cleared");
+    if (std.mem.eql(u8, old_id, new_id)) {
+        const keys = [_][]const u8{ "turns cleared", "session" };
+        const cells = answer_text.keyCells(&keys);
+        try answer_text.row(w, "turns cleared", cells, turns);
+        try answer_text.row(w, "session", cells, new_id);
+        try answer_text.note(w, "the saved session on disk is untouched");
+        return out.toOwnedSlice();
     }
-    return std.fmt.allocPrint(
-        allocator,
-        "cleared {d} in-memory turn(s); started new session {s} (previous session {s} is still on disk, resumable with /resume {s})",
-        .{ cleared_count, runtime.session_id, old_session_id, old_session_id },
-    );
+    const keys = [_][]const u8{ "turns cleared", "new session", "previous" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.row(w, "turns cleared", cells, turns);
+    try answer_text.row(w, "new session", cells, new_id);
+    try answer_text.row(w, "previous", cells, old_id);
+    try answer_text.note(w, "the previous session stays on disk; /resume brings it back");
+    return out.toOwnedSlice();
 }
 
 /// Claude Code's /release-notes: show recent changes so users can
@@ -10498,7 +10682,8 @@ test "sessions-storage-08: /clear regenerates the session id, leaving the old se
     try testing.expect(!std.mem.eql(u8, old_session_id, runtime.session_id));
     try testing.expect(std.mem.indexOf(u8, msg, old_session_id) != null);
     try testing.expect(std.mem.indexOf(u8, msg, runtime.session_id) != null);
-    try testing.expect(std.mem.indexOf(u8, msg, "started new session") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "Conversation cleared\n") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "  new session") != null);
 
     // In-memory history is empty (the usual /clear effect).
     try testing.expectEqual(@as(usize, 0), runtime.history.len());
@@ -11584,7 +11769,58 @@ test "commands-09: /name is an alias for /rename" {
     const renamed = try replCommandCallback(runtime, allocator, "/name my-session-label");
     try testing.expect(renamed != null);
     defer allocator.free(renamed.?);
-    try testing.expect(std.mem.indexOf(u8, renamed.?, "renamed to: my-session-label") != null);
+    try testing.expect(std.mem.indexOf(u8, renamed.?, "Session renamed\n") != null);
+    try testing.expect(std.mem.indexOf(u8, renamed.?, "  renamed to  my-session-label\n") != null);
+}
+
+test "brand: /diff summarises numstat as aligned rows with leaf/rose counts" {
+    const allocator = testing.allocator;
+    const out = try formatDiffSummaryAnswer(allocator, "3\t1\tsrc/main.zig\n12\t0\tREADME.md\n-\t-\tlogo.png\n");
+    defer allocator.free(out);
+    try testing.expectEqualStrings(
+        "Unstaged changes\n" ++
+            "  src/main.zig  +3 \xe2\x88\x921\n" ++
+            "  README.md     +12 \xe2\x88\x920\n" ++
+            "  logo.png      binary\n" ++
+            "  3 files       +15 \xe2\x88\x921\n" ++
+            "  /diff <path> shows the changed lines\n",
+        out,
+    );
+}
+
+test "brand: /diff with nothing unstaged says so and what to try" {
+    const allocator = testing.allocator;
+    const out = try formatDiffSummaryAnswer(allocator, "");
+    defer allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "No changes\n  "));
+    try testing.expect(std.mem.indexOf(u8, out, "/diff --staged") != null);
+}
+
+test "brand: slash answers are a title and rows, in the brand voice" {
+    const allocator = testing.allocator;
+    const exported = try exportedAnswer(allocator, "notes.md", 4);
+    defer allocator.free(exported);
+    try testing.expectEqualStrings("Conversation exported\n  file   notes.md\n  turns  4\n", exported);
+
+    const cleared = try clearedAnswer(allocator, 2, "old-id", "new-id");
+    defer allocator.free(cleared);
+    try testing.expect(std.mem.startsWith(u8, cleared, "Conversation cleared\n"));
+    try testing.expect(std.mem.indexOf(u8, cleared, "  new session    new-id\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cleared, "  previous       old-id\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cleared, "/resume brings it back") != null);
+
+    const login = try providerAuthAnswer(allocator, "anthropic", .login);
+    defer allocator.free(login);
+    try testing.expectEqualStrings("Sign in\n  provider  anthropic\n  run zcode provider login anthropic in another terminal to sign in\n", login);
+
+    const vim_on = try vimAnswer(allocator, true, true);
+    defer allocator.free(vim_on);
+    try testing.expect(std.mem.startsWith(u8, vim_on, "Vim mode on\n  keys  esc normal"));
+
+    for ([_][]const u8{ exported, cleared, login, vim_on }) |text| {
+        try testing.expect(std.mem.indexOfScalar(u8, text, '!') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, text, '`') == null);
+    }
 }
 
 test "commands-10: /restart resolves to the same update-dispatch predicate as /update" {
