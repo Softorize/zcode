@@ -1453,12 +1453,13 @@ fn buildApprovalPanel(
         _ = notes.wrapped(0, note, approvalNoteTone(note), 3);
     }
     const more_rows: usize = if (view.preview == .diff and view.diff_more > 0) 1 else 0;
-    // A "don't ask again" label that names a long rule wraps onto a second
-    // row rather than losing the end of the rule.
+    // The options wrap rather than lose their ends on a narrow terminal, and
+    // a "don't ask again" label that names a long rule wraps rather than
+    // losing the end of the rule.
     const labels = [_][]const u8{ "Yes", view.dont_ask, "No, and tell zcode what to do differently" };
     var option_rows: usize = 0;
     for (labels, 0..) |label, i| option_rows += panel.optionRows(.{ .label = label, .number = i + 1, .wrap = true });
-    // On a terminal too short for the extra row the label is cut instead:
+    // On a terminal too short for the extra rows the labels are cut instead:
     // the title and both rules come first.
     const wrap = room >= 3 + option_rows;
     if (!wrap) option_rows = labels.len;
@@ -1594,6 +1595,8 @@ fn helpRoom(bottom_margin_rows: usize) usize {
 }
 
 pub fn readApprovalNavEvent(fd: std.posix.fd_t) !ApprovalNavEvent {
+    // A resize: the dialog paints itself again at the new size.
+    if (!repl_input.waitByteOrResize(fd)) return .none;
     const ch = try readOneByte(fd);
     return switch (ch) {
         '\r', '\n' => .select,
@@ -1862,8 +1865,14 @@ fn buildAskUserPanel(
         }
     }
 
-    // Title and the two rules always show, and every choice.
-    var left = room -| (3 + choices.len);
+    // Title and the two rules always show, and every choice, wrapped rather
+    // than cut on a narrow terminal.
+    var choices_panel = repl_panel.Panel.init(panel.style, panel.cols);
+    for (choices, 0..) |choice, i| {
+        const description = if (details) |d| d.description(choice) else "";
+        choices_panel.option(.{ .label = choice, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0, .wrap = true });
+    }
+    var left = room -| (3 + choices_panel.rowCount());
     const show_subject = header.len > 0 and takeRows(&left, 1);
     const show_hint = takeRows(&left, 1);
     var body = repl_panel.Panel.init(panel.style, panel.cols);
@@ -1891,7 +1900,7 @@ fn buildAskUserPanel(
             const on = i < 64 and marks & (@as(u64, 1) << @intCast(i)) != 0;
             break :blk std.fmt.bufPrint(&marked_buf, "{s} {s}", .{ if (on) MULTI_SELECT_ON else MULTI_SELECT_OFF, choice }) catch choice;
         } else choice;
-        panel.option(.{ .label = label, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0 });
+        panel.option(.{ .label = label, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0, .wrap = true });
     }
     if (blank_before_hint) panel.blank();
     if (show_hint) {
@@ -2778,6 +2787,8 @@ const PickerKey = struct {
 };
 
 fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
+    // A resize: the picker paints itself again at the new size.
+    if (!repl_input.waitByteOrResize(fd)) return .{ .event = .none, .chord = "" };
     const ch = try readOneByte(fd);
     switch (ch) {
         '\r', '\n' => return .{ .event = .select, .chord = "enter" },
@@ -4277,6 +4288,23 @@ fn helpOverlayBodyRows(room: usize, data: HelpOverlayData, active: HelpOverlayTa
     return @max(@min(room -| HELP_PANEL_CHROME_ROWS, rows), 1);
 }
 
+/// The furthest the open tab can scroll: the first line from which the rest
+/// of the tab fits in `body_rows` rows. Counted in rows, since a line wraps
+/// on a narrow terminal.
+fn helpOverlayMaxScroll(data: HelpOverlayData, active: HelpOverlayTab, cols: usize, body_rows: usize) usize {
+    const lines = helpOverlayLinesForTab(data, active);
+    var rows: usize = 0;
+    var idx = lines.len;
+    while (idx > 0) {
+        var probe = repl_panel.Panel.init(repl_panel.Style.plain, cols);
+        const line_rows = appendHelpLine(&probe, lines[idx - 1], 8);
+        if (rows + line_rows > body_rows) break;
+        rows += line_rows;
+        idx -= 1;
+    }
+    return idx;
+}
+
 /// The tab row: the open tab in the accent, the others muted, no brackets.
 /// Without colour the accent cannot say which tab is open, so the open tab
 /// is behind the pointer instead, as a selected option is.
@@ -4331,11 +4359,23 @@ fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max
         var desc_at = gap;
         while (desc_at < rest.len and rest[desc_at] == ' ') desc_at += 1;
         if (desc_at < rest.len) {
-            panel.option(.{
+            const opt: repl_panel.Option = .{
                 .label = rest[0..gap],
                 .description = rest[desc_at..],
                 .label_cells = desc_at -| 2,
-            });
+                // The description is what the row is for: wrapped on its
+                // column on a narrow terminal, not cut with "…".
+                .wrap = true,
+            };
+            var probe = repl_panel.Panel.init(panel.style, panel.cols);
+            probe.option(opt);
+            if (probe.rowCount() <= max_rows) {
+                panel.option(opt);
+                return probe.rowCount();
+            }
+            var one_row = opt;
+            one_row.wrap = false;
+            panel.option(one_row);
             return 1;
         }
     }
@@ -4344,7 +4384,7 @@ fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max
 
 /// The /help panel: title, tabs, the open tab's lines from `scroll`, the
 /// keys, between the two rules.
-fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, body_rows: usize) void {
+fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, body_rows: usize, scrollable: bool) void {
     const lines = helpOverlayLinesForTab(data, active);
     panel.rule(.accent);
     // Like the banner: the name bold, the version muted.
@@ -4368,7 +4408,6 @@ fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpO
     }
     while (used < body_rows) : (used += 1) panel.blank();
     panel.blank();
-    const scrollable = lines.len > body_rows;
     panel.hint(if (scrollable)
         "tab to switch" ++ repl_panel.HINT_SEP ++ "\xe2\x86\x91\xe2\x86\x93 to scroll" ++ repl_panel.HINT_SEP ++ "esc to close"
     else
@@ -4385,12 +4424,11 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bottom_margin_rows: usize, bind
 
     while (true) {
         const body_rows = helpOverlayBodyRows(helpRoom(bottom_margin_rows), data, active, terminalCols());
-        const lines = helpOverlayLinesForTab(data, active);
-        const max_scroll = if (lines.len > body_rows) lines.len - body_rows else 0;
+        const max_scroll = helpOverlayMaxScroll(data, active, terminalCols(), body_rows);
         if (scroll > max_scroll) scroll = max_scroll;
 
         var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
-        buildHelpPanel(&panel, data, active, scroll, body_rows);
+        buildHelpPanel(&panel, data, active, scroll, body_rows, max_scroll > 0);
         surface.paint(&panel);
 
         var chord_buf: [24]u8 = undefined;
@@ -7690,7 +7728,7 @@ test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
     const commands = [_]repl_help.HelpOverlayLine{.{ .text = "/help                 Show this screen" }};
     const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1.2.3", .general_lines = &general, .command_lines = &commands, .custom_lines = &commands };
     var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
-    buildHelpPanel(&panel, data, .commands, 0, 2);
+    buildHelpPanel(&panel, data, .commands, 0, 2, false);
     var buf: [2048]u8 = undefined;
     const rule = comptime_str.repeat(repl_panel.RULE, 60);
     try testing.expectEqualStrings(
@@ -7710,7 +7748,7 @@ test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
     // With colour: the open tab in the accent, the others and the
     // descriptions muted, no brackets anywhere.
     var styled = repl_panel.Panel.init(.{}, 60);
-    buildHelpPanel(&styled, data, .general, 0, 2);
+    buildHelpPanel(&styled, data, .general, 0, 2, false);
     const tabs = styled.row(2);
     try testing.expect(std.mem.indexOf(u8, tabs, comptime ui_theme.ansi(.dark, .brand_accent) ++ "general") != null);
     try testing.expect(std.mem.indexOf(u8, tabs, "\x1b[2mcommands") != null);
@@ -7738,6 +7776,25 @@ test "help tab row fits a 40-column terminal with and without colour" {
         repl_panel.POINTER ++ " general   commands   custom-commands",
         repl_markdown.stripAnsiInto(&plain_buf, helpOverlayTabRow(&row_buf, .{ .color = false }, .general)),
     );
+}
+
+test "help panel: on a narrow terminal a description wraps on its column instead of being cut" {
+    const commands = [_]repl_help.HelpOverlayLine{
+        .{ .text = "/compact     Clear conversation history but keep a summary in context" },
+        .{ .text = "/help        Show this screen" },
+    };
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &commands, .command_lines = &commands, .custom_lines = &commands };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 50);
+    const body = helpOverlayBodyRows(37, data, .commands, 50);
+    try testing.expectEqual(@as(usize, 3), body);
+    buildHelpPanel(&panel, data, .commands, 0, body, false);
+    try testing.expectEqualStrings("  /compact     Clear conversation history but", panel.row(4));
+    try testing.expectEqualStrings("               keep a summary in context", panel.row(5));
+    var i: usize = 0;
+    while (i < panel.rowCount()) : (i += 1) try testing.expect(std.mem.indexOf(u8, panel.row(i), repl_panel.ELLIPSIS) == null);
+    // Scrolling counts rows: two lines that take three rows do not fit two.
+    try testing.expectEqual(@as(usize, 1), helpOverlayMaxScroll(data, .commands, 50, 2));
+    try testing.expectEqual(@as(usize, 0), helpOverlayMaxScroll(data, .commands, 50, 3));
 }
 
 test "applyModeCycles equals getNext applied N times" {

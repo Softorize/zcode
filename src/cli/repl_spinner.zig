@@ -956,6 +956,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
     // question dialog closes, and whatever the dialog drew over the composer
     // has to go before the indicator comes back.
     if (fixed_input_border) repl_agent.repaintTurnFrame(state);
+    var resize_generation = @import("repl_input.zig").resizeGeneration();
 
     while (!done.load(.acquire)) {
         // Keys first: Esc and Ctrl+C must work in every state of the turn.
@@ -966,8 +967,13 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
         if (fixed_input_border) {
             // Fullscreen: the streamed reply is part of the transcript, so
             // new text means a repaint of the frame through the renderer,
-            // and the indicator keeps its own row above the composer.
-            if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
+            // and the indicator keeps its own row above the composer. A
+            // resize does too: the frame was laid out for the old size.
+            const now_generation = @import("repl_input.zig").resizeGeneration();
+            if (now_generation != resize_generation) {
+                resize_generation = now_generation;
+                repl_agent.repaintTurnFrame(state);
+            } else if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
             state.write_mutex.lock(rt.io) catch {};
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
@@ -1092,7 +1098,26 @@ pub fn writeIndicatorLocked(state: *SpinnerState, w: *std.Io.Writer) !void {
     }, state.theme, state.styled);
 
     if (!state.use_fullscreen) {
-        try w.print("\r{s}\x1b[K", .{row});
+        // One blank row under the block above, as a block would have.
+        @import("repl_inline.zig").beginTransient();
+        // `\x1b[J`, not `\x1b[K`: the row under the indicator may still hold
+        // the draft painted by the last frame.
+        try w.print("\r{s}\x1b[J", .{row});
+        if (draft_len > 0) {
+            // What is typed while zcode works: the terminal does not echo
+            // it (`repl_inline.beginTurn`) and there is no composer, so it
+            // goes on the row under the indicator, after the prompt glyph,
+            // where the next prompt will show it. The end of the text when
+            // it is wider than the row, so the key just typed shows. The
+            // cursor goes back up to the indicator's row, where whatever
+            // replaces the indicator starts by clearing to the end of the
+            // screen.
+            var preview_buf: [384]u8 = undefined;
+            const preview = buildOneRowTailPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
+            const accent = if (state.styled) ui_theme.ansi(state.theme, .brand_accent_bold) else "";
+            const reset = if (state.styled) ui_theme.ansi(state.theme, .reset) else "";
+            try w.print("\n\r{s}{s}{s} {s}\x1b[K\x1b[A", .{ accent, INLINE_DRAFT_POINTER, reset, preview });
+        }
         return;
     }
 
@@ -1495,7 +1520,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
             state.write_mutex.lock(rt.io) catch {};
             const stdout_h = std.Io.File.stdout().handle;
             _ = std.c.write(stdout_h, ("\x1b[?1049l").ptr, ("\x1b[?1049l").len);
-            const msg = "\r\x1b[2K\x1b[0mzcode quit before the turn ended\n";
+            const msg = "\r\x1b[J\x1b[0mzcode quit before the turn ended\n";
             _ = std.c.write(stdout_h, msg.ptr, msg.len);
             state.write_mutex.unlock(rt.io);
             _ = std.process.run(std.heap.page_allocator, rt.io, .{
@@ -1611,9 +1636,14 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
     return .repaint;
 }
 
+/// `❯`, the prompt glyph (`repl_panel.POINTER`), in front of the draft the
+/// inline indicator shows under itself.
+const INLINE_DRAFT_POINTER = "\xe2\x9d\xaf";
+
 pub fn clearSpinnerLine(fixed_input_border: bool, bottom_margin_rows: usize, legacy_chrome: bool) void {
     if (!fixed_input_border) {
-        const clear_seq = "\r\x1b[2K\r";
+        // The indicator's row and the typed-ahead draft under it.
+        const clear_seq = "\r\x1b[J\r";
         _ = std.c.write(std.Io.File.stdout().handle, (clear_seq).ptr, (clear_seq).len);
         return;
     }

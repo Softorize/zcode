@@ -1,5 +1,5 @@
 {
-  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing. The round-25 ids (the 24 added with this round) were measured on reference 2.1.337; the 66 before them were taken on 2.1.333 and were not re-run, so reference_version names the newer binary that the latest measurements used. a-running-bash-call-is-shown-before-it-finishes was measured on reference 2.1.353.",
+  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing. The round-25 ids (the 24 added with this round) were measured on reference 2.1.337; the 66 before them were taken on 2.1.333 and were not re-run, so reference_version names the newer binary that the latest measurements used. a-running-bash-call-is-shown-before-it-finishes, the two resize ids and the inline-view Esc id were measured on 2.1.353.",
   "reference_version": "2.1.337",
   "scenarios": {
     "a-long-single-line-prompt-wraps-and-is-sent-intact": {
@@ -12,6 +12,12 @@
       "status": "pass"
     },
     "a-queued-shell-command-runs-only-after-the-turn-ends": {
+      "status": "pass"
+    },
+    "a-resize-repaints-an-open-approval-dialog": {
+      "status": "pass"
+    },
+    "a-resize-repaints-the-open-slash-menu": {
       "status": "pass"
     },
     "a-running-bash-call-is-shown-before-it-finishes": {
@@ -108,6 +114,9 @@
       "status": "pass"
     },
     "esc-interrupts-a-streaming-reply": {
+      "status": "pass"
+    },
+    "esc-interrupts-a-streaming-reply-in-the-inline-view": {
       "status": "pass"
     },
     "escape-leaves-shell-mode-so-the-next-line-is-a-prompt": {

@@ -1,0 +1,47 @@
+{
+ "id": "inline-slash",
+ "term": {
+  "cols": 40,
+  "rows": 14
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_fullscreen": false
+  }
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "expect",
+   "value": "zcode v",
+   "where": "screen",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "submit",
+   "text": "/cost"
+  },
+  {
+   "op": "snapshot",
+   "label": "cost",
+   "quiet": 2.0
+  },
+  {
+   "op": "submit",
+   "text": "/status"
+  },
+  {
+   "op": "snapshot",
+   "label": "status",
+   "quiet": 2.0
+  }
+ ]
+}

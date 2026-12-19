@@ -10,6 +10,7 @@ const repl_panel = @import("repl_panel.zig");
 const figures = @import("../core/figures.zig");
 const messages = @import("../core/messages.zig");
 const wcwidth = @import("../core/wcwidth.zig");
+const repl_inline = @import("repl_inline.zig");
 
 const streaming_md_options = .{
     .color_enabled = true,
@@ -80,49 +81,95 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
     // Text after this block is a reply of its own.
     state.inline_streamed_text = false;
     state.inline_reply_line_start = true;
-    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    // The indicator's line, and the typed-ahead draft under it, if they
+    // are on screen.
+    if (inlineCursorControl()) _ = std.c.write(stdout_handle, INLINE_CLEAR_INDICATOR.ptr, INLINE_CLEAR_INDICATOR.len);
+    repl_inline.beginBlock();
     if (preface.len > 0) _ = std.c.write(stdout_handle, preface.ptr, preface.len);
-    var styled_buf: [16 * 1024]u8 = undefined;
-    const styled = brandBlockRows(&styled_buf, block);
-    const out = if (styled.len > 0) styled else block;
-    _ = std.c.write(stdout_handle, out.ptr, out.len);
-    _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    if (inlineBlockRows(arena.allocator(), &out.writer, block)) {
+        const painted = out.written();
+        _ = std.c.write(stdout_handle, painted.ptr, painted.len);
+    } else |_| {
+        _ = std.c.write(stdout_handle, block.ptr, block.len);
+        _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
+    }
+    repl_inline.endBlock();
     // What streams after the block is a reply of its own: it gets its bullet.
     state.stream_reply_state = .{};
 }
 
-/// Inline mode: a tool block's rows painted the way the fullscreen
-/// transcript paints them (`repl_render.renderBrandTranscriptRow`): bold
-/// tool name, muted arguments and results, a diff's colours. Rows the
-/// painter does not claim are written as the formatter wrote them. Empty
-/// when the block does not fit `out`, so the caller writes it unstyled.
-fn brandBlockRows(out: []u8, block: []const u8) []const u8 {
+/// Whether the inline view may move the cursor about: only on a terminal. A
+/// pipe gets the text and the newlines, nothing else.
+fn inlineCursorControl() bool {
+    return std.c.isatty(std.Io.File.stdout().handle) != 0;
+}
+
+/// Takes the inline working indicator off the screen: its row, and the row
+/// under it where it shows what is typed during the turn
+/// (`repl_spinner.paintIndicatorLocked`). Nothing else is ever below the
+/// cursor in the inline view.
+const INLINE_CLEAR_INDICATOR = "\r\x1b[J";
+
+/// The options the inline view paints a block with: the session's colour and
+/// theme, the brand transcript.
+fn inlinePaintOptions() InlinePaintOptions {
     const style = repl_panel.activeStyle();
-    const options = .{ .color_enabled = style.color, .theme = style.theme };
-    var plain_store: [8192]u8 = undefined;
-    var rows: [128][]const u8 = undefined;
-    var raw_rows: [128][]const u8 = undefined;
-    var count: usize = 0;
-    var used: usize = 0;
+    return .{ .color_enabled = style.color, .theme = style.theme };
+}
+
+const InlinePaintOptions = struct {
+    color_enabled: bool,
+    theme: @import("../core/ui_theme.zig").ThemeName,
+    ui_legacy_transcript: bool = false,
+    highlight_links: bool = true,
+    highlight_paths: bool = true,
+    color_lists: bool = true,
+    highlight_code_blocks: bool = true,
+    transcript_line_spacing: usize = 0,
+};
+
+/// Inline view: a tool block's rows, painted the way the fullscreen
+/// transcript paints them (`repl_render.paintTranscriptRows`): bold tool
+/// name, muted arguments and results, a diff's colours, and a row wider
+/// than the terminal wrapped under its text with its style kept.
+fn inlineBlockRows(alloc: std.mem.Allocator, w: *std.Io.Writer, block: []const u8) !void {
+    var t = UiTranscript.init(alloc, 0);
+    defer t.deinit(alloc);
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, block, "\n"), '\n');
     while (it.next()) |raw| {
-        if (count >= rows.len or used + raw.len > plain_store.len) return "";
-        const plain = repl_markdown.stripAnsiInto(plain_store[used..], raw);
-        used += plain.len;
-        rows[count] = plain;
-        raw_rows[count] = raw;
-        count += 1;
+        const plain = try alloc.alloc(u8, raw.len);
+        try t.appendLine(alloc, repl_markdown.stripAnsiInto(plain, raw));
     }
-    var w = std.Io.Writer.fixed(out);
-    const cols = repl_spinner_mod.terminalCols();
-    for (0..count) |i| {
-        const painted = repl_render_mod.renderBrandTranscriptRow(&w, rows[0..count], i, cols, options) catch return "";
-        if (!painted) {
-            w.writeAll(raw_rows[i]) catch return "";
-            w.writeByte('\n') catch return "";
-        }
+    try repl_render_mod.writeTranscriptTail(w, &t, 0, inlineCols(), inlinePaintOptions());
+}
+
+/// The width the inline view lays a block out at: the terminal's, or
+/// unbounded for output that is not a terminal.
+pub fn inlineCols() usize {
+    return if (inlineCursorControl()) repl_spinner_mod.terminalCols() else 4096;
+}
+
+/// Inline view, once the turn is over: a line the stream left unfinished --
+/// cut short by an interrupt, shown until now as a one-row preview -- is
+/// written whole, and the reply's block ends.
+pub fn finishInlineStream(state: *SpinnerState) void {
+    if (state.use_fullscreen) return;
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    const open = state.inline_stream_open or state.stream_buf_len > 0;
+    if (state.stream_buf_len > 0) {
+        // Lines already whole (a table held back until it ended) end in
+        // their own newline; only a cut line needs one.
+        const ends_line = state.stream_buf[state.stream_buf_len - 1] == '\n';
+        flushStreamImpl(state, true);
+        if (!ends_line) _ = std.c.write(std.Io.File.stdout().handle, ("\n").ptr, ("\n").len);
     }
-    return std.mem.trimEnd(u8, w.buffered(), "\n");
+    state.inline_stream_open = false;
+    state.stream_reply_state = .{};
+    if (open) repl_inline.endBlock();
 }
 
 pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
@@ -276,7 +323,7 @@ pub fn repaintStalledStreamLine(state: *SpinnerState) void {
 
     // The partial line is the last thing written: rewind to its start
     // (which also takes the indicator off the line the first time).
-    state.inline_stream_open = true;
+    openInlineStreamLine(state);
     const stdout_handle = std.Io.File.stdout().handle;
     _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
     if (gutter.len > 0) _ = std.c.write(stdout_handle, gutter.ptr, gutter.len);
@@ -294,7 +341,9 @@ fn openInlineStreamLine(state: *SpinnerState) void {
     if (state.inline_stream_open) return;
     state.inline_stream_open = true;
     const stdout_handle = std.Io.File.stdout().handle;
-    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    if (inlineCursorControl()) _ = std.c.write(stdout_handle, INLINE_CLEAR_INDICATOR.ptr, INLINE_CLEAR_INDICATOR.len);
+    // A reply is a block: one blank row above it.
+    repl_inline.beginBlock();
 }
 
 /// Undo `repaintStalledStreamLine`'s preview. No-op when none is showing.
@@ -422,10 +471,12 @@ pub fn replEndStream(ctx: *anyopaque) void {
     state.streaming_active = false;
     state.mutex.unlock(rt.io);
 
-    // End the reply's line so the indicator does not write over it.
+    // End the reply's line so the indicator does not write over it, and
+    // the reply's block.
     if (was_streaming) {
         const stdout_handle = std.Io.File.stdout().handle;
         _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
+        repl_inline.endBlock();
     }
 }
 
@@ -1060,20 +1111,6 @@ fn hintForHttpStatus(status: []const u8) ?[]const u8 {
         '5' => "the provider failed on its side \xc2\xb7 try again shortly",
         else => null,
     };
-}
-
-/// Inline mode's after-turn activity line: muted, italic where the terminal
-/// has it, like the collapsed thinking line in fullscreen.
-pub fn writeInlineThinkingSummary(writer: anytype, summary: []const u8, options: anytype) !void {
-    if (summary.len == 0) return;
-    const color = repl_markdown.shouldStyle(options);
-    if (color) {
-        try writer.writeAll(repl_markdown.ANSI_DIM);
-        try writer.writeAll(repl_markdown.themeAnsi(options, .italic));
-    }
-    try writer.print("thinking summary: {s}", .{summary});
-    if (color) try writer.writeAll(repl_markdown.ANSI_RESET);
-    try writer.writeByte('\n');
 }
 
 /// A turn that failed outright (`repl_render.renderFriendlyError`'s "✗ What

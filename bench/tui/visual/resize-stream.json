@@ -1,0 +1,79 @@
+{
+ "id": "resize-stream",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 600,
+    "text": "This reply streams slowly so that the terminal can be resized while it arrives, word by word, across more than one row at sixty columns. MARKER-RESIZE-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Slow one."
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.5
+  },
+  {
+   "op": "snapshot",
+   "label": "stream-100x40",
+   "quiet": 0.05
+  },
+  {
+   "op": "resize",
+   "cols": 60,
+   "rows": 20
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.2
+  },
+  {
+   "op": "snapshot",
+   "label": "stream-60x20",
+   "quiet": 0.05
+  },
+  {
+   "op": "resize",
+   "cols": 140,
+   "rows": 50
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.2
+  },
+  {
+   "op": "snapshot",
+   "label": "stream-140x50",
+   "quiet": 0.05
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-RESIZE-END",
+   "timeout_sec": 90
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ],
+ "notes": "Mid-stream, with the working indicator on screen."
+}

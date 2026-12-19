@@ -606,7 +606,7 @@ pub const Style = struct {
     }
 };
 
-fn optionsColorEnabled(options: anytype) bool {
+pub fn optionsColorEnabled(options: anytype) bool {
     const T = @TypeOf(options);
     switch (@typeInfo(T)) {
         .pointer => |ptr| {
@@ -1051,6 +1051,7 @@ const painter_sources = [_]PainterSource{
     .{ .path = "src/cli/repl_help.zig", .source = @embedFile("../cli/repl_help.zig") },
     .{ .path = "src/cli/repl_history.zig", .source = @embedFile("../cli/repl_history.zig") },
     .{ .path = "src/cli/repl_image_paste.zig", .source = @embedFile("../cli/repl_image_paste.zig") },
+    .{ .path = "src/cli/repl_inline.zig", .source = @embedFile("../cli/repl_inline.zig") },
     .{ .path = "src/cli/repl_input.zig", .source = @embedFile("../cli/repl_input.zig") },
     .{ .path = "src/cli/repl_interactive_shell.zig", .source = @embedFile("../cli/repl_interactive_shell.zig") },
     .{ .path = "src/cli/repl_markdown.zig", .source = @embedFile("../cli/repl_markdown.zig") },

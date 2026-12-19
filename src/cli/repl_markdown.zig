@@ -142,7 +142,14 @@ pub const MarkdownRenderState = struct {
 /// that is not a terminal get nothing). Every painter asks this, not the
 /// environment.
 pub fn styleFor(options: anytype) ui_theme.Style {
-    return ui_theme.Style.fromOptions(options);
+    var style = ui_theme.Style.fromOptions(options);
+    if (color_on_any_output) {
+        // Tests only: what the options ask for, whatever stdout and the
+        // environment are.
+        style.attributes = true;
+        style.color = ui_theme.optionsColorEnabled(options);
+    }
+    return style;
 }
 
 /// Whether a painter may write any escape sequence at all: false on a dumb
@@ -159,6 +166,11 @@ pub fn shouldStyle(options: anytype) bool {
 pub fn shouldUseColor(options: anytype) bool {
     return styleFor(options).colored();
 }
+
+/// Tests only: style (and colour, when the options ask for it) whatever
+/// stdout and the environment are, so a test can see what the styled
+/// painters paint.
+pub var color_on_any_output: bool = false;
 
 /// Copy `src` into `dest` with ANSI escape sequences stripped. Tool
 /// output, agent turn text, and task notifications pass through the

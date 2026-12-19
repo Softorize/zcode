@@ -1,0 +1,119 @@
+{
+  "id": "a-resize-repaints-an-open-approval-dialog",
+  "title": "A resize while the approval dialog is open repaints it at the new size, and it still answers",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The permission prompt shows the call's description, and the description carries a marker that is nowhere else on the screen (the transcript's call row shows the command, not the description). The terminal is resized twice (a real TIOCSWINSZ plus SIGWINCH) while the prompt waits: 100x40 to 60x20 to 140x50. After each resize the marker must be back on the screen -- a CLI that repainted nothing until the next key left only what the terminal kept of the old frame, which at 60x20 is the transcript above the dialog. The prompt is then answered and the command runs.",
+  "timeout_sec": 220,
+  "term": {
+    "cols": 100,
+    "rows": 40
+  },
+  "setup": {
+    "git_init": true
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Running it.",
+        "tool_use": [
+          {
+            "id": "toolu_rz1",
+            "name": "Bash",
+            "input": {
+              "command": "touch BENCHRZ42.txt",
+              "description": "Create the BENCHRZDESC file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCHRZ-DONE",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "ready",
+      "timeout_sec": 60
+    },
+    {
+      "op": "submit",
+      "text": "Create the file."
+    },
+    {
+      "op": "expect",
+      "value": "BENCHRZDESC",
+      "where": "screen",
+      "timeout_sec": 60
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "resize",
+      "cols": 60,
+      "rows": 20
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "expect",
+      "value": "BENCHRZDESC",
+      "where": "screen",
+      "timeout_sec": 20
+    },
+    {
+      "op": "resize",
+      "cols": 140,
+      "rows": 50
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "expect",
+      "value": "BENCHRZDESC",
+      "where": "screen",
+      "timeout_sec": 20
+    },
+    {
+      "op": "permission_allow"
+    },
+    {
+      "op": "expect",
+      "value": "BENCHRZ-DONE",
+      "timeout_sec": 60
+    },
+    {
+      "op": "expect_file",
+      "path": "BENCHRZ42.txt",
+      "timeout_sec": 30
+    }
+  ],
+  "assertions": [
+    {
+      "type": "file_exists",
+      "path": "BENCHRZ42.txt",
+      "because": "the dialog still answers after the resizes"
+    },
+    {
+      "type": "process_running",
+      "because": "a resize must not end the session"
+    },
+    {
+      "type": "no_unknown_escapes",
+      "max": 0
+    }
+  ]
+}
