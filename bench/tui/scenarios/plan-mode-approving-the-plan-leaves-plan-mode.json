@@ -1,0 +1,47 @@
+{
+  "id": "plan-mode-approving-the-plan-leaves-plan-mode",
+  "title": "In plan mode, approving the plan ExitPlanMode presents leaves plan mode for accept-edits",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode",
+  "notes": "Plan mode is documented as read-only until the plan is approved: when the plan is ready Claude presents it and asks how to proceed, and approving it lets the edits happen, the first offer being to approve and accept edits. The session starts in plan mode from the flag, the mock gives the plan in its reply and calls ExitPlanMode with no input (the documented way to present a plan held in the reply), and the first option of the dialog that opens is taken with Enter. The oracle is the outcome: the Write the mock asks for next lands with nobody answering a prompt (accept-edits approves it), and the status line no longer says plan mode. A CLI that refuses ExitPlanMode because it is not in its own planning state never opens the dialog, so the file never appears. Measured against reference 2.1.353 this fails for a reason outside the behaviour: that version reads the plan from a plan file whose name it picks at random, which a scripted mock cannot write first, so its dialog opens on 'No plan found' and its only yes leaves plan mode for the default mode, where the Write then asks.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "cli": {"permission_mode": "plan"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "# Plan\n\n1. Create benchtui-plan-approved.txt\n",
+       "tool_use": [{"id": "toolu_planok_1", "name": "ExitPlanMode",
+                     "input": {}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "Creating the file.",
+       "tool_use": [{"id": "toolu_planok_2", "name": "Write",
+                     "input": {"file_path": "benchtui-plan-approved.txt",
+                               "content": "BENCHTUI-PLAN-APPROVED\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-PLAN-EXECUTED", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Plan creating benchtui-plan-approved.txt, then do it."},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 90},
+    {"op": "key", "name": "enter"},
+    {"op": "expect_file", "path": "benchtui-plan-approved.txt", "timeout_sec": 90},
+    {"op": "expect", "value": "BENCHTUI-PLAN-EXECUTED", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-plan-approved.txt",
+     "because": "approving the plan left plan mode, and accept-edits let the write through unasked"},
+    {"type": "file_contains", "path": "benchtui-plan-approved.txt", "value": "BENCHTUI-PLAN-APPROVED"},
+    {"type": "screen_contains", "value": "accept edits on",
+     "because": "the mode indicator follows the mode the approval chose"},
+    {"type": "screen_not_contains", "value": "plan mode on"},
+    {"type": "process_running"}
+  ]
+}

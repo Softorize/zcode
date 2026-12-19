@@ -611,6 +611,9 @@ fn writeToolOutputBlock(w: *std.Io.Writer, tool_name: []const u8, tool_detail: [
     if (std.mem.eql(u8, name, "Edit")) return writeFailedEditBlock(w, tool_detail, output, cols);
     if (std.mem.eql(u8, name, "Agent")) return writeAgentBlock(w, tool_detail, output, cols);
     if (std.mem.eql(u8, name, "Todos")) return writeTodoBlock(w, tool_detail, output, cols);
+    if (std.mem.eql(u8, name, "AskUserQuestion")) {
+        if (try writeAskAnswersBlock(w, output, cols)) return;
+    }
     if (std.mem.eql(u8, name, "TaskList")) {
         if (try writeTaskListBlock(w, output, cols)) return;
     }
@@ -1014,7 +1017,40 @@ fn writeTodoBlock(w: *std.Io.Writer, items_json: []const u8, output: []const u8,
     if (r.rows == 0) try r.row("no open items", .neutral);
 }
 
-/// Checklist rows from a TodoWrite `items` argument: an array of strings or
+/// AskUserQuestion's answers, one row per question: the question, then
+/// what was picked. False when the output is not a list of answered
+/// questions (a refusal, a dismissed question), so the caller shows it as
+/// it is.
+fn writeAskAnswersBlock(w: *std.Io.Writer, output: []const u8, cols: usize) !bool {
+    var pairs: [8]struct { question: []const u8, answer: []const u8 } = undefined;
+    var count: usize = 0;
+    var pending_question: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, output, " \t\r\n"), '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "question=")) {
+            if (pending_question != null) return false;
+            pending_question = line["question=".len..];
+        } else if (std.mem.startsWith(u8, line, "answer=")) {
+            const question = pending_question orelse return false;
+            if (count == pairs.len) return false;
+            pairs[count] = .{ .question = question, .answer = line["answer=".len..] };
+            count += 1;
+            pending_question = null;
+        } else return false;
+    }
+    if (count == 0 or pending_question != null) return false;
+    try writeCallRow(w, "AskUserQuestion", "", cols, .end, .ok);
+    var r: Results = .{ .w = w, .cols = cols };
+    for (pairs[0..count]) |pair| {
+        var row_buf: [1024]u8 = undefined;
+        const text = std.fmt.bufPrint(&row_buf, "{s} " ++ figures.ARROW_RIGHT ++ " {s}", .{ pair.question, pair.answer }) catch pair.answer;
+        try r.row(text, .neutral);
+    }
+    return true;
+}
+
+/// Checklist rows from a TodoWrite `todos` (or older `items`) argument: an array of strings or
 /// of objects with content/text/title and a status. False when it is not
 /// one, so the caller can fall back to the tool's output.
 fn writeChecklistFromJson(r: *Results, items_json: []const u8) !bool {
@@ -2907,6 +2943,21 @@ test "Todos: the call's items render as a checklist, done ones included" {
             RESULT_NEXT_PREFIX ++ TODO_PENDING_MARK ++ " Run the tests\n",
         testPlainRows(&plain_buf, block),
     );
+}
+
+test "AskUserQuestion: each answered question is one row, question then answer" {
+    var out: [8192]u8 = undefined;
+    const block = formatToolOutputBlock(&out, "AskUserQuestion", "", "question=Which library should we use?\nanswer=Beta\nquestion=Which features should ship?\nanswer=Auth, Search");
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " AskUserQuestion\n" ++
+            RESULT_FIRST_PREFIX ++ "Which library should we use? " ++ figures.ARROW_RIGHT ++ " Beta\n" ++
+            RESULT_NEXT_PREFIX ++ "Which features should ship? " ++ figures.ARROW_RIGHT ++ " Auth, Search\n",
+        testPlainRows(&plain_buf, block),
+    );
+    // A dismissed question is not an answer: shown as the tool said it.
+    const declined = formatToolOutputBlock(&out, "AskUserQuestion", "", "question=Which library?\nerror=the user declined to answer; do not assume an answer");
+    try testing.expect(std.mem.indexOf(u8, declined, figures.ARROW_RIGHT) == null);
 }
 
 test "Todos: without the call's items the tool's open list still reads as a checklist" {

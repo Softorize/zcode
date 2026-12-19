@@ -668,22 +668,77 @@ fn dialogTitleForTool(name: []const u8) []const u8 {
 ///     fix is to give those two a row naming `permission_grant_store.
 ///     ruleFor`'s output, the way Bash has one.
 ///
-/// The rule is named in plain words, not in its own syntax: a `Bash(<x>)`
-/// rule matches any command that starts with `<x>` (word-aligned), so it
-/// reads "commands starting with <x>"; `WebFetch(domain:<host>)` reads as
-/// the host.
-fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8) []const u8 {
+/// The rule is named in plain words, not in its own syntax, and only as
+/// long as it has to be. A `Bash(...)` rule that is the whole command reads
+/// "this command" -- the dialog shows the command right above it. A rule
+/// that is a prefix of it (`npm run` from `npm run build`) reads "npm run
+/// commands". A compound command saves one rule per segment
+/// (`permission_grant_store.bashRuleContents`), and each is named: "mkdir
+/// -p out and touch out/marker.txt". The saved rules live in the project's
+/// local settings, which the row says ("in this project").
+/// `WebFetch(domain:<host>)` reads as the host.
+fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8, command: []const u8) []const u8 {
+    const fallback = "Yes, and don't ask again for this tool this session";
     if (rule.len > 0) {
-        if (ruleBody(rule, "Bash(")) |command| {
-            return std.fmt.bufPrint(out, "Yes, and don't ask again for commands starting with {s}", .{command}) catch "Yes, and don't ask again for this tool this session";
-        }
+        if (bashRuleLabel(out, rule, command)) |label| return label;
         if (ruleBody(rule, "WebFetch(domain:")) |host| {
-            return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{host}) catch "Yes, and don't ask again for this tool this session";
+            return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{host}) catch fallback;
         }
-        return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{rule}) catch "Yes, and don't ask again for this tool this session";
+        return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{rule}) catch fallback;
     }
-    if (tool_name.len == 0) return "Yes, and don't ask again for this tool this session";
-    return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} this session", .{tool_name}) catch "Yes, and don't ask again for this tool this session";
+    if (tool_name.len == 0) return fallback;
+    return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} this session", .{tool_name}) catch fallback;
+}
+
+/// The label for a list of shell rules ("Bash(a) Bash(b)"), or null when
+/// `rules` is not one.
+fn bashRuleLabel(out: []u8, rules: []const u8, command_in: []const u8) ?[]const u8 {
+    var contents: [8][]const u8 = undefined;
+    var count: usize = 0;
+    var rest = std.mem.trim(u8, rules, " ");
+    while (rest.len > 0) {
+        const open = std.mem.indexOfScalar(u8, rest, '(') orelse return null;
+        const name = rest[0..open];
+        if (!isToolNamed(name, &.{ "Bash", "bash", "shell" })) return null;
+        const close = std.mem.indexOfScalarPos(u8, rest, open, ')') orelse return null;
+        const body = rest[open + 1 .. close];
+        if (body.len == 0 or count == contents.len) return null;
+        contents[count] = body;
+        count += 1;
+        rest = std.mem.trimStart(u8, rest[close + 1 ..], " ");
+    }
+    if (count == 0) return null;
+    const command = std.mem.trim(u8, command_in, " \t\r\n");
+
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll("Yes, and don't ask again for ") catch return null;
+    if (count == 1 and std.mem.eql(u8, contents[0], command)) {
+        w.writeAll("this command") catch return null;
+    } else {
+        for (contents[0..count], 0..) |content, i| {
+            if (i > 0) w.writeAll(if (i + 1 == count) " and " else ", ") catch return null;
+            w.writeAll(content) catch return null;
+            if (isPrefixRule(content, command)) w.writeAll(" commands") catch return null;
+        }
+    }
+    w.writeAll(" in this project") catch return null;
+    return w.buffered();
+}
+
+/// Whether a saved rule's `content` stands for every command starting with
+/// it, rather than for one command (or one segment) of `command` as
+/// written: it is a prefix when `command` does not hold it as a whole
+/// segment, i.e. followed by the end or by a shell operator.
+fn isPrefixRule(content: []const u8, command: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, command, from, content)) |at| : (from = at + 1) {
+        const before = std.mem.trimEnd(u8, command[0..at], " \t");
+        const starts_segment = before.len == 0 or std.mem.indexOfScalar(u8, "&|;", before[before.len - 1]) != null;
+        const after = std.mem.trimStart(u8, command[at + content.len ..], " \t");
+        const ends_segment = after.len == 0 or std.mem.indexOfScalar(u8, "&|;", after[0]) != null;
+        if (starts_segment and ends_segment) return false;
+    }
+    return true;
 }
 
 /// The text inside `<open>...)`, or null when `rule` is not that shape.
@@ -998,6 +1053,9 @@ const ApprovalView = struct {
     /// ("│ <old no> <new no> <sign> <text>"), for `.diff`.
     diff_rows: [APPROVAL_CONTENT_MAX_ROWS][]const u8,
     diff_count: usize,
+    /// Bytes of `diff_buf` the rows so far use (a MultiEdit adds a hunk's
+    /// rows after the last one's).
+    diff_used: usize,
     /// Changed lines past `APPROVAL_CONTENT_MAX_ROWS`.
     diff_more: usize,
     dont_ask: []const u8,
@@ -1020,8 +1078,9 @@ const ApprovalView = struct {
         self.preview = .none;
         self.command = "";
         self.diff_count = 0;
+        self.diff_used = 0;
         self.diff_more = 0;
-        self.dont_ask = dontAskAgainLabel(&self.dont_ask_buf, self.lines.tool_name, self.lines.allow_rule);
+        self.dont_ask = dontAskAgainLabel(&self.dont_ask_buf, self.lines.tool_name, self.lines.allow_rule, if (call_in) |c| arg_parse.getArg(c.args, "command") orelse self.lines.summary else self.lines.summary);
 
         // The stamp is trusted only when it names the tool the message is
         // about: a prompt raised outside a dispatch would otherwise show the
@@ -1078,6 +1137,55 @@ const ApprovalView = struct {
             if (self.diff_count > 0) self.preview = .diff;
             return;
         }
+        if (isToolNamed(name, &.{ "MultiEdit", "multi_edit" })) {
+            const path = arg_parse.primaryPathArg(c.args) orelse return;
+            self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
+            var full_buf: [4096]u8 = undefined;
+            const full = absoluteToolPath(&full_buf, path, c.cwd);
+            // Every hunk, in order, as one list of changed lines; the cap
+            // and its "+N more lines" row cover the list as a whole.
+            const edits_json = arg_parse.getArg(c.args, "edits") orelse return;
+            var parsed = std.json.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .array) return;
+            // The whole change at once when it can be worked out: the file
+            // as it is and as it will be after every edit, in order -- one
+            // diff whose hunks are numbered and spaced the way an Edit's
+            // are. Otherwise each edit's own lines, one after another.
+            if (multiEditOutcome(rt.gpa, full, parsed.value.array.items)) |outcome| {
+                defer rt.gpa.free(outcome.before);
+                defer rt.gpa.free(outcome.after);
+                self.buildDiff(full, outcome.before, outcome.after, 1);
+                if (self.diff_count > 0) self.preview = .diff;
+                return;
+            }
+            for (parsed.value.array.items) |edit| {
+                if (edit != .object) continue;
+                const old_text = jsonStringField(edit.object, "old_string") orelse continue;
+                const new_text = jsonStringField(edit.object, "new_string") orelse continue;
+                self.buildDiff(full, old_text, new_text, editStartLine(path, c.cwd, old_text));
+            }
+            if (self.diff_count > 0) self.preview = .diff;
+            return;
+        }
+        if (isToolNamed(name, &.{ "NotebookEdit", "notebook_edit" })) {
+            const path = arg_parse.primaryPathArg(c.args) orelse return;
+            self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
+            var full_buf: [4096]u8 = undefined;
+            const full = absoluteToolPath(&full_buf, path, c.cwd);
+            const source = arg_parse.getArg(c.args, "new_source") orelse arg_parse.getArg(c.args, "source") orelse arg_parse.getArg(c.args, "content") orelse "";
+            const edit_mode = std.mem.trim(u8, arg_parse.getArg(c.args, "edit_mode") orelse "", " \t\r\n");
+            const target = arg_parse.getArg(c.args, "cell_id") orelse arg_parse.getArg(c.args, "cell_number");
+            // The cell's lines as they are now, for a replace or a delete;
+            // a new cell has none. Line numbers count within the cell.
+            const adds_cell = std.ascii.eqlIgnoreCase(edit_mode, "insert") or std.ascii.eqlIgnoreCase(edit_mode, "append");
+            const deletes_cell = std.ascii.eqlIgnoreCase(edit_mode, "delete");
+            const old_owned: ?[]u8 = if (adds_cell) null else notebookCellSource(rt.gpa, full, target);
+            defer if (old_owned) |o| rt.gpa.free(o);
+            self.buildDiff(full, old_owned orelse "", if (deletes_cell) "" else source, 1);
+            if (self.diff_count > 0) self.preview = .diff;
+            return;
+        }
         if (isToolNamed(name, &.{ "WebFetch", "web_fetch" })) {
             if (arg_parse.getArg(c.args, "url")) |url| self.subject = url;
             return;
@@ -1095,7 +1203,8 @@ const ApprovalView = struct {
     fn buildDiff(self: *ApprovalView, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize) void {
         var block_buf: [8192]u8 = undefined;
         const block = repl_edit.formatEditPreview(&block_buf, path, old_text, new_text, start_line);
-        var pos: usize = 0;
+        var pos: usize = self.diff_used;
+        defer self.diff_used = pos;
         var it = std.mem.splitScalar(u8, block, '\n');
         var index: usize = 0;
         while (it.next()) |raw| : (index += 1) {
@@ -1152,6 +1261,109 @@ fn editStartLine(path: []const u8, cwd: []const u8, old_text: []const u8) usize 
     return std.mem.count(u8, bytes[0..at], "\n") + 1;
 }
 
+const MultiEditOutcome = struct { before: []u8, after: []u8 };
+
+/// The file at `path` now, and as a MultiEdit's `edits` leave it (each
+/// applied in order to the result of the one before). Null when the file
+/// cannot be read, is longer than an edit preview shows whole, or an edit's
+/// text is not in it -- the edit will fail and say so.
+fn multiEditOutcome(allocator: std.mem.Allocator, path: []const u8, edits: []const std.json.Value) ?MultiEditOutcome {
+    const before = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1 << 20)) catch return null;
+    if (std.mem.count(u8, before, "\n") > 200) {
+        allocator.free(before);
+        return null;
+    }
+    var after = allocator.dupe(u8, before) catch {
+        allocator.free(before);
+        return null;
+    };
+    for (edits) |edit| {
+        const ok = blk: {
+            if (edit != .object) break :blk false;
+            const old_text = jsonStringField(edit.object, "old_string") orelse break :blk false;
+            const new_text = jsonStringField(edit.object, "new_string") orelse break :blk false;
+            if (old_text.len == 0) break :blk false;
+            const replace_all = if (edit.object.get("replace_all")) |v| v == .bool and v.bool else false;
+            const next = if (replace_all) all: {
+                if (std.mem.indexOf(u8, after, old_text) == null) break :blk false;
+                break :all std.mem.replaceOwned(u8, allocator, after, old_text, new_text) catch break :blk false;
+            } else one: {
+                const at = std.mem.indexOf(u8, after, old_text) orelse break :blk false;
+                break :one std.mem.concat(allocator, u8, &.{ after[0..at], new_text, after[at + old_text.len ..] }) catch break :blk false;
+            };
+            allocator.free(after);
+            after = next;
+            break :blk true;
+        };
+        if (!ok) {
+            allocator.free(before);
+            allocator.free(after);
+            return null;
+        }
+    }
+    return .{ .before = before, .after = after };
+}
+
+/// `path` made absolute against `cwd` when it is relative.
+fn absoluteToolPath(out: []u8, path: []const u8, cwd: []const u8) []const u8 {
+    if (path.len > 0 and path[0] != '/' and cwd.len > 0) {
+        return std.fmt.bufPrint(out, "{s}/{s}", .{ cwd, path }) catch path;
+    }
+    return path;
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// The source of the notebook cell a NotebookEdit names -- by its nbformat
+/// `id`, or by a 0-based position when the target is a number -- as it is
+/// on disk now. Null when the notebook, the cell or its source cannot be
+/// read. Caller owns the result.
+fn notebookCellSource(allocator: std.mem.Allocator, notebook_path: []const u8, target_raw: ?[]const u8) ?[]u8 {
+    const target = std.mem.trim(u8, target_raw orelse return null, " \t\r\n");
+    if (target.len == 0) return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, notebook_path, allocator, .limited(16 * 1024 * 1024)) catch return null;
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const cells = parsed.value.object.get("cells") orelse return null;
+    if (cells != .array) return null;
+    const position: ?usize = std.fmt.parseInt(usize, target, 10) catch null;
+    for (cells.array.items, 0..) |cell, index| {
+        if (cell != .object) continue;
+        const matches = if (position) |p|
+            p == index
+        else if (jsonStringField(cell.object, "id")) |id|
+            std.mem.eql(u8, id, target)
+        else
+            false;
+        if (!matches) continue;
+        const source = cell.object.get("source") orelse return null;
+        switch (source) {
+            .string => |s| return allocator.dupe(u8, s) catch null,
+            .array => |lines| {
+                var out: std.ArrayList(u8) = .empty;
+                for (lines.items) |line| {
+                    if (line != .string) continue;
+                    out.appendSlice(allocator, line.string) catch {
+                        out.deinit(allocator);
+                        return null;
+                    };
+                }
+                return out.toOwnedSlice(allocator) catch null;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 /// Lower-case ASCII copy of `text` (mode labels for the hint row).
 fn lowerInto(out: []u8, text: []const u8) []const u8 {
     const n = @min(out.len, text.len);
@@ -1200,9 +1412,14 @@ fn buildApprovalPanel(
         _ = notes.wrapped(0, note, approvalNoteTone(note), 3);
     }
     const more_rows: usize = if (view.preview == .diff and view.diff_more > 0) 1 else 0;
+    // A "don't ask again" label that names a long rule wraps onto a second
+    // row rather than losing the end of the rule.
+    const labels = [_][]const u8{ "Yes", view.dont_ask, "No, and tell zcode what to do differently" };
+    var option_rows: usize = 0;
+    for (labels, 0..) |label, i| option_rows += panel.optionRows(.{ .label = label, .number = i + 1, .wrap = true });
 
-    // Title, three options and the two rules: 6 rows that always show.
-    var left = room -| 6;
+    // Title, the options and the two rules always show.
+    var left = room -| (3 + option_rows);
     const show_question = takeRows(&left, 1);
     const show_hint = takeRows(&left, 1);
     const show_subject = view.subject.len > 0 and takeRows(&left, 1);
@@ -1228,7 +1445,7 @@ fn buildApprovalPanel(
         if (cut or more_rows > 0) {
             const hidden = (content.rowCount() - shown) + view.diff_more;
             var more_buf: [64]u8 = undefined;
-            const more = std.fmt.bufPrint(&more_buf, "{s} {d} more line{s}", .{ repl_panel.ELLIPSIS, hidden, if (hidden == 1) "" else "s" }) catch repl_panel.ELLIPSIS;
+            const more = std.fmt.bufPrint(&more_buf, "{s} +{d} more line{s}", .{ repl_panel.ELLIPSIS, hidden, if (hidden == 1) "" else "s" }) catch repl_panel.ELLIPSIS;
             panel.line(2, more, .muted);
         }
     }
@@ -1236,9 +1453,8 @@ fn buildApprovalPanel(
     while (k < note_rows) : (k += 1) panel.painted(notes.row(k));
     if (blank_before_question) panel.blank();
     if (show_question) panel.text(0, "Do you want to proceed?");
-    const labels = [_][]const u8{ "Yes", view.dont_ask, "No, and tell zcode what to do differently" };
     for (labels, 0..) |label, i| {
-        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected });
+        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected, .wrap = true });
     }
     if (blank_before_hint) panel.blank();
     if (show_hint) {
@@ -1406,11 +1622,14 @@ pub fn runInlineAskUserPrompt(allocator: std.mem.Allocator, question: []const u8
     const stdout = std_io.stdoutWriter();
     const stdin = std_io.stdinReader();
 
+    var details: ask_presentation.Details = .{};
+    const multi = ask_presentation.lookup(question, &details) and details.shape.multi_select and choices.len > 0;
+
     try stdout.print("question: {s}\n", .{question});
     for (choices, 0..) |choice, idx| {
         try stdout.print("  {d}) {s}\n", .{ idx + 1, choice });
     }
-    try stdout.writeAll("Select option number [default: 1] > ");
+    try stdout.writeAll(if (multi) "Select option numbers, separated by commas [default: 1] > " else "Select option number [default: 1] > ");
 
     var buf: [64]u8 = undefined;
     var len: usize = 0;
@@ -1429,9 +1648,25 @@ pub fn runInlineAskUserPrompt(allocator: std.mem.Allocator, question: []const u8
 
     const trimmed = std.mem.trim(u8, buf[0..len], " \t\r\n");
     if (trimmed.len == 0) return allocator.dupe(u8, choices[0]);
+    if (multi) {
+        if (parseOptionNumberList(trimmed, choices.len)) |marks| return joinCheckedChoices(allocator, choices, marks);
+    }
     const idx = std.fmt.parseInt(usize, trimmed, 10) catch 0;
     if (idx >= 1 and idx <= choices.len) return allocator.dupe(u8, choices[idx - 1]);
     return allocator.dupe(u8, trimmed);
+}
+
+/// "1,3" (or "1 3") as a set of 0-based options, or null when any part is
+/// not an option number.
+fn parseOptionNumberList(text: []const u8, count: usize) ?u64 {
+    var marks: u64 = 0;
+    var it = std.mem.tokenizeAny(u8, text, ", ");
+    while (it.next()) |part| {
+        const n = std.fmt.parseInt(usize, part, 10) catch return null;
+        if (n < 1 or n > count or n > 64) return null;
+        marks |= @as(u64, 1) << @intCast(n - 1);
+    }
+    return if (marks == 0) null else marks;
 }
 
 // ── Fullscreen ask-user overlay ──
@@ -1456,15 +1691,25 @@ pub fn runAskUserOverlayLoopWithBindings(
     // stamped them for this question.
     var details: ask_presentation.Details = .{};
     const has_details = ask_presentation.lookup(question, &details);
+    // A multiSelect question: space marks options, enter answers with the
+    // marked ones (or the highlighted one when none is marked).
+    const multi = has_details and details.shape.multi_select and choices.len > 0;
+    var checked: u64 = 0;
 
     while (true) {
-        renderAskUserOverlay(question, choices, if (has_details) &details else null, selected, &surface);
+        renderAskUserOverlay(question, choices, if (has_details) &details else null, selected, if (multi) checked else null, &surface);
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
             surface.clear();
+            if (has_details) return allocator.dupe(u8, ask_presentation.DECLINED);
             return allocator.dupe(u8, "cancel");
         };
         const ev = resolvePickerBinding(bindings, contexts, key.chord, key.event);
+
+        if (multi and (ev == .toggle or (ev == .char and key.char == ' '))) {
+            if (selected < 64) checked ^= @as(u64, 1) << @intCast(selected);
+            continue;
+        }
 
         switch (ev) {
             .up => {
@@ -1476,10 +1721,14 @@ pub fn runAskUserOverlayLoopWithBindings(
             .select, .toggle => {
                 surface.clear();
                 if (choices.len == 0) return allocator.dupe(u8, "continue");
+                if (multi) return joinCheckedChoices(allocator, choices, if (checked == 0) @as(u64, 1) << @intCast(@min(selected, 63)) else checked);
                 return allocator.dupe(u8, choices[selected]);
             },
             .cancel => {
                 surface.clear();
+                // A model's question dismissed is a question not answered;
+                // it must not come back as one of its options.
+                if (has_details) return allocator.dupe(u8, ask_presentation.DECLINED);
                 if (choices.len == 0) return allocator.dupe(u8, "cancel");
                 const fallback = if (choices.len >= 2) choices[1] else choices[selected];
                 return allocator.dupe(u8, fallback);
@@ -1495,9 +1744,22 @@ pub fn runAskUserOverlayLoopWithBindings(
     }
 }
 
-fn renderAskUserOverlay(question: []const u8, choices: []const []const u8, details: ?*const ask_presentation.Details, selected: usize, surface: *repl_panel.Surface) void {
+/// The marked options' labels in list order, joined with ", " -- the
+/// answer a multiSelect question gives.
+fn joinCheckedChoices(allocator: std.mem.Allocator, choices: []const []const u8, checked: u64) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (choices, 0..) |choice, i| {
+        if (i >= 64 or checked & (@as(u64, 1) << @intCast(i)) == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(allocator, ", ");
+        try out.appendSlice(allocator, choice);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn renderAskUserOverlay(question: []const u8, choices: []const []const u8, details: ?*const ask_presentation.Details, selected: usize, checked: ?u64, surface: *repl_panel.Surface) void {
     var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
-    buildAskUserPanel(&panel, question, choices, details, selected, questionRoom(surface.bottom_margin_rows));
+    buildAskUserPanel(&panel, question, choices, details, selected, checked, questionRoom(surface.bottom_margin_rows));
     surface.paint(&panel);
 }
 
@@ -1507,7 +1769,8 @@ pub fn askUserPanelRows(question: []const u8, choices: []const []const u8, botto
     var details: ask_presentation.Details = .{};
     const has_details = ask_presentation.lookup(question, &details);
     var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
-    buildAskUserPanel(&panel, question, choices, if (has_details) &details else null, 0, questionRoom(bottom_margin_rows));
+    const checked: ?u64 = if (has_details and details.shape.multi_select) 0 else null;
+    buildAskUserPanel(&panel, question, choices, if (has_details) &details else null, 0, checked, questionRoom(bottom_margin_rows));
     return panel.rowCount();
 }
 
@@ -1524,19 +1787,33 @@ fn buildAskUserPanel(
     choices: []const []const u8,
     details: ?*const ask_presentation.Details,
     selected: usize,
+    /// The marked options of a multiSelect question; null for a question
+    /// that takes one answer.
+    checked: ?u64,
     room: usize,
 ) void {
     const q = std.mem.trim(u8, question, " \t\r\n");
     var clean_buf: [2048]u8 = undefined;
     const q_clean = sanitizeText(q, &clean_buf);
     const fits = std.mem.indexOfScalar(u8, q, '\n') == null and wcwidth.displayWidth(q_clean) <= panel.width;
-    var header_buf: [128]u8 = undefined;
-    const header = if (details) |d| sanitizeText(std.mem.trim(u8, d.header(), " \t\r\n"), &header_buf) else "";
+    var header_clean_buf: [128]u8 = undefined;
+    const header_text = if (details) |d| sanitizeText(std.mem.trim(u8, d.header(), " \t\r\n"), &header_clean_buf) else "";
+    // The header is the subject; when the call asks several questions it
+    // also says which one this is.
+    var header_buf: [192]u8 = undefined;
+    const header = blk: {
+        const d = details orelse break :blk header_text;
+        if (d.shape.total <= 1) break :blk header_text;
+        if (header_text.len == 0) break :blk std.fmt.bufPrint(&header_buf, "question {d} of {d}", .{ d.shape.index, d.shape.total }) catch header_text;
+        break :blk std.fmt.bufPrint(&header_buf, "{s}" ++ repl_panel.HINT_SEP ++ "question {d} of {d}", .{ header_text, d.shape.index, d.shape.total }) catch header_text;
+    };
+    // A multiSelect option carries its mark in front of the label.
+    const mark_cells: usize = if (checked != null) 2 else 0;
     // Descriptions line up on one column: the widest label's.
     var label_cells: usize = 0;
     if (details) |d| {
         for (choices) |choice| {
-            if (d.description(choice).len > 0) label_cells = @max(label_cells, wcwidth.displayWidth(choice));
+            if (d.description(choice).len > 0) label_cells = @max(label_cells, wcwidth.displayWidth(choice) + mark_cells);
         }
     }
 
@@ -1564,17 +1841,29 @@ fn buildAskUserPanel(
     if (blank_before_options) panel.blank();
     for (choices, 0..) |choice, i| {
         const description = if (details) |d| d.description(choice) else "";
-        panel.option(.{ .label = choice, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0 });
+        var marked_buf: [512]u8 = undefined;
+        const label = if (checked) |marks| blk: {
+            const on = i < 64 and marks & (@as(u64, 1) << @intCast(i)) != 0;
+            break :blk std.fmt.bufPrint(&marked_buf, "{s} {s}", .{ if (on) MULTI_SELECT_ON else MULTI_SELECT_OFF, choice }) catch choice;
+        } else choice;
+        panel.option(.{ .label = label, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0 });
     }
     if (blank_before_hint) panel.blank();
     if (show_hint) {
         panel.hint(if (choices.len == 0)
             "enter to continue" ++ repl_panel.HINT_SEP ++ "esc to cancel"
+        else if (checked != null)
+            "space to mark" ++ repl_panel.HINT_SEP ++ "enter to answer" ++ repl_panel.HINT_SEP ++ "esc to cancel"
         else
             "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel");
     }
     panel.rule(.accent_dim);
 }
+
+/// A multiSelect option's mark: filled when marked, the same squares the
+/// checklist uses.
+const MULTI_SELECT_ON = "\xe2\x96\xa0"; // ■
+const MULTI_SELECT_OFF = "\xe2\x96\xa1"; // □
 
 // ── Trust-gate overlay (ui-dialogs-01) ──
 
@@ -2043,6 +2332,159 @@ fn buildPlanReviewPanel(panel: *repl_panel.Panel, plan_path: []const u8, selecte
     }
     if (blank_before_hint) panel.blank();
     if (show_hint) panel.hint("enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
+}
+
+// ── Plan review under the `plan` permission mode ──
+
+/// The answer to the plan dialog ExitPlanMode opens while the PERMISSION
+/// mode is `plan`: leave plan mode for one of the two modes the dialog
+/// names, or stay in it. (zcode's own planning session mode keeps its
+/// approve / discuss / cancel dialog above.)
+pub const PlanExitChoice = enum {
+    /// Leave plan mode for accept-edits: file edits run without asking.
+    accept_edits,
+    /// Leave plan mode for the default mode: every edit asks first.
+    ask_each_edit,
+    /// Stay in plan mode; the plan is not approved.
+    keep_planning,
+};
+
+pub const PLAN_EXIT_LABELS = [_][]const u8{
+    "Yes, and accept edits",
+    "Yes, and ask before each edit",
+    "No, keep planning",
+};
+
+/// Which choice a key picks, given the highlighted row. Enter takes the
+/// highlighted row; `y` and `a` are the first yes, the digits pick a row,
+/// and `n` and esc keep planning. Null for a key that only moves (or does
+/// nothing).
+pub fn planExitChoiceForKey(nav: ApprovalNavEvent, selected: usize) ?PlanExitChoice {
+    return switch (nav) {
+        .select => planExitChoiceAt(selected),
+        .approve, .approve_always => .accept_edits,
+        .deny, .cancel => .keep_planning,
+        .left, .right, .cycle_mode, .none => null,
+    };
+}
+
+fn planExitChoiceAt(index: usize) PlanExitChoice {
+    return switch (index) {
+        0 => .accept_edits,
+        1 => .ask_each_edit,
+        else => .keep_planning,
+    };
+}
+
+/// The approval keys plus the digits 1-3, which pick a row directly.
+fn readPlanExitNavEvent(fd: std.posix.fd_t, selected: *usize) !ApprovalNavEvent {
+    const ch = try readOneByte(fd);
+    switch (ch) {
+        '1', '2', '3' => {
+            selected.* = ch - '1';
+            return .select;
+        },
+        '\r', '\n' => return .select,
+        '\t' => return .right,
+        0x03, 0x04 => return .cancel,
+        'y', 'Y' => return .approve,
+        'a', 'A' => return .approve_always,
+        'n', 'N' => return .deny,
+        0x1b => return parseApprovalEscape(fd),
+        else => return .none,
+    }
+}
+
+pub fn runPlanExitOverlayLoop(plan_path: []const u8, bottom_margin_rows: usize) !PlanExitChoice {
+    const fd = std.Io.File.stdin().handle;
+    var selected: usize = 0;
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+
+    var shown_buf: [1024]u8 = undefined;
+    const shown_path = blk: {
+        const cwd = std.process.currentPathAlloc(rt.io, rt.gpa) catch break :blk displayPathInto(&shown_buf, plan_path, "");
+        defer rt.gpa.free(cwd);
+        break :blk displayPathInto(&shown_buf, plan_path, cwd);
+    };
+
+    while (true) {
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildPlanExitPanel(&panel, shown_path, selected, approvalRoom(surface.bottom_margin_rows));
+        surface.paint(&panel);
+        const nav = readPlanExitNavEvent(fd, &selected) catch {
+            surface.clear();
+            return .keep_planning;
+        };
+        switch (nav) {
+            .left => selected = if (selected == 0) PLAN_EXIT_LABELS.len - 1 else selected - 1,
+            .right => selected = (selected + 1) % PLAN_EXIT_LABELS.len,
+            else => {},
+        }
+        if (planExitChoiceForKey(nav, selected)) |choice| {
+            surface.clear();
+            return choice;
+        }
+    }
+}
+
+pub fn runInlinePlanExitPrompt(plan_path: []const u8) !PlanExitChoice {
+    const stdout = std_io.stdoutWriter();
+    const stdin = std_io.stdinReader();
+
+    try stdout.print("plan saved: {s}\n", .{plan_path});
+    try stdout.print("Select: 1) {s}  2) {s}  3) {s} [default: 3] > ", .{ PLAN_EXIT_LABELS[0], PLAN_EXIT_LABELS[1], PLAN_EXIT_LABELS[2] });
+
+    var buf: [24]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const b = stdin.readByte() catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (b == '\n' or b == '\r') break;
+        if (len < buf.len) {
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    try stdout.writeByte('\n');
+    return parsePlanExitLine(buf[0..len]);
+}
+
+/// The inline prompt's answer: `1`/`y`/`a` accept edits, `2` asks before
+/// each edit, anything else (an empty line included) keeps planning.
+pub fn parsePlanExitLine(line: []const u8) PlanExitChoice {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return .keep_planning;
+    return switch (trimmed[0]) {
+        '1', 'y', 'Y', 'a', 'A' => .accept_edits,
+        '2' => .ask_each_edit,
+        else => .keep_planning,
+    };
+}
+
+/// The plan dialog under the `plan` permission mode: the plan-review title
+/// and the saved plan's path, the question, then the two ways out of plan
+/// mode and the way to stay in it, numbered.
+fn buildPlanExitPanel(panel: *repl_panel.Panel, plan_path: []const u8, selected: usize, room: usize) void {
+    var left = room -| (3 + PLAN_EXIT_LABELS.len);
+    const show_question = takeRows(&left, 1);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = plan_path.len > 0 and takeRows(&left, 1);
+    const blank_before_question = show_question and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+
+    panel.rule(.accent);
+    panel.title("Plan review", .decision);
+    if (show_subject) panel.subject(plan_path);
+    if (blank_before_question) panel.blank();
+    if (show_question) panel.text(0, "Leave plan mode and carry out this plan?");
+    for (PLAN_EXIT_LABELS, 0..) |label, i| {
+        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to keep planning");
     panel.rule(.accent_dim);
 }
 
@@ -7319,7 +7761,7 @@ test "approval panel: rules, sand title, subject, command, numbered options, hin
             "\n" ++
             "Do you want to proceed?\n" ++
             "  1. Yes\n" ++
-            "  2. Yes, and don't ask again for commands starting with mkdir -p out\n" ++
+            "  2. Yes, and don't ask again for this command in this project\n" ++
             repl_panel.POINTER ++ " 3. No, and tell zcode what to do differently\n" ++
             "\n" ++
             "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now default)\n" ++
@@ -7414,6 +7856,66 @@ test "approval view previews an Edit exactly as its transcript block will show i
     try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "5       return a - b", view.diff_rows[4]);
 }
 
+test "approval view previews every hunk of a MultiEdit, not only its path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "calc.py", .data = "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n" });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    const edits =
+        \\[{"old_string":"def add(a, b):","new_string":"def plus(a, b):"},{"old_string":"def sub(a, b):","new_string":"def minus(a, b):"}]
+    ;
+    var args_buf: [1024]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "file_path={s}/calc.py;edits#{d}={s};", .{ dir, edits.len, edits });
+    var view: ApprovalView = undefined;
+    view.init("MultiEdit [MEDIUM]: edit file", .{ .tool_name = "MultiEdit", .args = args, .cwd = dir });
+    try testing.expectEqualStrings("Edit file", view.title);
+    try testing.expectEqualStrings("calc.py", view.subject);
+    try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+    var saw_first = false;
+    var saw_second = false;
+    for (view.diff_rows[0..view.diff_count]) |row| {
+        if (std.mem.endsWith(u8, row, "1 + def plus(a, b):")) saw_first = true;
+        if (std.mem.endsWith(u8, row, "4 + def minus(a, b):")) saw_second = true;
+    }
+    try testing.expect(saw_first);
+    try testing.expect(saw_second);
+}
+
+test "approval view previews a NotebookEdit's cell change" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data =
+        \\{"cells":[{"id":"aaa111","cell_type":"code","source":["x = 1\n","print(x)\n"]},{"id":"bbb222","cell_type":"code","source":"y = 2\n"}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    var args_buf: [1024]u8 = undefined;
+    {
+        const args = try std.fmt.bufPrint(&args_buf, "notebook_path={s}/nb.ipynb;cell_id=aaa111;new_source#14=x = 2\nprint(x);", .{dir});
+        var view: ApprovalView = undefined;
+        view.init("NotebookEdit [MEDIUM]: edit notebook", .{ .tool_name = "NotebookEdit", .args = args, .cwd = dir });
+        try testing.expectEqualStrings("nb.ipynb", view.subject);
+        try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+        var removed = false;
+        var added = false;
+        for (view.diff_rows[0..view.diff_count]) |row| {
+            if (std.mem.endsWith(u8, row, "1 - x = 1")) removed = true;
+            if (std.mem.endsWith(u8, row, "1 + x = 2")) added = true;
+        }
+        try testing.expect(removed);
+        try testing.expect(added);
+    }
+    {
+        // An inserted cell has no lines yet: everything is added.
+        const args = try std.fmt.bufPrint(&args_buf, "notebook_path={s}/nb.ipynb;cell_id=bbb222;edit_mode=insert;cell_type=code;new_source#5=z = 3;", .{dir});
+        var view: ApprovalView = undefined;
+        view.init("NotebookEdit [MEDIUM]: edit notebook", .{ .tool_name = "NotebookEdit", .args = args, .cwd = dir });
+        try testing.expectEqual(@as(usize, 1), view.diff_count);
+        try testing.expect(std.mem.endsWith(u8, view.diff_rows[0], "1 + z = 3"));
+    }
+}
+
 test "splitApprovalMessage separates the summary, the notes and the allow rule" {
     const lines = splitApprovalMessage("permission rule asks: r\nBash [HIGH]: rm -rf /tmp/x\nNote: careful\nSuggested allow-rules: Bash(rm:*)");
     try testing.expectEqualStrings("Bash", lines.tool_name);
@@ -7476,15 +7978,50 @@ test "parseApprovalMessage does not re-truncate a long body back down to ~256 by
 test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped label" {
     var buf: [200]u8 = undefined;
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for commands starting with npm run",
-        dontAskAgainLabel(&buf, "Bash", "Bash(npm run)"),
+        "Yes, and don't ask again for npm run commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(npm run)", "npm run build"),
     );
 
     var buf2: [200]u8 = undefined;
     try testing.expectEqualStrings(
         "Yes, and don't ask again for Bash this session",
-        dontAskAgainLabel(&buf2, "Bash", ""),
+        dontAskAgainLabel(&buf2, "Bash", "", "npm run build"),
     );
+}
+
+test "dontAskAgainLabel names the saved rule briefly: this command, or each segment's rule" {
+    var buf: [300]u8 = undefined;
+    // The rule is the whole command: the dialog shows it right above.
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for this command in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(sh ./benchtui-grant.sh)", "sh ./benchtui-grant.sh"),
+    );
+    // A compound command saves a rule per segment, and the row names them
+    // instead of repeating the whole command.
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for mkdir -p out and touch out/marker.txt in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)", "mkdir -p out && touch out/marker.txt"),
+    );
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for git status commands, npm run commands and make in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(git status) Bash(npm run) Bash(make)", "git -C /repo status --short && npm run build && make"),
+    );
+}
+
+test "approval panel wraps a long don't-ask-again label onto a second row" {
+    var view: ApprovalView = undefined;
+    view.init(
+        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt\nSuggested allow-rules: Bash(mkdir -p some/rather/long/output/directory) Bash(touch some/rather/long/output/directory/marker.txt)",
+        .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
+    );
+    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    buildApprovalPanel(&panel, &view, 0, null, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    // Nothing of the rule is cut: its end is on the row under the option.
+    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory\n" ++
+        "     and touch some/rather/long/output/directory/marker.txt in this project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory" ++ repl_panel.ELLIPSIS) == null);
 }
 
 test "plan review panel lists approve, discuss and cancel in that order" {
@@ -7818,7 +8355,7 @@ test "readPickerKey reports y and n as char events for one-key answers" {
 test "ask panel: a short question is the title and the choices a vertical list" {
     var panel = repl_panel.Panel.init(.{ .color = false }, 80);
     const choices = [_][]const u8{ "Alpha", "Beta" };
-    buildAskUserPanel(&panel, "Which library should we use?", &choices, null, 1, 30);
+    buildAskUserPanel(&panel, "Which library should we use?", &choices, null, 1, null, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
     const rule = comptime_str.repeat(repl_panel.RULE, 80);
@@ -7849,10 +8386,39 @@ test "trust gate panel: decision title, body lines, vertical choices, +N more pa
     try testing.expect(std.mem.indexOf(u8, text, "enter to select") != null);
 }
 
+test "ask panel: header as subject with the question's place, muted descriptions, multiSelect marks" {
+    ask_presentation.stamp("Which features?", "Features", &.{ "Auth", "Billing", "Search" }, &.{ "Sign in", "", "Full text" }, .{ .multi_select = true, .index = 2, .total = 3 });
+    defer ask_presentation.clear();
+    var details: ask_presentation.Details = .{};
+    try testing.expect(ask_presentation.lookup("Which features?", &details));
+    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    const choices = [_][]const u8{ "Auth", "Billing", "Search" };
+    buildAskUserPanel(&panel, "Which features?", &choices, &details, 0, 0b101, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expectEqualStrings("Which features?", panel.row(1));
+    try testing.expectEqualStrings("Features" ++ repl_panel.HINT_SEP ++ "question 2 of 3", panel.row(2));
+    // Marked options are filled; the descriptions share one column.
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.POINTER ++ " " ++ MULTI_SELECT_ON ++ " Auth    Sign in\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  " ++ MULTI_SELECT_OFF ++ " Billing\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  " ++ MULTI_SELECT_ON ++ " Search  Full text\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "space to mark") != null);
+}
+
+test "a multiSelect answer is the marked labels in list order" {
+    const choices = [_][]const u8{ "Auth", "Billing", "Search" };
+    const answer = try joinCheckedChoices(testing.allocator, &choices, 0b101);
+    defer testing.allocator.free(answer);
+    try testing.expectEqualStrings("Auth, Search", answer);
+    // The inline prompt's "3,1" picks the same set.
+    try testing.expectEqual(@as(?u64, 0b101), parseOptionNumberList("3,1", 3));
+    try testing.expectEqual(@as(?u64, null), parseOptionNumberList("1,4", 3));
+}
+
 test "ask panel wraps a long question under a Question title" {
     var panel = repl_panel.Panel.init(.{ .color = false }, 40);
     const choices = [_][]const u8{ "Yes", "No" };
-    buildAskUserPanel(&panel, "This question is a good deal longer than the forty columns this terminal has.", &choices, null, 0, 30);
+    buildAskUserPanel(&panel, "This question is a good deal longer than the forty columns this terminal has.", &choices, null, 0, null, 30);
     try testing.expectEqualStrings("Question", panel.row(1));
     try testing.expect(std.mem.startsWith(u8, panel.row(2), "This question"));
 }

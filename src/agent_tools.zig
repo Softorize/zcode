@@ -591,6 +591,14 @@ pub fn isTodoTool(name: []const u8) bool {
     return matchesToolName(name, &.{ "TodoRead", "todo_read", "TodoWrite", "todo_write" });
 }
 
+/// The checklist a TodoWrite call carries. The documented input is
+/// `{"todos":[{"content","status","activeForm"}]}`; zcode's own schema
+/// used to name the array `items`, and a call that still does is honoured.
+/// `todos` wins when a call somehow carries both.
+pub fn todoWriteItemsArg(args: []const u8) ?[]const u8 {
+    return tool_registry.getArg(args, "todos") orelse tool_registry.getArg(args, "items");
+}
+
 pub fn isModeControlTool(name: []const u8) bool {
     return matchesToolName(name, &.{ "EnterPlanMode", "enter_plan_mode", "ExitPlanMode", "exit_plan_mode" });
 }
@@ -2078,12 +2086,21 @@ fn buildApprovalDescription(allocator: std.mem.Allocator, out: []u8, name: []con
             // save (and, for a command with no known subcommand, a rule far
             // broader than the one it saved): the row must name the rule the
             // keypress persists, or it is not consent to it.
-            if (permission_grant_store.bashRuleContent(allocator, command) catch null) |rule_content| {
-                defer allocator.free(rule_content);
-                var rule_buf: [640]u8 = undefined;
-                if (std.fmt.bufPrint(&rule_buf, "Suggested allow-rules: {s}({s})", .{ name, rule_content }) catch null) |line| {
-                    appendApprovalLine(out, &pos, line);
-                }
+            //
+            // A compound command saves one rule per segment (see
+            // `permission_grant_store.bashRuleContents`), so the line lists
+            // each of them.
+            if (permission_grant_store.bashRuleContents(allocator, command) catch null) |rule_contents| {
+                defer permission_grant_store.freeRules(allocator, rule_contents);
+                var rule_buf: [1280]u8 = undefined;
+                var rw = std.Io.Writer.fixed(&rule_buf);
+                const complete = blk: {
+                    rw.writeAll("Suggested allow-rules:") catch break :blk false;
+                    for (rule_contents) |rule_content| rw.print(" {s}({s})", .{ name, rule_content }) catch break :blk false;
+                    break :blk true;
+                };
+                // A line cut short would name rules other than the ones saved.
+                if (complete) appendApprovalLine(out, &pos, rw.buffered());
             }
         }
     }
@@ -6542,12 +6559,16 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         return .{ .trace = trace, .answer = try ctx.allocator.dupe(u8, "") };
     }
 
-    // Interactive: ask each question in turn, building the trace output and
-    // capturing the first answer for the single-string accessor.
+    // Interactive: ask each question in turn -- one dialog per question,
+    // which shows its place in the call -- and build the trace output (what
+    // the model receives): a `question=`/`answer=` pair per question, a
+    // multiSelect answer being the picked labels joined with ", ".
     var out_sb = std_io.StringBuilder.init(ctx.allocator);
     defer out_sb.deinit();
-    var first_answer: ?[]u8 = null;
-    errdefer if (first_answer) |fa| ctx.allocator.free(fa);
+    // The answers again as one user turn: the only answer for a single
+    // question, `question: answer` per line for several.
+    var answers_sb = std_io.StringBuilder.init(ctx.allocator);
+    defer answers_sb.deinit();
 
     for (parsed.items, 0..) |q, qi| {
         const labels = try optionLabels(ctx.allocator, q.options);
@@ -6558,23 +6579,44 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         var descriptions: [ask_presentation.MAX_OPTIONS][]const u8 = undefined;
         const described = @min(q.options.len, descriptions.len);
         for (q.options[0..described], 0..) |opt, oi| descriptions[oi] = opt.description;
-        ask_presentation.stamp(q.question, q.header, labels[0..described], descriptions[0..described]);
+        ask_presentation.stamp(q.question, q.header, labels[0..described], descriptions[0..described], .{
+            .multi_select = q.multi_select and q.kind == .choice,
+            .index = qi + 1,
+            .total = parsed.items.len,
+        });
         defer ask_presentation.clear();
 
         const answer = try ctx.ask_user_fn.?(ctx.ask_user_ctx.?, ctx.allocator, q.question, labels);
         defer ctx.allocator.free(answer);
 
-        if (qi == 0) first_answer = try ctx.allocator.dupe(u8, answer);
-
         if (qi > 0) try out_sb.append('\n');
+        if (std.mem.eql(u8, answer, ask_presentation.DECLINED)) {
+            // Dismissed: the questions after it are not asked either, and
+            // the model is told so rather than handed an answer.
+            try out_sb.writer().print("question={s}\nerror=the user declined to answer; do not assume an answer", .{q.question});
+            const end = clock.nowSeconds();
+            const output = try out_sb.toOwnedSlice();
+            const trace = try buildToolTrace(ctx.allocator, name, args, .LOW, .denied, false, (end - start) * 1000, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, end, 1);
+            return .{ .trace = trace, .answer = try ctx.allocator.dupe(u8, "") };
+        }
         try out_sb.writer().print("question={s}\nanswer={s}", .{ q.question, answer });
+
+        if (parsed.items.len == 1) {
+            try answers_sb.appendSlice(answer);
+        } else {
+            if (qi > 0) try answers_sb.append('\n');
+            try answers_sb.writer().print("{s}: {s}", .{ q.question, answer });
+        }
     }
 
     const end = clock.nowSeconds();
+    const answers = try answers_sb.toOwnedSlice();
+    errdefer ctx.allocator.free(answers);
     const output = try out_sb.toOwnedSlice();
     const trace = try buildToolTrace(ctx.allocator, name, args, .LOW, .auto_approved, true, (end - start) * 1000, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, end, 0);
-    return .{ .trace = trace, .answer = first_answer orelse try ctx.allocator.dupe(u8, "") };
+    return .{ .trace = trace, .answer = answers };
 }
 
 /// Legacy fallback for payloads the structured parser cannot read (a bare
@@ -7073,7 +7115,7 @@ pub fn emitToolTraceToReporter(reporter: repl.ProgressReporter, call_name: []con
         // The checklist shows the call's own items: the tool's reply lists
         // the open ones only, so the items already done would be missing.
         if (reporter.emit_tool_output) |emit_tool| {
-            emit_tool(reporter.ctx, call_name, tool_registry.getArg(call_args, "items") orelse "", output);
+            emit_tool(reporter.ctx, call_name, todoWriteItemsArg(call_args) orelse "", output);
         }
     } else if (reporter.emit_tool_output) |emit_tool| {
         var detail_buf: [256]u8 = undefined;
@@ -9309,6 +9351,115 @@ test "AskUserQuestion reads a questions array that arrives as key=value args" {
     try testing.expect(std.mem.indexOf(u8, result.trace.output, "questions=") == null);
 }
 
+/// A scripted person answering AskUserQuestion dialogs: one answer per
+/// question in order, recording the shape each dialog was stamped with.
+const ScriptedAsker = struct {
+    answers: []const []const u8,
+    next: usize = 0,
+    shapes: [4]ask_presentation.Shape = undefined,
+    headers: [4][64]u8 = undefined,
+    header_lens: [4]usize = @splat(0),
+
+    fn ask(ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8 {
+        _ = choices;
+        const self: *ScriptedAsker = @ptrCast(@alignCast(ctx));
+        var details: ask_presentation.Details = .{};
+        if (ask_presentation.lookup(question, &details) and self.next < self.shapes.len) {
+            self.shapes[self.next] = details.shape;
+            const h = details.header();
+            @memcpy(self.headers[self.next][0..h.len], h);
+            self.header_lens[self.next] = h.len;
+        }
+        const answer = self.answers[self.next];
+        self.next += 1;
+        return allocator.dupe(u8, answer);
+    }
+};
+
+test "AskUserQuestion asks every question, marks multiSelect, and returns every answer" {
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const input_json =
+        \\{"questions":[
+        \\{"question":"Which library should we use?","header":"Library","multiSelect":false,
+        \\"options":[{"label":"Alpha","description":"The first choice"},{"label":"Beta","description":"The second choice"}]},
+        \\{"question":"Which features should ship?","header":"Features","multiSelect":true,
+        \\"options":[{"label":"Auth"},{"label":"Billing"},{"label":"Search"}]}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    defer parsed.deinit();
+    const args = try parse_helpers.argsToKvText(alloc, parsed.value);
+    defer alloc.free(args);
+
+    {
+        var asker = ScriptedAsker{ .answers = &.{ "Beta", "Auth, Search" } };
+        var ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+        ctx.interactive = true;
+        ctx.ask_user_ctx = @ptrCast(&asker);
+        ctx.ask_user_fn = ScriptedAsker.ask;
+
+        var result = try handleAskUserQuestionTool(ctx, "AskUserQuestion", args);
+        defer result.trace.deinit(alloc);
+        defer result.deinitAnswer(alloc);
+
+        // Both questions were put to the person, each knowing its place and
+        // whether it takes several picks.
+        try testing.expectEqual(@as(usize, 2), asker.next);
+        try testing.expectEqualStrings("Library", asker.headers[0][0..asker.header_lens[0]]);
+        try testing.expect(!asker.shapes[0].multi_select);
+        try testing.expectEqual(@as(usize, 1), asker.shapes[0].index);
+        try testing.expectEqual(@as(usize, 2), asker.shapes[0].total);
+        try testing.expect(asker.shapes[1].multi_select);
+        try testing.expectEqual(@as(usize, 2), asker.shapes[1].index);
+
+        // What the model receives: every question with its answer, the
+        // multiSelect one as the picked labels joined with ", ".
+        try testing.expect(result.trace.executed);
+        try testing.expectEqualStrings(
+            "question=Which library should we use?\nanswer=Beta\nquestion=Which features should ship?\nanswer=Auth, Search",
+            result.trace.output,
+        );
+        try testing.expectEqualStrings("Which library should we use?: Beta\nWhich features should ship?: Auth, Search", result.answer);
+    }
+
+    {
+        // Dismissed at the first question: nothing is assumed and the
+        // second question is not asked.
+        var asker = ScriptedAsker{ .answers = &.{ask_presentation.DECLINED} };
+        var ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+        ctx.interactive = true;
+        ctx.ask_user_ctx = @ptrCast(&asker);
+        ctx.ask_user_fn = ScriptedAsker.ask;
+
+        var result = try handleAskUserQuestionTool(ctx, "AskUserQuestion", args);
+        defer result.trace.deinit(alloc);
+        defer result.deinitAnswer(alloc);
+        try testing.expectEqual(@as(usize, 1), asker.next);
+        try testing.expect(!result.trace.executed);
+        try testing.expect(std.mem.indexOf(u8, result.trace.output, "declined to answer") != null);
+        try testing.expect(std.mem.indexOf(u8, result.trace.output, "answer=") == null);
+    }
+}
+
 test "autoAllowBashIfSandboxed approves only a call that really runs sandboxed" {
     const alloc = testing.allocator;
     const config_mod = @import("core/config.zig");
@@ -9607,6 +9758,23 @@ test "the suggested allow-rule row names exactly the rule a persisting approval 
         const desc = buildApprovalDescription(testing.allocator, &buf, "Bash", args, .MEDIUM);
         try testing.expect(std.mem.indexOf(u8, desc, expected) != null);
     }
+}
+
+// A compound command is judged segment by segment, so what a persisting
+// approval saves -- and what the row names -- is a rule per segment, never
+// one rule for the whole text (which no later segment check would match).
+test "the suggested allow-rule row for a compound command names the per-segment rules saved" {
+    const args = "command=mkdir -p out && touch out/marker.txt";
+    const rules = (try permission_grant_store.rulesFor(testing.allocator, "Bash", args)) orelse
+        return error.TestUnexpectedResult;
+    defer permission_grant_store.freeRules(testing.allocator, rules);
+    try testing.expectEqual(@as(usize, 2), rules.len);
+    try testing.expectEqualStrings("Bash(mkdir -p out)", rules[0]);
+    try testing.expectEqualStrings("Bash(touch out/marker.txt)", rules[1]);
+
+    var buf: [4096]u8 = undefined;
+    const desc = buildApprovalDescription(testing.allocator, &buf, "Bash", args, .MEDIUM);
+    try testing.expect(std.mem.indexOf(u8, desc, "Suggested allow-rules: Bash(mkdir -p out) Bash(touch out/marker.txt)") != null);
 }
 
 test "webFetchSuggestionNote: non-preapproved host yields a domain suggestion" {

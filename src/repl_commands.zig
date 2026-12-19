@@ -325,6 +325,13 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         runtime.auto_approve_high = runtime.original_auto_approve_high;
         return null;
     }
+    if (std.mem.eql(u8, command, "__consume_plan_from_reply")) {
+        // ExitPlanMode came with no `plan` argument this turn, so the plan
+        // is the reply the model streamed with it.
+        if (!runtime.plan_from_reply) return null;
+        runtime.plan_from_reply = false;
+        return @as(?[]u8, try allocator.dupe(u8, "1"));
+    }
     if (std.mem.eql(u8, command, "__consume_requested_mode")) {
         const requested = runtime.requested_mode orelse return null;
         runtime.requested_mode = null;

@@ -1,0 +1,78 @@
+{
+ "id": "tool-multiedit",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "calc.py": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll rename the functions.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_me1",
+      "name": "MultiEdit",
+      "input": {
+       "file_path": "calc.py",
+       "edits": [
+        {
+         "old_string": "def add(a, b):",
+         "new_string": "def plus(a, b):"
+        },
+        {
+         "old_string": "def sub(a, b):",
+         "new_string": "def minus(a, b):"
+        },
+        {
+         "old_string": "def mul(a, b):\n    return a * b",
+         "new_string": "def times(a, b):\n    # multiply\n    return a * b"
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Renamed. MARKER-MULTIEDIT-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Rename them."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MULTIEDIT-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

@@ -134,7 +134,14 @@ pub const Option = struct {
     /// Pad the label to this many cells so a list's descriptions line up.
     /// 0 = no padding.
     label_cells: usize = 0,
+    /// A label too long for its row continues on a second row, under its
+    /// first character, instead of being cut there. (Only for an option
+    /// with no description.)
+    wrap: bool = false,
 };
+
+/// Most rows a wrapping option's label takes.
+pub const OPTION_WRAP_MAX_ROWS: usize = 2;
 
 /// A panel's rows, painted and clipped, in top-to-bottom order.
 pub const Panel = struct {
@@ -267,6 +274,7 @@ pub const Panel = struct {
     /// plain label otherwise; a muted `N. ` before the label when numbered
     /// and a muted description after it.
     pub fn option(self: *Panel, opt: Option) void {
+        if (self.optionRows(opt) > 1) return self.wrappedOption(opt);
         if (!self.begin()) return;
         if (opt.selected) {
             self.styleOn(self.style.sgr(.brand_accent));
@@ -296,6 +304,83 @@ pub const Panel = struct {
             self.clipped(opt.description);
         }
         self.end();
+    }
+
+    /// The cells in front of an option's label: the pointer or its two
+    /// spaces, then the muted number when there is one.
+    fn optionLabelIndent(opt: Option) usize {
+        var cells: usize = 2;
+        if (opt.number) |n| {
+            var num_buf: [24]u8 = undefined;
+            const num: []const u8 = std.fmt.bufPrint(&num_buf, "{d}. ", .{n}) catch "";
+            cells += num.len;
+        }
+        return cells;
+    }
+
+    /// How many rows `option(opt)` adds: one, or up to
+    /// `OPTION_WRAP_MAX_ROWS` for a wrapping label that does not fit.
+    pub fn optionRows(self: *const Panel, opt: Option) usize {
+        if (!opt.wrap or opt.description.len > 0) return 1;
+        const indent = optionLabelIndent(opt);
+        if (self.width <= indent + 8) return 1;
+        const avail = self.width - indent;
+        var clean_buf: [4 * 1024]u8 = undefined;
+        var rest: []const u8 = sanitize(opt.label, &clean_buf, false);
+        var rows: usize = 0;
+        while (rest.len > 0 and rows < OPTION_WRAP_MAX_ROWS) : (rows += 1) {
+            const piece = nextWrapPiece(rest, avail);
+            rest = std.mem.trimStart(u8, rest[piece.next..], " ");
+        }
+        return @max(rows, 1);
+    }
+
+    /// An option whose label wraps: the first row as `option` paints it,
+    /// the rest of the label on the next row under the label's first
+    /// character, cut with `…` when even that row cannot hold it.
+    fn wrappedOption(self: *Panel, opt: Option) void {
+        const indent = optionLabelIndent(opt);
+        const avail = self.width - indent;
+        var clean_buf: [4 * 1024]u8 = undefined;
+        var rest: []const u8 = sanitize(opt.label, &clean_buf, false);
+        var row_index: usize = 0;
+        while (rest.len > 0 and row_index < OPTION_WRAP_MAX_ROWS) : (row_index += 1) {
+            if (!self.begin()) return;
+            if (row_index == 0) {
+                if (opt.selected) {
+                    self.styleOn(self.style.sgr(.brand_accent));
+                    self.raw(POINTER);
+                    self.raw(" ");
+                    self.row_cells += 2;
+                    self.styleOff();
+                } else {
+                    self.pad(2);
+                }
+                if (opt.number) |n| {
+                    var num_buf: [24]u8 = undefined;
+                    const num = std.fmt.bufPrint(&num_buf, "{d}. ", .{n}) catch "";
+                    self.styleOn(self.style.sgr(.dim));
+                    self.clipped(num);
+                    self.styleOff();
+                }
+            } else {
+                self.pad(indent);
+            }
+            const piece = nextWrapPiece(rest, avail);
+            const remaining = std.mem.trimStart(u8, rest[piece.next..], " ");
+            const last_row = row_index + 1 == OPTION_WRAP_MAX_ROWS;
+            if (opt.selected) self.styleOn(self.style.sgr(.brand_accent));
+            if (last_row and remaining.len > 0) {
+                self.clipped(rest);
+            } else {
+                const shown = std.mem.trimEnd(u8, rest[0..piece.end], " ");
+                self.raw(shown);
+                self.row_cells += wcwidth.displayWidth(shown);
+            }
+            if (opt.selected) self.styleOff();
+            self.end();
+            rest = remaining;
+        }
     }
 
     /// The muted hint row: the keys the panel answers to.

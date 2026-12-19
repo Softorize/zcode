@@ -1409,6 +1409,38 @@ test "an unknown command's notice names it and says where the commands are" {
 /// what happened, then what to do next. Hangs under the plan's reply.
 const PLAN_NOT_APPROVED_NOTE = "  " ++ figures.CONNECTOR ++ "  plan not approved " ++ "\xc2\xb7" ++ " ask for changes, or plan again";
 
+/// The plan dialog under the `plan` permission mode closed without leaving
+/// it: still planning, and what to do next.
+const PLAN_KEEP_PLANNING_NOTE = "  " ++ figures.CONNECTOR ++ "  plan not approved " ++ "\xc2\xb7" ++ " still in plan mode, say what to change";
+
+/// What the transcript says once the plan dialog under the `plan`
+/// permission mode is answered.
+fn planExitNote(choice: repl_overlay_mod.PlanExitChoice) []const u8 {
+    return switch (choice) {
+        .accept_edits => "  " ++ figures.CONNECTOR ++ "  plan approved " ++ "\xc2\xb7" ++ " accept edits on",
+        .ask_each_edit => "  " ++ figures.CONNECTOR ++ "  plan approved " ++ "\xc2\xb7" ++ " zcode asks before each edit",
+        .keep_planning => PLAN_KEEP_PLANNING_NOTE,
+    };
+}
+
+/// The permission mode a plan-dialog answer leaves the session in, or null
+/// when it stays in `plan`.
+fn permissionModeAfterPlanExit(choice: repl_overlay_mod.PlanExitChoice) ?permission_decision.Mode {
+    return switch (choice) {
+        .accept_edits => .acceptEdits,
+        .ask_each_edit => .default,
+        .keep_planning => null,
+    };
+}
+
+test "the plan dialog under the plan permission mode leaves it for the mode it names, or stays" {
+    try std.testing.expectEqual(permission_decision.Mode.acceptEdits, permissionModeAfterPlanExit(.accept_edits).?);
+    try std.testing.expectEqual(permission_decision.Mode.default, permissionModeAfterPlanExit(.ask_each_edit).?);
+    try std.testing.expect(permissionModeAfterPlanExit(.keep_planning) == null);
+    try std.testing.expect(std.mem.indexOf(u8, planExitNote(.accept_edits), "accept edits on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, planExitNote(.keep_planning), "still in plan mode") != null);
+}
+
 /// `path` shown relative to `workspace` when it lies inside it.
 fn workspaceRelativePath(path: []const u8, workspace: []const u8) []const u8 {
     if (workspace.len == 0 or !std.mem.startsWith(u8, path, workspace)) return path;
@@ -9906,6 +9938,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             if (transformed_from_command and options.yolo_mode and std.mem.startsWith(u8, line, "Execute the approved implementation plan now.")) {
                 synthetic_prompt = try std.fmt.allocPrint(allocator, "{s} [yolo] auto-approved plan -> executing", .{options.prompt_label});
                 try transcript.appendLine(allocator, synthetic_prompt.?);
+            } else if (transformed_from_command and std.mem.startsWith(u8, line, "Execute the approved implementation plan now.")) {
+                // The request carries the whole plan; the transcript has
+                // just shown it, so the user bar says what was asked.
+                try appendInputLine(allocator, &transcript, options.prompt_label, "Carry out the approved plan", options.ui_legacy_transcript);
             } else {
                 try appendInputLine(allocator, &transcript, options.prompt_label, line, options.ui_legacy_transcript);
             }
@@ -11108,13 +11144,28 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             pushPromptNotice(&prompt_notifications, "Stash auto-restored", "restored the stashed draft after the previous submit", "stash", .plain);
             syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
         }
+        // ExitPlanMode under the `plan` permission mode: the plan review
+        // below runs for it, while the session mode stays as it is (the
+        // permission mode is what plans; the status line shows only it).
+        var plan_exit_review = false;
+        // ExitPlanMode with no `plan` argument: the plan is the reply it
+        // came with, which streamed onto the screen already.
+        var plan_already_shown = false;
         if (handler.command) |cmd_cb| {
             const maybe_requested_mode = cmd_cb(handler.ctx, allocator, "__consume_requested_mode") catch null;
             if (maybe_requested_mode) |requested_mode| {
                 defer allocator.free(requested_mode);
                 if (parseModeName(requested_mode)) |parsed| {
-                    mode = parsed;
+                    if (parsed == .planning and permission_mode_active and permission_mode == .plan) {
+                        plan_exit_review = true;
+                    } else {
+                        mode = parsed;
+                    }
                 }
+            }
+            if (cmd_cb(handler.ctx, allocator, "__consume_plan_from_reply") catch null) |flag| {
+                allocator.free(flag);
+                plan_already_shown = plan_exit_review or mode == .planning;
             }
             // commands-34 (/goal): end-of-turn check for an active goal.
             // Auto-queues another turn (via the existing queued_prompt
@@ -11150,7 +11201,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 appendThinkingIndicator(allocator, &transcript, handler, options.show_transcript);
             }
             if (!try repl_agent_mod.appendTurnNotice(allocator, &transcript, output)) {
-                try appendAssistantTranscriptOutput(allocator, &transcript, output);
+                if (!plan_already_shown) try appendAssistantTranscriptOutput(allocator, &transcript, output);
             }
             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
@@ -11175,7 +11226,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         }
 
-        if (mode == .planning) {
+        if (mode == .planning or plan_exit_review) {
+            // ExitPlanMode while the PERMISSION mode is `plan` (the flag,
+            // a settings defaultMode, Shift+Tab) lands here too. That plan
+            // mode is the permission mode's, so the dialog's answer moves
+            // the permission mode, and the session mode is left alone.
+            const under_plan_permission = plan_exit_review or (permission_mode_active and permission_mode == .plan);
+            if (under_plan_permission) mode = .execution;
             // Skip plan review when the last turn produced no real
             // output: either the model errored out (ConnectionTimeout,
             // rate-limit, etc), returned an empty body, or the agent
@@ -11217,6 +11274,47 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 if (!options.yolo_mode) {
                     try writer.print("plan saved: {s}\n", .{plan_path});
                 }
+            }
+
+            if (under_plan_permission) {
+                const choice = if (use_fullscreen)
+                    try repl_overlay_mod.runPlanExitOverlayLoop(plan_path, options.bottom_margin_rows)
+                else
+                    try repl_overlay_mod.runInlinePlanExitPrompt(plan_path);
+                const note = planExitNote(choice);
+                if (permissionModeAfterPlanExit(choice)) |next_mode| {
+                    // Approved: the permission mode moves to the one the
+                    // answer named (the status line reads it every frame),
+                    // and the plan runs under it. No `plan_approved`
+                    // override: "ask before each edit" has to ask.
+                    permission_mode = next_mode;
+                    options.live_permission_mode = permission_mode;
+                    pushPermissionModeToRuntime(handler, allocator, permission_mode);
+                    const generated = buildApprovedPlanExecutionPrompt(allocator, latest_plan_path.?) catch |err| switch (err) {
+                        error.PlanFileNotFound => {
+                            setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
+                            if (use_fullscreen) {
+                                try transcript.appendLine(allocator, note);
+                                try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
+                            }
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    if (queued_prompt) |existing| allocator.free(existing);
+                    queued_prompt = generated;
+                    queued_prompt_restore_to_editor = false;
+                    setHint(&runtime_hint_buf, &runtime_hint_len, "running: executing approved plan");
+                } else {
+                    setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
+                }
+                if (use_fullscreen) {
+                    try transcript.appendLine(allocator, note);
+                    try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
+                } else {
+                    try writer.print("{s}\n", .{std.mem.trimStart(u8, note, " " ++ figures.CONNECTOR)});
+                }
+                continue;
             }
 
             {

@@ -1875,6 +1875,15 @@ pub const AgentRuntime = struct {
     /// final_text so repl.zig's planning overlay opens on a real
     /// plan instead of guessing from heuristic text matching.
     pending_plan_markdown: ?[]u8 = null,
+    /// An ExitPlanMode call was accepted this round. With no `plan`
+    /// argument the plan is the reply it came with ("give the plan in your
+    /// reply, then call this tool with no input"), so the turn still ends
+    /// here, on that reply, and the REPL opens the review on it.
+    plan_exit_requested: bool = false,
+    /// That ExitPlanMode carried no `plan` argument: the plan is the reply
+    /// that came with it, already on screen. The REPL reads and clears it
+    /// (`__consume_plan_from_reply`) so it does not print the plan twice.
+    plan_from_reply: bool = false,
     current_reporter: ?repl.ProgressReporter = null,
     /// bundled-skills-03/17: the tool-surface restriction (`allowed-tools`/
     /// `disallowed-tools` frontmatter) of the most recently run skill, enforced
@@ -4628,6 +4637,10 @@ pub const AgentRuntime = struct {
             try self.appendTrace(&traces, trace);
         }
 
+        // An ExitPlanMode left over from a turn that ended some other way
+        // must not end this one after its first round.
+        self.plan_exit_requested = false;
+        self.plan_from_reply = false;
         var rounds: usize = 0;
         // Model round trips actually made this turn -- what `TurnResult.rounds`
         // reports and what `--max-turns` is measured against. Deliberately
@@ -7336,6 +7349,12 @@ pub const AgentRuntime = struct {
                     self.allocator.free(final_text);
                     final_text = plan_md;
                     self.pending_plan_markdown = null;
+                    self.plan_exit_requested = false;
+                    emitProgress(reporter, "plan ready for approval");
+                    break;
+                }
+                if (self.plan_exit_requested) {
+                    self.plan_exit_requested = false;
                     emitProgress(reporter, "plan ready for approval");
                     break;
                 }
@@ -8887,26 +8906,47 @@ pub const AgentRuntime = struct {
         return result.trace;
     }
 
+    /// True when the permission mode the gate decides under is `plan`: the
+    /// `--permission-mode plan` flag, a settings `defaultMode` of `plan`, or
+    /// Shift+Tab cycling into it (pushed here as `permission_mode_override`).
+    fn permissionModeIsPlan(self: *const AgentRuntime) bool {
+        const live = self.permission_mode_override orelse permission_decision_mod.modeFromString(self.cfg.approval_mode);
+        return live == .plan;
+    }
+
     fn handleModeControlTool(self: *AgentRuntime, name: []const u8, args: []const u8, current_mode: *repl.SessionMode) !ToolTrace {
         const start = clock.nowSeconds();
         const effective_mode = agent_tools.effectiveMode(self.active_agent, current_mode.*);
         const is_enter = agent_tools.matchesToolName(name, &.{ "EnterPlanMode", "enter_plan_mode" });
+        // Two things plan: zcode's own planning session mode, and the `plan`
+        // permission mode. A session started in the permission mode is
+        // planning too, so ExitPlanMode is its way out -- refusing it there
+        // left the session in plan mode with no dialog to leave it by.
+        const planning = effective_mode == .planning or self.permissionModeIsPlan();
 
         const rendered = blk: {
             if (is_enter) {
-                current_mode.* = .planning;
-                self.requested_mode = .planning;
-                if (effective_mode == .planning) {
+                // Under the `plan` permission mode nothing is asked of the
+                // REPL: a planning session-mode request there is how
+                // ExitPlanMode asks for the plan review, and entering is
+                // not that.
+                if (effective_mode == .planning or !self.permissionModeIsPlan()) {
+                    current_mode.* = .planning;
+                    self.requested_mode = .planning;
+                }
+                if (planning) {
                     break :blk try self.allocator.dupe(u8, "planning mode already active");
                 }
                 break :blk try self.allocator.dupe(u8, "planning mode entered: continue with read-only investigation and produce a concrete implementation plan");
             }
 
-            if (effective_mode != .planning) {
+            if (!planning) {
                 break :blk try self.allocator.dupe(u8, "ExitPlanMode is only valid while planning. Enter planning mode first.");
             }
 
             self.requested_mode = .planning;
+            self.plan_exit_requested = true;
+            self.plan_from_reply = true;
 
             // Capture the `plan` argument (when present) so the agent
             // loop can end the turn with it as final_text. The REPL's
@@ -8918,10 +8958,11 @@ pub const AgentRuntime = struct {
                 if (trimmed.len > 0) {
                     if (self.pending_plan_markdown) |old| self.allocator.free(old);
                     self.pending_plan_markdown = try self.allocator.dupe(u8, trimmed);
+                    self.plan_from_reply = false;
                 }
             }
 
-            break :blk try self.allocator.dupe(u8, "plan accepted: the REPL will open the approval overlay once this turn ends");
+            break :blk try self.allocator.dupe(u8, "plan submitted for review: the user approves it or asks for changes once this turn ends");
         };
         errdefer self.allocator.free(rendered);
 
@@ -8930,8 +8971,8 @@ pub const AgentRuntime = struct {
             .name = try self.allocator.dupe(u8, name),
             .args = try self.allocator.dupe(u8, args),
             .risk = .LOW,
-            .approval_state = if (!is_enter and effective_mode != .planning) .denied else .auto_approved,
-            .executed = is_enter or effective_mode == .planning,
+            .approval_state = if (!is_enter and !planning) .denied else .auto_approved,
+            .executed = is_enter or planning,
             .duration_ms = (end - start) * 1000,
             .output = rendered,
         };
@@ -8959,7 +9000,7 @@ pub const AgentRuntime = struct {
         const output = if (agent_tools.matchesToolName(name, &.{ "TodoRead", "todo_read" }))
             try todos_mod.read(self.allocator, &self.snapshot)
         else blk: {
-            const items = tool_registry.getArg(args, "items") orelse {
+            const items = agent_tools.todoWriteItemsArg(args) orelse {
                 const end = clock.nowSeconds();
                 return ToolTrace{
                     .name = try self.allocator.dupe(u8, name),
@@ -8968,7 +9009,7 @@ pub const AgentRuntime = struct {
                     .approval_state = .auto_approved,
                     .executed = false,
                     .duration_ms = (end - start) * 1000,
-                    .output = try self.allocator.dupe(u8, "Error: missing required 'items' argument for TodoWrite"),
+                    .output = try self.allocator.dupe(u8, "Error: missing required 'todos' argument for TodoWrite"),
                 };
             };
             break :blk try todos_mod.write(self.allocator, &self.snapshot, items);
@@ -19776,4 +19817,108 @@ test "bench-r22: the stall guard refuses exactly the tools its directive tells t
         try testing.expect(isWebResearchTool(name));
         try testing.expect(!refused(name));
     }
+}
+
+test "ExitPlanMode is honoured under the plan permission mode, not only the planning session mode" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // `--permission-mode plan` (or Shift+Tab into it): the session mode is
+    // still `execution`, and the call must open the review, not be refused.
+    h.runtime.permission_mode_override = .plan;
+    var mode: repl.SessionMode = .execution;
+    {
+        const plan = "# Plan\n\n1. Read the code";
+        const plan_args = try std.fmt.allocPrint(alloc, "plan#{d}={s}", .{ plan.len, plan });
+        defer alloc.free(plan_args);
+        var trace = try h.runtime.handleModeControlTool("ExitPlanMode", plan_args, &mode);
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(types.ApprovalState.auto_approved, trace.approval_state);
+        try testing.expectEqual(repl.SessionMode.planning, h.runtime.requested_mode.?);
+        try testing.expectEqualStrings("# Plan\n\n1. Read the code", h.runtime.pending_plan_markdown.?);
+        try testing.expect(h.runtime.plan_exit_requested);
+        try testing.expect(!h.runtime.plan_from_reply);
+    }
+    alloc.free(h.runtime.pending_plan_markdown.?);
+    h.runtime.pending_plan_markdown = null;
+    h.runtime.requested_mode = null;
+    h.runtime.plan_exit_requested = false;
+
+    // No `plan` argument: the plan is the reply the call came with, and the
+    // turn still ends on it.
+    {
+        var trace = try h.runtime.handleModeControlTool("ExitPlanMode", "", &mode);
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expect(h.runtime.plan_exit_requested);
+        try testing.expect(h.runtime.plan_from_reply);
+        try testing.expect(h.runtime.pending_plan_markdown == null);
+    }
+    h.runtime.plan_from_reply = false;
+    h.runtime.requested_mode = null;
+    h.runtime.plan_exit_requested = false;
+
+    // EnterPlanMode while the permission mode already plans asks nothing of
+    // the REPL (a planning request there is how the review is asked for).
+    {
+        var trace = try h.runtime.handleModeControlTool("EnterPlanMode", "", &mode);
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expect(h.runtime.requested_mode == null);
+        try testing.expectEqual(repl.SessionMode.execution, mode);
+    }
+
+    // Out of plan mode altogether, the call is still refused.
+    h.runtime.permission_mode_override = .acceptEdits;
+    {
+        var trace = try h.runtime.handleModeControlTool("ExitPlanMode", "plan=# Plan", &mode);
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "only valid while planning") != null);
+        try testing.expect(h.runtime.requested_mode == null);
+        try testing.expect(h.runtime.pending_plan_markdown == null);
+    }
+}
+
+test "TodoWrite accepts the documented todos shape and the older items shape" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const list =
+        \\[{"content":"Read the code","status":"completed","activeForm":"Reading the code"},{"content":"Fix the bug","status":"in_progress","activeForm":"Fixing the bug"},{"content":"Run the tests","status":"pending","activeForm":"Running the tests"}]
+    ;
+    inline for (.{ "todos", "items" }) |key| {
+        const args = try std.fmt.allocPrint(alloc, "{s}#{d}={s}", .{ key, list.len, list });
+        defer alloc.free(args);
+        try testing.expectEqualStrings(list, agent_tools.todoWriteItemsArg(args).?);
+        var trace = try h.runtime.handleTodoTool("TodoWrite", args);
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "missing required") == null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Run the tests") != null);
+    }
+
+    // Neither key: the refusal names the documented one.
+    var missing = try h.runtime.handleTodoTool("TodoWrite", "foo=bar");
+    defer missing.deinit(alloc);
+    try testing.expect(!missing.executed);
+    try testing.expect(std.mem.indexOf(u8, missing.output, "'todos'") != null);
 }

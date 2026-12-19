@@ -28,6 +28,9 @@ const rt = @import("zcode_runtime");
 const std_io = @import("std_io.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const command_prefix = @import("command_prefix.zig");
+const bash_ast = @import("bash_ast.zig");
+const bash_read_only = @import("bash_read_only.zig");
+const bash_segment_permission = @import("bash_segment_permission.zig");
 // `arg_parse` directly rather than `tools/registry.zig`, which re-exports the
 // same `getArg`: the registry pulls in the tool implementations, and this
 // module is reached FROM the tool dispatch path.
@@ -82,6 +85,100 @@ pub fn ruleFor(
     const content = (try bashRuleContent(allocator, command)) orelse return null;
     defer allocator.free(content);
     return try std.fmt.allocPrint(allocator, "Bash({s})", .{content});
+}
+
+/// Every rule to save for an approved call, or null when none can be
+/// derived. One rule for everything but a compound Bash command, which gets
+/// one per segment (`bashRuleContents`). Caller owns the slice and each
+/// rule; free with `freeRules`.
+pub fn rulesFor(
+    allocator: std.mem.Allocator,
+    tool_name: []const u8,
+    args: []const u8,
+) !?[][]u8 {
+    if (!persistsAcrossSessions(tool_name)) return null;
+    const is_bash = std.mem.eql(u8, tool_name, "Bash") or std.mem.eql(u8, tool_name, "bash") or std.mem.eql(u8, tool_name, "shell");
+    if (!is_bash) {
+        const one = (try ruleFor(allocator, tool_name, args)) orelse return null;
+        errdefer allocator.free(one);
+        const list = try allocator.alloc([]u8, 1);
+        list[0] = one;
+        return list;
+    }
+    const command = arg_parse.getArg(args, "command") orelse return null;
+    const contents = (try bashRuleContents(allocator, command)) orelse return null;
+    defer freeRules(allocator, contents);
+    const list = try allocator.alloc([]u8, contents.len);
+    var filled: usize = 0;
+    errdefer {
+        for (list[0..filled]) |r| allocator.free(r);
+        allocator.free(list);
+    }
+    for (contents) |content| {
+        list[filled] = try std.fmt.allocPrint(allocator, "Bash({s})", .{content});
+        filled += 1;
+    }
+    return list;
+}
+
+pub fn freeRules(allocator: std.mem.Allocator, rules: [][]u8) void {
+    for (rules) |r| allocator.free(r);
+    allocator.free(rules);
+}
+
+/// The contents of the `Bash(...)` rules that record an approval of
+/// `command`, or null when none can be derived safely. Caller owns the
+/// result; free with `freeRules`.
+///
+/// A single command gets the one rule `bashRuleContent` derives. A compound
+/// or piped command is never matched as a whole: `bash_segment_permission`
+/// judges each segment against the rules on its own, so a rule naming the
+/// whole text admitted nothing the next time the same command came. It
+/// gets one rule per segment instead -- each derived the way a single
+/// command's is, read-only segments skipped because they need no rule --
+/// so the same command runs unasked next time, segment by segment. A
+/// subshell or command group, a command the analyzer cannot read, or any
+/// segment with no safe rule gives null, and the grant stays
+/// session-scoped.
+pub fn bashRuleContents(allocator: std.mem.Allocator, command: []const u8) !?[][]u8 {
+    if (!bash_segment_permission.isCompoundOrPiped(command)) {
+        const one = (try bashRuleContent(allocator, command)) orelse return null;
+        errdefer allocator.free(one);
+        const list = try allocator.alloc([]u8, 1);
+        list[0] = one;
+        return list;
+    }
+    var analysis = try bash_ast.analyze(allocator, command);
+    defer analysis.deinit(allocator);
+    if (analysis.parse_aborted or analysis.structure.has_subshell or analysis.structure.has_command_group) return null;
+
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |r| allocator.free(r);
+        out.deinit(allocator);
+    }
+    for (analysis.structure.segments) |segment| {
+        const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+        if (trimmed.len == 0 or bash_read_only.isReadOnly(trimmed)) continue;
+        const content = (try bashRuleContent(allocator, trimmed)) orelse {
+            for (out.items) |r| allocator.free(r);
+            out.deinit(allocator);
+            return null;
+        };
+        const seen = for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, content)) break true;
+        } else false;
+        if (seen) {
+            allocator.free(content);
+            continue;
+        }
+        try out.append(allocator, content);
+    }
+    if (out.items.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 /// The content of the `Bash(...)` rule that records an approval of `command`,
@@ -206,13 +303,13 @@ pub fn record(
     args: []const u8,
 ) void {
     if (repo_root.len == 0) return;
-    const rule = (ruleFor(allocator, tool_name, args) catch null) orelse return;
-    defer allocator.free(rule);
+    const rules = (rulesFor(allocator, tool_name, args) catch null) orelse return;
+    defer freeRules(allocator, rules);
 
     const path = std.fs.path.join(allocator, &.{ repo_root, ".claude", "settings.local.json" }) catch return;
     defer allocator.free(path);
 
-    appendAllowRule(allocator, path, rule) catch return;
+    for (rules) |rule| appendAllowRule(allocator, path, rule) catch return;
 }
 
 /// Read-modify-write `permissions.allow` in `settings_path`, appending
