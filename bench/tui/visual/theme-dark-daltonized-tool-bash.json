@@ -1,0 +1,65 @@
+{
+ "id": "theme-dark-daltonized-tool-bash",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 120,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_theme": "dark-daltonized"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll run the command.",
+    "tool_use": [
+     {
+      "id": "toolu_b1",
+      "name": "Bash",
+      "input": {
+       "command": "mkdir -p out && touch out/marker.txt",
+       "description": "Create a marker file"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "assistant",
+    "text": "The marker file is in place. MARKER-BASH-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Run it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-BASH-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

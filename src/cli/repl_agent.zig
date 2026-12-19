@@ -314,10 +314,10 @@ fn writeInlineReplyGutter(w: *std.Io.Writer, state: *SpinnerState, line: []const
     if (std.mem.trim(u8, line, " \t\r").len == 0) return;
     if (bullet_pending.*) {
         bullet_pending.* = false;
-        const color = repl_panel.activeStyle().color;
-        if (color) w.writeAll(repl_markdown.ANSI_BOLD) catch {};
+        const style = repl_panel.activeStyle();
+        w.writeAll(style.sgr(.bold)) catch {};
         w.writeAll(figures.toolCallGlyph()) catch {};
-        if (color) w.writeAll(repl_markdown.ANSI_RESET) catch {};
+        w.writeAll(style.sgr(.reset)) catch {};
         w.writeByte(' ') catch {};
     } else {
         w.writeAll("  ") catch {};
@@ -1066,7 +1066,7 @@ fn hintForHttpStatus(status: []const u8) ?[]const u8 {
 /// has it, like the collapsed thinking line in fullscreen.
 pub fn writeInlineThinkingSummary(writer: anytype, summary: []const u8, options: anytype) !void {
     if (summary.len == 0) return;
-    const color = repl_markdown.shouldUseColor(options);
+    const color = repl_markdown.shouldStyle(options);
     if (color) {
         try writer.writeAll(repl_markdown.ANSI_DIM);
         try writer.writeAll(repl_markdown.themeAnsi(options, .italic));

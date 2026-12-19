@@ -1426,10 +1426,11 @@ fn appendTranscriptSectionText(allocator: std.mem.Allocator, transcript: *UiTran
 /// Inline mode: the terminal echoed what was typed after the `❯` prompt. Put
 /// the transcript's user-message bar over that echo, with one blank row
 /// under it, so the inline conversation reads like the fullscreen one.
-/// Only when both ends are a terminal (piped input is never echoed) and
-/// colour is on (the bar is a background colour).
+/// Only when both ends are a terminal (piped input is never echoed) and the
+/// terminal takes styling at all (without colour the bar keeps its muted
+/// prompt glyph; on a dumb terminal the echo is left as it is).
 fn rewriteInlineEcho(writer: anytype, typed: []const u8, line: []const u8, options: Options) !void {
-    if (!shouldUseColor(options)) return;
+    if (!shouldStyle(options)) return;
     if (std.c.isatty(std.Io.File.stdin().handle) == 0 or std.c.isatty(std.Io.File.stdout().handle) == 0) return;
     const cols = repl_spinner_mod.terminalCols();
     if (cols < 4) return;
@@ -1519,7 +1520,7 @@ fn writeInlineReplyText(allocator: std.mem.Allocator, writer: anytype, text: []c
         if (std.mem.trim(u8, visible, " \t\r").len > 0) {
             if (bullet_pending) {
                 bullet_pending = false;
-                if (shouldUseColor(options)) try writer.writeAll(ANSI_BOLD ++ figures.BLACK_CIRCLE ++ ANSI_RESET ++ " ") else try writer.writeAll(figures.BLACK_CIRCLE ++ " ");
+                if (shouldStyle(options)) try writer.writeAll(ANSI_BOLD ++ figures.BLACK_CIRCLE ++ ANSI_RESET ++ " ") else try writer.writeAll(figures.BLACK_CIRCLE ++ " ");
             } else {
                 try writer.writeAll("  ");
             }
@@ -1967,8 +1968,8 @@ const TAB_WIDTH: usize = 4;
 const CodeLang = repl_markdown_mod.CodeLang;
 const MarkdownRenderState = repl_markdown_mod.MarkdownRenderState;
 
-fn shouldUseColor(options: Options) bool {
-    return repl_markdown_mod.shouldUseColor(options);
+fn shouldStyle(options: Options) bool {
+    return repl_markdown_mod.shouldStyle(options);
 }
 
 fn writeStyledText(writer: anytype, text: []const u8, options: Options) !void {
@@ -6796,7 +6797,7 @@ fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, 
 /// config `ui_legacy_banner = true`) alternative to the condensed
 /// `appendWelcomeBanner` above, which is now the 2.1.261-parity default.
 fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTranscript, options: Options) !void {
-    const color = shouldUseColor(options);
+    const color = shouldStyle(options);
     try transcript.appendLine(allocator, "");
 
     var model_value_buf: [160]u8 = undefined;
@@ -7048,7 +7049,7 @@ fn writeWelcomeHeaderCommand(writer: anytype, color: bool, options: Options, com
 fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Options) !void {
     if (options.legacy_banner) return writeWelcomeHeaderLegacy(allocator, writer, options);
 
-    const color = shouldUseColor(options);
+    const color = shouldStyle(options);
     const cols = repl_spinner_mod.terminalCols();
     const lines = try repl_render_mod.buildCondensedHeaderLines(
         allocator,
@@ -7122,7 +7123,7 @@ test "the small-terminal note is one muted line with no log markers" {
 /// `ui_legacy_banner = true`) alternative to the condensed
 /// `writeWelcomeHeader` above, which is now the 2.1.261-parity default.
 fn writeWelcomeHeaderLegacy(allocator: std.mem.Allocator, writer: anytype, options: Options) !void {
-    const color = shouldUseColor(options);
+    const color = shouldStyle(options);
     // Same shouldShowProjectOnboarding gate as the fullscreen banner: the
     // nudge graduates after 4 views or once onboarding is marked complete.
     const needs_instruction_file = options.status_workspace.len > 0 and
@@ -7482,7 +7483,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         try renderFullScreen(writer, &transcript, true, "", 0, "", .execution, options);
     } else {
         try writeWelcomeHeader(allocator, writer, options);
-        if (small_terminal) try writeSmallTerminalNote(writer, shouldUseColor(options), MIN_COLS, MIN_ROWS);
+        if (small_terminal) try writeSmallTerminalNote(writer, shouldStyle(options), MIN_COLS, MIN_ROWS);
         writeReleaseNotesOnStartup(allocator, writer, options);
     }
     defer {
@@ -10140,7 +10141,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // Inline view: the same groups, laid out for this terminal's
                 // width (a 50-column terminal wraps every description under
                 // its column instead of mid-word at the edge).
-                try repl_help_mod.writeInlineHelp(writer, allocator, help_cwd, shouldUseColor(options), terminalCols());
+                try repl_help_mod.writeInlineHelp(writer, allocator, help_cwd, shouldStyle(options), terminalCols());
             }
             continue;
         }
@@ -10152,7 +10153,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Help Keys", help_plain);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try repl_help_mod.writeKeysScreen(writer, shouldUseColor(options));
+                try repl_help_mod.writeKeysScreen(writer, shouldStyle(options));
             }
             continue;
         }
@@ -10168,7 +10169,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Help Commands", help_plain);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try repl_help_mod.writeHelpScreenWithDynamic(writer, allocator, help_cwd, shouldUseColor(options));
+                try repl_help_mod.writeHelpScreenWithDynamic(writer, allocator, help_cwd, shouldStyle(options));
             }
             continue;
         }
@@ -10185,7 +10186,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Help Commands (all)", help_plain);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try repl_help_mod.writeHelpScreenWithDynamicAll(writer, allocator, help_cwd, shouldUseColor(options));
+                try repl_help_mod.writeHelpScreenWithDynamicAll(writer, allocator, help_cwd, shouldStyle(options));
             }
             continue;
         }

@@ -847,7 +847,7 @@ fn renderAssistantWrappedLineRows(
     decor_state: TranscriptDecorState,
     options: anytype,
 ) !void {
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const width = assistantInnerWidthForOptions(cols, options);
     if (row_from >= row_to) return;
     const hanging_indent = !isLegacyTranscript(options);
@@ -903,15 +903,17 @@ const repl_answer = @import("repl_answer.zig");
 /// Transcript text is sanitised before it is painted, so these rows cannot
 /// carry their own colour; `lines` and `idx` give the row's neighbours, which
 /// say what block it belongs to and how that block went.
-/// Returns false, having written nothing, for any other row, for a row
-/// that would wrap, and when colour is off.
+/// Returns false, having written nothing, for any other row and for a row
+/// that would wrap. With colour off (NO_COLOR) the rows keep their bold, dim
+/// and inverse; with no styling at all (a dumb terminal) only the shapes
+/// that would show raw scaffolding are claimed (`paintUnstyledRow`).
 pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx: usize, cols: usize, options: anytype) !bool {
-    if (!repl_markdown.shouldUseColor(options)) return false;
     const line_raw = lines[idx];
     var line_buf: [2 * 1024]u8 = undefined;
     if (line_raw.len > line_buf.len) return false;
     const line = repl_markdown.stripAnsiInto(&line_buf, line_raw);
     if (line.len == 0 or footerCells(line) > cols) return false;
+    if (!repl_markdown.shouldStyle(options)) return paintUnstyledRow(writer, line);
 
     if (line[0] == ' ') {
         for (figures.CONDENSED_LOGO_ROWS, 0..) |logo_row, i| {
@@ -944,22 +946,16 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
     // A changed line from an older build's edit block:
     // "\xe2\x94\x82 <old no> <new no> <sign> <text>". Line numbers are muted, an
     // added line is green, a removed one red.
-    if (std.mem.startsWith(u8, line, repl_markdown.BOX_V)) {
-        var sign_at: usize = repl_markdown.BOX_V.len;
-        while (sign_at < line.len and (line[sign_at] == ' ' or std.ascii.isDigit(line[sign_at]))) : (sign_at += 1) {}
-        if (sign_at < line.len and (line[sign_at] == '+' or line[sign_at] == '-') and
-            (sign_at + 1 == line.len or line[sign_at + 1] == ' '))
-        {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
-            try writer.writeByte(' ');
-            try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
-            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.addedAnsi(options) else repl_markdown.removedAnsi(options));
-            try writer.writeAll(line[sign_at..]);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
-            try writer.writeByte('\n');
-            return true;
-        }
+    if (legacyDiffSignAt(line)) |sign_at| {
+        try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeByte(' ');
+        try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeAll(if (line[sign_at] == '+') repl_markdown.addedAnsi(options) else repl_markdown.removedAnsi(options));
+        try writer.writeAll(line[sign_at..]);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeByte('\n');
+        return true;
     }
 
     // A request that failed ("× API error 400: ..."): the mark in rose, the
@@ -1017,6 +1013,50 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
     try paintToolResultText(writer, line[prefix_len..], name, failed, first_row, options);
     try writer.writeByte('\n');
     return true;
+}
+
+/// Where the `+`/`-` sign is in a changed line from an older build's edit
+/// block ("\xe2\x94\x82 <old no> <new no> <sign> <text>"), or null for any
+/// other row.
+fn legacyDiffSignAt(line: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, line, repl_markdown.BOX_V)) return null;
+    var sign_at: usize = repl_markdown.BOX_V.len;
+    while (sign_at < line.len and (line[sign_at] == ' ' or std.ascii.isDigit(line[sign_at]))) : (sign_at += 1) {}
+    if (sign_at < line.len and (line[sign_at] == '+' or line[sign_at] == '-') and
+        (sign_at + 1 == line.len or line[sign_at + 1] == ' '))
+    {
+        return sign_at;
+    }
+    return null;
+}
+
+/// A transcript row on a terminal that shows no styling: the rows whose
+/// stored text carries scaffolding the styled painter hides. A changed line
+/// from an older build's edit block loses its "\xe2\x94\x82" gutter, as it does
+/// with styling on, so it reads like a changed line from this build's.
+/// Everything else is left to the caller, unstyled.
+fn paintUnstyledRow(writer: anytype, line: []const u8) !bool {
+    if (legacyDiffSignAt(line) == null) return false;
+    try writer.writeByte(' ');
+    try writer.writeAll(line[repl_markdown.BOX_V.len..]);
+    try writer.writeByte('\n');
+    return true;
+}
+
+test "a legacy diff row loses its gutter on a terminal with no styling" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const rows = [_][]const u8{repl_markdown.BOX_V ++ "   12 + added line"};
+    // Tests run without a terminal on stdout: no styling at all.
+    try testing.expect(try renderBrandTranscriptRow(&w, &rows, 0, 80, .{ .color_enabled = true }));
+    try testing.expectEqualStrings("    12 + added line\n", w.buffered());
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), repl_markdown.BOX_V) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, w.buffered(), 0x1b) == null);
+    // Any other row is left to the caller.
+    w = std.Io.Writer.fixed(&buf);
+    const other = [_][]const u8{"plain text"};
+    try testing.expect(!try renderBrandTranscriptRow(&w, &other, 0, 80, .{ .color_enabled = true }));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
 }
 
 /// The title row of a thinking block whose reasoning is shown under it.
@@ -1157,8 +1197,8 @@ fn paintReportRow(writer: anytype, lines: []const []const u8, idx: usize, line: 
 /// -- or under the line's own indent, for a note -- so a long value never
 /// runs on from column 0 with a word cut in two. `rows()` is what the
 /// transcript counts for the line (`transcriptLineRows`), and `paint` draws
-/// exactly that many, so the frame and its scroll maths agree. With colour
-/// off nothing claims the row and it keeps the plain hard wrap.
+/// exactly that many, so the frame and its scroll maths agree. With no
+/// styling at all nothing claims the row and it keeps the plain hard wrap.
 const ReportWrap = struct {
     styled_buf: [6 * 1024]u8 = undefined,
     styled: []const u8 = "",
@@ -1176,12 +1216,12 @@ const ReportWrap = struct {
     /// Lay out `lines[idx]`. False, with nothing to paint, unless it is a
     /// report row wider than `cols`.
     fn build(self: *ReportWrap, lines: []const []const u8, idx: usize, cols: usize, options: anytype) bool {
-        // The painters only run with colour on; an options value without
-        // the switch (a test's, a caller's that only sizes the transcript)
+        // The painters only run with styling on; an options value without
+        // the colour switch (a test's, a caller's that only sizes the transcript)
         // means off -- decided at compile time, so the painters are not
         // even instantiated for it.
         if (comptime !hasColorSwitch(@TypeOf(options))) return false;
-        if (cols < 8 or !repl_markdown.shouldUseColor(options)) return false;
+        if (cols < 8 or !repl_markdown.shouldStyle(options)) return false;
         const raw = lines[idx];
         var line_buf: [2 * 1024]u8 = undefined;
         if (raw.len > line_buf.len) return false;
@@ -1738,7 +1778,7 @@ pub fn writeUserMessageBar(writer: anytype, text: []const u8, cols: usize, optio
 
 /// Inline mode's prompt: the mint `❯` and a space.
 pub fn writeInlinePrompt(writer: anytype, prompt_label: []const u8, options: anytype) !void {
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     if (use_color) try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options));
     try writer.writeAll(paintedPromptLabel(prompt_label));
     if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
@@ -1755,7 +1795,7 @@ fn renderUserWrappedLineRows(
     is_first_line: bool,
 ) !void {
     if (row_from >= row_to) return;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const width = userInnerWidthForOptions(cols);
     const prompt_label: []const u8 = if (@hasField(@TypeOf(options), "prompt_label")) options.prompt_label else ">";
 
@@ -1788,7 +1828,7 @@ fn renderUserWrappedLineRows(
 
 fn writeAssistantCardBorder(writer: anytype, cols: usize, top: bool, options: anytype) !void {
     if (suppressAssistantBorder(options)) return;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     if (cols <= 1) {
         if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
         try writer.writeAll(if (top) repl_markdown.BOX_TL else repl_markdown.BOX_BL);
@@ -1807,7 +1847,7 @@ fn writeAssistantCardBorder(writer: anytype, cols: usize, top: bool, options: an
 }
 
 fn writeAssistantBriefNotice(writer: anytype, cols: usize, hidden_rows: usize, options: anytype) !void {
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const width = assistantInnerWidthForOptions(cols, options);
 
     if (!suppressAssistantBorder(options)) {
@@ -1898,7 +1938,7 @@ fn writeEarlierIndicator(writer: anytype, hidden: usize, cols: usize, options: a
     var buf: [80]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, figures.ELLIPSIS ++ " {d} earlier {s} above", .{ hidden, if (hidden == 1) "line" else "lines" }) catch "";
     const fit = utf8RowBoundary(text, 0, cols);
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
     try writer.writeAll(text[0..fit.end_byte]);
     if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
@@ -2035,7 +2075,7 @@ fn renderFullScreenInternal(
                         try report_wrap.paint(writer, row_from, row_to);
                     } else if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, transcript.lines.items, line_idx, cols, options)) {
                         // Painted whole by the brand row painter.
-                    } else if (!decor_state.in_assistant_block and repl_markdown.shouldUseColor(options) and isThinkingBlockRow(transcript.lines.items, line_idx)) {
+                    } else if (!decor_state.in_assistant_block and repl_markdown.shouldStyle(options) and isThinkingBlockRow(transcript.lines.items, line_idx)) {
                         // Reasoning too long for one row: muted on every row.
                         var r = row_from;
                         while (r < row_to) : (r += 1) {
@@ -2200,12 +2240,12 @@ fn writeFooterSegment(writer: anytype, used_cols: *usize, cols: usize, text: []c
     if (used_cols.* + sep.len + text.len > cols) return false;
 
     if (sep.len > 0) {
-        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_DIM);
+        if (repl_markdown.shouldStyle(options)) try writer.writeAll(repl_markdown.ANSI_DIM);
         try writer.writeAll(sep);
-        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_RESET);
+        if (repl_markdown.shouldStyle(options)) try writer.writeAll(repl_markdown.ANSI_RESET);
     }
 
-    if (repl_markdown.shouldUseColor(options)) {
+    if (repl_markdown.shouldStyle(options)) {
         switch (tone) {
             .accent => try writer.writeAll(repl_markdown.promptAnsi(options)),
             .selected => {
@@ -2216,12 +2256,12 @@ fn writeFooterSegment(writer: anytype, used_cols: *usize, cols: usize, text: []c
             .plain => {},
             .danger => {
                 try writer.writeAll(repl_markdown.ANSI_BOLD);
-                try writer.writeAll(repl_markdown.ANSI_ERROR_PREFIX);
+                try writer.writeAll(repl_markdown.errorPrefixAnsi(options));
             },
         }
     }
     try writer.writeAll(text);
-    if (repl_markdown.shouldUseColor(options) and tone != .plain) {
+    if (repl_markdown.shouldStyle(options) and tone != .plain) {
         try writer.writeAll(repl_markdown.ANSI_RESET);
     }
 
@@ -2508,7 +2548,7 @@ fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_t
 /// details, never a mode.
 fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize, input_text: []const u8, mode: anytype) !void {
     if (cols == 0) return;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const O = @TypeOf(options);
 
     var warning_buf: [96]u8 = undefined;
@@ -2808,7 +2848,7 @@ fn menuDescriptionColumn(rows: []const MenuRow, cols: usize) usize {
 
 /// Paint `rows` on consecutive screen rows starting at `first_row`.
 fn paintMenuRows(writer: anytype, cols: usize, first_row: usize, rows: []const MenuRow, selected: ?usize, options: anytype) !void {
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const desc_col = menuDescriptionColumn(rows, cols);
     for (rows, 0..) |row, idx| {
         const is_selected = selected != null and selected.? == idx;
@@ -2913,7 +2953,7 @@ fn renderShortcutsPanelOverlay(writer: anytype, cols: usize, input_top_row: usiz
     const list_rows = @min(per_column, available_rows - 1);
     const used_rows = list_rows + 1;
     const top_row = input_top_row - used_rows;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
 
     try writer.print("\x1b[{d};1H\x1b[2K", .{top_row});
     if (use_color) try writer.writeAll(repl_markdown.ANSI_BOLD);
@@ -3054,7 +3094,7 @@ fn renderCollapsedTranscriptPlaceholder(writer: anytype, transcript: *const UiTr
         .{},
     ) catch "Ctrl+T tasks";
 
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
     try writer.writeAll(line1[0..@min(line1.len, cols)]);
     if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
@@ -3237,7 +3277,7 @@ fn renderTopContextBar(writer: anytype, options: anytype, mode: anytype, cols: u
         null;
     const identity_provider = if (ident_result) |r| r.provider else options.status_provider;
     const identity_model = if (ident_result) |r| r.model else options.status_model;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const density_clean = @hasField(@TypeOf(options), "ui_density") and options.ui_density == .clean;
 
     var line_buf: [1400]u8 = undefined;
@@ -3321,7 +3361,7 @@ pub fn renderStatusLine(writer: anytype, options: anytype, mode: anytype, offset
     // See that function's matching guard for the new default.
     if (@hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer) return;
 
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const ident_result = if (options.status_identity_provider) |provider|
         provider.get(provider.ctx)
     else
@@ -3508,13 +3548,13 @@ fn writeTranscriptDivider(writer: anytype, label: []const u8, cols: usize, optio
     // box header.
     if (!isLegacyTranscript(options)) {
         const fit = utf8RowBoundary(label, 0, cols);
-        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_BOLD);
+        if (repl_markdown.shouldStyle(options)) try writer.writeAll(repl_markdown.ANSI_BOLD);
         try writer.writeAll(label[0..fit.end_byte]);
-        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_RESET);
+        if (repl_markdown.shouldStyle(options)) try writer.writeAll(repl_markdown.ANSI_RESET);
         return;
     }
 
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const tone = dividerToneFromLabel(label);
 
     // Role-specific icons: keep the transcript scannable without
@@ -3586,16 +3626,13 @@ fn shortModeLabel(mode: anytype) []const u8 {
     };
 }
 
-/// Distinct hue per composer mode so the active mode is glance-able
-/// from the top border. Colors sit in the existing 256-color palette
-/// alongside the markdown highlight tones.
-fn modeColorAnsi(mode: anytype) []const u8 {
-    return switch (mode) {
-        .execution => "\x1b[38;5;150m", // soft green   - go
-        .planning => "\x1b[38;5;180m", // soft amber   - think
-        .brainstorm => "\x1b[38;5;117m", // soft cyan    - explore
-        .review => "\x1b[38;5;176m", // soft purple  - audit
-    };
+/// The composer mode's word on the top border. Every mode is the brand's
+/// mint: the word names the mode, and the brand's signal colours carry
+/// meaning only (sand would say a decision is pending, orchid that it is
+/// code), so none of them stands in for a mode.
+fn modeColorAnsi(mode: anytype, options: anytype) []const u8 {
+    _ = mode;
+    return repl_markdown.brandAccentAnsi(options);
 }
 
 fn tryAppendStatusSegment(buf: []u8, pos: *usize, cols: usize, text: []const u8) bool {
@@ -3963,7 +4000,7 @@ fn renderComposerBorder(writer: anytype, cols: usize, top: bool, mode: anytype, 
     if (cols == 0) return;
     if (cols < 4) return renderHorizontalBorder(writer, cols);
 
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const use_legacy_labels = composerUsesLegacyChrome(options);
 
     // r4-prompt-01: the reference's PromptInput draws `borderStyle="round"
@@ -4018,7 +4055,7 @@ fn renderComposerBorder(writer: anytype, cols: usize, top: bool, mode: anytype, 
         if (mode_at) |at| {
             try writer.writeAll(label[0..at]);
             try writer.writeAll(repl_markdown.ANSI_BOLD);
-            try writer.writeAll(modeColorAnsi(mode));
+            try writer.writeAll(modeColorAnsi(mode, options));
             try writer.writeAll(mode_word);
             try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeAll(repl_markdown.promptAnsi(options));
@@ -4099,7 +4136,7 @@ fn renderAttachmentDisplayChunk(
 ) !void {
     if (chunk.len == 0) return;
 
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     var consumed: usize = 0;
     while (consumed < chunk.len) {
         const absolute_idx = start_offset + consumed;
@@ -4135,7 +4172,7 @@ fn renderStyledInputChunk(
     options: anytype,
 ) !void {
     if (chunk.len == 0) return;
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
 
     var i: usize = 0;
     while (i < chunk.len) {
@@ -4178,7 +4215,7 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
     const use_legacy_labels = composerUsesLegacyChrome(options);
     // NO_COLOR / dumb terminal: the placeholder, ghost text and rails go out
     // as plain text, with no escape sequence at all.
-    const use_color = repl_markdown.shouldUseColor(options);
+    const use_color = repl_markdown.shouldStyle(options);
     const content_max: usize = if (cols > 4) cols - 4 else 1;
     var content_buf: [16 * 1024]u8 = undefined;
     const content = repl_input.formatInputPreview(prompt_label, input_text, &content_buf);

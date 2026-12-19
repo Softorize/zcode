@@ -1,0 +1,42 @@
+{
+ "id": "theme-dark-ansi-reply-markdown",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 120,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_theme": "dark-ansi"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "# Heading one\n\nSome **bold text**, some *italic text*, and `inline code` in a sentence that is long enough to wrap around the edge of a one hundred column terminal for sure.\n\n## Heading two\n\n- first bullet\n- second bullet with `code`\n  - nested bullet\n\n1. numbered one\n2. numbered two\n\n```python\ndef greet(name):\n    return f\"hello {name}\"\n```\n\n> a block quote line\n\n| Name | Value |\n|------|-------|\n| alpha | 1 |\n| beta | 22 |\n\nSee [the docs](https://example.com/docs) for more. MARKER-MD-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Show me markdown."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MD-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "reply"
+  }
+ ]
+}

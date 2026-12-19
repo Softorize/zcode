@@ -1,0 +1,35 @@
+{
+ "id": "theme-dark-daltonized-startup",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 120,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_theme": "dark-daltonized"
+  }
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "idle"
+  },
+  {
+   "op": "type",
+   "text": "hello world"
+  },
+  {
+   "op": "snapshot",
+   "label": "typed"
+  }
+ ]
+}

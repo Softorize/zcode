@@ -42,6 +42,7 @@
     "mcp-tool-call-round-trips-in-an-interactive-session",
     "narrow-terminal-still-renders-the-reply",
     "no-color-dumb-terminal-emits-no-styling",
+    "no-color-paints-dialogs-and-diffs-without-colour",
     "one-prompt-makes-one-model-request-by-default",
     "permission-dont-ask-again-for-a-write-is-not-saved-to-settings",
     "permission-dont-ask-again-for-bash-saves-a-local-rule",
