@@ -599,12 +599,12 @@ pub fn transcriptVisualRows(transcript: *const UiTranscript, cols: usize, option
     var total: usize = 0;
     var decor_state: TranscriptDecorState = .{};
     for (transcript.lines.items, 0..) |line, idx| {
-        const line_rows = visualRowsForTranscriptLineWithState(line, cols, decor_state, options);
+        const line_rows = transcriptLineRows(transcript.lines.items, idx, cols, decor_state, options);
         total += line_rows;
         var next_state = decor_state;
         advanceTranscriptDecorState(line, cols, &next_state, options, transcriptLinesAfter(transcript, idx));
         const next = if (idx + 1 < transcript.lines.items.len) transcript.lines.items[idx + 1] else null;
-        const next_line_rows = if (next) |next_line| visualRowsForTranscriptLineWithState(next_line, cols, next_state, options) else null;
+        const next_line_rows = if (next != null) transcriptLineRows(transcript.lines.items, idx + 1, cols, next_state, options) else null;
         total += transcriptSpacingRows(line, next, line_spacing, next_state, line_rows, next_line_rows);
         decor_state = next_state;
     }
@@ -811,19 +811,7 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
         return true;
     }
 
-    // A slash command's text answer: bold title, muted key column, muted
-    // notes. Three builders write that shape and each has its painter; the
-    // first that claims the row paints it. `core/answer_text.zig` answers
-    // go first (only right under a slash-command echo, and they colour a
-    // "+N \xe2\x88\x92M" value), then `repl_answer.zig`'s (also only under an
-    // echo), then `core/text_report.zig`'s reports wherever they are. A
-    // report's bullet ("  \xc2\xb7 text") may carry inline markup, so it is left
-    // to the markdown painter.
-    if (!repl_report.isBulletRow(line)) {
-        if (try paintSlashAnswerRow(writer, lines, idx, line, options)) return true;
-        if (try repl_answer.paintRow(writer, lines, idx, line, options)) return true;
-    }
-    if (try repl_report.paintRow(writer, line, lines, idx)) return true;
+    if (try paintReportRow(writer, lines, idx, line, options)) return true;
 
     // A result row: the first hangs off the connector, the rest line up
     // under its text. A first row is styled on its own; a later one only
@@ -845,6 +833,203 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
     try paintToolResultText(writer, line[prefix_len..], name, failed, first_row, options);
     try writer.writeByte('\n');
     return true;
+}
+
+/// A slash command's text answer: bold title, muted key column, muted
+/// notes. Three builders write that shape and each has its painter; the
+/// first that claims the row paints it. `core/answer_text.zig` answers go
+/// first (only right under a slash-command echo), then `repl_answer.zig`'s
+/// (also only under an echo), then `core/text_report.zig`'s reports wherever
+/// they are. A report's bullet ("  \xc2\xb7 text") may carry inline markup, so
+/// it is left to the markdown painter. `line` is `lines[idx]` without
+/// escapes; it may be wider than the terminal (see `ReportWrap`).
+fn paintReportRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
+    if (!repl_report.isBulletRow(line)) {
+        if (try paintSlashAnswerRow(writer, lines, idx, line, options)) return true;
+        if (try repl_answer.paintRow(writer, lines, idx, line, options)) return true;
+    }
+    return repl_report.paintRow(writer, line, lines, idx, options);
+}
+
+/// A row of a slash command's answer that is wider than the terminal,
+/// painted by the same painters as one that fits (`paintReportRow`) and then
+/// broken at spaces: every row after the first hangs under the value column
+/// -- or under the line's own indent, for a note -- so a long value never
+/// runs on from column 0 with a word cut in two. `rows()` is what the
+/// transcript counts for the line (`transcriptLineRows`), and `paint` draws
+/// exactly that many, so the frame and its scroll maths agree. With colour
+/// off nothing claims the row and it keeps the plain hard wrap.
+const ReportWrap = struct {
+    styled_buf: [6 * 1024]u8 = undefined,
+    styled: []const u8 = "",
+    plain_buf: [6 * 1024]u8 = undefined,
+    plain: []const u8 = "",
+    /// Where each byte of `plain` sits in `styled`.
+    at: [6 * 1024]u16 = undefined,
+    cols: usize = 0,
+    /// Cells of indent on every row after the first.
+    hang: usize = 0,
+    /// The first byte of `plain` a first-row break may follow: nothing
+    /// breaks inside the indent, the key or the gap.
+    text_start: usize = 0,
+
+    /// Lay out `lines[idx]`. False, with nothing to paint, unless it is a
+    /// report row wider than `cols`.
+    fn build(self: *ReportWrap, lines: []const []const u8, idx: usize, cols: usize, options: anytype) bool {
+        // The painters only run with colour on; an options value without
+        // the switch (a test's, a caller's that only sizes the transcript)
+        // means off -- decided at compile time, so the painters are not
+        // even instantiated for it.
+        if (comptime !hasColorSwitch(@TypeOf(options))) return false;
+        if (cols < 8 or !repl_markdown.shouldUseColor(options)) return false;
+        const raw = lines[idx];
+        var line_buf: [2 * 1024]u8 = undefined;
+        if (raw.len > line_buf.len) return false;
+        const line = repl_markdown.stripAnsiInto(&line_buf, raw);
+        if (line.len == 0 or footerCells(line) <= cols) return false;
+
+        var w = std.Io.Writer.fixed(&self.styled_buf);
+        const claimed = paintReportRow(&w, lines, idx, line, options) catch return false;
+        if (!claimed) return false;
+        self.styled = std.mem.trimEnd(u8, w.buffered(), "\n");
+
+        // The visible text, and where each of its bytes is in `styled`.
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < self.styled.len) {
+            if (self.styled[i] == 0x1b) {
+                i = escapeEnd(self.styled, i);
+                continue;
+            }
+            self.plain_buf[n] = self.styled[i];
+            self.at[n] = @intCast(i);
+            n += 1;
+            i += 1;
+        }
+        self.plain = self.plain_buf[0..n];
+        self.cols = cols;
+
+        const indent = self.plain.len - std.mem.trimStart(u8, self.plain, " ").len;
+        self.text_start = indent;
+        if (answer_text.classify(self.plain)) |shape| switch (shape) {
+            .row => |r| self.text_start = r.value_start,
+            else => {},
+        };
+        self.hang = @min(footerCells(self.plain[0..self.text_start]), cols / 2);
+        return true;
+    }
+
+    /// The next row after the one starting at `start`: where it ends (spaces
+    /// at the break dropped) and where the following row starts.
+    fn nextBreak(self: *const ReportWrap, start: usize, first: bool) struct { end: usize, next: usize } {
+        const avail = if (first) self.cols else self.cols - self.hang;
+        const fit = utf8RowBoundary(self.plain, start, avail).end_byte;
+        if (fit >= self.plain.len) return .{ .end = self.plain.len, .next = self.plain.len };
+        const floor = if (first) self.text_start else start;
+        var end = fit;
+        var sp = fit;
+        while (sp > floor) : (sp -= 1) {
+            if (self.plain[sp] == ' ') {
+                end = sp;
+                break;
+            }
+        }
+        if (end <= start) end = @max(fit, start + 1);
+        var next = end;
+        while (next < self.plain.len and self.plain[next] == ' ') next += 1;
+        while (end > start and self.plain[end - 1] == ' ') end -= 1;
+        return .{ .end = end, .next = next };
+    }
+
+    fn rows(self: *const ReportWrap) usize {
+        var count: usize = 0;
+        var start: usize = 0;
+        while (start < self.plain.len) {
+            const b = self.nextBreak(start, count == 0);
+            count += 1;
+            start = b.next;
+        }
+        return @max(count, 1);
+    }
+
+    /// Paint rows `row_from..row_to`, each ending in a newline. Styles that
+    /// span a break are closed at the end of a row and reopened after the
+    /// hang on the next.
+    fn paint(self: *const ReportWrap, writer: anytype, row_from: usize, row_to: usize) !void {
+        var active_buf: [96]u8 = undefined;
+        var active: usize = 0;
+        var p: usize = 0;
+        var start: usize = 0;
+        var row: usize = 0;
+        while (start < self.plain.len and row < row_to) : (row += 1) {
+            const b = self.nextBreak(start, row == 0);
+            const from = self.at[start];
+            const to = if (b.end < self.plain.len) self.at[b.end] else self.styled.len;
+            // Bytes skipped since the last row (the spaces at the break and
+            // any escape among them) only move the style along.
+            trackStyles(self.styled[p..from], &active_buf, &active);
+            const visible = row >= row_from;
+            if (visible) {
+                if (row > 0) try writer.splatByteAll(' ', self.hang);
+                try writer.writeAll(active_buf[0..active]);
+                try writer.writeAll(self.styled[from..to]);
+            }
+            trackStyles(self.styled[from..to], &active_buf, &active);
+            if (visible) {
+                if (active > 0) try writer.writeAll(repl_markdown.ANSI_RESET);
+                try writer.writeByte('\n');
+            }
+            p = to;
+            start = b.next;
+        }
+    }
+
+    fn hasColorSwitch(comptime T: type) bool {
+        return @typeInfo(T) == .@"struct" and @hasField(T, "color_enabled");
+    }
+
+    fn escapeEnd(text: []const u8, i: usize) usize {
+        var j = i + 1;
+        if (j < text.len and text[j] == '[') {
+            j += 1;
+            while (j < text.len and (text[j] < 0x40 or text[j] > 0x7e)) j += 1;
+            if (j < text.len) j += 1;
+        }
+        return j;
+    }
+
+    /// Follow the SGR sequences in `bytes`: a reset clears what is active,
+    /// anything else is added to it.
+    fn trackStyles(bytes: []const u8, buf: *[96]u8, len: *usize) void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (bytes[i] != 0x1b) {
+                i += 1;
+                continue;
+            }
+            const end = escapeEnd(bytes, i);
+            const seq = bytes[i..end];
+            if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
+                len.* = 0;
+            } else if (seq.len > 0 and seq[seq.len - 1] == 'm') {
+                if (len.* + seq.len <= buf.len) {
+                    @memcpy(buf[len.*..][0..seq.len], seq);
+                    len.* += seq.len;
+                }
+            }
+            i = end;
+        }
+    }
+};
+
+/// The rows `lines[idx]` takes in the transcript: a wrapped report row's
+/// own count, otherwise the line's ordinary one.
+fn transcriptLineRows(lines: []const []const u8, idx: usize, cols: usize, decor_state: TranscriptDecorState, options: anytype) usize {
+    if (!decor_state.in_assistant_block and !decor_state.in_user_block) {
+        var wrap: ReportWrap = .{};
+        if (wrap.build(lines, idx, cols, options)) return wrap.rows();
+    }
+    return visualRowsForTranscriptLineWithState(lines[idx], cols, decor_state, options);
 }
 
 /// The tool name on a call row ("\xe2\x97\x8f Name(args)"), or null for any other row.
@@ -900,15 +1085,9 @@ fn paintSlashAnswerRow(writer: anytype, lines: []const []const u8, idx: usize, l
             switch (shape) {
                 .row => |r| {
                     try paintRun(writer, repl_markdown.ANSI_DIM, line[answer_text.INDENT.len..r.value_start]);
-                    const value = line[r.value_start..];
-                    // "+12 −3": what was added in leaf, what was removed in rose.
-                    if (changeSummarySplit(value)) |split| {
-                        try paintRun(writer, repl_markdown.addedAnsi(options), value[0..split]);
-                        try writer.writeByte(' ');
-                        try paintRun(writer, repl_markdown.removedAnsi(options), value[split + 1 ..]);
-                    } else {
-                        try writer.writeAll(value);
-                    }
+                    // "+12 −3" in leaf and rose, a warning's mark in sand,
+                    // a path in leaf; the rest plain.
+                    try repl_report.paintValue(writer, line[r.value_start..], options);
                 },
                 else => try paintRun(writer, repl_markdown.ANSI_DIM, line[answer_text.INDENT.len..]),
             }
@@ -1454,13 +1633,13 @@ fn renderFullScreenInternal(
             const user_start = isTranscriptUserBlockStart(line);
             const user_end = isTranscriptUserBlockEnd(line);
             const is_structural = divider_label != null or assistant_start or assistant_end or user_start or user_end;
-            const line_rows = visualRowsForTranscriptLineWithState(line, cols, decor_state, options);
+            const line_rows = transcriptLineRows(transcript.lines.items, line_idx, cols, decor_state, options);
             const line_start = row_cursor;
             const line_end = row_cursor + line_rows;
             var next_decor_state = decor_state;
             advanceTranscriptDecorState(line, cols, &next_decor_state, options, transcriptLinesAfter(transcript, line_idx));
             const next = if (line_idx + 1 < transcript.lines.items.len) transcript.lines.items[line_idx + 1] else null;
-            const next_line_rows = if (next) |next_line| visualRowsForTranscriptLineWithState(next_line, cols, next_decor_state, options) else null;
+            const next_line_rows = if (next != null) transcriptLineRows(transcript.lines.items, line_idx + 1, cols, next_decor_state, options) else null;
             const spacing_rows = transcriptSpacingRows(line, next, line_spacing, next_decor_state, line_rows, next_line_rows);
             const block_end = line_end + spacing_rows;
 
@@ -1503,7 +1682,12 @@ fn renderFullScreenInternal(
                     try renderUserWrappedLineRows(writer, line, cols, row_from, row_to, options, decor_state.user_line_index == 0);
                 } else {
                     const render_kind = repl_markdown.classifyLineRenderKind(line, &md_state);
-                    if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, transcript.lines.items, line_idx, cols, options)) {
+                    var report_wrap: ReportWrap = .{};
+                    if (!decor_state.in_assistant_block and report_wrap.build(transcript.lines.items, line_idx, cols, options)) {
+                        // A report row wider than the terminal, wrapped
+                        // under its value column.
+                        try report_wrap.paint(writer, row_from, row_to);
+                    } else if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, transcript.lines.items, line_idx, cols, options)) {
                         // Painted whole by the brand row painter.
                     } else if (decor_state.in_assistant_block) {
                         try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, decor_state, options);
@@ -3719,7 +3903,14 @@ pub fn enterAltScreen(writer: anytype) !void {
 }
 
 pub fn leaveAltScreen(writer: anytype) !void {
-    try writer.writeAll("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1007l\x1b[?1049l");
+    // After `?1049l` the cursor is wherever the terminal put it back. A
+    // terminal that restores the cursor saved on entry leaves it at the
+    // start of an empty line, and `\r\x1b[K` changes nothing there. One that
+    // does not (or has no alternate screen at all) leaves it where the frame
+    // last drew -- the end of the status line -- and whatever is written
+    // next (the farewell, a command's output) would start in the last
+    // column and wrap. Column 0 of a cleared line is the only safe start.
+    try writer.writeAll("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1007l\x1b[?1049l\r\x1b[K");
 }
 
 pub fn renderFriendlyError(out: []u8, err: anyerror, options: anytype) []const u8 {

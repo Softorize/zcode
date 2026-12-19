@@ -443,9 +443,11 @@ fn renderContextReport(
         tok(&c, env.budget_plan.reserved_reasoning),
     });
     if (options.auto_compact_threshold > 0) {
-        try report.rowFmt("auto-compact", "at {s} tokens of a {s} window{s}", .{
+        // The threshold alone: the window it is measured against is
+        // computed differently from the input budget above, and a second
+        // "window" figure beside "window 200k" only reads as a contradiction.
+        try report.rowFmt("auto-compact", "at {s} tokens{s}", .{
             tok(&a, options.auto_compact_threshold),
-            tok(&b, options.auto_compact_window),
             if (options.auto_compact_override) " \xc2\xb7 session override active" else "",
         });
     }
@@ -494,13 +496,19 @@ fn renderContextReport(
     }
 
     if (env.context_blocks.len > 0) {
+        // What each block is, in words, and what it costs. Its internal id
+        // and ranking priority are machine detail (`/prompt inspect` keeps
+        // them); a file or result block names its path or tool instead.
         try report.section("Context blocks");
         for (env.context_blocks) |block| {
-            try report.textFmt("{s}  ~{s} \xc2\xb7 {s} \xc2\xb7 priority {d}", .{
-                block.id,
+            const named = switch (block.source_type) {
+                .user_file, .tool_result, .instruction => true,
+                else => false,
+            };
+            try report.rowFmt(contextSourceWords(block.source_type), "~{s}{s}{s}", .{
                 tok(&a, block.token_estimate),
-                prompt_helpers.contextSourceName(block.source_type),
-                block.priority,
+                if (named) " \xc2\xb7 " else "",
+                if (named) block.id else "",
             });
         }
     }
@@ -520,6 +528,19 @@ fn renderContextReport(
 
     try report.hint("/compact shrinks the history \xc2\xb7 /prompt inspect for the full diagnostic");
     return report.toOwnedText(allocator);
+}
+
+/// A context block's source as the /context screen names it.
+fn contextSourceWords(source: types.ContextSource) []const u8 {
+    return switch (source) {
+        .git_status => "git status",
+        .git_diff => "git diff",
+        .repo_map => "repo map",
+        .user_file => "file",
+        .tool_result => "tool result",
+        .session_memory => "session memory",
+        .instruction => "instructions",
+    };
 }
 
 fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {

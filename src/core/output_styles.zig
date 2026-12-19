@@ -74,7 +74,7 @@ const builtin_styles = [_]BuiltinStyle{
     },
     .{
         .name = "explanatory",
-        .description = "Claude explains its implementation choices and codebase patterns.",
+        .description = "zcode explains its implementation choices and the codebase's patterns.",
         .prompt =
         \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should provide educational insights about the codebase along the way.
         \\
@@ -85,7 +85,7 @@ const builtin_styles = [_]BuiltinStyle{
     },
     .{
         .name = "learning",
-        .description = "Claude pauses and asks you to write small pieces of code for hands-on practice.",
+        .description = "zcode pauses and asks you to write small pieces of code for hands-on practice.",
         .prompt =
         \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should help users learn more about the codebase through hands-on practice and educational insights.
         \\

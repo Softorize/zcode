@@ -1282,6 +1282,16 @@ test "writeAltScreenThenOutput leaves the alt screen before writing output (comm
     try std.testing.expect(leave_idx < output_idx);
 }
 
+test "output after leaving the alt screen starts at column 0 of a cleared line" {
+    // The farewell after /exit used to start wherever the terminal left the
+    // cursor; one that does not restore it put "G" in the last column of the
+    // status row and "oodbye." on the next.
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    try writeAltScreenThenOutput(out.writer(), true, "Goodbye.\n");
+    try std.testing.expect(std.mem.endsWith(u8, out.items(), "\x1b[?1049l\r\x1b[KGoodbye.\n"));
+}
+
 test "writeAltScreenThenOutput writes nothing extra when not in fullscreen" {
     var out = std_io.StringBuilder.init(std.testing.allocator);
     defer out.deinit();
@@ -5541,14 +5551,14 @@ fn runModelPickerUi(
 
             if (maybe_output) |output| {
                 defer allocator.free(output);
-                try transcript.appendText(allocator, output);
+                try appendSlashCommandOutput(allocator, transcript, set_command, output);
             } else {
-                try transcript.appendLine(allocator, "model switched");
+                try appendAnswerNotes(allocator, transcript, "Model switched", &.{selected.id});
             }
         } else {
-            var kept_buf: [320]u8 = undefined;
-            const kept = std.fmt.bufPrint(&kept_buf, "model unchanged: {s}", .{picker.active_model}) catch "model unchanged";
-            try transcript.appendLine(allocator, kept);
+            // Closed without a pick: the same title-and-note shape as every
+            // other slash screen, in a block of its own under the echo.
+            try appendAnswerNotes(allocator, transcript, "Model unchanged", &.{picker.active_model});
         }
 
         try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
@@ -5577,9 +5587,9 @@ fn runFastToggleUi(
 
     if (maybe_output) |output| {
         defer allocator.free(output);
-        try transcript.appendText(allocator, output);
+        try appendSlashCommandOutput(allocator, transcript, "/fast", output);
     } else {
-        try transcript.appendLine(allocator, "fast mode updated");
+        try appendAnswerNotes(allocator, transcript, "Fast mode updated", &.{});
     }
 
     try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
@@ -6696,6 +6706,24 @@ fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Op
     try writer.writeAll("\n");
 }
 
+/// The muted line under the inline banner when the terminal was too small
+/// for the full-screen view: what happened, and the size that brings the
+/// full-screen view back. Short enough for a 50-column terminal.
+fn writeSmallTerminalNote(writer: anytype, color: bool, min_cols: usize, min_rows: usize) !void {
+    if (color) try writer.writeAll(ANSI_DIM);
+    try writer.print("  inline view \xc2\xb7 full screen needs at least {d}x{d}", .{ min_cols, min_rows });
+    if (color) try writer.writeAll(ANSI_RESET);
+    try writer.writeAll("\n\n");
+}
+
+test "the small-terminal note is one muted line with no log markers" {
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    try writeSmallTerminalNote(out.writer(), false, 60, 20);
+    try std.testing.expectEqualStrings("  inline view \xc2\xb7 full screen needs at least 60x20\n\n", out.items());
+    try std.testing.expect(@import("../core/wcwidth.zig").displayWidth("  inline view \xc2\xb7 full screen needs at least 60x20") <= 50);
+}
+
 /// Write the welcome header for the non-fullscreen / piped-output path.
 /// repl-ux-10: previously a plain 4-line dump with none of the fullscreen
 /// banner's card border, "Quick reference" section, or git-history `Try
@@ -7014,15 +7042,18 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     // Small-terminal check: fullscreen + overlays need at least
     // ~60x20 to render without corruption. Below that we silently
     // downgrade to the inline / non-fullscreen UI so the user gets
-    // a readable session instead of ANSI noise. The warning goes
-    // out via std.log so it's visible under --verbose but doesn't
-    // clutter the banner on normal runs.
+    // a readable session instead of ANSI noise. The user is told in
+    // one muted line under the banner (`writeSmallTerminalNote`); the
+    // log line, with the measured size, is for --verbose only -- a
+    // timestamp and a logger name are not UI copy.
     const MIN_COLS: usize = 60;
     const MIN_ROWS: usize = 20;
     const cols_now = terminalCols();
     const rows_now = terminalRows();
+    var small_terminal = false;
     if ((cols_now > 0 and cols_now < MIN_COLS) or (rows_now > 0 and rows_now < MIN_ROWS)) {
-        std.log.warn("zcode: terminal is {d}x{d}; fullscreen UI needs at least {d}x{d}. Falling back to inline mode.", .{ cols_now, rows_now, MIN_COLS, MIN_ROWS });
+        std.log.info("zcode: terminal is {d}x{d}; fullscreen UI needs at least {d}x{d}. Falling back to inline mode.", .{ cols_now, rows_now, MIN_COLS, MIN_ROWS });
+        small_terminal = true;
         options.enable_fullscreen = false;
         options.enable_alt_screen = false;
         options.enable_synchronized_output = false;
@@ -7062,6 +7093,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         try renderFullScreen(writer, &transcript, true, "", 0, "", .execution, options);
     } else {
         try writeWelcomeHeader(allocator, writer, options);
+        if (small_terminal) try writeSmallTerminalNote(writer, shouldUseColor(options), MIN_COLS, MIN_ROWS);
         writeReleaseNotesOnStartup(allocator, writer, options);
     }
     defer {
@@ -9484,7 +9516,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 }
             }
         } else {
-            try writer.print("{s} ", .{options.prompt_label});
+            // The inline prompt is the brand's `❯` in mint, like the
+            // full-screen composer's (the configured label stays `>`
+            // internally; see repl_render's paintedPromptLabel).
+            const inline_label = if (std.mem.eql(u8, options.prompt_label, ">")) "\xe2\x9d\xaf" else options.prompt_label;
+            if (shouldUseColor(options)) {
+                try writer.print("{s}{s}{s} ", .{ repl_markdown_mod.promptAnsi(options), inline_label, ANSI_RESET });
+            } else {
+                try writer.print("{s} ", .{inline_label});
+            }
             line_buf.clearRetainingCapacity();
             try std_io.streamUntilDelimiter(line_buf.writer(), '\n', 16 * 1024);
 
@@ -9661,8 +9701,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Help", help_buf.items());
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try repl_help_mod.writeOverviewScreen(writer, shouldUseColor(options));
-                _ = try repl_help_mod.writeDynamicCommandsSection(writer, allocator, help_cwd, shouldUseColor(options));
+                // Inline view: the same groups, laid out for this terminal's
+                // width (a 50-column terminal wraps every description under
+                // its column instead of mid-word at the edge).
+                try repl_help_mod.writeInlineHelp(writer, allocator, help_cwd, shouldUseColor(options), terminalCols());
             }
             continue;
         }
@@ -10341,6 +10383,31 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 &input_hint_len,
             );
             continue;
+        }
+
+        // /keybindings opens the user's editor, which needs the terminal: the
+        // full-screen view steps aside (normal screen, cooked mode) while it
+        // runs and comes back when it exits, like ctrl+g's prompt editor.
+        if (use_fullscreen and std.mem.eql(u8, line, "/keybindings")) {
+            if (handler.command) |cmd_cb| {
+                raw_mode.disable();
+                if (fullscreen_active) {
+                    leaveAltScreen(writer) catch {};
+                    fullscreen_active = false;
+                }
+                const maybe_output = cmd_cb(handler.ctx, allocator, line) catch null;
+                if (options.enable_alt_screen) {
+                    enterAltScreen(writer) catch {};
+                    fullscreen_active = true;
+                }
+                raw_mode.enable();
+                if (maybe_output) |output| {
+                    defer allocator.free(output);
+                    try appendSlashCommandOutput(allocator, &transcript, line, output);
+                }
+                try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
+                continue;
+            }
         }
 
         if (!transformed_from_command and std.mem.startsWith(u8, line, "/")) {

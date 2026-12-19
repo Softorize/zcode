@@ -36,16 +36,27 @@
   {
    "op": "snapshot",
    "label": "open",
-   "quiet": 2.5
+   "quiet": 3.0
+  },
+  {
+   "op": "type",
+   "text": ":q!"
   },
   {
    "op": "key",
-   "name": "escape"
+   "name": "enter"
   },
   {
    "op": "snapshot",
    "label": "closed",
-   "quiet": 1.0
+   "quiet": 3.0
   }
- ]
+ ],
+ "cli": {
+  "env": {
+   "EDITOR": "vi",
+   "VISUAL": ""
+  }
+ },
+ "notes": "EDITOR is pinned to vi so the scene does not depend on the machine's editor: the first shot is the editor on the terminal, the second is zcode back after :q!."
 }

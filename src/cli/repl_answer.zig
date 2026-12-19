@@ -32,6 +32,7 @@ const std_io = @import("../core/std_io.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_render = @import("repl_render.zig");
+const repl_report = @import("repl_report.zig");
 
 /// How far a row is indented.
 pub const ROW_INDENT = "  ";
@@ -152,6 +153,11 @@ pub const Answer = struct {
             if (items[i].kind != .row) {
                 const e = items[i];
                 if (i > 0) try w.writeByte('\n');
+                // A note after the rows is a hint about the whole list: it
+                // sits at column 0 after a blank row, like a report's hint,
+                // not flush under indented rows where it reads as a
+                // misaligned row.
+                if (e.kind == .note and i > 0 and (items[i - 1].kind == .row or items[i - 1].kind == .item)) try w.writeByte('\n');
                 switch (e.kind) {
                     .item => {
                         try w.writeAll(ROW_INDENT);
@@ -231,7 +237,9 @@ pub fn summary(buf: []u8, text_in: []const u8, max_cells: usize) []const u8 {
 pub fn clip(buf: []u8, text: []const u8, max_cells: usize) []const u8 {
     if (wcwidth.displayWidth(text) <= max_cells) return text;
     const room = if (max_cells > 1) max_cells - 1 else 0;
-    const shown = std.mem.trimEnd(u8, wcwidth.truncateToWidth(text, room), " ,;:");
+    // Trailing punctuation goes before the ellipsis, dots included, so
+    // "Can zcode..." never ends in "...…".
+    const shown = std.mem.trimEnd(u8, wcwidth.truncateToWidth(text, room), " ,;:.");
     if (shown.len + ELLIPSIS.len > buf.len) return shown;
     @memcpy(buf[0..shown.len], shown);
     @memcpy(buf[shown.len..][0..ELLIPSIS.len], ELLIPSIS);
@@ -292,11 +300,11 @@ fn hasMarkdown(line: []const u8) bool {
 /// Returns false, having written nothing, when it is not one.
 pub fn paintRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
     if (!repl_markdown.shouldUseColor(options)) return false;
-    return paintStyledRow(writer, lines, idx, line);
+    return paintStyledRow(writer, lines, idx, line, options);
 }
 
 /// `paintRow` once colour is known to be on.
-fn paintStyledRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8) !bool {
+fn paintStyledRow(writer: anytype, lines: []const []const u8, idx: usize, line: []const u8, options: anytype) !bool {
     if (line.len == 0 or hasMarkdown(line)) return false;
     const start = answerStart(lines, idx) orelse return false;
     if (start + 1 >= lines.len) return false;
@@ -310,18 +318,24 @@ fn paintStyledRow(writer: anytype, lines: []const []const u8, idx: usize, line: 
         return paintWhole(writer, if (heading) repl_markdown.ANSI_BOLD else repl_markdown.ANSI_DIM, line);
     }
     if (!isRowLine(line)) {
-        // A deeper indent continues the value above it.
-        try writer.writeAll(line);
+        // A deeper indent continues the value above it: a note on that
+        // value (what to do about it, what it means), so it is muted.
+        const indent = line.len - std.mem.trimStart(u8, line, " ").len;
+        try writer.writeAll(line[0..indent]);
+        try repl_report.paintNote(writer, line[indent..], options);
         try writer.writeByte('\n');
         return true;
     }
     const body = line[ROW_INDENT.len..];
     try writer.writeAll(ROW_INDENT);
     if (std.mem.indexOf(u8, body, "  ")) |gap| {
+        var value_at = gap;
+        while (value_at < body.len and body[value_at] == ' ') value_at += 1;
         try writer.writeAll(repl_markdown.ANSI_DIM);
         try writer.writeAll(body[0..gap]);
         try writer.writeAll(repl_markdown.ANSI_RESET);
-        try writer.writeAll(body[gap..]);
+        try writer.writeAll(body[gap..value_at]);
+        try repl_report.paintValue(writer, body[value_at..], options);
     } else {
         try writer.writeAll(body);
     }
@@ -358,6 +372,7 @@ test "rows line up their columns and the answer reads title, rows, note" {
         "Hooks\n" ++
             "  PreToolUse  Write  benchtuihookmarker73 --noop\n" ++
             "  Stop        *      echo done\n" ++
+            "\n" ++
             "edit them in .claude/settings.json",
         text,
     );
@@ -398,7 +413,7 @@ test "a long note breaks at spaces" {
     try a.noteWrapped("one two three four five", 9);
     const text = try build(&a);
     defer testing.allocator.free(text);
-    try testing.expectEqualStrings("T\n  x\none two\nthree\nfour five", text);
+    try testing.expectEqualStrings("T\n  x\n\none two\nthree\nfour five", text);
 }
 
 test "summary keeps the first sentence and cuts it with an ellipsis" {
@@ -425,7 +440,7 @@ const answer_lines = [_][]const u8{
 
 fn paintedRow(buf: []u8, lines: []const []const u8, idx: usize) !?[]const u8 {
     var w = std.Io.Writer.fixed(buf);
-    if (!try paintStyledRow(&w, lines, idx, lines[idx])) return null;
+    if (!try paintStyledRow(&w, lines, idx, lines[idx], .{})) return null;
     return w.buffered();
 }
 
@@ -434,10 +449,11 @@ test "the painter styles a slash command's answer by the shape of its rows" {
     try testing.expectEqualStrings("\x1b[1mHooks\x1b[0m\n", (try paintedRow(&buf, &answer_lines, 4)).?);
     try testing.expectEqualStrings("  \x1b[2mPreToolUse\x1b[0m  Write  marker --noop\n", (try paintedRow(&buf, &answer_lines, 5)).?);
     try testing.expectEqualStrings("  plain row\n", (try paintedRow(&buf, &answer_lines, 6)).?);
-    try testing.expectEqualStrings("      continued value\n", (try paintedRow(&buf, &answer_lines, 7)).?);
+    try testing.expectEqualStrings("      \x1b[2mcontinued value\x1b[0m\n", (try paintedRow(&buf, &answer_lines, 7)).?);
     try testing.expectEqualStrings("\x1b[2medit them in .claude/settings.json\x1b[0m\n", (try paintedRow(&buf, &answer_lines, 8)).?);
     try testing.expectEqualStrings("\x1b[1mFiles\x1b[0m\n", (try paintedRow(&buf, &answer_lines, 10)).?);
-    try testing.expectEqualStrings("  \x1b[2mproject\x1b[0m  CLAUDE.md\n", (try paintedRow(&buf, &answer_lines, 11)).?);
+    // A file name is a path, painted as one.
+    try testing.expectEqualStrings("  \x1b[2mproject\x1b[0m  " ++ comptime @import("../core/ui_theme.zig").ansi(.dark, .path) ++ "CLAUDE.md\x1b[0m\n", (try paintedRow(&buf, &answer_lines, 11)).?);
     // The echo itself and the markers are not answer rows.
     try testing.expect((try paintedRow(&buf, &answer_lines, 2)) == null);
     try testing.expect((try paintedRow(&buf, &answer_lines, 3)) == null);

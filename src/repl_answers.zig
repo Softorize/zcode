@@ -26,14 +26,18 @@ const rt = @import("zcode_runtime");
 const Answer = repl_answer.Answer;
 const SEP = repl_answer.SEP;
 
-/// A list row is kept to this many cells, so it stays on one line in a
-/// terminal 90 columns wide; a description is cut to what is left.
-const ROW_CELLS: usize = 88;
+/// A list row is kept to the terminal's width (one cell short, so the
+/// last column never wraps), so it stays on one line; a description is cut
+/// to what is left. 88 when the width is unknown.
+fn rowCells() usize {
+    const cols = @import("cli/repl_spinner.zig").terminalCols();
+    return if (cols > 1) cols - 1 else 88;
+}
 
 /// Cells left for a description after the name and scope columns.
 fn descriptionCells(name_cells: usize, scope_cells: usize) usize {
     const used = repl_answer.ROW_INDENT.len + name_cells + repl_answer.COLUMN_GAP + scope_cells + repl_answer.COLUMN_GAP;
-    return std.math.clamp(ROW_CELLS -| used, 24, 64);
+    return std.math.clamp(rowCells() -| used, 24, 160);
 }
 
 fn pathText(buf: []u8, path: []const u8) []const u8 {
@@ -228,16 +232,20 @@ pub fn memory(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     defer if (user_home) |h| allocator.free(h);
     if (user_home) |home| found += try addPresent(allocator, &a, "user", home, names);
     if (cwd.len > 0) found += try addPresent(allocator, &a, "project", cwd, names);
-    if (found == 0) try a.item("none found");
-    var looked = std_io.StringBuilder.init(allocator);
-    defer looked.deinit();
-    try looked.writer().writeAll("looked for ");
-    for (names, 0..) |name, i| {
-        if (i > 0) try looked.writer().writeAll(if (i + 1 == names.len) " and " else ", ");
-        try looked.writer().writeAll(name);
+    // Where zcode looked only answers "why is there none?": once a file
+    // is listed, the list says it.
+    if (found == 0) {
+        try a.item("none found");
+        var looked = std_io.StringBuilder.init(allocator);
+        defer looked.deinit();
+        try looked.writer().writeAll("looked for ");
+        for (names, 0..) |name, i| {
+            if (i > 0) try looked.writer().writeAll(if (i + 1 == names.len) " and " else ", ");
+            try looked.writer().writeAll(name);
+        }
+        try looked.writer().writeAll(" in ~/.claude, in the workspace and in each one's .claude/ directory");
+        try a.noteWrapped(looked.items(), rowCells() -| 8);
     }
-    try looked.writer().writeAll(" in ~/.claude, in the workspace and in each one's .claude/ directory");
-    try a.noteWrapped(looked.items(), ROW_CELLS - 8);
     return a.finish(allocator);
 }
 
@@ -345,6 +353,7 @@ test "sandbox reads as a titled block of rows" {
         "Sandbox\n" ++
             "  profile   workspace-write\n" ++
             "  profiles  workspace-write, read-only, no-network, danger-full-access, none\n" ++
+            "\n" ++
             "change it with the sandbox key in ~/.zcode/config.toml, then restart zcode",
         text,
     );
@@ -361,6 +370,7 @@ test "mcp lists each server by name with its command line" {
         "MCP servers\n" ++
             "  benchtuisrv  stdio  python3 -I -u server.py\n" ++
             "  remote       http   https://example.com/mcp\n" ++
+            "\n" ++
             "/mcp tools <server>" ++ SEP ++ "/mcp resources <server>" ++ SEP ++ "/mcp prompts <server>",
         text,
     );
@@ -372,7 +382,7 @@ test "mcp lists each server by name with its command line" {
 test "color shows the current colour and the palette" {
     const text = try colorPalette(testing.allocator, "red, blue", "blue", null);
     defer testing.allocator.free(text);
-    try testing.expectEqualStrings("Session color\n  current  blue\n  colors   red, blue, default\nchoose one with /color <name>", text);
+    try testing.expectEqualStrings("Session color\n  current  blue\n  colors   red, blue, default\n\nchoose one with /color <name>", text);
     const bad = try colorPalette(testing.allocator, "red, blue", null, "mauve");
     defer testing.allocator.free(bad);
     try testing.expect(std.mem.indexOf(u8, bad, "  current  default\n") != null);
