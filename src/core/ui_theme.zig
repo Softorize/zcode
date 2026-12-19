@@ -185,8 +185,8 @@ const dark_palette = Palette{
     .code_fence = brand.border,
     .code_comment = brand.muted,
     .code_keyword = brand.orchid,
-    .code_string = brand.leaf,
-    .code_number = brand.sand,
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = brand.raised_bg ++ brand.text,
     .error_prefix = brand.rose,
     // Brand: mint marks the prompt, the selected row and anything else
@@ -221,7 +221,9 @@ const dark_palette = Palette{
     .decision = brand.sand,
     .added = brand.leaf,
     .removed = brand.rose,
-    .inline_code = brand.raised_bg ++ brand.text,
+    // Raised is the user-message bar and the selected row; a code span sits
+    // on the panel background instead, so it never reads as either.
+    .inline_code = brand.surface_bg ++ brand.text,
 };
 
 /// The brand on a light background. Bright mint (#5FD4A0) is 1.8:1 on
@@ -264,8 +266,8 @@ const light_palette = Palette{
     .code_fence = brand_light.border,
     .code_comment = brand_light.muted,
     .code_keyword = brand_light.orchid,
-    .code_string = brand_light.leaf,
-    .code_number = brand_light.sand,
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = brand_light.raised_bg ++ brand.ink,
     .error_prefix = brand_light.rose,
     .prompt = brand_light.mint ++ bold,
@@ -298,7 +300,7 @@ const light_palette = Palette{
     .decision = brand_light.sand,
     .added = brand_light.leaf,
     .removed = brand_light.rose,
-    .inline_code = brand_light.raised_bg ++ brand.ink,
+    .inline_code = brand_light.surface_bg ++ brand.ink,
 };
 
 /// Daltonized: the brand, except that every good/bad pair -- added and
@@ -328,8 +330,8 @@ const dark_daltonized_palette = Palette{
     .code_fence = brand.border,
     .code_comment = brand.muted,
     .code_keyword = brand.orchid,
-    .code_string = brand.leaf,
-    .code_number = brand.sand,
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = brand.raised_bg ++ brand.text,
     .error_prefix = dalton.orange,
     .prompt = brand.mint ++ bold,
@@ -361,7 +363,7 @@ const dark_daltonized_palette = Palette{
     .decision = brand.sand,
     .added = dalton.blue,
     .removed = dalton.orange,
-    .inline_code = brand.raised_bg ++ brand.text,
+    .inline_code = brand.surface_bg ++ brand.text,
 };
 
 const light_daltonized_palette = Palette{
@@ -374,8 +376,8 @@ const light_daltonized_palette = Palette{
     .code_fence = brand_light.border,
     .code_comment = brand_light.muted,
     .code_keyword = brand_light.orchid,
-    .code_string = brand_light.leaf,
-    .code_number = brand_light.sand,
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = brand_light.raised_bg ++ brand.ink,
     .error_prefix = dalton.orange_light,
     .prompt = brand_light.mint ++ bold,
@@ -407,7 +409,7 @@ const light_daltonized_palette = Palette{
     .decision = brand_light.sand,
     .added = dalton.blue_light,
     .removed = dalton.orange_light,
-    .inline_code = brand_light.raised_bg ++ brand.ink,
+    .inline_code = brand_light.surface_bg ++ brand.ink,
 };
 
 /// The brand in the 16-colour set, for terminals (and tmux) that cannot show
@@ -424,8 +426,8 @@ const dark_ansi_palette = Palette{
     .code_fence = "\x1b[90m",
     .code_comment = "\x1b[90m",
     .code_keyword = "\x1b[95m",
-    .code_string = "\x1b[32m",
-    .code_number = "\x1b[33m",
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = "\x1b[100m\x1b[97m",
     .error_prefix = "\x1b[91m",
     .prompt = "\x1b[92m" ++ bold,
@@ -457,7 +459,7 @@ const dark_ansi_palette = Palette{
     .decision = "\x1b[33m",
     .added = "\x1b[32m",
     .removed = "\x1b[91m",
-    .inline_code = "\x1b[100m\x1b[97m",
+    .inline_code = "\x1b[40m\x1b[97m",
 };
 
 const light_ansi_palette = Palette{
@@ -470,8 +472,8 @@ const light_ansi_palette = Palette{
     .code_fence = "\x1b[90m",
     .code_comment = "\x1b[90m",
     .code_keyword = "\x1b[35m",
-    .code_string = "\x1b[32m",
-    .code_number = "\x1b[33m",
+    .code_string = default_fg,
+    .code_number = default_fg,
     .status_bg = "\x1b[47m\x1b[30m",
     .error_prefix = "\x1b[31m",
     .prompt = "\x1b[32m" ++ bold,
@@ -503,7 +505,7 @@ const light_ansi_palette = Palette{
     .decision = "\x1b[33m",
     .added = "\x1b[32m",
     .removed = "\x1b[31m",
-    .inline_code = "\x1b[47m\x1b[30m",
+    .inline_code = "\x1b[107m\x1b[30m",
 };
 
 pub fn detectSystemTheme() SystemTheme {
@@ -786,8 +788,10 @@ test "dark palette pins the brand tokens" {
         .{ .role = .code_fence, .want = border_fg },
         .{ .role = .code_comment, .want = muted },
         .{ .role = .code_keyword, .want = orchid },
-        .{ .role = .code_string, .want = leaf },
-        .{ .role = .code_number, .want = sand },
+        // Strings and numbers in code are plain text: orchid (keywords) is
+        // the only signal colour code gets.
+        .{ .role = .code_string, .want = "\x1b[39m" },
+        .{ .role = .code_number, .want = "\x1b[39m" },
         .{ .role = .status_bg, .want = raised ++ text },
         .{ .role = .error_prefix, .want = rose },
         .{ .role = .prompt, .want = mint ++ b },
@@ -819,7 +823,7 @@ test "dark palette pins the brand tokens" {
         .{ .role = .decision, .want = sand },
         .{ .role = .added, .want = leaf },
         .{ .role = .removed, .want = rose },
-        .{ .role = .inline_code, .want = raised ++ text },
+        .{ .role = .inline_code, .want = surface ++ text },
     };
     inline for (pins) |pin| {
         try testing.expectEqualStrings(pin.want, ansi(.dark, pin.role));
@@ -893,11 +897,11 @@ test "light palettes: every text colour reads at 4.5:1 on white and on the raise
     const white = relativeLuminance(.{ 255, 255, 255 });
     const raised = relativeLuminance(.{ 236, 239, 241 });
     const text_roles = [_]Role{
-        .brand_accent,  .brand_accent_bold, .link,            .path,                 .code_keyword,
-        .code_string,   .code_number,       .error_prefix,    .prompt,               .approve_hl,
-        .deny_hl,       .warning,           .overlay_active,  .overlay_selection_fg, .overlay_search,
-        .approval_rail, .decision,          .added,           .removed,              .list,
-        .code_comment,  .overlay_label,     .overlay_context, .overlay_hint,         .muted,
+        .brand_accent,    .brand_accent_bold,    .link,           .path,          .code_keyword,
+        .error_prefix,    .prompt,               .approve_hl,     .deny_hl,       .warning,
+        .overlay_active,  .overlay_selection_fg, .overlay_search, .approval_rail, .decision,
+        .added,           .removed,              .list,           .code_comment,  .overlay_label,
+        .overlay_context, .overlay_hint,         .muted,
     };
     for ([_]ThemeName{ .light, .light_daltonized }) |theme| {
         inline for (text_roles) |role| {

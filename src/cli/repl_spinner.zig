@@ -278,6 +278,9 @@ pub const SpinnerState = struct {
     last_live_redraw_ns: i128 = 0,
     /// Markdown render state for streaming output formatting
     stream_md_state: repl_markdown.MarkdownRenderState = .{},
+    /// Inline mode: the streamed reply's layout state (code block, table),
+    /// carried from one flushed chunk to the next.
+    stream_reply_state: repl_markdown.ReplyBlockState = .{},
 
     /// Hash of the last tool block written to the terminal. Used by
     /// replEmitToolOutput to fold consecutive identical blocks (e.g.
@@ -567,6 +570,7 @@ pub const SpinnerState = struct {
         self.last_live_redraw_ns = 0;
         self.queued_input_submitted.store(false, .release);
         self.stream_md_state = repl_markdown.MarkdownRenderState{};
+        self.stream_reply_state = .{};
         self.stream_filter = .{};
         self.stream_last_chunk_ns = 0;
         // No preview of the previous turn's line can be outstanding once this

@@ -42,6 +42,7 @@ const tool_error_mod = @import("tools/tool_error.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
 pub const web_summarize = @import("tools/web_summarize.zig");
 pub const ask_question = @import("tools/ask_question.zig");
+const ask_presentation = @import("core/ask_presentation.zig");
 const agent_tool = @import("tools/agent.zig");
 const repl = @import("cli/repl.zig");
 const mcp_client = @import("mcp/client.zig");
@@ -6552,6 +6553,14 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         const labels = try optionLabels(ctx.allocator, q.options);
         defer freeOwnedStringList(ctx.allocator, labels);
 
+        // The dialog shows the header as its subject and each option's
+        // description next to its label; the ask bridge carries neither.
+        var descriptions: [ask_presentation.MAX_OPTIONS][]const u8 = undefined;
+        const described = @min(q.options.len, descriptions.len);
+        for (q.options[0..described], 0..) |opt, oi| descriptions[oi] = opt.description;
+        ask_presentation.stamp(q.question, q.header, labels[0..described], descriptions[0..described]);
+        defer ask_presentation.clear();
+
         const answer = try ctx.ask_user_fn.?(ctx.ask_user_ctx.?, ctx.allocator, q.question, labels);
         defer ctx.allocator.free(answer);
 
@@ -7071,6 +7080,19 @@ pub fn emitToolTraceToReporter(reporter: repl.ProgressReporter, call_name: []con
         const detail = extractToolDetail(&detail_buf, call_name, call_args);
         emit_tool(reporter.ctx, call_name, detail, output);
     }
+}
+
+/// A call that did not run (the user denied it, a rule or guard refused it,
+/// its arguments were rejected) still belongs in the transcript: the call
+/// and why it did not run. `output` is what the refusal told the model.
+pub fn emitRefusedToolTraceToReporter(reporter: repl.ProgressReporter, call_name: []const u8, call_args: []const u8, output: []const u8) void {
+    const emit_refusal = reporter.emit_tool_refusal orelse return;
+    var detail_buf: [256]u8 = undefined;
+    const detail = if (matchesToolName(call_name, &.{ "file_edit", "Edit", "edit", "file_write", "Write", "write" }))
+        clipInto(&detail_buf, tool_registry.getArg(call_args, "path") orelse tool_registry.getArg(call_args, "file_path") orelse "", 120)
+    else
+        extractToolDetail(&detail_buf, call_name, call_args);
+    emit_refusal(reporter.ctx, call_name, detail, output);
 }
 
 /// Budget (in chars) that `summarizeToolOutputForHistory` gives a
@@ -9555,7 +9577,7 @@ test "buildApprovalDescription suggests a concrete allow-rule for a single Bash 
     try testing.expect(std.mem.indexOf(u8, desc, "Suggested allow-rules: Bash(npm run)") != null);
 }
 
-// The row the overlay turns into "Yes, and don't ask again for: <rule>" is
+// The row the overlay turns into "Yes, and don't ask again for commands starting with <x>" is
 // the user's only notice of what a persisting approval writes to
 // `.claude/settings.local.json`. It must name THAT rule -- not a second,
 // broader heuristic's idea of it, which is what deriving it from

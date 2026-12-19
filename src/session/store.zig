@@ -2357,8 +2357,18 @@ pub const Store = struct {
         var counts = TurnCounts{ .bytes = bytes.len };
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (trimmed.len == 0) continue;
+            const raw_trimmed = std.mem.trim(u8, line, " \t\r");
+            if (raw_trimmed.len == 0) continue;
+            // An encrypted session's records say nothing until they are
+            // decrypted: without this every one of them counted as zero
+            // turns, and the /resume picker said "0 messages" for a session
+            // with a whole conversation in it.
+            var decoded: ?[]u8 = null;
+            defer if (decoded) |d| self.allocator.free(d);
+            if (self.encryption_key != null and std.mem.indexOf(u8, raw_trimmed, "\"" ++ encrypted_record_type ++ "\"") != null) {
+                decoded = self.decodeRecordLine(raw_trimmed) catch null;
+            }
+            const trimmed = decoded orelse raw_trimmed;
 
             // sessions-storage-01: a fresh session writes `"type":"user"` /
             // `"type":"assistant"` turn records instead of the legacy
@@ -4759,6 +4769,26 @@ test "countTurns counts new-schema user/assistant records" {
     const counts = try store.countTurns("sess-count-new");
     try testing.expectEqual(@as(usize, 3), counts.total);
     try testing.expectEqual(@as(usize, 2), counts.user);
+    try testing.expectEqual(@as(usize, 1), counts.assistant);
+}
+
+test "countTurns counts the turns of an encrypted session" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+    // A fixed key of the test's own, so no keychain is involved.
+    store.encryption_key = @splat(7);
+
+    try store.appendTurn("sess-count-enc", .user, "one", "");
+    try store.appendTurn("sess-count-enc", .assistant, "two", "");
+
+    const counts = try store.countTurns("sess-count-enc");
+    try testing.expectEqual(@as(usize, 2), counts.total);
+    try testing.expectEqual(@as(usize, 1), counts.user);
     try testing.expectEqual(@as(usize, 1), counts.assistant);
 }
 

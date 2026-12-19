@@ -288,6 +288,72 @@ pub fn writeStyledText(writer: anytype, text: []const u8, options: anytype) !voi
     }
 }
 
+/// Inline mode's live stream: complete lines laid out exactly as the final
+/// reply is (`writeStyledText`) -- word-wrapped to the terminal with hanging
+/// indents, code and tables boxed -- so the terminal never hard-wraps a row
+/// mid-word. `state` carries the reply's state from chunk to chunk. Every
+/// line that ends in a newline in `text` ends its rows with one; a last line
+/// with none (the stream's end) does not. A table is sized from its rows in
+/// `text`, so the caller holds a table back until it has ended
+/// (`streamHoldBack`).
+///
+/// With `gutter`, the reply sits behind the transcript's 2-column gutter: a
+/// bold bullet on its first row, two spaces on every other.
+pub fn writeStyledChunk(writer: anytype, text: []const u8, options: anytype, state: *ReplyBlockState, gutter: bool) !void {
+    const flags = renderFlags(options);
+    const full_width = inlineOutputWidth();
+    const width = if (gutter and full_width > 4) full_width - 2 else full_width;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    prepareReplyTable(state, lines, width);
+    var layout: ReplyLayout = undefined;
+    while (lines.next()) |line| {
+        const last = lines.peek() == null;
+        if (last and line.len == 0) break;
+        layout.build(line, state, width, flags);
+        var r: usize = 0;
+        while (r < layout.row_count) : (r += 1) {
+            if (gutter) {
+                if (!state.body_started and r == 0) {
+                    if (flags.color) try writer.writeAll(ANSI_BOLD);
+                    try writer.writeAll(@import("../core/figures.zig").toolCallGlyph());
+                    if (flags.color) try writer.writeAll(ANSI_RESET);
+                    try writer.writeByte(' ');
+                } else {
+                    try writer.writeAll("  ");
+                }
+            }
+            try layout.writeRow(writer, r, options);
+            if (r + 1 < layout.row_count or !last) try writer.writeByte('\n');
+        }
+        advanceReplyBlockState(state, line);
+        prepareReplyTable(state, lines, width);
+    }
+}
+
+/// How much of `text` (complete lines) the live stream may lay out now: all
+/// of it, except a table still arriving at its end, whose column widths
+/// depend on rows not streamed yet. `state` is the reply's state before
+/// `text`.
+pub fn streamHoldBack(text: []const u8, state: *const ReplyBlockState) usize {
+    var in_code = state.in_code;
+    var run_start: ?usize = null;
+    var at: usize = 0;
+    while (at < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+        const line = std.mem.trimEnd(u8, text[at..nl], "\r");
+        if (parseCodeFence(line) != null) {
+            in_code = !in_code;
+            run_start = null;
+        } else if (!in_code and isReplyTableRow(line)) {
+            if (run_start == null) run_start = at;
+        } else {
+            run_start = null;
+        }
+        at = nl + 1;
+    }
+    return run_start orelse text.len;
+}
+
 /// Style one markdown line without wrapping it, for callers that paint line
 /// by line and cannot look ahead (the live stream, transcript rows outside a
 /// reply). Always paints exactly one row. A streaming caller advances `state`
@@ -373,6 +439,23 @@ const CODE_INDENT = "  ";
 
 const GLYPH_RULE = "\xe2\x94\x80"; // ─
 const GLYPH_BAR = "\xe2\x94\x82"; // │
+/// A task list's boxes, the same marks the todo checklist uses.
+pub const GLYPH_TASK_OPEN = "\xe2\x96\xa1"; // □
+pub const GLYPH_TASK_DONE = "\xe2\x9c\x93"; // ✓
+
+/// "[ ] " / "[x] " at the start of a list item's text: whether it is
+/// ticked, and how many bytes the box takes (with the space after it).
+fn taskItemBox(body: []const u8) ?struct { done: bool, skip: usize } {
+    if (body.len < 3 or body[0] != '[' or body[2] != ']') return null;
+    const done = switch (body[1]) {
+        ' ' => false,
+        'x', 'X' => true,
+        else => return null,
+    };
+    if (body.len == 3) return .{ .done = done, .skip = 3 };
+    if (body[3] != ' ') return null;
+    return .{ .done = done, .skip = 4 };
+}
 const TABLE_TOP = [3][]const u8{ "\xe2\x94\x8c", "\xe2\x94\xac", "\xe2\x94\x90" }; // ┌ ┬ ┐
 const TABLE_MID = [3][]const u8{ "\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4" }; // ├ ┼ ┤
 const TABLE_BOTTOM = [3][]const u8{ "\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98" }; // └ ┴ ┘
@@ -986,15 +1069,21 @@ pub const ReplyLayout = struct {
                 self.buf.putRepeat(" ", info.normalized_indent, 0);
                 const marker = line[info.marker_start..info.marker_end];
                 const ordered = std.ascii.isDigit(marker[0]);
-                self.buf.put(if (ordered) marker else "-", if (flags.lists) ATTR_DIM else 0);
+                // A GFM task item ("- [ ] text", "- [x] text") shows a box
+                // in place of the bullet: open, or ticked.
+                const body_raw = if (info.body_start < line.len) line[info.body_start..] else "";
+                const task = if (ordered) null else taskItemBox(body_raw);
+                const glyph = if (task) |t| (if (t.done) GLYPH_TASK_DONE else GLYPH_TASK_OPEN) else if (ordered) marker else "-";
+                self.buf.put(glyph, if (flags.lists) ATTR_DIM else 0);
                 self.buf.put(" ", 0);
                 const first = Span.of(prefix_start, self.buf.len);
                 const hang_start = self.buf.len;
                 self.buf.putRepeat(" ", displayCells(self.buf.text[first.start..first.end]), 0);
                 const hang = Span.of(hang_start, self.buf.len);
                 const start = self.buf.len;
-                if (info.body_start < line.len) {
-                    buildInline(&self.buf, &self.links, line[info.body_start..], 0, flags, 0);
+                const body = if (task) |t| body_raw[t.skip..] else body_raw;
+                if (body.len > 0) {
+                    buildInline(&self.buf, &self.links, body, 0, flags, 0);
                 }
                 self.wrapRows(first, hang, Span.of(start, self.buf.len), width, true);
             },
@@ -2009,6 +2098,12 @@ pub fn looksLikeLink(token: []const u8) bool {
 pub fn looksLikePath(token: []const u8) bool {
     if (token.len == 0) return false;
     if (looksLikeLink(token)) return false;
+    // A path names something: a lone "/" between two code spans
+    // ("`config`/`hooks`") or a "--/--" is punctuation, not a path.
+    const names_something = for (token) |ch| {
+        if (std.ascii.isAlphanumeric(ch)) break true;
+    } else false;
+    if (!names_something) return false;
     if (std.mem.startsWith(u8, token, "/")) return true;
     if (std.mem.startsWith(u8, token, "./")) return true;
     if (std.mem.startsWith(u8, token, "../")) return true;

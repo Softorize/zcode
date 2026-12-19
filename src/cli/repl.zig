@@ -115,6 +115,9 @@ pub const ProgressReporter = struct {
     /// interruption turn on a submit-interrupt (task 22.1). Callers that do
     /// not provide it default to `.hard` so the interruption is recorded.
     cancel_reason: ?*const fn (ctx: *anyopaque) cancel_reason_mod.CancelReason = null,
+    /// A tool call that never ran (denied, refused by a guard, rejected
+    /// arguments): `output` is what the refusal told the model.
+    emit_tool_refusal: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void = null,
 
     /// The cancel reason for this turn, defaulting to `.hard` when no getter
     /// is wired. Keeps the abort path agnostic about whether the reporter
@@ -495,20 +498,25 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         null;
 
     const decision = if (ui.use_fullscreen) blk: {
-        // The call the dialog asks about stands in the transcript above it.
-        const pending_mark: ?usize = if (call) |c|
+        // The call waits in the transcript with a sand bullet while the
+        // dialog is open; its real block replaces the row once it runs (or
+        // says why it did not).
+        const pending_mark = if (call) |c|
             repl_agent_mod.showPendingToolCall(ui.spinner_state, c.tool_name, repl_overlay_mod.approvalCallDetail(c))
         else
             null;
+        defer if (pending_mark) |mark| repl_agent_mod.dropPendingToolCall(ui.spinner_state, mark);
+        // The transcript scrolls up above the dialog, so the rows right
+        // before the question stay in view instead of hiding under it.
+        repl_render_mod.setDialogReservedRows(repl_overlay_mod.approvalPanelRows(message, call, ui.bottom_margin_rows, if (ui.permission_mode) |m| m.* else null));
+        defer repl_render_mod.setDialogReservedRows(0);
         redrawFrameMidTurn(ui.spinner_state);
-        const d = repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available) catch |err| {
-            if (pending_mark) |mark| repl_agent_mod.clearPendingToolCall(ui.spinner_state, mark);
-            return err;
-        };
-        if (pending_mark) |mark| repl_agent_mod.clearPendingToolCall(ui.spinner_state, mark);
-        redrawFrameMidTurn(ui.spinner_state);
+        const d = try repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available);
         break :blk d;
-    } else try repl_overlay_mod.runInlineApprovalPrompt(message);
+    } else try repl_overlay_mod.runInlineApprovalPrompt(message, call);
+    // Repaint with the dialog gone: the pending row and the reserved rows
+    // are released by the defers above, before this frame is drawn.
+    if (ui.use_fullscreen) redrawFrameMidTurn(ui.spinner_state);
 
     return switch (decision) {
         .approve => .approve,
@@ -525,8 +533,13 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
     defer if (was_active) ui.spinner.start(ui.spinner_state, ui.use_fullscreen, ui.bottom_margin_rows, ui.spinner_enabled);
 
     if (ui.use_fullscreen) {
+        // As for an approval: the transcript ends above the dialog.
+        repl_render_mod.setDialogReservedRows(repl_overlay_mod.askUserPanelRows(question, choices, ui.bottom_margin_rows));
         redrawFrameMidTurn(ui.spinner_state);
-        const answer = try repl_overlay_mod.runAskUserOverlayLoop(allocator, question, choices, ui.bottom_margin_rows);
+        const answer = blk: {
+            defer repl_render_mod.setDialogReservedRows(0);
+            break :blk try repl_overlay_mod.runAskUserOverlayLoop(allocator, question, choices, ui.bottom_margin_rows);
+        };
         redrawFrameMidTurn(ui.spinner_state);
         return answer;
     }
@@ -10845,6 +10858,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             .emit_diff_block = replEmitDiffBlock,
             .is_cancelled = replIsCancelled,
             .cancel_reason = replCancelReason,
+            .emit_tool_refusal = repl_agent_mod.replEmitToolRefusal,
         };
 
         var spinner = ThinkingSpinner{};

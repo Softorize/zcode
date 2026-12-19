@@ -85,16 +85,28 @@ pub const RESULT_NEXT_PREFIX = "     ";
 pub const FAILED_MARK = "\xe2\x9c\x97";
 /// Opens the row that counts what a block left out.
 pub const MORE_PREFIX = figures.ELLIPSIS ++ " +";
-/// Stands between two hunks of one change.
-pub const GAP_ROW = "...";
+/// Stands between two hunks of one change, under the line numbers. U+22EE.
+pub const GAP_ROW = "\xe2\x8b\xae";
+/// What an older build wrote there; still painted as a gap.
+pub const GAP_ROW_ASCII = "...";
+
+/// The gap row's text for a line-number column `width` digits wide: the
+/// mark under the numbers' last digit.
+fn gapRowText(buf: []u8, width: usize) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    w.splatByteAll(' ', width -| 1) catch return GAP_ROW;
+    w.writeAll(GAP_ROW) catch return GAP_ROW;
+    return w.buffered();
+}
 /// The minus in an edit's "+3 −1" result row. U+2212.
 pub const MINUS_SIGN = "\xe2\x88\x92";
 /// Ends the call row of a call that is waiting for the user's decision.
 pub const APPROVAL_PENDING_SUFFIX = "  needs approval";
-/// Checklist marks: open, in progress, done. U+25A1, U+25A0.
+/// Checklist marks: open, in progress, done. U+25A1, U+25A0, U+2713. Done
+/// is a tick: an "x" reads as the failure mark.
 pub const TODO_PENDING_MARK = "\xe2\x96\xa1";
 pub const TODO_ACTIVE_MARK = "\xe2\x96\xa0";
-pub const TODO_DONE_MARK = "x";
+pub const TODO_DONE_MARK = "\xe2\x9c\x93";
 
 const TOOL_ERROR_MARKER = "[tool_error=true]";
 
@@ -125,6 +137,61 @@ pub fn formatPendingToolCall(out: []u8, tool_name: []const u8, tool_detail: []co
     return out[0..fbs.end];
 }
 
+/// A call that never ran -- the user said no, a rule or a guard refused it,
+/// or its arguments were rejected before it started: "● Name(args)" with a
+/// rose bullet, then one "✗ <why>" row. Without it such a call left no trace
+/// in the transcript at all.
+pub fn formatRefusedToolBlock(out: *[8192]u8, tool_name: []const u8, tool_detail: []const u8, output: []const u8) []const u8 {
+    var fbs = std.Io.Writer.fixed(out);
+    writeRefusedToolBlock(&fbs, tool_name, tool_detail, output, repl_spinner.terminalCols()) catch {};
+    return wholeRows(out[0..fbs.end]);
+}
+
+fn writeRefusedToolBlock(w: *std.Io.Writer, tool_name: []const u8, tool_detail: []const u8, output: []const u8, cols: usize) !void {
+    const name = canonicalToolDisplayName(tool_name);
+    var args_buf: [512]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const is_path = tool_detail.len > 0 and tool_detail[0] == '/';
+    const args = if (std.mem.eql(u8, name, "Bash"))
+        bashCallArgs(&args_buf, tool_detail)
+    else if (is_path)
+        displayPathInto(&path_buf, tool_detail)
+    else
+        tool_detail;
+    try writeCallRow(w, name, args, cols, if (is_path) .middle else .end, .failed);
+    var r: Results = .{ .w = w, .cols = cols };
+    var reason_buf: [256]u8 = undefined;
+    try r.failure(refusalReason(&reason_buf, output));
+}
+
+/// Why a call did not run, in a few plain words, from what the refusal
+/// said to the model: "denied" when the user said no, "not run: <why>" for
+/// a dispatch guard, otherwise the first sentence of the message.
+pub fn refusalReason(buf: []u8, output: []const u8) []const u8 {
+    const text = std.mem.trim(u8, withoutToolErrorMarker(output), " \t\r\n");
+    if (text.len == 0) return "not run";
+    if (repl_markdown.startsWithIgnoreCase(text, "denied by user")) return "denied";
+    if (std.mem.startsWith(u8, text, "[BLOCKED]")) {
+        const marker = "cannot run: ";
+        const at = std.mem.indexOf(u8, text, marker) orelse return "not run";
+        const why = firstSentence(firstLine(text[at + marker.len ..]));
+        if (why.len == 0) return "not run";
+        return std.fmt.bufPrint(buf, "not run: {s}", .{why}) catch "not run";
+    }
+    // ExitPlanMode outside plan mode.
+    if (std.mem.indexOf(u8, text, "only valid while planning") != null) return "not in planning mode";
+    var line = firstLine(text);
+    if (repl_markdown.startsWithIgnoreCase(line, "error: ")) line = line["error: ".len..];
+    const sentence = firstSentence(line);
+    return if (sentence.len > 0) sentence else "not run";
+}
+
+/// `text` up to the end of its first sentence, without the full stop.
+fn firstSentence(text: []const u8) []const u8 {
+    const end = std.mem.indexOf(u8, text, ". ") orelse text.len;
+    return std.mem.trimEnd(u8, std.mem.trim(u8, text[0..end], " \t"), ".");
+}
+
 const MAX_EDIT_ROWS: usize = 16;
 const MAX_WRITE_ROWS: usize = 10;
 const EDIT_CONTEXT_LINES: usize = 2;
@@ -137,7 +204,25 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
     return wholeRows(out[0..fbs.end]);
 }
 
+/// The block an edit WILL produce, for the approval dialog, before the file
+/// is changed: the same rows, numbers and context the transcript shows once
+/// it is applied (the lines around the change are read from the file as it
+/// is now, around the old text). `path` must open from the working
+/// directory.
+pub fn formatEditPreview(out: *[8192]u8, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize) []const u8 {
+    var fbs = std.Io.Writer.fixed(out);
+    writeEditBlockFor(&fbs, path, old_text, new_text, start_line, true, repl_spinner.terminalCols(), .before) catch {};
+    return wholeRows(out[0..fbs.end]);
+}
+
+/// Whether the file on disk holds an edit's text before or after it.
+const FileState = enum { before, after };
+
 fn writeEditBlock(w: *std.Io.Writer, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool, cols: usize) !void {
+    return writeEditBlockFor(w, path, old_text, new_text, start_line, success, cols, .after);
+}
+
+fn writeEditBlockFor(w: *std.Io.Writer, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool, cols: usize, file_state: FileState) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const display_path = displayPathInto(&path_buf, path);
     // A write replaces nothing, so it has no removed side. It used to be
@@ -155,7 +240,7 @@ fn writeEditBlock(w: *std.Io.Writer, path: []const u8, old_text: []const u8, new
     const lang = detectLangFromPath(path);
     const syntax_on = syntaxHighlightEnabled();
     if (is_write) return writeWriteRows(&r, new_text, lang, syntax_on);
-    return writeEditRows(&r, path, old_text, new_text, start_line, lang, syntax_on);
+    return writeEditRows(&r, path, old_text, new_text, start_line, lang, syntax_on, file_state);
 }
 
 /// A write: how many lines it put in the file, then the first of them.
@@ -195,6 +280,7 @@ fn writeEditRows(
     start_line: usize,
     lang: repl_markdown.CodeLang,
     syntax_on: bool,
+    file_state: FileState,
 ) !void {
     var old_buf: [MAX_EDIT_LINES][]const u8 = undefined;
     var new_buf: [MAX_EDIT_LINES][]const u8 = undefined;
@@ -214,16 +300,21 @@ fn writeEditRows(
     var summary_buf: [64]u8 = undefined;
     try r.rowClean(std.fmt.bufPrint(&summary_buf, "+{d} " ++ MINUS_SIGN ++ "{d}", .{ added, removed }) catch "changed", .neutral);
 
-    // The lines around the change come from the file itself, which already
-    // holds the new text. They are used only when the file really has the
-    // new text at `start_line`; otherwise the numbers would be a guess.
+    // The lines around the change come from the file itself, which holds
+    // the new text once the edit is applied (the old text before, for the
+    // approval preview). They are used only when the file really has that
+    // text at `start_line`; otherwise the numbers would be a guess.
     const first_line = @max(start_line, 1);
+    const on_disk = switch (file_state) {
+        .after => new_lines,
+        .before => old_lines,
+    };
     var file_bytes: ?[]u8 = null;
     defer if (file_bytes) |bytes| rt.gpa.free(bytes);
-    if (new_lines.lines.len > 0 and new_lines.total == new_lines.lines.len) {
+    if (on_disk.lines.len > 0 and on_disk.total == on_disk.lines.len) {
         file_bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, rt.gpa, .limited(4 << 20)) catch null;
     }
-    const around: FileContext = if (file_bytes) |bytes| fileContext(bytes, first_line, new_lines.lines) else .{};
+    const around: FileContext = if (file_bytes) |bytes| fileContext(bytes, first_line, on_disk.lines) else .{};
 
     var rows_buf: [2 * MAX_EDIT_LINES + 2 * EDIT_CONTEXT_LINES]EditRow = undefined;
     var n: usize = 0;
@@ -231,23 +322,28 @@ fn writeEditRows(
         rows_buf[n] = .{ .kind = .context, .num = first_line - around.before_len + i, .text = line };
         n += 1;
     }
-    var old_num = first_line;
+    // One number column, in the new file's numbering: a removed line is
+    // numbered where it stood among the lines around it (a run of removals
+    // counts on from the line the run replaces), so the column never runs
+    // backwards or repeats a context line's number after an earlier hunk
+    // has shifted the file.
     var new_num = first_line;
+    var removed_in_run: usize = 0;
     var oi: usize = 0;
     var ni: usize = 0;
     for (ops) |op| {
+        if (op != .remove) removed_in_run = 0;
         switch (op) {
             .equal => {
                 rows_buf[n] = .{ .kind = .context, .num = new_num, .text = new_lines.lines[ni] };
                 oi += 1;
                 ni += 1;
-                old_num += 1;
                 new_num += 1;
             },
             .remove => {
-                rows_buf[n] = .{ .kind = .remove, .num = old_num, .text = old_lines.lines[oi] };
+                rows_buf[n] = .{ .kind = .remove, .num = new_num + removed_in_run, .text = old_lines.lines[oi] };
                 oi += 1;
-                old_num += 1;
+                removed_in_run += 1;
             },
             .add => {
                 rows_buf[n] = .{ .kind = .add, .num = new_num, .text = new_lines.lines[ni] };
@@ -292,7 +388,8 @@ fn writeEditRows(
             continue;
         }
         if (skipped and shown > 0) {
-            try r.rowClean(GAP_ROW, .neutral);
+            var gap_buf: [32]u8 = undefined;
+            try r.rowClean(gapRowText(&gap_buf, width), .neutral);
             shown += 1;
         }
         skipped = false;
@@ -662,18 +759,25 @@ fn writeReadBlock(w: *std.Io.Writer, path: []const u8, output: []const u8, cols:
     try r.rowClean(std.fmt.bufPrint(&count_buf, "{d} {s}", .{ plain, parse_helpers.plural(plain, "line", "lines") }) catch "read", .neutral);
 }
 
-/// Lines in the Read tool's "   N→text" (or "N<TAB>text") gutter.
+/// Lines in the Read tool's "   N→text" (or "N<TAB>text") gutter. The tool
+/// numbers the empty piece after a file's final newline too ("10→" under a
+/// nine-line file); that is not a line of the file, so a last numbered row
+/// with nothing after its gutter is not counted.
 fn countNumberedLines(output: []const u8) usize {
     var count: usize = 0;
+    var last_empty = false;
     var it = std.mem.splitScalar(u8, output, '\n');
     while (it.next()) |line| {
         const rest = std.mem.trimStart(u8, line, " ");
         var i: usize = 0;
         while (i < rest.len and std.ascii.isDigit(rest[i])) i += 1;
         if (i == 0) continue;
-        if (std.mem.startsWith(u8, rest[i..], "\xe2\x86\x92") or std.mem.startsWith(u8, rest[i..], "\t")) count += 1;
+        const arrow = "\xe2\x86\x92";
+        const gutter: usize = if (std.mem.startsWith(u8, rest[i..], arrow)) arrow.len else if (std.mem.startsWith(u8, rest[i..], "\t")) 1 else continue;
+        count += 1;
+        last_empty = std.mem.trimEnd(u8, rest[i + gutter ..], "\r").len == 0;
     }
-    return count;
+    return if (last_empty and count > 1) count - 1 else count;
 }
 
 /// Glob: the pattern, how many files matched, then the first few.
@@ -1514,7 +1618,10 @@ fn renderDiffSection(w: *std.Io.Writer, section: []const u8, cols: usize) !void 
                 continue;
             }
             // The numbers say where a hunk is; between two hunks, a gap.
-            if (hunks_shown > 0) try r.rowClean(GAP_ROW, .neutral);
+            if (hunks_shown > 0) {
+                var gap_buf: [32]u8 = undefined;
+                try r.rowClean(gapRowText(&gap_buf, width), .neutral);
+            }
             hunks_shown += 1;
             in_hunk = true;
             hunk_lines_shown = 0;
@@ -2538,11 +2645,19 @@ test "Bash: tool output cannot reach the terminal with its own escape sequences"
 
 test "Read: the path and how many lines came back, nothing else" {
     var out: [8192]u8 = undefined;
+    // A two-line file ending in a newline: the tool numbers the empty piece
+    // after that newline as line 3, which is not a line of the file.
     const block = formatToolOutputBlock(&out, "Read", "notes/calc.py", "     1\xe2\x86\x92def add(a, b):\n     2\xe2\x86\x92    return a + b\n     3\xe2\x86\x92\n");
     var plain_buf: [8192]u8 = undefined;
     try testing.expectEqualStrings(
-        test_bullet ++ " Read(notes/calc.py)\n" ++ RESULT_FIRST_PREFIX ++ "3 lines\n",
+        test_bullet ++ " Read(notes/calc.py)\n" ++ RESULT_FIRST_PREFIX ++ "2 lines\n",
         testPlainRows(&plain_buf, block),
+    );
+    // An empty line inside the file still counts.
+    const inner = formatToolOutputBlock(&out, "Read", "a.txt", "     1\xe2\x86\x92a\n     2\xe2\x86\x92\n     3\xe2\x86\x92b\n     4\xe2\x86\x92");
+    try testing.expectEqualStrings(
+        test_bullet ++ " Read(a.txt)\n" ++ RESULT_FIRST_PREFIX ++ "3 lines\n",
+        testPlainRows(&plain_buf, inner),
     );
 }
 
@@ -2673,13 +2788,49 @@ test "Edit: two changes far apart become two hunks with a gap between them" {
             RESULT_NEXT_PREFIX ++ "10 + A\n" ++
             RESULT_NEXT_PREFIX ++ "11   b\n" ++
             RESULT_NEXT_PREFIX ++ "12   c\n" ++
-            RESULT_NEXT_PREFIX ++ GAP_ROW ++ "\n" ++
+            RESULT_NEXT_PREFIX ++ " " ++ GAP_ROW ++ "\n" ++
             RESULT_NEXT_PREFIX ++ "15   f\n" ++
             RESULT_NEXT_PREFIX ++ "16   g\n" ++
             RESULT_NEXT_PREFIX ++ "17 - h\n" ++
             RESULT_NEXT_PREFIX ++ "17 + H\n",
         testPlainRows(&plain_buf, block),
     );
+}
+
+test "Edit: after a hunk that adds a line, later rows keep one numbering and never repeat a number" {
+    var out: [8192]u8 = undefined;
+    const old_text = "a\nb\nc\nd\ne\nf\ng\nh";
+    const new_text = "a\nX\nb\nc\nd\ne\nf\ng\nH";
+    const block = formatEditBlock(&out, "x.txt", old_text, new_text, 10, true);
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " Edit(x.txt)\n" ++
+            RESULT_FIRST_PREFIX ++ "+2 " ++ MINUS_SIGN ++ "1\n" ++
+            RESULT_NEXT_PREFIX ++ "10   a\n" ++
+            RESULT_NEXT_PREFIX ++ "11 + X\n" ++
+            RESULT_NEXT_PREFIX ++ "12   b\n" ++
+            RESULT_NEXT_PREFIX ++ "13   c\n" ++
+            RESULT_NEXT_PREFIX ++ " " ++ GAP_ROW ++ "\n" ++
+            RESULT_NEXT_PREFIX ++ "16   f\n" ++
+            RESULT_NEXT_PREFIX ++ "17   g\n" ++
+            RESULT_NEXT_PREFIX ++ "18 - h\n" ++
+            RESULT_NEXT_PREFIX ++ "18 + H\n",
+        testPlainRows(&plain_buf, block),
+    );
+}
+
+test "a refused call: rose call row and why it did not run" {
+    var out: [8192]u8 = undefined;
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " Bash(rm -rf build)\n" ++ RESULT_FIRST_PREFIX ++ FAILED_MARK ++ " denied\n",
+        testPlainRows(&plain_buf, formatRefusedToolBlock(&out, "Bash", "rm -rf build", "denied by user")),
+    );
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("not run: the workspace has no source files", refusalReason(&buf, "[BLOCKED] tool=Bash cannot run: the workspace has no source files. Exploration tools are blocked."));
+    try testing.expectEqualStrings("missing required 'items' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'items' argument for TodoWrite"));
+    try testing.expectEqualStrings("not in planning mode", refusalReason(&buf, "ExitPlanMode is only valid while planning. Enter planning mode first."));
+    try testing.expectEqualStrings("not run", refusalReason(&buf, "  "));
 }
 
 test "Edit: the lines around the change come from the file, numbered as in the file" {
@@ -2735,7 +2886,7 @@ test "Diff: one block per file, numbered rows, a gap between hunks" {
             RESULT_NEXT_PREFIX ++ " 1 - alpha\n" ++
             RESULT_NEXT_PREFIX ++ " 1 + ALPHA PLUS SOMETHING ELSE\n" ++
             RESULT_NEXT_PREFIX ++ " 2   beta\n" ++
-            RESULT_NEXT_PREFIX ++ GAP_ROW ++ "\n" ++
+            RESULT_NEXT_PREFIX ++ " " ++ GAP_ROW ++ "\n" ++
             RESULT_NEXT_PREFIX ++ "20 - omega\n" ++
             RESULT_NEXT_PREFIX ++ "20 + OMEGA AND A LOT MORE TEXT\n",
         testPlainRows(&plain_buf, block),

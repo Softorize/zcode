@@ -4592,6 +4592,8 @@ pub const AgentRuntime = struct {
             }
             if (trace.executed and reporter != null) {
                 agent_tools.emitToolTraceToReporter(reporter.?, trace.name, trace.args, trace.output);
+            } else if (reporter != null) {
+                agent_tools.emitRefusedToolTraceToReporter(reporter.?, trace.name, trace.args, trace.output);
             }
 
             const history_output = try self.historyOutputForToolResult(trace.name, trace.output, agent_tools.TOOL_OUTPUT_HISTORY_CAP);
@@ -6917,6 +6919,8 @@ pub const AgentRuntime = struct {
                                 try self.appendTrace(&traces, batch_trace);
                                 if (reporter != null and output.executed) {
                                     agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
+                                } else if (reporter != null) {
+                                    agent_tools.emitRefusedToolTraceToReporter(reporter.?, output.name, output.args, output.output);
                                 }
                             }
                         }
@@ -7067,6 +7071,8 @@ pub const AgentRuntime = struct {
 
                     if (trace.executed and reporter != null) {
                         agent_tools.emitToolTraceToReporter(reporter.?, trace.name, call.args, trace.output);
+                    } else if (reporter != null) {
+                        agent_tools.emitRefusedToolTraceToReporter(reporter.?, trace.name, call.args, trace.output);
                     }
 
                     const history_output = try self.historyOutputForToolResult(trace.name, trace.output, agent_tools.TOOL_OUTPUT_HISTORY_CAP);
