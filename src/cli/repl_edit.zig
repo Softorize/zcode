@@ -179,7 +179,7 @@ pub fn refusalReason(buf: []u8, output: []const u8) []const u8 {
         return std.fmt.bufPrint(buf, "not run: {s}", .{why}) catch "not run";
     }
     // ExitPlanMode outside plan mode.
-    if (std.mem.indexOf(u8, text, "only valid while planning") != null) return "not in plan mode";
+    if (std.mem.indexOf(u8, text, "only valid while planning") != null) return "not in planning mode";
     var line = firstLine(text);
     if (repl_markdown.startsWithIgnoreCase(line, "error: ")) line = line["error: ".len..];
     const sentence = firstSentence(line);
@@ -2827,7 +2827,7 @@ test "a refused call: rose call row and why it did not run" {
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("not run: the workspace has no source files", refusalReason(&buf, "[BLOCKED] tool=Bash cannot run: the workspace has no source files. Exploration tools are blocked."));
     try testing.expectEqualStrings("missing required 'items' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'items' argument for TodoWrite"));
-    try testing.expectEqualStrings("not in plan mode", refusalReason(&buf, "ExitPlanMode is only valid while planning. Enter planning mode first."));
+    try testing.expectEqualStrings("not in planning mode", refusalReason(&buf, "ExitPlanMode is only valid while planning. Enter planning mode first."));
     try testing.expectEqualStrings("not run", refusalReason(&buf, "  "));
 }
 

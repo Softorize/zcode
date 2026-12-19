@@ -667,11 +667,12 @@ fn dialogTitleForTool(name: []const u8) []const u8 {
 ///
 /// The rule is named in plain words, not in its own syntax: a `Bash(<x>)`
 /// rule matches any command that starts with `<x>` (word-aligned), so it
-/// reads "<x> commands"; `WebFetch(domain:<host>)` reads as the host.
+/// reads "commands starting with <x>"; `WebFetch(domain:<host>)` reads as
+/// the host.
 fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8) []const u8 {
     if (rule.len > 0) {
         if (ruleBody(rule, "Bash(")) |command| {
-            return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} commands", .{command}) catch "Yes, and don't ask again for this tool this session";
+            return std.fmt.bufPrint(out, "Yes, and don't ask again for commands starting with {s}", .{command}) catch "Yes, and don't ask again for this tool this session";
         }
         if (ruleBody(rule, "WebFetch(domain:")) |host| {
             return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{host}) catch "Yes, and don't ask again for this tool this session";
@@ -943,6 +944,8 @@ fn approvalMainLine(line: []const u8) ?ApprovalMainLine {
 /// "Bash(mkdir) Bash(touch)"; a general sentence when there are none.
 fn segmentNote(out: []u8, segment_rules: []const u8) []const u8 {
     const fallback = "No rule allows every part of this command yet";
+    // Shell grammar ("for", "do", "done") is not a command anyone allows.
+    const keywords = [_][]const u8{ "for", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case", "esac", "in", "select", "function", "{", "}" };
     var names: [6][]const u8 = undefined;
     var count: usize = 0;
     var rest = segment_rules;
@@ -950,11 +953,14 @@ fn segmentNote(out: []u8, segment_rules: []const u8) []const u8 {
         const open = std.mem.indexOfScalar(u8, rest, '(') orelse break;
         const close = std.mem.indexOfScalarPos(u8, rest, open, ')') orelse break;
         const name = std.mem.trim(u8, rest[open + 1 .. close], " ");
-        if (name.len > 0) {
-            names[count] = name;
-            count += 1;
-        }
         rest = rest[close + 1 ..];
+        if (name.len == 0) continue;
+        const grammar = for (keywords) |k| {
+            if (std.mem.eql(u8, name, k)) break true;
+        } else false;
+        if (grammar) continue;
+        names[count] = name;
+        count += 1;
     }
     if (count == 0) return fallback;
     var w = std.Io.Writer.fixed(out);
@@ -1235,10 +1241,21 @@ fn buildApprovalPanel(
     if (show_hint) {
         var hint_buf: [160]u8 = undefined;
         var mode_buf: [40]u8 = undefined;
-        const hint = if (mode) |m|
-            std.fmt.bufPrint(&hint_buf, "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now {s})", .{lowerInto(&mode_buf, permission_mode_cycle.label(m))}) catch "enter to confirm"
+        const keys = "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel";
+        // The mode the answer is decided under, and how to change it; a
+        // narrow terminal drops the mode's name, then the mode key, rather
+        // than cut the row.
+        const with_mode = if (mode) |m|
+            std.fmt.bufPrint(&hint_buf, keys ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now {s})", .{lowerInto(&mode_buf, permission_mode_cycle.label(m))}) catch keys
         else
-            "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel";
+            keys;
+        const with_key = keys ++ repl_panel.HINT_SEP ++ "shift+tab to change mode";
+        const hint = if (wcwidth.displayWidth(with_mode) <= panel.width)
+            with_mode
+        else if (mode != null and wcwidth.displayWidth(with_key) <= panel.width)
+            with_key
+        else
+            keys;
         panel.hint(hint);
     }
     panel.rule(.accent_dim);
@@ -7167,6 +7184,14 @@ fn panelText(out: []u8, panel: *const repl_panel.Panel) []const u8 {
     return out[0..pos];
 }
 
+test "segment note names the commands no rule allows, never shell grammar" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("No rule allows mkdir or touch yet", segmentNote(&buf, "Bash(mkdir) Bash(touch)"));
+    try testing.expectEqualStrings("No rule allows a, b or c yet", segmentNote(&buf, "Bash(a) Bash(b) Bash(c)"));
+    try testing.expectEqualStrings("No rule allows every part of this command yet", segmentNote(&buf, "Bash(for) Bash(do) Bash(done)"));
+    try testing.expectEqualStrings("No rule allows every part of this command yet", segmentNote(&buf, ""));
+}
+
 test "approval panel: rules, sand title, subject, command, numbered options, hint" {
     var view: ApprovalView = undefined;
     view.init(
@@ -7188,7 +7213,7 @@ test "approval panel: rules, sand title, subject, command, numbered options, hin
             "\n" ++
             "Do you want to proceed?\n" ++
             "  1. Yes\n" ++
-            "  2. Yes, and don't ask again for mkdir -p out commands\n" ++
+            "  2. Yes, and don't ask again for commands starting with mkdir -p out\n" ++
             repl_panel.POINTER ++ " 3. No, and tell zcode what to do differently\n" ++
             "\n" ++
             "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now default)\n" ++
@@ -7345,7 +7370,7 @@ test "parseApprovalMessage does not re-truncate a long body back down to ~256 by
 test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped label" {
     var buf: [200]u8 = undefined;
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for npm run commands",
+        "Yes, and don't ask again for commands starting with npm run",
         dontAskAgainLabel(&buf, "Bash", "Bash(npm run)"),
     );
 

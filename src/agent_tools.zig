@@ -9577,7 +9577,7 @@ test "buildApprovalDescription suggests a concrete allow-rule for a single Bash 
     try testing.expect(std.mem.indexOf(u8, desc, "Suggested allow-rules: Bash(npm run)") != null);
 }
 
-// The row the overlay turns into "Yes, and don't ask again for <x> commands" is
+// The row the overlay turns into "Yes, and don't ask again for commands starting with <x>" is
 // the user's only notice of what a persisting approval writes to
 // `.claude/settings.local.json`. It must name THAT rule -- not a second,
 // broader heuristic's idea of it, which is what deriving it from

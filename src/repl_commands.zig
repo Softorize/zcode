@@ -7151,7 +7151,12 @@ fn handleForkSession(allocator: std.mem.Allocator, runtime: *AgentRuntime, promp
 }
 
 fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
-    const cleared_count = runtime.history.len();
+    // A turn is a prompt and what answered it: count the prompts, not every
+    // message (a prompt and its reply used to read "2 turns").
+    var cleared_count: usize = 0;
+    for (runtime.history.view()) |turn| {
+        if (turn.role == .user) cleared_count += 1;
+    }
 
     // sessions-storage-08: regenerate the session id BEFORE clearing
     // in-memory state, so the final snapshot below captures the true
