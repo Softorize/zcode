@@ -1,0 +1,41 @@
+{
+ "id": "thinking-long",
+ "term": {
+  "cols": 80,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "thinking": "The user wants the parser fixed. The failing case is a nested list inside a block quote, which the current state machine closes too early because it treats the quote marker as the end of the list item.\n\nOptions:\n- keep the list open across `>` markers\n- re-open it after the quote ends\n\nThe first is simpler and matches how **CommonMark** describes container blocks, so I will go with that and add a test.",
+    "text": "Here is my answer. MARKER-THINK-LONG",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Think it through."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-THINK-LONG",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

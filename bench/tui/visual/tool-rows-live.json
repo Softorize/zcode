@@ -1,0 +1,108 @@
+{
+ "id": "tool-rows-live",
+ "term": {
+  "cols": 100,
+  "rows": 34
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "main.py": "print('hello')\n",
+   "README.md": "# Demo\n\nA demo.\n"
+  },
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "Bash"
+    ]
+   }
+  }
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Reading both files.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_tr_1",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/main.py"
+      }
+     },
+     {
+      "id": "toolu_tr_2",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/README.md"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_tr_3",
+      "name": "Bash",
+      "input": {
+       "command": "sleep 3; ls /nonexistent-dir-xyz",
+       "description": "List a missing directory"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "The directory is missing. MARKER-ROWS-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Look around."
+  },
+  {
+   "op": "expect",
+   "value": "nonexistent-dir-xyz",
+   "where": "screen",
+   "timeout_sec": 30
+  },
+  {
+   "op": "sleep",
+   "seconds": 0.5
+  },
+  {
+   "op": "snapshot",
+   "label": "bash-running",
+   "quiet": 0.05
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-ROWS-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

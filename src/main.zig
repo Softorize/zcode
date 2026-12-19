@@ -4381,6 +4381,7 @@ comptime {
     _ = @import("core/text_report.zig");
     _ = @import("cli/repl_answer.zig");
     _ = @import("cli/repl_agent.zig");
+    _ = @import("cli/repl_status_job.zig");
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_history.zig");
     _ = @import("cli/keybindings.zig");

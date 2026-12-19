@@ -1,0 +1,82 @@
+{
+ "id": "status-line-command-w50",
+ "term": {
+  "cols": 50,
+  "rows": 24
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "main.py": "print('hello')\n"
+  },
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "Bash"
+    ]
+   }
+  },
+  "settings": {
+   "statusLine": {
+    "type": "command",
+    "command": "printf '\\033[36m~/projects/guests\\033[0m \\302\\267 main \\302\\267 glm-5.3-flash\\nsecond line of the script\\n'"
+   }
+  }
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Running it.",
+    "tool_use": [
+     {
+      "id": "toolu_sl_1",
+      "name": "Bash",
+      "input": {
+       "command": "sleep 3; echo ok",
+       "description": "Wait"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "assistant",
+    "text": "Done. MARKER-SL-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "expect",
+   "value": "glm-5.3-flash",
+   "timeout_sec": 30
+  },
+  {
+   "op": "snapshot",
+   "label": "idle",
+   "quiet": 1.0
+  },
+  {
+   "op": "key",
+   "name": "shift-tab"
+  },
+  {
+   "op": "snapshot",
+   "label": "accept-edits",
+   "quiet": 1.0
+  }
+ ]
+}

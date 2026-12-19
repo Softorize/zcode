@@ -5,6 +5,7 @@
     "a-prompt-queued-while-a-turn-streams-is-sent-after-it",
     "a-prompt-sent-twice-is-one-history-entry",
     "a-queued-shell-command-runs-only-after-the-turn-ends",
+    "a-running-bash-call-is-shown-before-it-finishes",
     "alt-enter-inserts-a-newline-and-both-lines-are-sent",
     "an-emoji-shortcode-is-replaced-by-the-emoji",
     "arrow-keys-edit-the-middle-of-a-prompt",

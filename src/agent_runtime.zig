@@ -6803,6 +6803,9 @@ pub const AgentRuntime = struct {
 
                         if (approved.items.len > 0) {
                             emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{approved.items.len});
+                            // Every call of the batch shows its row while
+                            // the batch runs; each block takes its own row.
+                            if (reporter) |r| for (approved.items) |c| agent_tools.emitToolStartToReporter(r, c.name, c.args);
                             // `ToolSearch` is read-only, so it is
                             // parallel-eligible and this path dispatches it
                             // too: it needs the same tool-set filter the
@@ -6922,6 +6925,7 @@ pub const AgentRuntime = struct {
                                 } else if (reporter != null) {
                                     agent_tools.emitRefusedToolTraceToReporter(reporter.?, output.name, output.args, output.output);
                                 }
+                                if (reporter) |r| agent_tools.emitToolEndToReporter(r, approved.items[i].name, approved.items[i].args);
                             }
                         }
                     }
@@ -7004,6 +7008,10 @@ pub const AgentRuntime = struct {
                     var tool_summary_buf: [160]u8 = undefined;
                     const tool_summary = agent_tools.summarizeToolCallForProgress(&tool_summary_buf, effective_call_name, call.args);
                     emitProgressFmt(reporter, "running tool {s}: {s}", .{ effective_call_name, tool_summary });
+                    // The call's row is on screen from now on; its block
+                    // (or why it did not run) takes the row's place below.
+                    if (reporter) |r| agent_tools.emitToolStartToReporter(r, effective_call_name, call.args);
+                    defer if (reporter) |r| agent_tools.emitToolEndToReporter(r, effective_call_name, call.args);
                     // Scoped to this one dispatch: `buildToolExecContext` reads
                     // it, so the call's hooks report the model's own
                     // `tool_use_id`. Cleared on the way out so a later call

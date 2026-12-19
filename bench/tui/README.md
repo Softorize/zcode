@@ -32,6 +32,7 @@ bench/tui/
   spec.py                 scenario loading, validation, placeholders
   checks.py               the assertion vocabulary
   selftest.py             calibration for checks.py: no CLI, no pty, no model
+  latency.py              typing latency and cursor placement, at the prompt and mid-turn
   scenarios/<id>.json     one file per scenario
   reference_status.json   committed: which scenarios the reference passes
   baseline.json           committed: which scenarios zcode passes (the ratchet)
