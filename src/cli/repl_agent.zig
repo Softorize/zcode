@@ -81,8 +81,9 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
     // Text after this block is a reply of its own.
     state.inline_streamed_text = false;
     state.inline_reply_line_start = true;
-    // The indicator's line, if it is on screen.
-    if (inlineCursorControl()) _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    // The indicator's line, and the typed-ahead draft under it, if they
+    // are on screen.
+    if (inlineCursorControl()) _ = std.c.write(stdout_handle, INLINE_CLEAR_INDICATOR.ptr, INLINE_CLEAR_INDICATOR.len);
     repl_inline.beginBlock();
     if (preface.len > 0) _ = std.c.write(stdout_handle, preface.ptr, preface.len);
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -105,6 +106,12 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
 fn inlineCursorControl() bool {
     return std.c.isatty(std.Io.File.stdout().handle) != 0;
 }
+
+/// Takes the inline working indicator off the screen: its row, and the row
+/// under it where it shows what is typed during the turn
+/// (`repl_spinner.paintIndicatorLocked`). Nothing else is ever below the
+/// cursor in the inline view.
+const INLINE_CLEAR_INDICATOR = "\r\x1b[J";
 
 /// The options the inline view paints a block with: the session's colour and
 /// theme, the brand transcript.
@@ -154,8 +161,11 @@ pub fn finishInlineStream(state: *SpinnerState) void {
     defer state.write_mutex.unlock(rt.io);
     const open = state.inline_stream_open or state.stream_buf_len > 0;
     if (state.stream_buf_len > 0) {
+        // Lines already whole (a table held back until it ended) end in
+        // their own newline; only a cut line needs one.
+        const ends_line = state.stream_buf[state.stream_buf_len - 1] == '\n';
         flushStreamImpl(state, true);
-        _ = std.c.write(std.Io.File.stdout().handle, ("\n").ptr, ("\n").len);
+        if (!ends_line) _ = std.c.write(std.Io.File.stdout().handle, ("\n").ptr, ("\n").len);
     }
     state.inline_stream_open = false;
     state.stream_reply_state = .{};
@@ -331,7 +341,7 @@ fn openInlineStreamLine(state: *SpinnerState) void {
     if (state.inline_stream_open) return;
     state.inline_stream_open = true;
     const stdout_handle = std.Io.File.stdout().handle;
-    if (inlineCursorControl()) _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    if (inlineCursorControl()) _ = std.c.write(stdout_handle, INLINE_CLEAR_INDICATOR.ptr, INLINE_CLEAR_INDICATOR.len);
     // A reply is a block: one blank row above it.
     repl_inline.beginBlock();
 }

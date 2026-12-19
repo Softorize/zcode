@@ -1436,6 +1436,41 @@ fn rewriteInlineEcho(writer: anytype, typed: []const u8, line: []const u8, optio
     try repl_render_mod.writeUserMessageBar(writer, line, cols, options);
 }
 
+/// Inline view: a message sent without being typed at the prompt -- one
+/// queued with Enter while the last turn worked (the turn reads keys without
+/// echo, so it never showed), or one zcode queues itself (a scheduled task, a
+/// goal's next step, an approved plan) -- shown as the user's message, one
+/// blank row under the block before, as the fullscreen transcript shows every
+/// message it sends.
+fn writeInlineQueuedPrompt(writer: anytype, text: []const u8, options: Options) !void {
+    repl_inline_mod.beginBlock();
+    defer repl_inline_mod.endBlock();
+    const cols = repl_spinner_mod.terminalCols();
+    if (shouldUseColor(options) and std.c.isatty(std.Io.File.stdout().handle) != 0 and cols >= 4) {
+        return repl_render_mod.writeUserMessageBarLines(writer, text, cols, options);
+    }
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\r\n"), '\n');
+    var first = true;
+    while (it.next()) |row| {
+        if (first) try repl_render_mod.writeInlinePrompt(writer, options.prompt_label, options) else try writer.writeAll("  ");
+        first = false;
+        var clean_buf: [8 * 1024]u8 = undefined;
+        try writer.writeAll(repl_markdown_mod.stripAnsiInto(&clean_buf, std.mem.trimEnd(u8, row, "\r")));
+        try writer.writeByte('\n');
+    }
+}
+
+test "a queued message is shown as the user's message, every line of it" {
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    repl_inline_mod.resetGap();
+    defer repl_inline_mod.resetGap();
+    var options = Options{};
+    options.color_enabled = false;
+    try writeInlineQueuedPrompt(out.writer(), "first line\nsecond line", options);
+    try std.testing.expectEqualStrings("\xe2\x9d\xaf first line\n  second line\n", out.items());
+}
+
 /// The status line's answer to a command zcode does not have: which one, and
 /// where the commands are listed.
 fn unknownCommandNotice(buf: []u8, line: []const u8) []const u8 {
@@ -5574,7 +5609,12 @@ const BashInputCapture = struct {
 fn bashInputEmitChunk(_: ?*anyopaque, _: streaming_child_mod.Stream, bytes: []const u8) void {
     const handle = std.Io.File.stdout().handle;
     _ = std.c.write(handle, bytes.ptr, bytes.len);
+    if (bytes.len > 0) bash_input_last_byte = bytes[bytes.len - 1];
 }
+
+/// The last byte a `!cmd` run streamed to the terminal (a newline before the
+/// first), so the inline view knows whether the output ended its row.
+var bash_input_last_byte: u8 = '\n';
 
 /// repl-slash-04: the interrupt classifier for the bytes a `!cmd` run reads
 /// off the tty.
@@ -5767,6 +5807,7 @@ fn runBashInputCommand(
     // repl-slash-04: fresh probe state per run, and whatever the user typed
     // while the command ran goes back to the prompt instead of being dropped.
     bash_input_probe = .{};
+    bash_input_last_byte = '\n';
     defer repl_input_mod.pushBackBytes(bash_input_probe.typeAhead());
 
     var result = streaming_child_mod.run(allocator, .{
@@ -7041,39 +7082,28 @@ fn writeWelcomeHeaderCommand(writer: anytype, color: bool, options: Options, com
 fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Options) !void {
     if (options.legacy_banner) return writeWelcomeHeaderLegacy(allocator, writer, options);
 
-    const color = shouldUseColor(options);
-    const cols = repl_spinner_mod.terminalCols();
+    // The whole text, fitted to the terminal by the fullscreen banner's own
+    // painter: the cwd cut in the middle so the project folder survives, the
+    // other rows at the end, every row filled to the edge and no further.
+    // Output that is not a terminal is not cut.
     const lines = try repl_render_mod.buildCondensedHeaderLines(
         allocator,
         options.app_version,
         options.status_model,
         options.status_provider,
         options.status_workspace,
-        cols,
+        4096,
     );
     defer for (lines) |line| allocator.free(line);
 
     try writer.writeAll("\n");
     // Laid out like the fullscreen banner: one cell in, the mint mark, then
     // `zcode` bold with the version muted, and the muted model and cwd rows.
+    const cols = repl_agent_mod.inlineCols();
     for (0..3) |i| {
-        const glyph_row = figures.CONDENSED_LOGO_ROWS[i];
-        if (color) {
-            const name_len: usize = if (i == 0) (std.mem.indexOfScalar(u8, lines[i], ' ') orelse lines[i].len) else 0;
-            try writer.print(" {s}{s}{s}  {s}{s}{s}{s}{s}{s}\n", .{
-                repl_markdown_mod.brandAccentAnsi(options),
-                glyph_row,
-                ANSI_RESET,
-                ANSI_BOLD,
-                lines[i][0..name_len],
-                ANSI_RESET,
-                ANSI_DIM,
-                lines[i][name_len..],
-                ANSI_RESET,
-            });
-        } else {
-            try writer.print(" {s}  {s}\n", .{ glyph_row, lines[i] });
-        }
+        var row_buf: [5 * 1024]u8 = undefined;
+        const row = std.fmt.bufPrint(&row_buf, " {s}  {s}", .{ figures.CONDENSED_LOGO_ROWS[i], lines[i] }) catch lines[i];
+        try repl_render_mod.writeBannerRow(writer, row, cols, options);
     }
 
     // Same as the fullscreen banner: the mark and three text rows, no
@@ -7772,6 +7802,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 transformed_from_command = true;
                 if (plan_approved_pending) {
                     _ = handler.command.?(handler.ctx, allocator, "__plan_approve_on") catch null;
+                }
+                // Inline, nothing has shown this message yet; the fullscreen
+                // transcript adds it below, with the same yolo shorthand.
+                if (!use_fullscreen) {
+                    const yolo_plan = options.yolo_mode and std.mem.startsWith(u8, queued, "Execute the approved implementation plan now.");
+                    try writeInlineQueuedPrompt(writer, if (yolo_plan) "[yolo] auto-approved plan -> executing" else queued, options);
                 }
             }
         } else if (use_fullscreen) {
@@ -10329,8 +10365,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // the capture would show everything twice, and the framing
                 // with its tags is what the model is given, not something to
                 // show the user.
-                const streamed = if (capture.stderr.len > 0) capture.stderr else capture.stdout;
-                if (streamed.len > 0 and streamed[streamed.len - 1] != '\n') try writer.writeByte('\n');
+                // The last byte on screen is the last one streamed, from
+                // whichever of stdout and stderr wrote last.
+                if (bash_input_last_byte != '\n') try writer.writeByte('\n');
                 repl_inline_mod.endBlock();
             }
 
@@ -11132,10 +11169,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         // terminal-04: show OS taskbar/tab progress for the duration of the
         // turn on capable terminals; cleared at every turn-end below.
         emitTurnProgressStart(writer);
-        // Inline, the keyboard is read without echo while zcode works, so
-        // esc and ctrl+c reach the indicator at once and print nothing.
-        if (!use_fullscreen) repl_inline_mod.beginTurn();
         spinner.start(&spinner_state, use_fullscreen, options.bottom_margin_rows, options.enable_spinner);
+        // Inline, the keyboard is read without echo while zcode works, so
+        // esc and ctrl+c reach the indicator at once and print nothing. Only
+        // when the indicator runs (a terminal, the spinner on): it is what
+        // reads the keys, and without it ctrl+c has to stay the terminal's
+        // interrupt, which stops the request it sends.
+        if (!use_fullscreen and spinner.active) repl_inline_mod.beginTurn();
         // P3 (PRD #534): the approval overlay (inside handler.call) cycles the
         // REPL's permission_mode in place via the ApprovalUiContext pointer.
         // Snapshot it so that after the turn we can push any in-overlay change

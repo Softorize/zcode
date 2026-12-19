@@ -291,25 +291,6 @@ fn topContextBarRows(options: anytype) usize {
     return if (options.show_top_bar) 1 else 0;
 }
 
-pub fn wrappedRowsForLine(line: []const u8, cols: usize) usize {
-    const width = @max(@as(usize, 1), cols);
-    if (line.len == 0) return 1;
-    // Count rows by UTF-8 codepoints so emoji, CJK, and box-drawing
-    // characters are not split mid-sequence. Previously this used byte
-    // length, which caused any multi-byte line (`\xe2\x94\x82`, `你好`,
-    // emoji) to over-report row count and slice halfway through a UTF-8
-    // sequence in renderWrappedLineRows below.
-    var rows: usize = 0;
-    var byte_idx: usize = 0;
-    while (byte_idx < line.len) {
-        const info = utf8RowBoundary(line, byte_idx, width);
-        if (info.end_byte <= byte_idx) break; // safety — malformed tail
-        byte_idx = info.end_byte;
-        rows += 1;
-    }
-    return @max(@as(usize, 1), rows);
-}
-
 /// Given a byte position and a cell width, return the byte index where
 /// `width` terminal cells have been consumed. Malformed UTF-8 advances
 /// one byte per step so the walker cannot get stuck. CJK, emoji, and
@@ -403,24 +384,6 @@ fn isWideCodepoint(cp: u21) bool {
         0x30000...0x3FFFD => true,
         else => false,
     };
-}
-
-/// Return the byte slice representing the `row_idx`-th wrapped row of
-/// `line` at the given cell `width`. Returns an empty slice when the
-/// row is past the end of the line.
-fn utf8RowSlice(line: []const u8, row_idx: usize, width: usize) []const u8 {
-    if (line.len == 0) return "";
-    var byte_idx: usize = 0;
-    var r: usize = 0;
-    while (r < row_idx) : (r += 1) {
-        if (byte_idx >= line.len) return "";
-        const info = utf8RowBoundary(line, byte_idx, width);
-        if (info.end_byte <= byte_idx) return "";
-        byte_idx = info.end_byte;
-    }
-    if (byte_idx >= line.len) return "";
-    const info = utf8RowBoundary(line, byte_idx, width);
-    return line[byte_idx..info.end_byte];
 }
 
 /// Where one word-wrapped row of `line` ends (`end`) and the next begins
@@ -1042,7 +1005,7 @@ fn paintBannerRow(writer: anytype, line: []const u8, row: BannerRow, cols: usize
     const shown = if (footerCells(body) <= room)
         body
     else if (row.index == 2)
-        format_mod.truncatePathMiddle(&clip_buf, body, room)
+        truncatePathMiddleCells(&clip_buf, body, room)
     else
         clipEndEllipsisInto(&clip_buf, body, room);
     const name_len: usize = if (row.index == 0) (std.mem.indexOfScalar(u8, shown, ' ') orelse shown.len) else 0;
@@ -1060,6 +1023,46 @@ fn paintBannerRow(writer: anytype, line: []const u8, row: BannerRow, cols: usize
         if (color) try writer.writeAll(repl_markdown.ANSI_RESET);
     }
     try writer.writeByte('\n');
+}
+
+/// One of the banner's three rows (`" " ++ logo row ++ "  " ++ text`),
+/// fitted to `cols` and painted the way the fullscreen transcript paints it,
+/// so the inline view's banner cuts the same text the same way.
+pub fn writeBannerRow(writer: anytype, line: []const u8, cols: usize, options: anytype) !void {
+    if (bannerRowOf(line)) |row| return paintBannerRow(writer, line, row, cols, options);
+    try writer.writeAll(line);
+    try writer.writeByte('\n');
+}
+
+/// `format.truncatePathMiddle` fitted to `cells` columns. Its budget is in
+/// bytes, and its ellipsis alone is three bytes for one cell, so a budget of
+/// `cells` bytes leaves the row two columns short -- more for a path with
+/// non-ASCII names. The largest byte budget whose result fits is used.
+fn truncatePathMiddleCells(buf: []u8, path: []const u8, cells: usize) []const u8 {
+    if (footerCells(path) <= cells) return path;
+    if (cells == 0) return "";
+    var budget = @min(path.len - 1, 3 * cells + figures.ELLIPSIS.len);
+    while (budget > 0) : (budget -= 1) {
+        const fit = format_mod.truncatePathMiddle(buf, path, budget);
+        if (footerCells(fit) <= cells) return fit;
+    }
+    return "";
+}
+
+test "a middle-cut path fills the columns it is given, counted in cells" {
+    var buf: [256]u8 = undefined;
+    const path = "/Users/someone/projects/clients/acme/zcode-brand-site";
+    for ([_]usize{ 20, 25, 30, 40 }) |cells| {
+        const fit = truncatePathMiddleCells(&buf, path, cells);
+        try testing.expectEqual(cells, footerCells(fit));
+        try testing.expect(std.mem.endsWith(u8, fit, "/zcode-brand-site"));
+    }
+    // A name of two-cell characters still fits, and is never cut mid-character.
+    const wide = "/Users/someone/\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e/\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88";
+    const fit = truncatePathMiddleCells(&buf, wide, 16);
+    try testing.expect(footerCells(fit) <= 16);
+    try testing.expect(std.unicode.utf8ValidateSlice(fit));
+    try testing.expectEqualStrings("", truncatePathMiddleCells(&buf, path, 0));
 }
 
 test "the banner fits any width: the cwd keeps its project folder" {
@@ -1850,6 +1853,19 @@ test "brand rows: a checklist's in-progress mark is mint and a done item muted" 
 pub fn writeUserMessageBar(writer: anytype, text: []const u8, cols: usize, options: anytype) !void {
     const rows = wordWrappedRowCount(text, userInnerWidthForOptions(cols));
     return renderUserWrappedLineRows(writer, text, cols, 0, rows, options, true);
+}
+
+/// `writeUserMessageBar` for a message of one or more lines: each line on
+/// the bar, word-wrapped, the prompt glyph on the first row only.
+pub fn writeUserMessageBarLines(writer: anytype, text: []const u8, cols: usize, options: anytype) !void {
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\r\n"), '\n');
+    var first = true;
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const rows = wordWrappedRowCount(line, userInnerWidthForOptions(cols));
+        try renderUserWrappedLineRows(writer, line, cols, 0, rows, options, first);
+        first = false;
+    }
 }
 
 /// Inline mode's prompt: the mint `❯` and a space.
@@ -6512,12 +6528,42 @@ test "transcript rows outside a reply paint exactly the rows the scroll math cou
             // As many rows painted as counted, so a scrolled frame paints
             // the rows the scroll offset says it does.
             try testing.expectEqual(total, std.mem.count(u8, out, "\n"));
-            // Counting from any line agrees with the rows painted above it.
+            // A scrolled window paints exactly the rows the whole paint has
+            // at those positions, wherever it starts or ends -- inside a
+            // wrapped line included -- so the scroll offset and the screen
+            // agree row for row.
+            var full_rows: std.ArrayList([]const u8) = .empty;
+            defer full_rows.deinit(testing.allocator);
+            var full_it = std.mem.splitScalar(u8, out, '\n');
+            while (full_it.next()) |row| try full_rows.append(testing.allocator, row);
+            var cut: usize = 0;
+            while (cut <= total) : (cut += 1) {
+                var head = std_io.StringBuilder.init(testing.allocator);
+                defer head.deinit();
+                try paintTranscriptRows(head.writer(), &transcript, cols, 0, cut, options);
+                var tail = std_io.StringBuilder.init(testing.allocator);
+                defer tail.deinit();
+                try paintTranscriptRows(tail.writer(), &transcript, cols, cut, total, options);
+                try testing.expectEqual(cut, std.mem.count(u8, head.items(), "\n"));
+                try testing.expectEqual(total - cut, std.mem.count(u8, tail.items(), "\n"));
+                var tail_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, tail.items(), "\n"), '\n');
+                var r = cut;
+                while (tail_it.next()) |row| : (r += 1) {
+                    if (r >= total) break;
+                    try testing.expectEqualStrings(full_rows.items[r], row);
+                }
+            }
+            // The row each line starts on (what the inline view paints a
+            // block from) only grows, and past the last line it is the total.
             var line_idx: usize = 0;
+            var previous_start: usize = 0;
             while (line_idx < transcript.lines.items.len) : (line_idx += 1) {
                 const start = transcriptRowOfLine(&transcript, line_idx, cols, options);
+                try testing.expect(start >= previous_start);
                 try testing.expect(start <= total);
+                previous_start = start;
             }
+            try testing.expectEqual(total, transcriptRowOfLine(&transcript, transcript.lines.items.len, cols, options));
 
             var rows_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
             var plain_buf: [4096]u8 = undefined;

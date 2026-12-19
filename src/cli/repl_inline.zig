@@ -168,10 +168,13 @@ test "the cursor's row counts the prompt, the wrap and a wide character at the e
 pub fn readLine(writer: anytype, line: *std_io.StringBuilder, prompt: Prompt, prefill: []const u8) !ReadResult {
     line.clearRetainingCapacity();
     const fd = std.Io.File.stdin().handle;
+    // Keys are read one at a time only when what is typed can be painted
+    // back: with the output going to a pipe or a file, the terminal's own
+    // echo is the only thing that shows the user what they type.
     var keys: KeyMode = .{};
-    keys.enable();
+    if (stdoutIsTty()) keys.enable();
     defer keys.disable();
-    if (!keys.enabled) return readPipedLine(writer, line, prompt);
+    if (!keys.enabled) return readPipedLine(writer, line, prompt, std.c.isatty(fd) != 0);
 
     try line.appendSlice(prefill);
     var rows_above: usize = 0;
@@ -234,14 +237,19 @@ pub fn readLine(writer: anytype, line: *std_io.StringBuilder, prompt: Prompt, pr
     }
 }
 
-/// Stdin is a pipe or a file: nothing is echoed, so once a line is read it
-/// is written after the prompt, to keep the transcript readable. At the end
-/// of the input nothing is written: no prompt is left dangling.
-fn readPipedLine(writer: anytype, line: *std_io.StringBuilder, prompt: Prompt) !ReadResult {
+/// The line as the terminal's line discipline hands it over. Stdin is a
+/// pipe or a file: nothing is echoed, so once a line is read it is written
+/// after the prompt, to keep the transcript readable, and at the end of the
+/// input nothing is written, so no prompt is left dangling. Stdin is a
+/// terminal whose output goes elsewhere (`echo_on`): the prompt goes first
+/// and the terminal echoes what is typed, as before keys were read here.
+fn readPipedLine(writer: anytype, line: *std_io.StringBuilder, prompt: Prompt, echo_on: bool) !ReadResult {
+    if (echo_on) try writer.writeAll(prompt.painted);
     std_io.streamUntilDelimiter(line.writer(), '\n', 16 * 1024) catch |err| switch (err) {
         error.EndOfStream => if (line.items().len == 0) return .eof,
         else => return err,
     };
+    if (echo_on) return .line;
     try writer.writeAll(prompt.painted);
     try writer.writeAll(std.mem.trimEnd(u8, line.items(), "\r\n"));
     try writer.writeByte('\n');

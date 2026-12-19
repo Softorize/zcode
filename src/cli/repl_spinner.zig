@@ -1007,7 +1007,22 @@ pub fn paintIndicatorLocked(state: *SpinnerState) void {
     if (!state.use_fullscreen) {
         // One blank row under the block above, as a block would have.
         @import("repl_inline.zig").beginTransient();
-        w.print("\r{s}\x1b[K", .{row}) catch return;
+        // `\x1b[J`, not `\x1b[K`: the row under the indicator may still hold
+        // the draft painted by the last frame.
+        w.print("\r{s}\x1b[J", .{row}) catch return;
+        if (draft_len > 0) {
+            // What is typed while zcode works: the terminal does not echo
+            // it (`repl_inline.beginTurn`) and there is no composer, so it
+            // goes on the row under the indicator, after the prompt glyph,
+            // where the next prompt will show it. The cursor goes back up
+            // to the indicator's row, where whatever replaces the indicator
+            // starts by clearing to the end of the screen.
+            var preview_buf: [384]u8 = undefined;
+            const preview = buildOneRowPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
+            const accent = if (state.use_color) ui_theme.ansi(state.theme, .brand_accent_bold) else "";
+            const reset = if (state.use_color) ui_theme.ansi(state.theme, .reset) else "";
+            w.print("\n\r{s}{s}{s} {s}\x1b[K\x1b[A", .{ accent, INLINE_DRAFT_POINTER, reset, preview }) catch return;
+        }
         const line = w.buffered();
         _ = std.c.write(stdout_handle, line.ptr, line.len);
         return;
@@ -1336,7 +1351,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             state.write_mutex.lock(rt.io) catch {};
             const stdout_h = std.Io.File.stdout().handle;
             _ = std.c.write(stdout_h, ("\x1b[?1049l").ptr, ("\x1b[?1049l").len);
-            const msg = "\r\x1b[2K\x1b[0mzcode quit before the turn ended\n";
+            const msg = "\r\x1b[J\x1b[0mzcode quit before the turn ended\n";
             _ = std.c.write(stdout_h, msg.ptr, msg.len);
             state.write_mutex.unlock(rt.io);
             _ = std.process.run(std.heap.page_allocator, rt.io, .{
@@ -1448,9 +1463,14 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     }
 }
 
+/// `❯`, the prompt glyph (`repl_panel.POINTER`), in front of the draft the
+/// inline indicator shows under itself.
+const INLINE_DRAFT_POINTER = "\xe2\x9d\xaf";
+
 pub fn clearSpinnerLine(fixed_input_border: bool, bottom_margin_rows: usize, legacy_chrome: bool) void {
     if (!fixed_input_border) {
-        const clear_seq = "\r\x1b[2K\r";
+        // The indicator's row and the typed-ahead draft under it.
+        const clear_seq = "\r\x1b[J\r";
         _ = std.c.write(std.Io.File.stdout().handle, (clear_seq).ptr, (clear_seq).len);
         return;
     }
