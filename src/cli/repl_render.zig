@@ -408,6 +408,79 @@ fn utf8RowSlice(line: []const u8, row_idx: usize, width: usize) []const u8 {
     return line[byte_idx..info.end_byte];
 }
 
+/// Where one word-wrapped row of `line` ends (`end`) and the next begins
+/// (`next`), from `start` at `width` cells. A row breaks after the last space
+/// that fits, and that space is not carried to the next row; a word longer
+/// than the row is cut where the row is full.
+fn wordWrapRow(line: []const u8, start: usize, width: usize) struct { end: usize, next: usize } {
+    const info = utf8RowBoundary(line, start, width);
+    if (info.end_byte >= line.len) return .{ .end = line.len, .next = line.len };
+    if (info.end_byte <= start) return .{ .end = start + 1, .next = start + 1 };
+    if (line[info.end_byte] == ' ') {
+        var next = info.end_byte;
+        while (next < line.len and line[next] == ' ') next += 1;
+        return .{ .end = info.end_byte, .next = next };
+    }
+    var k = info.end_byte;
+    while (k > start + 1) {
+        k -= 1;
+        if (line[k] == ' ') {
+            var end = k;
+            while (end > start and line[end - 1] == ' ') end -= 1;
+            if (end == start) break;
+            return .{ .end = end, .next = k + 1 };
+        }
+    }
+    return .{ .end = info.end_byte, .next = info.end_byte };
+}
+
+/// Rows `line` takes word-wrapped at `width` cells.
+fn wordWrappedRowCount(line: []const u8, width: usize) usize {
+    if (line.len == 0) return 1;
+    var rows: usize = 0;
+    var at: usize = 0;
+    while (at < line.len) : (rows += 1) {
+        const row = wordWrapRow(line, at, @max(width, 1));
+        if (row.next <= at) break;
+        at = row.next;
+    }
+    return @max(rows, 1);
+}
+
+/// The `row_idx`-th word-wrapped row of `line` at `width` cells.
+fn wordWrappedRowSlice(line: []const u8, row_idx: usize, width: usize) []const u8 {
+    var at: usize = 0;
+    var r: usize = 0;
+    while (at < line.len) : (r += 1) {
+        const row = wordWrapRow(line, at, @max(width, 1));
+        if (r == row_idx) return line[at..row.end];
+        if (row.next <= at) break;
+        at = row.next;
+    }
+    return "";
+}
+
+test "a result appended straight under the user bar still gets its blank row" {
+    const end = transcriptUserBlockEndMarker();
+    try testing.expectEqual(@as(usize, 1), transcriptSpacingRows(end, "model unchanged: m", 0, .{}, 0, 1));
+    try testing.expectEqual(@as(usize, 0), transcriptSpacingRows(end, "", 0, .{}, 0, 1));
+    try testing.expectEqual(@as(usize, 0), transcriptSpacingRows(end, null, 0, .{}, 0, null));
+    try testing.expectEqual(@as(usize, 0), transcriptSpacingRows("plain", "next", 0, .{}, 1, 1));
+    // A result row hangs off the bar it answers.
+    try testing.expectEqual(@as(usize, 0), transcriptSpacingRows(end, "  " ++ figures.CONNECTOR ++ "  Interrupted", 0, .{}, 0, 1));
+}
+
+test "a user message wraps at word boundaries" {
+    const line = "word word word wordy";
+    try testing.expectEqual(@as(usize, 2), wordWrappedRowCount(line, 12));
+    try testing.expectEqualStrings("word word", wordWrappedRowSlice(line, 0, 12));
+    try testing.expectEqualStrings("word wordy", wordWrappedRowSlice(line, 1, 12));
+    // A word longer than the row is cut where the row is full.
+    try testing.expectEqual(@as(usize, 2), wordWrappedRowCount("abcdefghij", 6));
+    try testing.expectEqualStrings("ghij", wordWrappedRowSlice("abcdefghij", 1, 6));
+    try testing.expectEqual(@as(usize, 1), wordWrappedRowCount("", 6));
+}
+
 fn assistantCardInnerWidth(cols: usize) usize {
     return if (cols > 2) cols - 2 else 1;
 }
@@ -504,7 +577,7 @@ fn visualRowsForTranscriptLineWithState(line: []const u8, cols: usize, decor_sta
     // appendInputLine), so there is no legacy-preserving branch to guard.
     if (isTranscriptUserBlockStart(line) or isTranscriptUserBlockEnd(line)) return 0;
     if (decor_state.in_assistant_block) return assistantVisibleRowsForLine(line, cols, decor_state, options);
-    if (decor_state.in_user_block) return wrappedRowsForLine(line, userInnerWidthForOptions(cols));
+    if (decor_state.in_user_block) return wordWrappedRowCount(line, userInnerWidthForOptions(cols));
     return wrappedRowsForLine(line, cols);
 }
 
@@ -565,6 +638,19 @@ fn isTranscriptCardLine(line: []const u8) bool {
 }
 
 fn transcriptSpacingRows(current: []const u8, next: ?[]const u8, line_spacing: usize, decor_state_after_current: TranscriptDecorState, current_line_rows: usize, next_line_rows: ?usize) usize {
+    // One blank row between blocks: whatever answers a user message (a
+    // command's result, a notice) starts one row below its bar, even when
+    // it was appended straight after it. A `  └` result row is the
+    // exception: it hangs off the bar as its parent ("Interrupted" when the
+    // turn left nothing else).
+    if (next) |next_line| {
+        if (isTranscriptUserBlockEnd(current) and next_line.len > 0 and (next_line_rows orelse 0) > 0 and
+            parseTranscriptDividerLabel(next_line) == null and !isTranscriptUserBlockStart(next_line) and
+            !isTranscriptAssistantBlockStart(next_line) and !std.mem.startsWith(u8, next_line, "  " ++ figures.CONNECTOR))
+        {
+            return 1;
+        }
+    }
     if (line_spacing == 0 or next == null) return 0;
     if (current_line_rows == 0 or (next_line_rows orelse 0) == 0) return 0;
     const next_line = next.?;
@@ -800,6 +886,17 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
         return true;
     }
 
+    // A thinking block: its title and the reasoning under it are secondary
+    // text, muted and italic where the terminal has it.
+    if (isThinkingBlockRow(lines, idx)) {
+        try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(repl_markdown.themeAnsi(options, .italic));
+        try writer.writeAll(line);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeByte('\n');
+        return true;
+    }
+
     // The collapsed thinking line ("∴ Thinking · ctrl+o to expand"): muted,
     // and italic where the terminal has it.
     if (std.mem.startsWith(u8, line, figures.THEREFORE ++ " ")) {
@@ -845,6 +942,35 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
     try paintToolResultText(writer, line[prefix_len..], name, failed, first_row, options);
     try writer.writeByte('\n');
     return true;
+}
+
+/// The title row of a thinking block whose reasoning is shown under it.
+pub const THINKING_HEADER = "Thinking";
+
+/// Whether `lines[idx]` belongs to a thinking block: its title row (right
+/// after a blank row) or an indented reasoning row under that title.
+fn isThinkingBlockRow(lines: []const []const u8, idx: usize) bool {
+    const line = lines[idx];
+    if (std.mem.eql(u8, line, THINKING_HEADER)) return idx == 0 or lines[idx - 1].len == 0;
+    if (!std.mem.startsWith(u8, line, "  ")) return false;
+    var k = idx;
+    var steps: usize = 0;
+    while (k > 0 and steps < 4096) : (steps += 1) {
+        k -= 1;
+        const above = lines[k];
+        if (std.mem.eql(u8, above, THINKING_HEADER)) return k == 0 or lines[k - 1].len == 0;
+        if (above.len != 0 and !std.mem.startsWith(u8, above, "  ")) return false;
+    }
+    return false;
+}
+
+test "a thinking block's title and reasoning rows are recognised" {
+    const lines = [_][]const u8{ "", THINKING_HEADER, "  first thought", "", "  second thought", "plain", "  indented" };
+    try testing.expect(isThinkingBlockRow(&lines, 1));
+    try testing.expect(isThinkingBlockRow(&lines, 2));
+    try testing.expect(isThinkingBlockRow(&lines, 4));
+    try testing.expect(!isThinkingBlockRow(&lines, 5));
+    try testing.expect(!isThinkingBlockRow(&lines, 6));
 }
 
 /// The tool name on a call row ("\xe2\x97\x8f Name(args)"), or null for any other row.
@@ -1247,6 +1373,23 @@ test "brand rows: a checklist's in-progress mark is mint and a done item muted" 
 /// parsing: the raw echoed prompt is not markdown, and running it through
 /// the parser is what made a prompt starting with "> " misrender as a
 /// blockquote in the old renderer (the exact bug this gap replaces).
+/// The user's message as the transcript shows it -- the full-width raised
+/// bar with a muted `❯` -- written at the cursor. Inline mode puts it over
+/// the line the terminal echoed while the prompt was typed.
+pub fn writeUserMessageBar(writer: anytype, text: []const u8, cols: usize, options: anytype) !void {
+    const rows = wordWrappedRowCount(text, userInnerWidthForOptions(cols));
+    return renderUserWrappedLineRows(writer, text, cols, 0, rows, options, true);
+}
+
+/// Inline mode's prompt: the mint `❯` and a space.
+pub fn writeInlinePrompt(writer: anytype, prompt_label: []const u8, options: anytype) !void {
+    const use_color = repl_markdown.shouldUseColor(options);
+    if (use_color) try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options));
+    try writer.writeAll(paintedPromptLabel(prompt_label));
+    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+    try writer.writeByte(' ');
+}
+
 fn renderUserWrappedLineRows(
     writer: anytype,
     line: []const u8,
@@ -1265,7 +1408,7 @@ fn renderUserWrappedLineRows(
     // the full width of the terminal, with a muted prompt glyph in front.
     var row_idx = row_from;
     while (row_idx < row_to) : (row_idx += 1) {
-        const chunk = utf8RowSlice(line, row_idx, width);
+        const chunk = wordWrappedRowSlice(line, row_idx, width);
         var clean_buf: [8 * 1024]u8 = undefined;
         const clean = repl_markdown.stripAnsiInto(&clean_buf, chunk);
 
@@ -1394,6 +1537,30 @@ pub fn renderFullScreen(
     return renderFullScreenInternal(writer, transcript, show_prompt, input_text, input_text.len, scroll_offset, hint, 0, mode, options);
 }
 
+/// The row that stands in for transcript scrolled off the top: a muted hint,
+/// not transcript text.
+fn writeEarlierIndicator(writer: anytype, hidden: usize, cols: usize, options: anytype) !void {
+    var buf: [80]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, figures.ELLIPSIS ++ " {d} earlier {s} above", .{ hidden, if (hidden == 1) "line" else "lines" }) catch "";
+    const fit = utf8RowBoundary(text, 0, cols);
+    const use_color = repl_markdown.shouldUseColor(options);
+    if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+    try writer.writeAll(text[0..fit.end_byte]);
+    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+    try writer.writeByte('\n');
+}
+
+test "the earlier-lines indicator is a hint, not transcript text" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    // Plain here (no terminal under the test); on a terminal it is muted.
+    try writeEarlierIndicator(&w, 7, 80, .{ .color_enabled = false });
+    try testing.expectEqualStrings(figures.ELLIPSIS ++ " 7 earlier lines above\n", buf[0..w.end]);
+    w = std.Io.Writer.fixed(&buf);
+    try writeEarlierIndicator(&w, 1, 80, .{ .color_enabled = false });
+    try testing.expectEqualStrings(figures.ELLIPSIS ++ " 1 earlier line above\n", buf[0..w.end]);
+}
+
 fn renderFullScreenInternal(
     writer: anytype,
     transcript: *const UiTranscript,
@@ -1439,9 +1606,7 @@ fn renderFullScreenInternal(
         show_earlier_indicator = start_row > 0;
     }
 
-    if (show_earlier_indicator) {
-        try writer.print("... {d} earlier rows above ...\n", .{start_row});
-    }
+    if (show_earlier_indicator) try writeEarlierIndicator(writer, start_row, cols, options);
 
     if (show_transcript) {
         var md_state = repl_markdown.MarkdownRenderState{};
@@ -1505,6 +1670,16 @@ fn renderFullScreenInternal(
                     const render_kind = repl_markdown.classifyLineRenderKind(line, &md_state);
                     if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, transcript.lines.items, line_idx, cols, options)) {
                         // Painted whole by the brand row painter.
+                    } else if (!decor_state.in_assistant_block and repl_markdown.shouldUseColor(options) and isThinkingBlockRow(transcript.lines.items, line_idx)) {
+                        // Reasoning too long for one row: muted on every row.
+                        var r = row_from;
+                        while (r < row_to) : (r += 1) {
+                            try writer.writeAll(repl_markdown.ANSI_DIM);
+                            try writer.writeAll(repl_markdown.themeAnsi(options, .italic));
+                            try writer.writeAll(utf8RowSlice(line, r, @max(cols, 1)));
+                            try writer.writeAll(repl_markdown.ANSI_RESET);
+                            try writer.writeByte('\n');
+                        }
                     } else if (decor_state.in_assistant_block) {
                         try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, decor_state, options);
                     } else {
@@ -1912,20 +2087,28 @@ fn footerContextText(buf: []u8, options: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}% context", .{used_pct}) catch "";
 }
 
-/// What the status line says about the composer's shell and memory modes.
-/// What the status line says about the composer's shell and memory modes:
-/// the mode's name, then what enter does in it (left off when it would not
-/// fit whole).
-const ComposerModeStatus = struct {
-    name: []const u8,
-    detail: []const u8,
-};
-
-fn composerModeStatus(input_text: []const u8, options: anytype) ?ComposerModeStatus {
+/// The `▸▸` chip the status line shows for the composer's shell and memory
+/// modes (a draft that starts with `!` or `#`), or null for a plain prompt.
+fn composerModeChip(input_text: []const u8, options: anytype) ?[]const u8 {
     return switch (composerInputMode(input_text, options)) {
-        .shell => .{ .name = "shell mode", .detail = "enter runs it in your shell" },
-        .memory => .{ .name = "memory mode", .detail = "enter saves it for later sessions" },
+        .shell => "\xe2\x96\xb8\xe2\x96\xb8 shell mode",
+        .memory => "\xe2\x96\xb8\xe2\x96\xb8 memory mode",
         .prompt => null,
+    };
+}
+
+/// The `▸▸` chip for a session mode other than the default (`/mode
+/// planning`, ...); empty for execution or when no mode is known.
+fn sessionModeChip(mode: anytype) []const u8 {
+    const M = @TypeOf(mode);
+    if (M == void) return "";
+    if (@typeInfo(M) != .@"enum") return "";
+    if (!@hasField(M, "planning")) return "";
+    return switch (mode) {
+        .planning => "\xe2\x96\xb8\xe2\x96\xb8 planning",
+        .brainstorm => "\xe2\x96\xb8\xe2\x96\xb8 brainstorm",
+        .review => "\xe2\x96\xb8\xe2\x96\xb8 review",
+        else => "",
     };
 }
 
@@ -1933,13 +2116,18 @@ fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void
     return renderBrandStatusLine(writer, options, cols, "");
 }
 
-/// The brand status line, directly under the composer: the permission mode
-/// first (when it is not the default), then model, branch and context use,
-/// with the shortcuts hint at the right edge. A transient notice (such as
-/// "press ctrl+c again to exit"), a context-low warning, what shell or memory
-/// mode does, a queued-prompt notice or a custom status line replaces the
-/// model/branch details, never the mode.
 fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_text: []const u8) !void {
+    return renderBrandStatusLineWithMode(writer, options, cols, input_text, {});
+}
+
+/// The brand status line, directly under the composer: the modes first as
+/// mint `▸▸` chips (the permission mode when it is not the default, the
+/// session mode, the composer's shell or memory mode), then model, branch
+/// and context use, with the shortcuts hint at the right edge. A transient
+/// notice (such as "press ctrl+c again to exit"), a context-low warning, a
+/// queued-prompt notice or a custom status line replaces the model/branch
+/// details, never a mode.
+fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize, input_text: []const u8, mode: anytype) !void {
     if (cols == 0) return;
     const use_color = repl_markdown.shouldUseColor(options);
     const O = @TypeOf(options);
@@ -1947,13 +2135,10 @@ fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_t
     var warning_buf: [96]u8 = undefined;
     const warning = computeContextLowWarning(&warning_buf, options);
     const notice: []const u8 = if (@hasField(O, "status_notice")) options.status_notice else "";
-    const mode_status = composerModeStatus(input_text, options);
     const override: []const u8 = if (notice.len > 0)
         notice
     else if (warning.len > 0)
         warning
-    else if (mode_status != null)
-        ""
     else if (@hasField(O, "queued_prompt_notice") and options.queued_prompt_notice.len > 0)
         options.queued_prompt_notice
     else if (@hasField(O, "status_line_text") and options.status_line_text.len > 0)
@@ -1973,18 +2158,13 @@ fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_t
 
     var used: usize = 0;
     try writeStatusPiece(writer, &used, cols, chip, chip_ansi, use_color);
+    try writeStatusPiece(writer, &used, cols, sessionModeChip(mode), repl_markdown.brandAccentAnsi(options), use_color);
+    try writeStatusPiece(writer, &used, cols, composerModeChip(input_text, options) orelse "", repl_markdown.brandAccentAnsi(options), use_color);
 
     if (override.len > 0) {
         const is_warning = warning.len > 0 and override.ptr == warning.ptr;
         const tone: []const u8 = if (is_warning) repl_markdown.errorPrefixAnsi(options) else repl_markdown.ANSI_DIM;
         try writeStatusPiece(writer, &used, cols, override, tone, use_color);
-        return;
-    }
-    if (mode_status) |status| {
-        try writeStatusPiece(writer, &used, cols, status.name, repl_markdown.ANSI_DIM, use_color);
-        if (used + 5 + footerCells(status.detail) <= cols) {
-            try writeStatusPiece(writer, &used, cols, status.detail, repl_markdown.ANSI_DIM, use_color);
-        }
         return;
     }
 
@@ -2027,12 +2207,11 @@ fn renderPromptFooter(writer: anytype, options: anytype, mode: anytype, cols: us
     // older tests that don't declare it fall through to the untouched
     // legacy path below via `!@hasField`.
     if (@hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer) {
-        return renderBrandStatusLine(writer, options, cols, input_text);
+        return renderBrandStatusLineWithMode(writer, options, cols, input_text, mode);
     }
 
     var used_cols: usize = 0;
 
-    _ = mode;
     _ = try writeFooterSegment(writer, &used_cols, cols, "actions", .accent, options);
     try renderPermissionModeChip(writer, &used_cols, cols, options);
 
@@ -2453,6 +2632,7 @@ fn renderCollapsedTranscriptPlaceholder(writer: anytype, transcript: *const UiTr
 
 fn renderSlashSuggestionOverlay(writer: anytype, input_text: []const u8, cols: usize, input_top_row: usize, selected_index: usize, options: anytype) !void {
     if (cols == 0 or input_top_row <= 1) return;
+    if (@hasField(@TypeOf(options), "suggestion_menu_dismissed") and options.suggestion_menu_dismissed) return;
 
     const suggestions = repl_input.collectSlashSuggestions(input_text);
     if (suggestions.total_matches == 0) return;
@@ -2546,16 +2726,19 @@ fn computeMultilineCursorPosition(prompt_label: []const u8, input_text: []const 
     // Walk through content counting visual rows up to cursor position
     var row: usize = 0;
     var col: usize = 0;
+    var row_start: usize = 0;
     var i: usize = 0;
     while (i < cursor_in_content) : (i += 1) {
         if (content[i] == '\n') {
             row += 1;
             col = 0;
+            row_start = i + 1;
         } else {
             col += 1;
             if (col >= content_max) {
                 row += 1;
                 col = 0;
+                row_start = i + 1;
             }
         }
     }
@@ -2583,8 +2766,30 @@ fn computeMultilineCursorPosition(prompt_label: []const u8, input_text: []const 
     // renderMultiLineInput still writes before the content, so the
     // content starts at column 1. The brand composer indents every row
     // after the first by COMPOSER_HANGING_INDENT.
-    const col_offset: usize = if (legacy_chrome) 3 else if (row > 0) 1 + COMPOSER_HANGING_INDENT.len else 1;
+    const hang: usize = if (composerRowStartsOnWrapSpace(content, row_start)) COMPOSER_HANGING_INDENT.len - 1 else COMPOSER_HANGING_INDENT.len;
+    const col_offset: usize = if (legacy_chrome) 3 else if (row > 0) 1 + hang else 1;
     return .{ .row = visible_row, .col = col_offset + col };
+}
+
+/// Whether the composer row starting at `start` was wrapped (not started by
+/// a newline) right before a space. The renderer and the cursor both give
+/// such a row one cell less of indent, so its text lines up with the rest.
+fn composerRowStartsOnWrapSpace(content: []const u8, start: usize) bool {
+    return start > 0 and start < content.len and content[start] == ' ' and content[start - 1] != '\n';
+}
+
+test "a composer row wrapped at a space lines up with the others" {
+    // cols 14 -> 10 content bytes per row: "> aaaa bbb" then " cc".
+    const pos_space = computeMultilineCursorPosition(">", "aaaa bbb cc", "aaaa bbb".len, 14, 3, false);
+    try testing.expectEqual(@as(usize, 1), pos_space.row);
+    // The space sits in the indent's second cell (column 2), the "cc" after
+    // it at column 3, as on every other continuation row.
+    try testing.expectEqual(@as(usize, 2), pos_space.col);
+    const pos_c = computeMultilineCursorPosition(">", "aaaa bbb cc", "aaaa bbb ".len, 14, 3, false);
+    try testing.expectEqual(@as(usize, 3), pos_c.col);
+    // A row started by a newline keeps the full indent.
+    const pos_nl = computeMultilineCursorPosition(">", "a\n b", 3, 80, 3, false);
+    try testing.expectEqual(@as(usize, 4), pos_nl.col);
 }
 
 fn renderTopContextBar(writer: anytype, options: anytype, mode: anytype, cols: usize) !void {
@@ -2863,6 +3068,15 @@ fn writeTranscriptDivider(writer: anytype, label: []const u8, cols: usize, optio
     // visualRowsForTranscriptLineWithState), which becomes the
     // reference's `marginTop 1` blank line ahead of the turn.
     if (!isLegacyTranscript(options) and (is_you or is_assistant)) return;
+    // Any other section in the brand transcript is a bold title row, not a
+    // box header.
+    if (!isLegacyTranscript(options)) {
+        const fit = utf8RowBoundary(label, 0, cols);
+        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_BOLD);
+        try writer.writeAll(label[0..fit.end_byte]);
+        if (repl_markdown.shouldUseColor(options)) try writer.writeAll(repl_markdown.ANSI_RESET);
+        return;
+    }
 
     const use_color = repl_markdown.shouldUseColor(options);
     const tone = dividerToneFromLabel(label);
@@ -2998,6 +3212,33 @@ fn clipMiddleInto(out: []u8, text: []const u8, max_len: usize) []const u8 {
     return out[0 .. left + 3 + right];
 }
 
+/// `text` cut to `max_cells` cells, ending in the brand ellipsis `…` when
+/// anything was cut (the cwd row's `…`, not three dots).
+fn clipEndEllipsisInto(out: []u8, text: []const u8, max_cells: usize) []const u8 {
+    if (out.len == 0 or max_cells == 0) return "";
+    const whole = utf8RowBoundary(text, 0, std.math.maxInt(usize));
+    if (whole.cells <= max_cells and text.len <= out.len) {
+        @memcpy(out[0..text.len], text);
+        return out[0..text.len];
+    }
+    const ellipsis = figures.ELLIPSIS;
+    var keep = utf8RowBoundary(text, 0, max_cells - 1).end_byte;
+    if (keep + ellipsis.len > out.len) keep = out.len -| ellipsis.len;
+    while (keep > 0 and (text[keep] & 0xC0) == 0x80) keep -= 1;
+    const trimmed = std.mem.trimEnd(u8, text[0..keep], " ");
+    @memcpy(out[0..trimmed.len], trimmed);
+    @memcpy(out[trimmed.len .. trimmed.len + ellipsis.len], ellipsis);
+    return out[0 .. trimmed.len + ellipsis.len];
+}
+
+test "the banner cuts a long model line with the brand ellipsis" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("claude-sonnet \xc2\xb7 an" ++ figures.ELLIPSIS, clipEndEllipsisInto(&buf, "claude-sonnet \xc2\xb7 anthropic", 19));
+    try testing.expectEqualStrings("short", clipEndEllipsisInto(&buf, "short", 19));
+    // No space is left in front of the ellipsis.
+    try testing.expectEqualStrings("a b" ++ figures.ELLIPSIS, clipEndEllipsisInto(&buf, "a b cd", 5));
+}
+
 fn clipEndInto(out: []u8, text: []const u8, max_len: usize) []const u8 {
     if (out.len == 0 or max_len == 0) return "";
     const safe_max = @min(max_len, out.len);
@@ -3040,12 +3281,12 @@ pub fn buildCondensedHeaderLines(
     var version_raw_buf: [96]u8 = undefined;
     const version_raw = std.fmt.bufPrint(&version_raw_buf, "zcode v{s}", .{app_version}) catch "zcode";
     var version_clip_buf: [96]u8 = undefined;
-    const line0 = try allocator.dupe(u8, clipEndInto(&version_clip_buf, version_raw, @max(text_width, 6)));
+    const line0 = try allocator.dupe(u8, clipEndEllipsisInto(&version_clip_buf, version_raw, @max(text_width, 6)));
 
     var combined_buf: [192]u8 = undefined;
     const combined = std.fmt.bufPrint(&combined_buf, "{s} \xc2\xb7 {s}", .{ model, provider }) catch model;
     var combined_clip_buf: [192]u8 = undefined;
-    const line1 = try allocator.dupe(u8, clipEndInto(&combined_clip_buf, combined, @max(text_width, 10)));
+    const line1 = try allocator.dupe(u8, clipEndEllipsisInto(&combined_clip_buf, combined, @max(text_width, 10)));
 
     var cwd_buf: [768]u8 = undefined;
     const line2 = try allocator.dupe(u8, format_mod.truncatePathMiddle(&cwd_buf, cwd, @max(text_width, 10)));
@@ -3440,10 +3681,9 @@ fn renderAttachmentDisplayChunk(
         const available = @min(chunk.len - consumed, token.end - absolute_idx);
         const local_end = @min(local_start + available, display.len);
 
-        if (use_color) {
-            try writer.writeAll(repl_markdown.pathAnsi(options));
-            try writer.writeAll(repl_markdown.ANSI_BOLD);
-        }
+        // The chip sits on the raised background, plain text: leaf is for
+        // paths and added lines, not for a paste.
+        if (use_color) try writer.writeAll(repl_markdown.inlineCodeAnsi(options));
         try writer.writeAll(display[local_start..local_end]);
         if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
         consumed += local_end - local_start;
@@ -3468,12 +3708,9 @@ fn renderStyledInputChunk(
         while (end < chunk.len and classifyInputHighlightByte(content, start_offset + end, prompt_label_len) == kind) : (end += 1) {}
 
         if (use_color) switch (kind) {
-            .prompt => if (isModePromptLabel(chunk[i..end])) {
-                try writer.writeAll(repl_markdown.warningAnsi(options));
-                try writer.writeAll(repl_markdown.ANSI_BOLD);
-            } else {
-                try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options));
-            },
+            // `!` and `#` stand where the prompt does and take its mint:
+            // sand means a decision is needed, not a mode.
+            .prompt => try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options)),
             .slash => {
                 try writer.writeAll(repl_markdown.promptAnsi(options));
                 try writer.writeAll(repl_markdown.ANSI_BOLD);
@@ -3613,8 +3850,11 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
             try writer.writeByte(' ');
         } else if (skip + row > 0) {
             // Brand composer: a second line, or a wrapped one, hangs under
-            // the text rather than under the prompt glyph.
-            try writer.writeAll(COMPOSER_HANGING_INDENT);
+            // the text rather than under the prompt glyph. A wrapped row
+            // that starts on the space it was wrapped at lets that space
+            // take the indent's second cell, so every row's text lines up.
+            const leading_space = row < visible_count and composerRowStartsOnWrapSpace(content, visual_rows[row].start_offset);
+            try writer.writeAll(if (leading_space) COMPOSER_HANGING_INDENT[1..] else COMPOSER_HANGING_INDENT);
         }
 
         if (row < visible_count) {
@@ -5097,8 +5337,9 @@ test "buildCondensedHeaderLines truncates the model/provider line to the availab
 
     // text_width = max(30-15, 20) = 20; the combined "model · provider"
     // string is far longer than that, so it must have been clipped.
-    try testing.expect(lines[1].len <= 20);
-    try testing.expect(std.mem.endsWith(u8, lines[1], "..."));
+    try testing.expect(utf8RowBoundary(lines[1], 0, std.math.maxInt(usize)).cells <= 20);
+    // Cut with the brand ellipsis, like the cwd row.
+    try testing.expect(std.mem.endsWith(u8, lines[1], figures.ELLIPSIS));
 }
 
 test "buildCondensedHeaderLines middle-truncates a long cwd, keeping the leading and trailing segments" {
@@ -5702,15 +5943,16 @@ test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the
         .color_lists = false,
         .highlight_code_blocks = false,
     };
-    // cols=9 -> inner width 7: row0 "hello w", row1 "orld".
+    // cols=9 -> inner width 7: the message wraps at the space, never inside
+    // a word: row0 "hello", row1 "world".
     try renderUserWrappedLineRows(buf.writer(), "hello world", 9, 0, 2, options, true);
 
     const out = buf.items();
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
     const first = lines.next() orelse return error.TestUnexpectedResult;
     const second = lines.next() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(PROMPT_GLYPH ++ " hello w", first);
-    try testing.expectEqualStrings("  orld", second);
+    try testing.expectEqualStrings(PROMPT_GLYPH ++ " hello", first);
+    try testing.expectEqualStrings("  world", second);
 }
 
 test "reliability-03: term_restore.reset_sequence turns off every mode enterAltScreen turns on" {
@@ -5898,15 +6140,27 @@ test "status line: exit notices, shell and memory modes, and the open shortcuts 
     {
         var buf = std_io.StringBuilder.init(testing.allocator);
         defer buf.deinit();
-        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, cols, "!ls");
-        try testing.expectEqualStrings("shell mode  \xc2\xb7  enter runs it in your shell", buf.items());
+        // Shell mode is a `▸▸` chip; the model and the hint stay.
+        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false, .status_model = @as([]const u8, "m1") }, cols, "!ls");
+        try testing.expect(std.mem.startsWith(u8, buf.items(), "\xe2\x96\xb8\xe2\x96\xb8 shell mode  \xc2\xb7  m1"));
+        try testing.expect(std.mem.endsWith(u8, buf.items(), "? for shortcuts"));
     }
     {
-        // Too narrow for the explanation: the mode name stands alone.
         var buf = std_io.StringBuilder.init(testing.allocator);
         defer buf.deinit();
         try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, 30, "#note");
-        try testing.expectEqualStrings("memory mode", buf.items());
+        try testing.expect(std.mem.startsWith(u8, buf.items(), "\xe2\x96\xb8\xe2\x96\xb8 memory mode"));
+    }
+    {
+        // A session mode other than execution shows as a chip too.
+        const Mode = enum { execution, planning, brainstorm, review };
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try renderBrandStatusLineWithMode(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, cols, "", Mode.planning);
+        try testing.expect(std.mem.startsWith(u8, buf.items(), "\xe2\x96\xb8\xe2\x96\xb8 planning"));
+        buf.clearRetainingCapacity();
+        try renderBrandStatusLineWithMode(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, cols, "", Mode.execution);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\xe2\x96\xb8") == null);
     }
     {
         var buf = std_io.StringBuilder.init(testing.allocator);

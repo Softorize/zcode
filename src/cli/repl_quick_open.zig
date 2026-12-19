@@ -349,6 +349,8 @@ fn freeIgnorePatterns(allocator: std.mem.Allocator, patterns: [][]u8) void {
 }
 
 fn matchesIgnorePatterns(path: []const u8, patterns: []const []const u8) bool {
+    // zcode's own trust marker is not a project file to offer.
+    if (std.mem.eql(u8, path, ".zcode/trusted")) return true;
     for (patterns) |pattern| {
         if (matchIgnoreGlob(path, pattern)) return true;
     }
@@ -596,4 +598,10 @@ test "buildOpenEditorCommand adds line flag for vim-family editors" {
     const command = try buildOpenEditorCommand(testing.allocator, "nvim", "/tmp/has space/demo.zig", 9);
     defer testing.allocator.free(command);
     try testing.expectEqualStrings("nvim +9 '/tmp/has space/demo.zig'", command);
+}
+
+test "zcode's trust marker is never offered as a file" {
+    try std.testing.expect(matchesIgnorePatterns(".zcode/trusted", &.{}));
+    try std.testing.expect(!matchesIgnorePatterns(".zcode/plans/a.md", &.{}));
+    try std.testing.expect(!matchesIgnorePatterns("src/trusted", &.{}));
 }

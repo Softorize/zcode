@@ -230,20 +230,28 @@ pub fn detectGitBranch(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
         .argv = &argv,
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
-    }) catch return allocator.dupe(u8, "");
+    }) catch return unbornBranch(allocator, cwd);
     defer allocator.free(res.stderr);
     defer allocator.free(res.stdout);
 
     switch (res.term) {
         .exited => |code| {
-            if (code != 0) return allocator.dupe(u8, "");
+            if (code != 0) return unbornBranch(allocator, cwd);
         },
-        else => return allocator.dupe(u8, ""),
+        else => return unbornBranch(allocator, cwd),
     }
 
     const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "HEAD")) return allocator.dupe(u8, "");
     return allocator.dupe(u8, trimmed);
+}
+
+/// The branch `.git/HEAD` names when `git rev-parse` cannot answer: a fresh
+/// repository whose branch has no commit yet still has one (`main` after
+/// `git init`), and the status line should say so. Empty when there is none.
+fn unbornBranch(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    if (@import("core/git_fs.zig").currentBranch(allocator, cwd)) |name| return name;
+    return allocator.dupe(u8, "");
 }
 
 fn emitPluginEventNotice(writer: anytype, result: plugins_mod.PluginRunResult) !void {
@@ -1179,6 +1187,30 @@ test "detectGitBranch returns empty for non-git dir" {
     defer testing_alloc.allocator.free(branch);
     // /tmp is likely not a git repo.
     try testing_alloc.expect(branch.len == 0);
+}
+
+test "detectGitBranch names the branch of a repository with no commit yet" {
+    const alloc = testing_alloc.allocator;
+    const test_helpers = @import("core/test_helpers.zig");
+    var tmp = testing_alloc.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const init = std.process.run(alloc, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "--initial-branch=trunk" },
+        .cwd = .{ .path = root },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch return error.SkipZigTest;
+    alloc.free(init.stdout);
+    alloc.free(init.stderr);
+    switch (init.term) {
+        .exited => |code| if (code != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+    const branch = try detectGitBranch(alloc, root);
+    defer alloc.free(branch);
+    try testing_alloc.expectEqualStrings("trunk", branch);
 }
 
 test "emitPluginEventNotice prepends [plugin] to non-empty output" {

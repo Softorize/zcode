@@ -381,7 +381,8 @@ pub const Panel = struct {
             self.row_cells += wcwidth.displayWidth(clean);
             return;
         }
-        const shown = wcwidth.truncateToWidth(clean, room - 1);
+        // No space left in front of the ellipsis.
+        const shown = std.mem.trimEnd(u8, wcwidth.truncateToWidth(clean, room - 1), " ");
         self.raw(shown);
         self.raw(ELLIPSIS);
         self.row_cells += wcwidth.displayWidth(shown) + 1;

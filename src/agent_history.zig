@@ -1718,8 +1718,15 @@ fn callWithAdapterOnce(
     // It is read into a local because the tool-call refusal below keys off the
     // same answer and the two must agree about the same turn.
     const stream_stalled = common.lastStreamStalled();
+    // The prose heuristic is for streams that do not say how they ended. One
+    // that carries Anthropic's explicit `"stop_reason":"end_turn"` finished on
+    // purpose, however its last line reads: a reply ending on a bare word
+    // (a marker, a file name) was taken for a cut-off, a "continue" request
+    // went out, and its answer replaced the finished reply on screen.
+    const stream_text_suspect = !common.isStreamingResponseEndTurn(frames) and
+        common.looksLikeMidSentenceTruncation(stream_text);
     const stream_truncated = common.isStreamingResponseTruncated(frames) or
-        common.looksLikeMidSentenceTruncation(stream_text) or
+        stream_text_suspect or
         stream_stalled;
 
     // Extract tool calls from the SSE stream. Both Anthropic's

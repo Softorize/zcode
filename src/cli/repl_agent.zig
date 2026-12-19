@@ -76,6 +76,9 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
     const stdout_handle = std.Io.File.stdout().handle;
     state.write_mutex.lock(rt.io) catch {};
     defer state.write_mutex.unlock(rt.io);
+    // Text after this block is a reply of its own.
+    state.inline_streamed_text = false;
+    state.inline_reply_line_start = true;
     _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
     if (preface.len > 0) _ = std.c.write(stdout_handle, preface.ptr, preface.len);
     _ = std.c.write(stdout_handle, block.ptr, block.len);
@@ -220,7 +223,15 @@ pub fn repaintStalledStreamLine(state: *SpinnerState) void {
         @typeInfo(@TypeOf(state.stream_buf)).array.len +
             repl_spinner_mod.PREVIEW_ELLIPSIS.len
     ]u8 = undefined;
-    const preview = buildStalledStreamPreview(&preview_buf, content, repl_spinner_mod.terminalCols());
+    // The reply's gutter goes in front, as it will once the line is whole.
+    var gutter_buf: [32]u8 = undefined;
+    var gutter_w = std.Io.Writer.fixed(&gutter_buf);
+    var bullet_pending = !state.inline_streamed_text;
+    writeInlineReplyGutter(&gutter_w, state, content, &bullet_pending);
+    const gutter = gutter_buf[0..gutter_w.end];
+    const gutter_cells: usize = if (gutter.len > 0) 2 else 0;
+    const cols = repl_spinner_mod.terminalCols();
+    const preview = buildStalledStreamPreview(&preview_buf, content, if (cols > gutter_cells) cols - gutter_cells else cols);
     if (preview.len == 0) return;
 
     // The partial line is the last thing written: rewind to its start
@@ -228,6 +239,7 @@ pub fn repaintStalledStreamLine(state: *SpinnerState) void {
     state.inline_stream_open = true;
     const stdout_handle = std.Io.File.stdout().handle;
     _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    if (gutter.len > 0) _ = std.c.write(stdout_handle, gutter.ptr, gutter.len);
     _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
     // The SOURCE length, not the painted length: it is what
     // `shouldRepaintStalledStreamLine` compares to spot a line that has grown
@@ -251,6 +263,20 @@ fn eraseStalledStreamLine(state: *SpinnerState) void {
     state.stream_partial_painted_len = 0;
     const stdout_handle = std.Io.File.stdout().handle;
     _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+}
+
+/// Inline mode: the reply's left gutter for a line about to be written --
+/// `● ` (bold) on the reply's first line, two spaces on the others, nothing
+/// on a blank line or in the middle of a line already started.
+fn writeInlineReplyGutter(w: *std.Io.Writer, state: *SpinnerState, line: []const u8, bullet_pending: *bool) void {
+    if (!state.inline_reply_line_start) return;
+    if (std.mem.trim(u8, line, " \t\r").len == 0) return;
+    if (bullet_pending.*) {
+        bullet_pending.* = false;
+        w.writeAll(repl_markdown.ANSI_BOLD ++ figures.BLACK_CIRCLE ++ repl_markdown.ANSI_RESET ++ " ") catch {};
+    } else {
+        w.writeAll("  ") catch {};
+    }
 }
 
 /// Inline mode: write the buffered stream up to its last newline (all of it
@@ -283,21 +309,28 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     const styled_writer = &styled_stream;
     const styled_output = blk: {
         const md_options = streaming_md_options;
+        // The reply's shape, as in the fullscreen transcript: a bold `● `
+        // before its first line and a two-cell hanging indent on the rest.
+        var bullet_pending = !state.inline_streamed_text;
         var line_start: usize = 0;
         var ci: usize = 0;
         while (ci < content.len) : (ci += 1) {
             if (content[ci] == '\n') {
                 const line = content[line_start..ci];
+                writeInlineReplyGutter(styled_writer, state, line, &bullet_pending);
                 repl_markdown.advanceMarkdownStateForLine(line, &state.stream_md_state);
                 repl_markdown.writeStyledLine(styled_writer, line, md_options, &state.stream_md_state) catch {};
                 styled_writer.writeByte('\n') catch {};
+                state.inline_reply_line_start = true;
                 line_start = ci + 1;
             }
         }
         if (line_start < content.len) {
             const line = content[line_start..];
+            writeInlineReplyGutter(styled_writer, state, line, &bullet_pending);
             repl_markdown.advanceMarkdownStateForLine(line, &state.stream_md_state);
             repl_markdown.writeStyledLine(styled_writer, line, md_options, &state.stream_md_state) catch {};
+            state.inline_reply_line_start = false;
         }
         break :blk styled_buf[0..styled_stream.end];
     };
@@ -308,6 +341,7 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     eraseStalledStreamLine(state);
     openInlineStreamLine(state);
     _ = std.c.write(stdout_handle, (styled_output).ptr, (styled_output).len);
+    if (std.mem.trim(u8, content, " \t\r\n").len > 0) state.inline_streamed_text = true;
 
     // Keep incomplete line in buffer
     if (display_end < state.stream_buf_len) {
@@ -443,6 +477,41 @@ pub fn replEmitToolOutput(ctx: *anyopaque, tool_name: []const u8, tool_detail: [
 
     persistBlockToTranscript(state, block);
     paintBlock(state, dedupe_marker_buf[0..dedupe_marker_len], block);
+}
+
+/// While a call waits for approval the transcript shows it, with the sand
+/// bullet of a decision pending: "● Bash(cmd)  needs approval". Returns
+/// where it went, for `clearPendingToolCall` once the decision is made (the
+/// call's own block, with its result, is appended when it has run).
+pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, detail: []const u8) ?usize {
+    if (!state.use_fullscreen) return null;
+    state.write_mutex.lock(rt.io) catch return null;
+    defer state.write_mutex.unlock(rt.io);
+    // A reply still streaming owns the end of the transcript.
+    if (state.live_block_start != null) return null;
+    const t = state.transcript orelse return null;
+    const alloc = state.transcript_allocator orelse return null;
+    var row_buf: [1024]u8 = undefined;
+    const row = repl_edit_mod.formatPendingToolCall(&row_buf, tool_name, detail);
+    var clean_buf: [1024]u8 = undefined;
+    const clean = repl_markdown.stripAnsiInto(&clean_buf, row);
+    if (clean.len == 0) return null;
+    const mark = t.end();
+    separateTranscriptBlock(t, alloc);
+    t.appendLine(alloc, clean) catch {
+        t.truncateTo(alloc, mark);
+        return null;
+    };
+    return mark;
+}
+
+/// Take the pending call row `showPendingToolCall` put at `mark` back out.
+pub fn clearPendingToolCall(state: *SpinnerState, mark: usize) void {
+    state.write_mutex.lock(rt.io) catch return;
+    defer state.write_mutex.unlock(rt.io);
+    const t = state.transcript orelse return;
+    const alloc = state.transcript_allocator orelse return;
+    t.truncateTo(alloc, mark);
 }
 
 pub fn replIsCancelled(ctx: *anyopaque) bool {
@@ -628,6 +697,16 @@ pub fn appendModelErrorNotice(alloc: std.mem.Allocator, t: *UiTranscript, text: 
         }
     }
 
+    // The generic hints for an unclassified HTTP status ("check server logs",
+    // "may be overloaded") are wrong for most statuses and the user cannot act
+    // on the first. Say what to do for the status that came back instead.
+    if (std.mem.eql(u8, description, GENERIC_HTTP_ERROR)) {
+        if (hintForHttpStatus(status)) |hint| {
+            hints[0] = hint;
+            hint_count = 1;
+        }
+    }
+
     var headline_buf: [1024]u8 = undefined;
     const headline = if (api_said.len > 0 and status.len > 0)
         std.fmt.bufPrint(&headline_buf, "API error {s}: {s}", .{ status, api_said }) catch api_said
@@ -639,6 +718,20 @@ pub fn appendModelErrorNotice(alloc: std.mem.Allocator, t: *UiTranscript, text: 
         "The request to the model failed.";
 
     try appendErrorNotice(alloc, t, headline, hints[0..hint_count]);
+}
+
+/// `describeProviderError`'s headline for an HTTP status it has no class for.
+const GENERIC_HTTP_ERROR = "The model server returned an unexpected error.";
+
+/// What to do about an unclassified HTTP status: a 4xx is a request the API
+/// would not take as sent, a 5xx a failure on the provider's side.
+fn hintForHttpStatus(status: []const u8) ?[]const u8 {
+    if (status.len != 3) return null;
+    return switch (status[0]) {
+        '4' => "try again; if it keeps failing, /clear starts a fresh conversation",
+        '5' => "the provider failed on its side \xc2\xb7 try again shortly",
+        else => null,
+    };
 }
 
 /// Inline mode's after-turn activity line: muted, italic where the terminal
@@ -949,8 +1042,9 @@ test "an API error is a rose mark with the API's own words, and what to do hangs
         "user line",
         "",
         figures.FAILED_MARK ++ " API error 400: messages: something is wrong with this request",
-        "  " ++ figures.CONNECTOR ++ "  Check server logs for details",
-        "  " ++ figures.CONNECTOR ++ "  The model may be overloaded; try again shortly",
+        // A 400 is a request the API would not take: not overload, and not
+        // something the server's logs would help the user with.
+        "  " ++ figures.CONNECTOR ++ "  try again; if it keeps failing, /clear starts a fresh conversation",
     });
     for (t.lines.items) |line| {
         try testing.expect(std.mem.find(u8, line, "claude-sonnet") == null);

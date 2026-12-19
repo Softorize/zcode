@@ -3001,6 +3001,19 @@ pub fn isStreamingResponseTruncated(raw_stream: []const u8) bool {
         std.mem.indexOf(u8, raw_stream, "\"finish_reason\": \"length\"") != null;
 }
 
+/// Whether a raw SSE stream says it ended because the model finished its
+/// turn: Anthropic's `message_delta` carries `"stop_reason":"end_turn"`.
+pub fn isStreamingResponseEndTurn(raw_stream: []const u8) bool {
+    return std.mem.indexOf(u8, raw_stream, "\"stop_reason\":\"end_turn\"") != null or
+        std.mem.indexOf(u8, raw_stream, "\"stop_reason\": \"end_turn\"") != null;
+}
+
+test "isStreamingResponseEndTurn reads Anthropic's explicit end of turn" {
+    try std.testing.expect(isStreamingResponseEndTurn("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n"));
+    try std.testing.expect(!isStreamingResponseEndTurn("data: {\"delta\":{\"stop_reason\":\"max_tokens\"}}"));
+    try std.testing.expect(!isStreamingResponseEndTurn("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}"));
+}
+
 /// Heuristic: does this assistant text look like it was cut off mid-
 /// sentence or mid-word? Returns true only when the text is long enough
 /// to be meaningful (>= 40 chars) AND ends in a state that a well-formed

@@ -116,14 +116,17 @@ const input_and_keys = [_]HelpEntry{
 };
 
 const modes_and_plans = [_]HelpEntry{
-    .{ .usage = "/mode [name]", .desc = "Show or set mode (execution|planning|brainstorm|review)", .is_hidden = true },
+    .{ .usage = "/mode [name]", .desc = "Show or set the mode: execution, planning, brainstorm or review", .is_hidden = true },
     .{ .usage = "/density [full|clean]", .desc = "Show or set fullscreen UI density" },
     .{ .usage = "/brief", .desc = "Toggle brief mode for the fullscreen transcript" },
     .{ .usage = "/focus", .desc = "Toggle focus view: just the recent exchange, not the full scrollback" },
     .{ .usage = "/vim", .desc = "Toggle vim editing for the fullscreen prompt", .is_hidden = true },
     .{ .usage = "/tui [default|fullscreen]", .desc = "Show or report the terminal UI renderer" },
     .{ .usage = "/plan <action>", .desc = "Plan actions: approve | discuss | cancel" },
-    .{ .usage = "/approve-plan", .desc = "Alias for /plan approve", .is_hidden = true },
+    .{ .usage = "/approve", .desc = "Approve the saved plan and run it", .is_hidden = true },
+    .{ .usage = "/approve-plan", .desc = "Same as /approve", .is_hidden = true },
+    .{ .usage = "/advisor [on|off]", .desc = "Advice only: zcode reads but changes nothing", .is_hidden = true },
+    .{ .usage = "/autofix-pr", .desc = "Review this branch against main and fix what is found", .is_hidden = true },
     .{ .usage = "/yolo", .desc = "Open the auto-mode dialog (fullscreen) or toggle YOLO inline", .is_hidden = true },
     .{ .usage = "/effort [level]", .desc = "Show or set reasoning effort (auto|low|medium|high|max)" },
     .{ .usage = "/format json <schema>", .desc = "Enforce a JSON schema on the next response" },
@@ -132,7 +135,7 @@ const modes_and_plans = [_]HelpEntry{
 
 const models_and_providers = [_]HelpEntry{
     .{ .usage = "/models", .desc = "List models for the active provider", .is_hidden = true },
-    .{ .usage = "/model", .desc = "Open model picker (fullscreen)" },
+    .{ .usage = "/model", .desc = "Choose the model" },
     .{ .usage = "/model current", .desc = "Show active provider / model" },
     .{ .usage = "/model <id>", .desc = "Switch active model (or provider/model)" },
     .{ .usage = "/fast", .desc = "Toggle fast mode for the current model" },
@@ -1449,10 +1452,15 @@ test "buildHelpOverlayCustomLines falls back to the reference's empty-state row 
 
 test "a command's description comes from its own usage line, not a longer command's" {
     try testing.expectEqualStrings(
-        "Show or set mode (execution|planning|brainstorm|review)",
+        "Show or set the mode: execution, planning, brainstorm or review",
         descriptionForUsagePrefix("/mode").?,
     );
-    try testing.expectEqualStrings("Open model picker (fullscreen)", descriptionForUsagePrefix("/model").?);
+    try testing.expectEqualStrings("Choose the model", descriptionForUsagePrefix("/model").?);
+    // Every command the menu offers has a description of its own.
+    try testing.expectEqualStrings("Approve the saved plan and run it", descriptionForUsagePrefix("/approve").?);
+    try testing.expectEqualStrings("Same as /approve", descriptionForUsagePrefix("/approve-plan").?);
+    try testing.expect(descriptionForUsagePrefix("/advisor") != null);
+    try testing.expect(descriptionForUsagePrefix("/autofix-pr") != null);
     try testing.expectEqualStrings("Show active provider / model", descriptionForUsagePrefix("/model current").?);
     // No bare "/agent" line: the generic form describes it, not a sub-command.
     try testing.expectEqualStrings("Activate an agent for this session", descriptionForUsagePrefix("/agent").?);
