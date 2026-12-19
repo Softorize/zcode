@@ -268,7 +268,11 @@ fn answerStart(lines: []const []const u8, idx: usize) ?usize {
                     if (j + 1 >= k) return null;
                     const typed = std.mem.trimStart(u8, lines[j + 1], " ");
                     if (typed.len < 2 or typed[0] != '/') return null;
-                    return k + 1;
+                    // The answer is its own block: a blank row may sit
+                    // between the echo and its first line.
+                    var start = k + 1;
+                    while (start < idx and lines[start].len == 0) start += 1;
+                    return start;
                 }
             }
             return null;
@@ -437,6 +441,15 @@ test "the painter styles a slash command's answer by the shape of its rows" {
     // The echo itself and the markers are not answer rows.
     try testing.expect((try paintedRow(&buf, &answer_lines, 2)) == null);
     try testing.expect((try paintedRow(&buf, &answer_lines, 3)) == null);
+}
+
+test "the painter finds the answer past the blank row under the echo" {
+    var buf: [512]u8 = undefined;
+    const spaced = [_][]const u8{ "[[user_block:start]]", "/hooks", "[[user_block:end]]", "", "Hooks", "  Stop  echo done", "edit them in .claude/settings.json" };
+    try testing.expect((try paintedRow(&buf, &spaced, 3)) == null);
+    try testing.expectEqualStrings("\x1b[1mHooks\x1b[0m\n", (try paintedRow(&buf, &spaced, 4)).?);
+    try testing.expectEqualStrings("  \x1b[2mStop\x1b[0m  echo done\n", (try paintedRow(&buf, &spaced, 5)).?);
+    try testing.expectEqualStrings("\x1b[2medit them in .claude/settings.json\x1b[0m\n", (try paintedRow(&buf, &spaced, 6)).?);
 }
 
 test "the painter leaves alone what is not a titled answer under a slash command" {

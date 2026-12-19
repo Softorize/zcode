@@ -1,0 +1,76 @@
+{
+ "id": "slash-resume-picker",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 240,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Noted.",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Remember the parser fix for later."
+  },
+  {
+   "op": "expect",
+   "value": "Noted.",
+   "timeout_sec": 90
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.5,
+   "timeout_sec": 40
+  },
+  {
+   "op": "submit",
+   "text": "/clear"
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.5,
+   "timeout_sec": 40
+  },
+  {
+   "op": "snapshot",
+   "label": "cleared",
+   "quiet": 1.0
+  },
+  {
+   "op": "submit",
+   "text": "/resume"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "closed",
+   "quiet": 1.5
+  }
+ ]
+}

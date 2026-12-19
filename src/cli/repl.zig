@@ -69,7 +69,8 @@ const MOUSE_WHEEL_SCROLL_ROWS: usize = 3;
 
 /// Goodbye lines shown on `/exit` / `/quit`. Mirrors the reference
 /// ExitFlow.tsx GOODBYE_MESSAGES so the farewell varies across runs.
-const GOODBYE_MESSAGES = [_][]const u8{ "Goodbye!", "See ya!", "Bye!", "Catch you later!" };
+/// Brand voice: plain, no exclamation marks.
+const GOODBYE_MESSAGES = [_][]const u8{ "Goodbye.", "See you.", "Bye.", "Until next time." };
 
 /// Pick a goodbye line at random. Uses the project rng shim (rng.bytes via
 /// uintLessThanBiased), not std.crypto.random, per project convention. The
@@ -400,6 +401,7 @@ const SpinnerState = repl_spinner_mod.SpinnerState;
 const ThinkingSpinner = repl_spinner_mod.ThinkingSpinner;
 
 const repl_agent_mod = @import("repl_agent.zig");
+const answer_text_mod = @import("../core/answer_text.zig");
 
 const ApprovalUiContext = struct {
     spinner: *ThinkingSpinner,
@@ -1192,6 +1194,7 @@ fn runSlashCommandUi(
         return;
     };
 
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
     if (maybe_output) |output| {
         defer allocator.free(output);
         try transcript.appendText(allocator, output);
@@ -1199,6 +1202,33 @@ fn runSlashCommandUi(
         try transcript.appendLine(allocator, fallback_text);
     }
     try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
+}
+
+/// A slash command's answer, as a block of its own under the echo (the
+/// answer's shape is `core/answer_text.zig`'s). A command that hands the
+/// model a prompt (/init, /review) answers with the model's reply, so that
+/// one is shown the way a reply is.
+fn appendSlashCommandOutput(allocator: std.mem.Allocator, transcript: *UiTranscript, command: []const u8, output: []const u8) !void {
+    if (isModelReplyCommand(command)) return appendAssistantTranscriptOutput(allocator, transcript, output);
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+    try transcript.appendText(allocator, std.mem.trimEnd(u8, output, "\r\n"));
+}
+
+fn isModelReplyCommand(command: []const u8) bool {
+    return std.mem.eql(u8, command, "/init") or std.mem.eql(u8, command, "/review") or
+        std.mem.startsWith(u8, command, "/review ");
+}
+
+/// A short answer of the `core/answer_text.zig` shape -- a title and notes
+/// -- as a block of its own in the transcript.
+fn appendAnswerNotes(allocator: std.mem.Allocator, transcript: *UiTranscript, title: []const u8, notes: []const []const u8) !void {
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    const w = buf.writer();
+    try answer_text_mod.title(w, title);
+    for (notes) |n| try answer_text_mod.note(w, n);
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+    try transcript.appendText(allocator, std.mem.trimEnd(u8, buf.items(), "\n"));
 }
 
 fn enterAltScreen(writer: anytype) !void {
@@ -4520,7 +4550,8 @@ fn runRewindSelectorUi(
         return;
     };
     const picker_payload = maybe_payload orelse {
-        setHint(input_hint_buf, input_hint_len, "rewind: no prompt history available");
+        try appendAnswerNotes(allocator, transcript, "Nothing to rewind", &.{"there is no earlier prompt in this conversation yet"});
+        try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         return;
     };
     defer allocator.free(picker_payload);
@@ -4535,7 +4566,8 @@ fn runRewindSelectorUi(
     defer data.deinit();
 
     if (data.items.len == 0) {
-        setHint(input_hint_buf, input_hint_len, "rewind: nothing to rewind yet");
+        try appendAnswerNotes(allocator, transcript, "Nothing to rewind", &.{"there is no earlier prompt in this conversation yet"});
+        try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         return;
     }
 
@@ -4553,7 +4585,7 @@ fn runRewindSelectorUi(
     // Claude Code's /rewind restores the code and/or conversation. Ask
     // whether to also roll the working tree back; conversation-only is
     // the safe default so a rewind never silently reverts files.
-    const restore_code = repl_overlay_mod.runRewindCodeRestoreConfirm() catch false;
+    const restore_code = repl_overlay_mod.runRewindCodeRestoreConfirm(options.bottom_margin_rows) catch false;
     const apply_command = if (restore_code)
         try std.fmt.allocPrint(allocator, "__rewind_apply_code {d}", .{selected.history_index})
     else
@@ -4575,12 +4607,57 @@ fn runRewindSelectorUi(
 
     if (maybe_output) |output| {
         defer allocator.free(output);
-        try transcript.appendText(allocator, output);
+        try appendRewindOutcome(allocator, transcript, output);
     } else {
-        try transcript.appendLine(allocator, "rewound conversation");
+        try appendAnswerNotes(allocator, transcript, "Conversation rewound", &.{"the prompt you picked is back in the composer"});
     }
 
     try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
+}
+
+/// What a rewind did, as an answer. The conversation-only rewind already
+/// answers in that shape; the code-restoring one says what happened in a
+/// sentence or two, which becomes the notes under a title.
+fn appendRewindOutcome(allocator: std.mem.Allocator, transcript: *UiTranscript, output: []const u8) !void {
+    const text = std.mem.trim(u8, output, " \t\r\n");
+    const first_line = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+    const shaped = first_line.len < text.len and answer_text_mod.classify(first_line) != null and
+        answer_text_mod.classify(first_line).? == .title;
+    if (shaped) {
+        repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+        return transcript.appendText(allocator, text);
+    }
+    const failed_prefix = "rewind failed: ";
+    if (std.mem.startsWith(u8, text, failed_prefix)) {
+        return appendAnswerWrapped(allocator, transcript, "Rewind failed", text[failed_prefix.len..]);
+    }
+    const title = if (std.mem.startsWith(u8, text, "restored code and conversation"))
+        "Code and conversation restored"
+    else
+        "Conversation rewound";
+    return appendAnswerWrapped(allocator, transcript, title, text);
+}
+
+/// `title`, then `text` word-wrapped into muted notes that fit the
+/// terminal, as a block of its own in the transcript.
+fn appendAnswerWrapped(allocator: std.mem.Allocator, transcript: *UiTranscript, title: []const u8, text: []const u8) !void {
+    const width = @max(@min(repl_spinner_mod.terminalCols(), 100), 24) - 4;
+    var notes = std.array_list.Managed([]const u8).init(allocator);
+    defer notes.deinit();
+    var rest = std.mem.trim(u8, text, " \t\r\n");
+    while (rest.len > 0) {
+        const fit = wcwidth.truncateToWidth(rest, width);
+        var take = fit.len;
+        if (take < rest.len) {
+            if (std.mem.lastIndexOfScalar(u8, fit, ' ')) |space| {
+                if (space > 0) take = space;
+            }
+        }
+        if (take == 0) take = rest.len;
+        try notes.append(std.mem.trim(u8, rest[0..take], " "));
+        rest = std.mem.trimStart(u8, rest[take..], " ");
+    }
+    try appendAnswerNotes(allocator, transcript, title, notes.items);
 }
 
 fn runTodoOverlayUi(
@@ -5706,27 +5783,31 @@ fn runFeedbackSurveyUi(
 
     if (maybe_result) |result| {
         const path = feedback_survey_mod.defaultFeedbackPath(allocator) catch |err| {
-            var err_buf: [160]u8 = undefined;
-            const msg = std.fmt.bufPrint(&err_buf, "feedback not saved: {s}", .{@errorName(err)}) catch "feedback not saved";
-            try transcript.appendLine(allocator, msg);
+            try appendAnswerNotes(allocator, transcript, "Feedback not saved", &.{@errorName(err)});
             try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
             return;
         };
         defer allocator.free(path);
 
         feedback_survey_mod.appendRating(allocator, path, result.rating, result.note(), build_options.app_version) catch |err| {
-            var err_buf: [160]u8 = undefined;
-            const msg = std.fmt.bufPrint(&err_buf, "feedback not saved: {s}", .{@errorName(err)}) catch "feedback not saved";
-            try transcript.appendLine(allocator, msg);
+            try appendAnswerNotes(allocator, transcript, "Feedback not saved", &.{@errorName(err)});
             try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
             return;
         };
 
-        var thanks_buf: [256]u8 = undefined;
-        const thanks = std.fmt.bufPrint(&thanks_buf, "Thanks! Recorded a rating of {d}/5. (For bug reports, use /issue or GitHub Issues.)", .{result.rating}) catch "Thanks for the feedback!";
-        try transcript.appendLine(allocator, thanks);
+        var answer = std_io.StringBuilder.init(allocator);
+        defer answer.deinit();
+        const w = answer.writer();
+        var rating_buf: [32]u8 = undefined;
+        const key_cells = "rating".len;
+        try answer_text_mod.title(w, "Feedback saved");
+        try answer_text_mod.row(w, "rating", key_cells, std.fmt.bufPrint(&rating_buf, "{d} of 5", .{result.rating}) catch "");
+        if (result.note().len > 0) try answer_text_mod.row(w, "note", key_cells, result.note());
+        try answer_text_mod.note(w, "kept on this machine only \xc2\xb7 for a bug report use /issue");
+        repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+        try transcript.appendText(allocator, std.mem.trimEnd(u8, answer.items(), "\n"));
     } else {
-        try transcript.appendLine(allocator, "feedback survey cancelled");
+        try appendAnswerNotes(allocator, transcript, "Feedback cancelled", &.{"nothing was saved"});
     }
     try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
 }
@@ -6077,6 +6158,8 @@ fn shouldOpenSessionSwitcher(line: []const u8) bool {
         std.mem.eql(u8, line, "/sessions");
 }
 
+const NO_SAVED_SESSIONS_NOTE = "a conversation in this workspace shows up here once it has a turn";
+
 fn runSessionSwitcherUi(
     allocator: std.mem.Allocator,
     writer: anytype,
@@ -6100,7 +6183,8 @@ fn runSessionSwitcherUi(
         return;
     };
     const payload = maybe_payload orelse {
-        setHint(runtime_hint_buf, runtime_hint_len, "no saved sessions");
+        try appendAnswerNotes(allocator, transcript, "No saved sessions", &.{NO_SAVED_SESSIONS_NOTE});
+        try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         return;
     };
     defer allocator.free(payload);
@@ -6114,7 +6198,8 @@ fn runSessionSwitcherUi(
     defer data.deinit();
 
     if (data.items.len == 0) {
-        setHint(runtime_hint_buf, runtime_hint_len, "no saved sessions");
+        try appendAnswerNotes(allocator, transcript, "No saved sessions", &.{NO_SAVED_SESSIONS_NOTE});
+        try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         return;
     }
 
@@ -10280,7 +10365,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 if (maybe_output) |output| {
                     defer allocator.free(output);
                     if (use_fullscreen) {
-                        try transcript.appendText(allocator, output);
+                        try appendSlashCommandOutput(allocator, &transcript, line, output);
                         try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                     } else {
                         try writeStyledText(writer, output, options);

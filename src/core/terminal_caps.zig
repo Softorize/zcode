@@ -16,6 +16,7 @@ const std = @import("std");
 const std_io = @import("std_io.zig");
 const xdg = @import("xdg.zig");
 const env_mod = @import("env.zig");
+const answer_text = @import("answer_text.zig");
 
 const env = xdg.getEnvOptional;
 
@@ -298,29 +299,35 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
         std.ascii.eqlIgnoreCase(term_program, "vscode") or
         std.ascii.eqlIgnoreCase(term_program, "WarpTerminal");
 
-    try w.print("TERM            = {s}\n", .{term});
-    try w.print("COLORTERM       = {s}\n", .{colorterm});
-    try w.print("LANG            = {s}\n", .{lang});
-    try w.print("TERM_PROGRAM    = {s}\n", .{term_program});
-    try w.writeAll("\n");
+    // The answer's shape is `answer_text`'s: titled sections of aligned
+    // rows, with what to do about a gap as a note under them.
+    const env_keys = [_][]const u8{ "TERM", "COLORTERM", "LANG", "TERM_PROGRAM" };
+    const env_cells = answer_text.keyCells(&env_keys);
+    try answer_text.title(w, "Terminal setup");
+    try answer_text.row(w, "TERM", env_cells, term);
+    try answer_text.row(w, "COLORTERM", env_cells, if (colorterm.len > 0) colorterm else "(unset)");
+    try answer_text.row(w, "LANG", env_cells, lang);
+    try answer_text.row(w, "TERM_PROGRAM", env_cells, term_program);
 
-    try w.print("truecolor       : {s}\n", .{bool_str(is_truecolor)});
-    try w.print("256 colors      : {s}\n", .{bool_str(is_256 or is_truecolor)});
-    try w.print("UTF-8 locale    : {s}\n", .{bool_str(is_utf8)});
-    try w.print("OSC-8 hyperlinks: {s}\n", .{bool_str(hyperlinks_ok)});
-
-    try w.writeAll("\n");
+    const cap_keys = [_][]const u8{ "truecolor", "256 colours", "UTF-8 locale", "OSC-8 hyperlinks" };
+    const cap_cells = answer_text.keyCells(&cap_keys);
+    try answer_text.blank(w);
+    try answer_text.title(w, "Capabilities");
+    try answer_text.row(w, "truecolor", cap_cells, bool_str(is_truecolor));
+    try answer_text.row(w, "256 colours", cap_cells, bool_str(is_256 or is_truecolor));
+    try answer_text.row(w, "UTF-8 locale", cap_cells, bool_str(is_utf8));
+    try answer_text.row(w, "OSC-8 hyperlinks", cap_cells, bool_str(hyperlinks_ok));
     if (!is_truecolor) {
-        try w.writeAll("hint: set `COLORTERM=truecolor` in your shell rc for 24-bit colors.\n");
+        try answer_text.note(w, "set COLORTERM=truecolor in your shell rc for 24-bit colour");
     }
     if (!is_utf8) {
-        try w.writeAll("hint: set `LANG=en_US.UTF-8` (or your locale + UTF-8) so zcode can render unicode.\n");
+        try answer_text.note(w, "set LANG=en_US.UTF-8 (or your locale with UTF-8) so zcode can draw unicode");
     }
     if (!is_256 and !is_truecolor) {
-        try w.writeAll("hint: set `TERM=xterm-256color` (tmux users: `tmux-256color`).\n");
+        try answer_text.note(w, "set TERM=xterm-256color (in tmux: tmux-256color)");
     }
     if (!hyperlinks_ok) {
-        try w.writeAll("note: file:line links will render as plain text here. `/files` still copies paths.\n");
+        try answer_text.note(w, "file:line links show as plain text here; /files still copies paths");
     }
 
     try writeNewlineKeySetup(w, term_program, supportsExtendedKeys());
@@ -336,21 +343,26 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
 /// user's editor/terminal config from a REPL command; the snippet is printed
 /// so the change stays theirs.
 fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !void {
-    try w.writeAll("\nnewline keys (multiline compose)\n");
-    try w.writeAll("  Ctrl+J          always works -- no terminal configuration needed\n");
-    try w.writeAll("  \\ then Enter    always works -- the trailing backslash becomes a newline\n");
-    try w.writeAll("  Option/Alt+Enter works wherever the terminal sends ESC+CR\n");
-    try w.writeAll("  Shift+Enter     needs a terminal that reports modified Enter (see below)\n");
+    const keys = [_][]const u8{ "Ctrl+J", "\\ then Enter", "Option/Alt+Enter", "Shift+Enter" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.blank(w);
+    try answer_text.title(w, "Newline keys");
+    try answer_text.row(w, "Ctrl+J", cells, "always works, no terminal setup needed");
+    try answer_text.row(w, "\\ then Enter", cells, "always works: the trailing backslash becomes a newline");
+    try answer_text.row(w, "Option/Alt+Enter", cells, "works where the terminal sends ESC then CR");
+    try answer_text.row(w, "Shift+Enter", cells, "needs a terminal that reports a modified Enter");
 
     if (extended) {
-        try w.print(
-            "\nShift+Enter: {s} reports modified keys, so it already works here.\n",
+        var note_buf: [160]u8 = undefined;
+        try answer_text.note(w, std.fmt.bufPrint(
+            &note_buf,
+            "{s} reports modified keys, so Shift+Enter already works here",
             .{if (term_program.len > 0 and !std.mem.eql(u8, term_program, "(none)")) term_program else "this terminal"},
-        );
+        ) catch "this terminal reports modified keys, so Shift+Enter already works here");
         return;
     }
 
-    try w.writeAll("\nShift+Enter: this terminal does not report modified Enter. To enable it:\n");
+    try answer_text.note(w, "this terminal does not report a modified Enter; to turn Shift+Enter on:");
     if (std.ascii.eqlIgnoreCase(term_program, "vscode") or
         std.ascii.eqlIgnoreCase(term_program, "cursor") or
         std.ascii.eqlIgnoreCase(term_program, "windsurf"))
