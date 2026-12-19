@@ -1,0 +1,81 @@
+{
+  "id": "esc-interrupts-a-streaming-reply-in-the-inline-view",
+  "title": "Esc interrupts a streaming reply in the inline view too, and prints nothing of its own",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The same interrupt as esc-interrupts-a-streaming-reply, with zcode in its inline view (fullscreen switched off in its config, a 40x14 terminal). The inline view used to leave the terminal in canonical mode during a turn: the line discipline printed Escape as ^[ and held the byte back until Enter, so the key neither reached zcode nor interrupted anything. The reference ignores the zcode config key and runs as it always does; the documented behaviour -- Esc stops the response mid-turn -- is the same for both. The mock pauses 1500ms before every SSE event, so the marker cannot reach the client before Esc unless the stream is left running.",
+  "timeout_sec": 200,
+  "term": {
+    "cols": 40,
+    "rows": 14
+  },
+  "setup": {
+    "git_init": true,
+    "zcode_config": {
+      "ui_fullscreen": false
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "slow",
+        "delay_ms": 1500,
+        "text": "BENCHTUI-INLINE-LATE is the whole answer.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "ready",
+      "timeout_sec": 60
+    },
+    {
+      "op": "submit",
+      "text": "Take your time."
+    },
+    {
+      "op": "sleep",
+      "seconds": 2.5
+    },
+    {
+      "op": "key",
+      "name": "escape"
+    },
+    {
+      "op": "quiet",
+      "seconds": 3.0,
+      "timeout_sec": 60
+    },
+    {
+      "op": "expect_absent",
+      "value": "BENCHTUI-INLINE-LATE",
+      "where": "all"
+    },
+    {
+      "op": "ready",
+      "timeout_sec": 45
+    }
+  ],
+  "assertions": [
+    {
+      "type": "request_count",
+      "kind": "main",
+      "equals": 1,
+      "because": "the turn was asked for exactly once and then abandoned"
+    },
+    {
+      "type": "output_not_contains",
+      "value": "BENCHTUI-INLINE-LATE",
+      "because": "an interrupted stream never delivers its tail"
+    },
+    {
+      "type": "output_not_contains",
+      "value": "^[",
+      "because": "a key is acted on, not echoed as a control code"
+    },
+    {
+      "type": "process_running",
+      "because": "interrupting a turn returns to the prompt, it does not quit"
+    }
+  ]
+}

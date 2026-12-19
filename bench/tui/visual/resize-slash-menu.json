@@ -1,0 +1,62 @@
+{
+ "id": "resize-slash-menu",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "/"
+  },
+  {
+   "op": "sleep",
+   "seconds": 3
+  },
+  {
+   "op": "snapshot",
+   "label": "menu-100x40",
+   "quiet": 1.0
+  },
+  {
+   "op": "resize",
+   "cols": 60,
+   "rows": 20
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "menu-60x20",
+   "quiet": 1.0
+  },
+  {
+   "op": "resize",
+   "cols": 140,
+   "rows": 50
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "menu-140x50",
+   "quiet": 1.0
+  }
+ ],
+ "notes": "The slash menu repaints at each new size."
+}

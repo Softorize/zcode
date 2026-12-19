@@ -889,6 +889,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
     // question dialog closes, and whatever the dialog drew over the composer
     // has to go before the indicator comes back.
     if (fixed_input_border) repl_agent.repaintTurnFrame(state);
+    var resize_generation = @import("repl_input.zig").resizeGeneration();
 
     while (!done.load(.acquire)) {
         // Keys first: Esc and Ctrl+C must work in every state of the turn.
@@ -899,8 +900,13 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
         if (fixed_input_border) {
             // Fullscreen: the streamed reply is part of the transcript, so
             // new text means a repaint of the frame through the renderer,
-            // and the indicator keeps its own row above the composer.
-            if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
+            // and the indicator keeps its own row above the composer. A
+            // resize does too: the frame was laid out for the old size.
+            const now_generation = @import("repl_input.zig").resizeGeneration();
+            if (now_generation != resize_generation) {
+                resize_generation = now_generation;
+                repl_agent.repaintTurnFrame(state);
+            } else if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
             state.write_mutex.lock(rt.io) catch {};
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
@@ -999,6 +1005,8 @@ pub fn paintIndicatorLocked(state: *SpinnerState) void {
     var seq_buf: [2048]u8 = undefined;
     var w = std.Io.Writer.fixed(&seq_buf);
     if (!state.use_fullscreen) {
+        // One blank row under the block above, as a block would have.
+        @import("repl_inline.zig").beginTransient();
         w.print("\r{s}\x1b[K", .{row}) catch return;
         const line = w.buffered();
         _ = std.c.write(stdout_handle, line.ptr, line.len);

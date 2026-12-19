@@ -192,6 +192,7 @@ pub const MarkdownRenderState = struct {
 // This avoids circular dependencies
 pub fn shouldUseColor(options: anytype) bool {
     if (!options.color_enabled) return false;
+    if (color_on_any_output) return true;
     // The session-wide switch (NO_COLOR, FORCE_COLOR=0, TERM=dumb,
     // `ui_color_enabled = false`), so every surface agrees with the
     // theme roles, which resolve to "" while it is off.
@@ -209,6 +210,10 @@ pub fn shouldUseColor(options: anytype) bool {
     }
     return std.c.isatty(std.Io.File.stdout().handle) != 0;
 }
+
+/// Tests only: colour whenever the options ask for it, whatever stdout and
+/// the environment are, so a test can see what the styled painters paint.
+pub var color_on_any_output: bool = false;
 
 /// Copy `src` into `dest` with ANSI escape sequences stripped. Tool
 /// output, agent turn text, and task notifications pass through the

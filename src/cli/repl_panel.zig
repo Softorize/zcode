@@ -48,6 +48,7 @@ const ui_theme = @import("../core/ui_theme.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 const repl_spinner = @import("repl_spinner.zig");
 const repl_markdown = @import("repl_markdown.zig");
+const repl_input = @import("repl_input.zig");
 
 /// `❯` -- the prompt glyph, reused as the selected-option pointer.
 pub const POINTER = "\xe2\x9d\xaf";
@@ -61,6 +62,10 @@ pub const HINT_SEP = " \xc2\xb7 ";
 /// Most rows one panel holds. More than any terminal is tall in practice;
 /// rows past it are dropped.
 pub const MAX_ROWS: usize = 96;
+
+/// The narrowest a description column may be before a wrapped option puts
+/// its description under the label instead of beside it.
+const DESCRIPTION_MIN_CELLS: usize = 24;
 
 /// The theme and colour switch a panel paints with.
 pub const Style = struct {
@@ -134,6 +139,11 @@ pub const Option = struct {
     /// Pad the label to this many cells so a list's descriptions line up.
     /// 0 = no padding.
     label_cells: usize = 0,
+    /// Wrap a label too long for the row onto more rows, hanging under its
+    /// first word, instead of cutting it with `…`. For a short list whose
+    /// labels are the answer (a dialog's options); a scrolled picker keeps
+    /// one row per entry.
+    wrap: bool = false,
 };
 
 /// A panel's rows, painted and clipped, in top-to-bottom order.
@@ -267,6 +277,7 @@ pub const Panel = struct {
     /// plain label otherwise; a muted `N. ` before the label when numbered
     /// and a muted description after it.
     pub fn option(self: *Panel, opt: Option) void {
+        if (opt.wrap) return self.optionWrapped(opt);
         if (!self.begin()) return;
         if (opt.selected) {
             self.styleOn(self.style.sgr(.brand_accent));
@@ -296,6 +307,87 @@ pub const Panel = struct {
             self.clipped(opt.description);
         }
         self.end();
+    }
+
+    /// `option` with the label wrapped at word boundaries: every row after
+    /// the first starts under the label's first word, so a long option reads
+    /// whole. A description goes on the list's description column (or two
+    /// cells after the label) and wraps on that column; when the column has
+    /// no room left it goes on rows of its own under the label. Muted, as on
+    /// one row.
+    fn optionWrapped(self: *Panel, opt: Option) void {
+        var num_buf: [24]u8 = undefined;
+        const num = if (opt.number) |n| (std.fmt.bufPrint(&num_buf, "{d}. ", .{n}) catch "") else "";
+        const hang = 2 + num.len;
+        const avail = if (self.width > hang + 4) self.width - hang else 4;
+        var clean_buf: [4 * 1024]u8 = undefined;
+        var rest = std.mem.trim(u8, sanitize(opt.label, &clean_buf, false), " ");
+        var desc_buf: [4 * 1024]u8 = undefined;
+        var desc = std.mem.trim(u8, sanitize(opt.description, &desc_buf, false), " ");
+        var first = true;
+        var label_rows: usize = 0;
+        while (first or rest.len > 0) {
+            if (!self.begin()) return;
+            if (first) {
+                if (opt.selected) {
+                    self.styleOn(self.style.sgr(.brand_accent));
+                    self.raw(POINTER);
+                    self.raw(" ");
+                    self.row_cells += 2;
+                    self.styleOff();
+                } else {
+                    self.pad(2);
+                }
+                if (num.len > 0) {
+                    self.styleOn(self.style.sgr(.dim));
+                    self.raw(num);
+                    self.row_cells += num.len;
+                    self.styleOff();
+                }
+            } else {
+                self.pad(hang);
+            }
+            first = false;
+            label_rows += 1;
+            const piece = nextWrapPiece(rest, avail);
+            const shown = wcwidth.truncateToWidth(rest[0..piece.end], avail);
+            if (opt.selected) self.styleOn(self.style.sgr(.brand_accent));
+            self.raw(shown);
+            self.row_cells += wcwidth.displayWidth(shown);
+            if (opt.selected) self.styleOff();
+            rest = std.mem.trimStart(u8, rest[piece.next..], " ");
+            if (rest.len > 0 or desc.len == 0) {
+                self.end();
+                continue;
+            }
+            // The description, on its column: the list's when the label took
+            // one row, else two cells after the label.
+            const column = 2 + (if (label_rows == 1 and opt.label_cells > 0) @max(hang + opt.label_cells, self.row_cells) else self.row_cells);
+            if (column + DESCRIPTION_MIN_CELLS > self.width and column + wcwidth.displayWidth(desc) > self.width) break;
+            const desc_avail = self.width - column;
+            var desc_first = true;
+            while (desc.len > 0) {
+                if (!desc_first) {
+                    self.end();
+                    if (!self.begin()) return;
+                }
+                self.pad(column - self.row_cells);
+                desc_first = false;
+                const d = nextWrapPiece(desc, desc_avail);
+                const d_shown = wcwidth.truncateToWidth(desc[0..d.end], desc_avail);
+                self.styleOn(self.style.sgr(.dim));
+                self.raw(d_shown);
+                self.row_cells += wcwidth.displayWidth(d_shown);
+                desc = std.mem.trimStart(u8, desc[d.next..], " ");
+            }
+            self.end();
+            return;
+        }
+        // No room beside the label: the description under it.
+        if (desc.len > 0) {
+            self.end();
+            _ = self.wrapped(hang + 2, desc, .muted, 4);
+        }
     }
 
     /// The muted hint row: the keys the panel answers to.
@@ -415,6 +507,8 @@ fn nextWrapPiece(text_in: []const u8, width: usize) WrapPiece {
     const line_text = text_in[0..line_end];
     const fit = wcwidth.truncateToWidth(line_text, width);
     if (fit.len == line_text.len) return .{ .end = line_end, .next = line_end };
+    // The row is full right before a space: the break is there.
+    if (fit.len > 0 and line_text[fit.len] == ' ') return .{ .end = fit.len, .next = fit.len + 1 };
     if (std.mem.lastIndexOfScalar(u8, fit, ' ')) |space| {
         if (space > 0) return .{ .end = space, .next = space + 1 };
     }
@@ -483,13 +577,48 @@ pub fn writeClear(writer: anytype, rows: usize, term_rows: usize, bottom_margin_
     try writer.writeAll("\x1b8");
 }
 
+/// What paints the fullscreen frame a panel sits on (the transcript, the
+/// status line), so a panel open when the terminal is resized can have the
+/// frame painted again at the new size before it paints itself. Set by the
+/// REPL while its frame is on screen; `panel_rows` is how tall the panel is
+/// at the new size, so the frame can leave that many rows to it.
+pub const FrameRepaint = struct {
+    ctx: *anyopaque,
+    repaint: *const fn (ctx: *anyopaque, panel_rows: usize) void,
+};
+
+var frame_repaint: ?FrameRepaint = null;
+
+/// Install `repaint` (null: none), returning what was installed before so a
+/// caller can put it back.
+pub fn setFrameRepaint(repaint: ?FrameRepaint) ?FrameRepaint {
+    const previous = frame_repaint;
+    frame_repaint = repaint;
+    return previous;
+}
+
 /// Where a panel is shown on the real terminal. Remembers how many rows it
 /// painted so the next paint and `clear` wipe exactly those.
 pub const Surface = struct {
     bottom_margin_rows: usize = 0,
     painted_rows: usize = 0,
+    /// The terminal size generation the last paint was for
+    /// (`repl_input.resizeGeneration`); null before the first paint.
+    painted_generation: ?u32 = null,
 
     pub fn paint(self: *Surface, panel: *const Panel) void {
+        const generation = repl_input.resizeGeneration();
+        if (self.painted_generation) |painted| {
+            if (painted != generation) {
+                // Resized since the last paint: the rows painted for the old
+                // size are not where they were. The whole screen is painted
+                // again -- the frame under the panel by its owner, or just
+                // cleared -- and the panel on top of it.
+                if (frame_repaint) |r| r.repaint(r.ctx, panel.rowCount()) else writeAllStdout("\x1b[2J");
+                self.painted_rows = 0;
+            }
+        }
+        self.painted_generation = generation;
         var buf: [32 * 1024]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         const shown = writeFrame(&w, panel, repl_spinner.terminalRows(), self.bottom_margin_rows, self.painted_rows) catch return;
@@ -719,4 +848,34 @@ test "every theme resolves the roles a panel paints with" {
         try testing.expect(style.sgr(.border).len > 0);
         try testing.expect(style.sgr(.warning).len > 0);
     }
+}
+
+test "a dialog option too long for the row wraps under its label instead of being cut" {
+    var p = Panel.init(.{ .color = false }, 30);
+    p.option(.{ .label = "Yes, and don't ask again for commands like this one", .number = 2, .wrap = true });
+    try std.testing.expectEqual(@as(usize, 3), p.rowCount());
+    try std.testing.expectEqualStrings("  2. Yes, and don't ask again", p.row(0));
+    try std.testing.expectEqualStrings("     for commands like this", p.row(1));
+    try std.testing.expectEqualStrings("     one", p.row(2));
+    // Nothing is cut.
+    var i: usize = 0;
+    while (i < p.rowCount()) : (i += 1) try std.testing.expect(std.mem.indexOf(u8, p.row(i), ELLIPSIS) == null);
+    // A label that fits is one row, as before.
+    var q = Panel.init(.{ .color = false }, 30);
+    q.option(.{ .label = "Yes", .number = 1, .selected = true, .wrap = true });
+    try std.testing.expectEqual(@as(usize, 1), q.rowCount());
+    try std.testing.expectEqualStrings(POINTER ++ " 1. Yes", q.row(0));
+}
+
+test "a wrapped option's description wraps on its column, or goes under the label" {
+    var p = Panel.init(.{ .color = false }, 41);
+    p.option(.{ .label = "/compact", .description = "summarise the conversation so far to free context", .label_cells = 10, .wrap = true });
+    try std.testing.expectEqualStrings("  /compact    summarise the conversation", p.row(0));
+    try std.testing.expectEqualStrings("              so far to free context", p.row(1));
+    try std.testing.expectEqual(@as(usize, 2), p.rowCount());
+    // Too narrow for a column: under the label.
+    var q = Panel.init(.{ .color = false }, 25);
+    q.option(.{ .label = "/compact", .description = "summarise the conversation", .label_cells = 10, .wrap = true });
+    try std.testing.expectEqualStrings("  /compact", q.row(0));
+    try std.testing.expectEqualStrings("    summarise the", q.row(1));
 }

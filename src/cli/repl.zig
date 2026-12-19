@@ -48,6 +48,7 @@ pub const emoji_shortcodes_mod = @import("../core/emoji_shortcodes.zig");
 pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
 const repl_suspend_mod = @import("repl_suspend.zig");
+const repl_inline_mod = @import("repl_inline.zig");
 const repl_tool_detail_mod = @import("repl_tool_detail.zig");
 pub const keybindings_mod = @import("keybindings.zig");
 pub const repl_footer_mod = @import("repl_footer.zig");
@@ -463,6 +464,34 @@ fn redrawFrameMidTurn(state: *SpinnerState) void {
     redraw(redraw_ctx, state.scroll_offset_delta.load(.acquire));
 }
 
+/// A dialog open mid-turn when the terminal is resized: the turn's frame is
+/// painted again at the new size, its transcript ending above the dialog's
+/// new height, and the dialog paints itself over it.
+fn redrawFrameMidTurnForPanel(ctx: *anyopaque, panel_rows: usize) void {
+    const state: *SpinnerState = @ptrCast(@alignCast(ctx));
+    repl_render_mod.setDialogReservedRows(panel_rows);
+    redrawFrameMidTurn(state);
+}
+
+fn midTurnFrameRepaint(state: *SpinnerState) repl_panel.FrameRepaint {
+    return .{ .ctx = @ptrCast(state), .repaint = redrawFrameMidTurnForPanel };
+}
+
+/// The idle frame under a panel opened from the prompt (/help, a picker),
+/// painted again when the terminal is resized while the panel is open.
+const IdleFrame = struct {
+    transcript: *const UiTranscript,
+    scroll_offset: *const usize,
+    options: *const Options,
+    mode: *const SessionMode,
+
+    fn repaint(ctx: *anyopaque, panel_rows: usize) void {
+        _ = panel_rows;
+        const self: *IdleFrame = @ptrCast(@alignCast(ctx));
+        renderFullScreen(std_io.stdoutWriter(), self.transcript, true, "", self.scroll_offset.*, "", self.mode.*, self.options.*) catch {};
+    }
+};
+
 const AskUserUiContext = struct {
     spinner: *ThinkingSpinner,
     spinner_state: *SpinnerState,
@@ -506,6 +535,8 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         else
             null;
         defer if (pending_mark) |mark| repl_agent_mod.dropPendingToolCall(ui.spinner_state, mark);
+        const previous_repaint = repl_panel.setFrameRepaint(midTurnFrameRepaint(ui.spinner_state));
+        defer _ = repl_panel.setFrameRepaint(previous_repaint);
         // The transcript scrolls up above the dialog, so the rows right
         // before the question stay in view instead of hiding under it.
         repl_render_mod.setDialogReservedRows(repl_overlay_mod.approvalPanelRows(message, call, ui.bottom_margin_rows, if (ui.permission_mode) |m| m.* else null));
@@ -513,7 +544,12 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         redrawFrameMidTurn(ui.spinner_state);
         const d = try repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available);
         break :blk d;
-    } else try repl_overlay_mod.runInlineApprovalPrompt(message, call);
+    } else blk: {
+        // The dialog goes one blank row under the block above it and is
+        // erased once answered; the call's own block takes its place.
+        repl_inline_mod.beginTransient();
+        break :blk try repl_overlay_mod.runInlineApprovalPrompt(message, call);
+    };
     // Repaint with the dialog gone: the pending row and the reserved rows
     // are released by the defers above, before this frame is drawn.
     if (ui.use_fullscreen) redrawFrameMidTurn(ui.spinner_state);
@@ -533,6 +569,8 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
     defer if (was_active) ui.spinner.start(ui.spinner_state, ui.use_fullscreen, ui.bottom_margin_rows, ui.spinner_enabled);
 
     if (ui.use_fullscreen) {
+        const previous_repaint = repl_panel.setFrameRepaint(midTurnFrameRepaint(ui.spinner_state));
+        defer _ = repl_panel.setFrameRepaint(previous_repaint);
         // As for an approval: the transcript ends above the dialog.
         repl_render_mod.setDialogReservedRows(repl_overlay_mod.askUserPanelRows(question, choices, ui.bottom_margin_rows));
         redrawFrameMidTurn(ui.spinner_state);
@@ -543,6 +581,12 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
         redrawFrameMidTurn(ui.spinner_state);
         return answer;
     }
+    // The question is answered by typing a line: the terminal's own echo and
+    // line editing come back while it is asked.
+    repl_inline_mod.pauseTurnKeys();
+    defer repl_inline_mod.resumeTurnKeys();
+    repl_inline_mod.beginBlock();
+    defer repl_inline_mod.endBlock();
     return repl_overlay_mod.runInlineAskUserPrompt(allocator, question, choices);
 }
 
@@ -1380,6 +1424,8 @@ fn appendTranscriptSectionText(allocator: std.mem.Allocator, transcript: *UiTran
 /// Only when both ends are a terminal (piped input is never echoed) and
 /// colour is on (the bar is a background colour).
 fn rewriteInlineEcho(writer: anytype, typed: []const u8, line: []const u8, options: Options) !void {
+    // Whatever shows the message, the next block goes one blank row under it.
+    defer repl_inline_mod.endBlock();
     if (!shouldUseColor(options)) return;
     if (std.c.isatty(std.Io.File.stdin().handle) == 0 or std.c.isatty(std.Io.File.stdout().handle) == 0) return;
     const cols = repl_spinner_mod.terminalCols();
@@ -1388,7 +1434,6 @@ fn rewriteInlineEcho(writer: anytype, typed: []const u8, line: []const u8, optio
     var seq_buf: [32]u8 = undefined;
     try writer.writeAll(std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{rows}) catch return);
     try repl_render_mod.writeUserMessageBar(writer, line, cols, options);
-    try writer.writeByte('\n');
 }
 
 /// The status line's answer to a command zcode does not have: which one, and
@@ -1424,40 +1469,66 @@ test "plan paths read relative to the workspace" {
 }
 
 /// Inline mode: a reply that did not stream, in the reply's shape -- a bold
-/// `● ` before its first line, two cells of hanging indent on the rest.
+/// `● ` before its first line, two cells of hanging indent on the rest, laid
+/// out for the width that is left inside that gutter -- painted by the
+/// fullscreen transcript's own painter.
 fn writeInlineReplyText(allocator: std.mem.Allocator, writer: anytype, text: []const u8, options: Options) !void {
-    var styled: std.Io.Writer.Allocating = .init(allocator);
-    defer styled.deinit();
-    try writeStyledText(&styled.writer, text, options);
-    const body = std.mem.trimEnd(u8, styled.written(), "\n");
-    var bullet_pending = true;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |row| {
-        var plain_buf: [512]u8 = undefined;
-        const visible = if (row.len <= plain_buf.len) repl_markdown_mod.stripAnsiInto(&plain_buf, row) else row;
-        if (std.mem.trim(u8, visible, " \t\r").len > 0) {
-            if (bullet_pending) {
-                bullet_pending = false;
-                if (shouldUseColor(options)) try writer.writeAll(ANSI_BOLD ++ figures.BLACK_CIRCLE ++ ANSI_RESET ++ " ") else try writer.writeAll(figures.BLACK_CIRCLE ++ " ");
-            } else {
-                try writer.writeAll("  ");
-            }
-        }
-        try writer.writeAll(row);
-        try writer.writeByte('\n');
-    }
+    var reply = UiTranscript.init(allocator, 0);
+    defer reply.deinit(allocator);
+    try appendAssistantTranscriptOutput(allocator, &reply, text);
+    try writeInlineTranscriptBlock(writer, &reply, 0, options);
 }
 
-/// Screen rows the terminal used to echo `❯ ` and `typed` at `cols` columns.
+/// Inline view: the transcript rows of `transcript.lines[first..]` -- a
+/// reply, a notice, a command's answer -- printed at the cursor as a block of
+/// their own, one blank row under the block before. The lines above `first`
+/// are context only (a command's answer is styled under its echo), and
+/// leading blank lines are left to the block spacing.
+fn writeInlineTranscriptBlock(writer: anytype, transcript: *const UiTranscript, first: usize, options: Options) !void {
+    const lines = transcript.lines.items;
+    var start = first;
+    while (start < lines.len and lines[start].len == 0) start += 1;
+    if (start >= lines.len) return;
+    repl_inline_mod.beginBlock();
+    try repl_render_mod.writeTranscriptTail(writer, transcript, start, repl_agent_mod.inlineCols(), options);
+    repl_inline_mod.endBlock();
+}
+
+/// Inline view: a slash command's answer, as the fullscreen transcript shows
+/// it under the command's echo -- a bold title, a muted key column, rows too
+/// wide for the terminal wrapped under their value -- instead of the raw
+/// text.
+fn writeInlineSlashOutput(allocator: std.mem.Allocator, writer: anytype, command: []const u8, output: []const u8, options: Options) !void {
+    var answer = UiTranscript.init(allocator, 0);
+    defer answer.deinit(allocator);
+    try appendInputLine(allocator, &answer, options.prompt_label, command, false);
+    const first = answer.lines.items.len;
+    try appendSlashCommandOutput(allocator, &answer, command, output);
+    try writeInlineTranscriptBlock(writer, &answer, first, options);
+}
+
+/// Inline view: a one-off line (a notice, an error) as its own block,
+/// word-wrapped to the terminal.
+fn writeInlineNotice(allocator: std.mem.Allocator, writer: anytype, text: []const u8, options: Options) !void {
+    var notice = UiTranscript.init(allocator, 0);
+    defer notice.deinit(allocator);
+    try notice.appendText(allocator, std.mem.trimEnd(u8, text, "\r\n"));
+    try writeInlineTranscriptBlock(writer, &notice, 0, options);
+}
+
+/// Screen rows `❯ ` and `typed` took at `cols` columns when the prompt
+/// submitted them (`repl_inline.readLine` leaves the cursor on the row under
+/// the draft).
 fn inlineEchoRows(typed: []const u8, cols: usize) usize {
-    const cells = 2 + (std.unicode.utf8CountCodepoints(typed) catch typed.len);
-    return @max(@as(usize, 1), (cells + cols - 1) / @max(cols, 1));
+    return repl_inline_mod.cursorRow(2, typed, cols) + 1;
 }
 
 test "inline echo rows count the prompt and the wrap" {
     try std.testing.expectEqual(@as(usize, 1), inlineEchoRows("hi", 80));
     try std.testing.expectEqual(@as(usize, 1), inlineEchoRows("", 80));
     try std.testing.expectEqual(@as(usize, 2), inlineEchoRows("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 80));
+    // Wide characters take two cells each.
+    try std.testing.expectEqual(@as(usize, 2), inlineEchoRows("\xe6\x97\xa5\xe6\x97\xa5\xe6\x97\xa5\xe6\x97\xa5", 9));
 }
 
 /// A `!cmd` run, as the transcript shows it: the same `● Bash(cmd)` call
@@ -3846,7 +3917,7 @@ fn reloadRuntimeKeybindingsUi(
         try transcript.appendLine(allocator, message);
         try renderFullScreen(writer, transcript, true, "", scroll_offset, message, mode, options.*);
     } else {
-        try writer.print("{s}\n", .{message});
+        try writeInlineNotice(allocator, writer, message, options.*);
     }
 }
 
@@ -6647,8 +6718,7 @@ fn ingestTaskNotifications(
             if (!appended) try appendTranscriptDivider(allocator, transcript, "\xe2\x9a\xa1 Task");
             try transcript.appendLine(allocator, msg);
         } else {
-            try writeStyledText(writer, msg, options);
-            try writer.writeByte('\n');
+            try writeInlineNotice(allocator, writer, msg, options);
         }
         appended = true;
     }
@@ -6674,14 +6744,16 @@ fn ingestTaskNotifications(
 fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, options: Options) !void {
     if (options.legacy_banner) return appendWelcomeBannerLegacy(allocator, transcript, options);
 
-    const cols = repl_spinner_mod.terminalCols();
+    // The whole text: the painter fits each row to the terminal when it is
+    // painted (the cwd cut in the middle, the rest at the end), so a resize
+    // to a wider terminal shows what a narrower one had to leave out.
     const lines = try repl_render_mod.buildCondensedHeaderLines(
         allocator,
         options.app_version,
         options.status_model,
         options.status_provider,
         options.status_workspace,
-        cols,
+        4096,
     );
     defer for (lines) |line| allocator.free(line);
 
@@ -7017,19 +7089,26 @@ fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Op
 /// The muted line under the inline banner when the terminal was too small
 /// for the full-screen view: what happened, and the size that brings the
 /// full-screen view back. Short enough for a 50-column terminal.
-fn writeSmallTerminalNote(writer: anytype, color: bool, min_cols: usize, min_rows: usize) !void {
-    if (color) try writer.writeAll(ANSI_DIM);
-    try writer.print("  inline view \xc2\xb7 full screen needs at least {d}x{d}", .{ min_cols, min_rows });
-    if (color) try writer.writeAll(ANSI_RESET);
-    try writer.writeAll("\n\n");
+fn writeSmallTerminalNote(writer: anytype, color: bool, min_cols: usize, min_rows: usize, cols: usize) !void {
+    var text_buf: [96]u8 = undefined;
+    const text = std.fmt.bufPrint(&text_buf, "inline view \xc2\xb7 full screen needs at least {d}x{d}", .{ min_cols, min_rows }) catch return;
+    // Word-wrapped inside the terminal, two cells in like the banner's text.
+    try repl_render_mod.writeWrappedRows(writer, text, cols, 2, if (color) ANSI_DIM else "");
+    try writer.writeAll("\n");
 }
 
 test "the small-terminal note is one muted line with no log markers" {
     var out = std_io.StringBuilder.init(std.testing.allocator);
     defer out.deinit();
-    try writeSmallTerminalNote(out.writer(), false, 60, 20);
+    try writeSmallTerminalNote(out.writer(), false, 60, 20, 80);
     try std.testing.expectEqualStrings("  inline view \xc2\xb7 full screen needs at least 60x20\n\n", out.items());
-    try std.testing.expect(@import("../core/wcwidth.zig").displayWidth("  inline view \xc2\xb7 full screen needs at least 60x20") <= 50);
+}
+
+test "the small-terminal note wraps between words on a narrow terminal" {
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    try writeSmallTerminalNote(out.writer(), false, 40, 16, 30);
+    try std.testing.expectEqualStrings("  inline view \xc2\xb7 full screen\n  needs at least 40x16\n\n", out.items());
 }
 
 /// Write the welcome header for the non-fullscreen / piped-output path.
@@ -7385,6 +7464,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     // input so the conversation isn't squeezed under the cheat-sheet.
     var welcome_active = false;
 
+    // A resize repaints whatever is on screen (the frame, an open dialog or
+    // menu, the turn) at the new size; see `repl_input.waitByteOrResize`.
+    if (use_fullscreen) repl_input_mod.installResizeHandler();
+
     if (use_fullscreen) {
         if (options.enable_alt_screen) {
             // Flip the flag BEFORE attempting enterAltScreen so a partial
@@ -7403,7 +7486,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         try renderFullScreen(writer, &transcript, true, "", 0, "", .execution, options);
     } else {
         try writeWelcomeHeader(allocator, writer, options);
-        if (small_terminal) try writeSmallTerminalNote(writer, shouldUseColor(options), MIN_COLS, MIN_ROWS);
+        if (small_terminal) try writeSmallTerminalNote(writer, shouldUseColor(options), MIN_COLS, MIN_ROWS, cols_now);
         writeReleaseNotesOnStartup(allocator, writer, options);
     }
     defer {
@@ -7621,6 +7704,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var idle_last_escape_ms: i64 = 0;
     var prompt_surface_selection: ?usize = null;
     var prompt_frame_current = false;
+    // The terminal size the composer's frame was last painted for.
+    var frame_resize_generation = repl_input_mod.resizeGeneration();
+    // A panel opened from the prompt repaints this frame under itself when
+    // the terminal is resized while it is open.
+    var idle_frame = IdleFrame{ .transcript = &transcript, .scroll_offset = &scroll_offset, .options = &options, .mode = &mode };
+    if (use_fullscreen) _ = repl_panel.setFrameRepaint(.{ .ctx = @ptrCast(&idle_frame), .repaint = IdleFrame.repaint });
+    defer _ = repl_panel.setFrameRepaint(null);
 
     while (true) {
         ingestTaskNotifications(
@@ -7906,6 +7996,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         slash_suggestion_selection,
                         slash_suggestion_selection_touched,
                     );
+                // A resize since the last paint: paint again, at the new size.
+                const resize_generation = repl_input_mod.resizeGeneration();
+                if (resize_generation != frame_resize_generation) {
+                    frame_resize_generation = resize_generation;
+                    prompt_frame_current = false;
+                }
                 if (prompt_frame_current) {
                     prompt_frame_current = false;
                 } else {
@@ -9849,9 +9945,59 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 }
             }
         } else {
-            try repl_render_mod.writeInlinePrompt(writer, options.prompt_label, options);
-            line_buf.clearRetainingCapacity();
-            try std_io.streamUntilDelimiter(line_buf.writer(), '\n', 16 * 1024);
+            // The prompt goes one blank row under whatever came before it.
+            repl_inline_mod.beginBlock();
+            var prompt_buf: [96]u8 = undefined;
+            var prompt_w = std.Io.Writer.fixed(&prompt_buf);
+            try repl_render_mod.writeInlinePrompt(&prompt_w, options.prompt_label, options);
+            const read = try repl_inline_mod.readLine(writer, &line_buf, .{
+                .painted = prompt_w.buffered(),
+                .cells = 2,
+                // A pending ctrl+c / ctrl+d answer, else the composer's
+                // placeholder.
+                .hint = if (input_hint_len > 0) input_hint_buf[0..input_hint_len] else repl_render_mod.PROMPT_PLACEHOLDER,
+                .color = shouldUseColor(options),
+            }, input_buf.items());
+            // What was typed ahead during the last turn is in the draft now.
+            input_buf.clearRetainingCapacity();
+            input_cursor = 0;
+            switch (read) {
+                .line => {
+                    clearHint(&input_hint_len);
+                    eof_pending_since_ms = null;
+                },
+                .interrupt => {
+                    // The same presses as the fullscreen composer: the draft
+                    // goes, and the third press within three seconds exits.
+                    eof_pending_since_ms = null;
+                    const now = clock.nowSeconds();
+                    if (now - last_interrupt_ts > 3) interrupt_count = 0;
+                    interrupt_count += 1;
+                    last_interrupt_ts = now;
+                    if (interrupt_count >= 3) {
+                        try writer.writeAll("exiting\n");
+                        return;
+                    }
+                    setHint(&input_hint_buf, &input_hint_len, if (interrupt_count == 2) "press ctrl+c again to exit" else "press ctrl+c twice more to exit");
+                    continue;
+                },
+                .eof => {
+                    // The end of piped input ends the session; ctrl+d on an
+                    // empty prompt asks once, as the fullscreen one does.
+                    if (std.c.isatty(std.Io.File.stdin().handle) == 0) return;
+                    switch (eofActionFor(0, eof_pending_since_ms, clock.nowMillis())) {
+                        .exit => {
+                            try writer.writeAll("exiting\n");
+                            return;
+                        },
+                        else => {
+                            eof_pending_since_ms = clock.nowMillis();
+                            setHint(&input_hint_buf, &input_hint_len, "press ctrl+d again to exit");
+                            continue;
+                        },
+                    }
+                },
+            }
 
             const raw_line = std.mem.trim(u8, line_buf.items(), " \t\r\n");
             var line_clean_buf: [4096]u8 = undefined;
@@ -10108,7 +10254,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Interactive Shell", summary);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try writer.print("{s}\n", .{summary});
+                try writeInlineNotice(allocator, writer, summary, options);
             }
             continue;
         }
@@ -10137,7 +10283,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     try transcript.appendLine(allocator, "usage: !<bash command>");
                     try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                 } else {
-                    try writer.writeAll("usage: !<bash command>\n");
+                    try writeInlineNotice(allocator, writer, "usage: !<bash command>", options);
                 }
                 continue;
             }
@@ -10150,6 +10296,16 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             };
             defer allocator.free(bash_cwd);
 
+            if (!use_fullscreen) {
+                // Inline, the output streams under the call's own row, the
+                // `● Bash(cmd)` row a shell call the model made gets.
+                var call_buf: [8192]u8 = undefined;
+                const call_block = repl_edit_mod.formatToolOutputBlock(&call_buf, "Bash", bash_command, "");
+                const call_row = std.mem.sliceTo(call_block, '\n');
+                var call_clean: [8192]u8 = undefined;
+                try writeInlineNotice(allocator, writer, repl_markdown_mod.stripAnsiInto(&call_clean, call_row), options);
+                repl_inline_mod.dropGap();
+            }
             const capture = try runBashInputCommand(allocator, writer, &fullscreen_active, bash_cwd, bash_command);
             defer capture.deinit(allocator);
 
@@ -10169,9 +10325,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
                 // repl-slash-04: the output was already streamed to the
-                // terminal as it arrived, so only the framing is printed here
-                // -- re-printing the capture would show everything twice.
-                try writer.print("{s}\n", .{framing});
+                // terminal as it arrived, under the call's row. Re-printing
+                // the capture would show everything twice, and the framing
+                // with its tags is what the model is given, not something to
+                // show the user.
+                const streamed = if (capture.stderr.len > 0) capture.stderr else capture.stdout;
+                if (streamed.len > 0 and streamed[streamed.len - 1] != '\n') try writer.writeByte('\n');
+                repl_inline_mod.endBlock();
             }
 
             if (!options.respond_to_bash_commands) {
@@ -10208,7 +10368,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     try transcript.appendLine(allocator, failmsg);
                     try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                 } else {
-                    try writer.print("{s}\n", .{failmsg});
+                    try writeInlineNotice(allocator, writer, failmsg, options);
                 }
                 continue;
             };
@@ -10290,7 +10450,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try transcript.appendLine(allocator, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try writer.print("{s}\n", .{msg});
+                try writeInlineNotice(allocator, writer, msg, options);
             }
             continue;
         }
@@ -10312,7 +10472,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try transcript.appendLine(allocator, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try writer.print("{s}\n", .{msg});
+                try writeInlineNotice(allocator, writer, msg, options);
             }
             continue;
         }
@@ -10697,7 +10857,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try transcript.appendLine(allocator, yolo_msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try writer.print("{s}\n", .{yolo_msg});
+                try writeInlineNotice(allocator, writer, yolo_msg, options);
             }
             continue;
         }
@@ -10769,8 +10929,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         try appendSlashCommandOutput(allocator, &transcript, line, output);
                         try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                     } else {
-                        try writeStyledText(writer, output, options);
-                        if (!std.mem.endsWith(u8, output, "\n")) try writer.writeByte('\n');
+                        try writeInlineSlashOutput(allocator, writer, line, output, options);
                     }
                     continue;
                 }
@@ -10782,7 +10941,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try transcript.appendLine(allocator, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                try writer.print("unknown command: {s}\n", .{line});
+                var msg_buf: [2200]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "unknown command: {s}", .{line}) catch "unknown command";
+                try writeInlineNotice(allocator, writer, msg, options);
             }
             continue;
         }
@@ -10808,7 +10969,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     try transcript.appendLine(allocator, msg);
                     try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                 } else {
-                    try writer.print("error: {s}\n", .{@errorName(err)});
+                    var err_buf: [128]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&err_buf, "error: {s}", .{@errorName(err)}) catch "error";
+                    try writeInlineNotice(allocator, writer, msg, options);
                 }
                 continue;
             };
@@ -10818,8 +10981,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     try transcript.appendText(allocator, output);
                     try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                 } else {
-                    try writeStyledText(writer, output, options);
-                    if (!std.mem.endsWith(u8, output, "\n")) try writer.writeByte('\n');
+                    try writeInlineSlashOutput(allocator, writer, ultraplan_cmd, output, options);
                 }
             }
             continue;
@@ -10970,6 +11132,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         // terminal-04: show OS taskbar/tab progress for the duration of the
         // turn on capable terminals; cleared at every turn-end below.
         emitTurnProgressStart(writer);
+        // Inline, the keyboard is read without echo while zcode works, so
+        // esc and ctrl+c reach the indicator at once and print nothing.
+        if (!use_fullscreen) repl_inline_mod.beginTurn();
         spinner.start(&spinner_state, use_fullscreen, options.bottom_margin_rows, options.enable_spinner);
         // P3 (PRD #534): the approval overlay (inside handler.call) cycles the
         // REPL's permission_mode in place via the ApprovalUiContext pointer.
@@ -10982,6 +11147,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         const permission_mode_before_turn = permission_mode;
         const output = handler.call(handler.ctx, allocator, line, reporter, mode) catch |err| {
             spinner.stop();
+            if (!use_fullscreen) repl_inline_mod.endTurn();
             emitTurnProgressClear(writer);
             if (permission_mode_active and permission_mode != permission_mode_before_turn) {
                 pushPermissionModeToRuntime(handler, allocator, permission_mode);
@@ -11000,13 +11166,18 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try repl_agent_mod.appendFriendlyErrorNotice(allocator, &transcript, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
+                repl_agent_mod.finishInlineStream(&spinner_state);
                 var err_buf: [512]u8 = undefined;
                 const msg = renderFriendlyError(&err_buf, err, options);
-                try writer.print("{s}\n", .{msg});
+                var notice = UiTranscript.init(allocator, 0);
+                defer notice.deinit(allocator);
+                try repl_agent_mod.appendFriendlyErrorNotice(allocator, &notice, msg);
+                try writeInlineTranscriptBlock(writer, &notice, 0, options);
             }
             continue;
         };
         spinner.stop();
+        if (!use_fullscreen) repl_inline_mod.endTurn();
         emitTurnProgressClear(writer);
         // sessions-12: capture whether the user cancelled this turn mid-flight
         // (Esc Esc sets cancel_requested). On cancel we pop the prompt we just
@@ -11155,14 +11326,34 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
         } else {
+            // A line the interrupt cut short is written whole first.
+            repl_agent_mod.finishInlineStream(&spinner_state);
             // The reply streamed onto the screen already; printing the final
             // text under a divider showed it twice. Only an answer that did
             // not stream (or whose stream ended before a tool block) is
             // written here. The activity trace that used to come first is
             // gone, as it is from the fullscreen transcript: it named the
-            // provider and model and read as machine output.
-            if (!spinner_state.inline_streamed_text) {
-                try writeInlineReplyText(allocator, writer, output, options);
+            // provider and model and read as machine output. An interrupt
+            // or an API error is a notice, as in the fullscreen transcript:
+            // "Interrupted" hangs under what the turn left behind.
+            switch (repl_agent_mod.turnNoticeKind(output)) {
+                .interrupted => {
+                    var notice = UiTranscript.init(allocator, 0);
+                    defer notice.deinit(allocator);
+                    _ = try repl_agent_mod.appendTurnNotice(allocator, &notice, output);
+                    repl_inline_mod.hangUnder();
+                    try repl_render_mod.writeTranscriptTail(writer, &notice, 0, repl_agent_mod.inlineCols(), options);
+                    repl_inline_mod.endBlock();
+                },
+                .api_error => {
+                    var notice = UiTranscript.init(allocator, 0);
+                    defer notice.deinit(allocator);
+                    _ = try repl_agent_mod.appendTurnNotice(allocator, &notice, output);
+                    try writeInlineTranscriptBlock(writer, &notice, 0, options);
+                },
+                .none => if (!spinner_state.inline_streamed_text) {
+                    try writeInlineReplyText(allocator, writer, output, options);
+                },
             }
         }
 

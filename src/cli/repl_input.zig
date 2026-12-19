@@ -934,6 +934,85 @@ fn escapeSequenceContinues(fd: std.posix.fd_t) bool {
     return byteReadable(fd, grace);
 }
 
+// ── Terminal resize ──
+//
+// A key reader used to block in `read` until the next key, so a resize
+// repainted nothing until something was typed: an open dialog or menu stayed
+// laid out for the old size, half of it scrolled away or cut off. SIGWINCH
+// bumps a counter instead, and the readers that paint a screen wait for a key
+// OR a resize (`waitByteOrResize`), returning a no-op event on a resize so
+// their loop paints again at the new size. The working indicator watches the
+// same counter (`resizeGeneration`).
+
+var resize_generation = std.atomic.Value(u32).init(0);
+var resize_handler_installed = false;
+/// The generation the main thread's key readers have repainted for.
+var reader_resize_generation: u32 = 0;
+/// How long a key reader waits between looks at the resize counter. poll(2)
+/// is restarted after the signal, so this is the repaint's worst latency.
+const RESIZE_POLL_MS: i32 = 100;
+
+fn onWindowChange(_: std.posix.SIG) callconv(.c) void {
+    _ = resize_generation.fetchAdd(1, .monotonic);
+}
+
+/// Count terminal resizes from now on. Once per process.
+pub fn installResizeHandler() void {
+    if (@import("builtin").target.os.tag == .windows) return;
+    if (resize_handler_installed) return;
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = onWindowChange },
+        .mask = std.posix.sigemptyset(),
+        // A read the signal lands in is restarted, not failed with EINTR.
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(std.posix.SIG.WINCH, &act, null);
+    resize_handler_installed = true;
+}
+
+/// How many resizes there have been. A painter that keeps its own copy
+/// repaints when this moves on.
+pub fn resizeGeneration() u32 {
+    return resize_generation.load(.acquire);
+}
+
+/// Main thread: whether the terminal was resized since the key readers last
+/// asked. Asking consumes it.
+pub fn takeResize() bool {
+    const now = resize_generation.load(.acquire);
+    if (now == reader_resize_generation) return false;
+    reader_resize_generation = now;
+    return true;
+}
+
+/// Tests: as if SIGWINCH had arrived.
+pub fn simulateResizeForTest() void {
+    _ = resize_generation.fetchAdd(1, .monotonic);
+}
+
+/// Wait for a key: true once a byte can be read, false when the terminal was
+/// resized first (the caller repaints and asks again).
+pub fn waitByteOrResize(fd: std.posix.fd_t) bool {
+    while (true) {
+        if (pushback_pos < pushback_len) return true;
+        if (takeResize()) return false;
+        if (resize_handler_installed) {
+            if (byteReadable(fd, RESIZE_POLL_MS)) return true;
+        } else {
+            return true;
+        }
+    }
+}
+
+test "a resize wakes a key reader before any key arrives" {
+    _ = takeResize();
+    simulateResizeForTest();
+    // With no handler installed the reader would block on the byte; the
+    // counter alone answers first.
+    try std.testing.expect(takeResize());
+    try std.testing.expect(!takeResize());
+}
+
 pub fn readOneByte(fd: std.posix.fd_t) !u8 {
     if (pushback_pos < pushback_len) {
         const byte = pushback_buf[pushback_pos];
@@ -1530,6 +1609,8 @@ pub fn readFullScreenInputEventCursorWithBindings(
 ) !InputEvent {
     last_bound_command = null;
     const fd = std.Io.File.stdin().handle;
+    // A resize: nothing to do but paint the frame again at the new size.
+    if (!waitByteOrResize(fd)) return .none;
     const ch = try readOneByte(fd);
 
     switch (ch) {
