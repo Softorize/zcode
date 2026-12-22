@@ -79,6 +79,51 @@ const WireRecord = struct {
     }
 };
 
+/// Test-only seam: the SYSTEM PROMPT of the mock's most recent request.
+///
+/// `WireRecord` covers the message array and `ToolRecord` the tool block;
+/// `ModelRequest.system_prompt` is the third part of a request and was in
+/// neither, so nothing a test could reach proved what a turn's system prompt
+/// carried. That is the only observable for the whole output-style axis -- a
+/// selected style's body is rendered into the system policy and nowhere else
+/// -- and it is the half that decides what a SPAWNED child's prompt says,
+/// which no unit test on a scope helper can pin.
+///
+/// Recorded on its own buffer so no existing `lastWireTextForTest` assertion
+/// changes meaning. Keeps the HEAD of an over-long prompt and reports the
+/// truncation through `lastSystemPromptCompleteForTest`, so a test asserting
+/// a marker is ABSENT can first require that it saw the whole thing.
+const SystemRecord = struct {
+    var buf: [128 * 1024]u8 = undefined;
+    var len: usize = 0;
+    var complete: bool = true;
+
+    fn record(system_prompt: []const u8) void {
+        const take = @min(system_prompt.len, buf.len);
+        @memcpy(buf[0..take], system_prompt[0..take]);
+        len = take;
+        complete = take == system_prompt.len;
+    }
+
+    fn reset() void {
+        len = 0;
+        complete = true;
+    }
+};
+
+/// The recorded system prompt of the mock's most recent request (see
+/// `SystemRecord`).
+pub fn lastSystemPromptForTest() []const u8 {
+    return SystemRecord.buf[0..SystemRecord.len];
+}
+
+/// Whether `lastSystemPromptForTest` is the WHOLE system prompt of that
+/// request rather than its head. An absence assertion is only sound when this
+/// is true.
+pub fn lastSystemPromptCompleteForTest() bool {
+    return SystemRecord.complete;
+}
+
 /// Test-only seam: the ADVERTISED tool block of every request the mock has
 /// answered since the last reset -- the `tool_schemas` array in the request
 /// body -- recorded per request as `,Name,Name,`.
@@ -168,6 +213,7 @@ pub fn resetWireRecordForTest() void {
     WireRecord.len = 0;
     WireRecord.requests = 0;
     ToolRecord.reset();
+    SystemRecord.reset();
 }
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
@@ -252,6 +298,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
     WireRecord.record(request);
     ToolRecord.record(request.tool_schemas);
+    SystemRecord.record(request.system_prompt);
 
     if (injectedProviderError(allocator)) |err| return err;
 

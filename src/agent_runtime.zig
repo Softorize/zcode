@@ -8594,6 +8594,17 @@ pub const AgentRuntime = struct {
         // hand rather than through `applySubagentScope`, so the exemption is
         // marked here. See `AgentRuntime.fork_scope`.
         child.fork_scope = true;
+        // Same reason the spawn seam threads the parent's live style instead
+        // of reading `cfg`: `init` duped `cfg.output_style`, which is the
+        // style the session STARTED on, and `cfg` is `*const` so
+        // `switchOutputStyle` can never reach it. A forked skill keeps the
+        // conversation's style (it is in the fork family, as `fork_scope`
+        // just said) -- so it has to keep the style the conversation is
+        // actually on. Best-effort: an OOM leaves it on the startup style.
+        if (self.allocator.dupe(u8, self.output_style)) |live_style| {
+            self.allocator.free(child.output_style);
+            child.output_style = live_style;
+        } else |_| {}
         child.max_tool_rounds_override = 15;
         // bench-r14: the fork is `interactive = false` and has no approver of
         // its own, so without the parent's every MEDIUM-tier call it makes --
@@ -9636,6 +9647,10 @@ pub const AgentRuntime = struct {
             if (is_fork) "" else self.cfg.append_subagent_system_prompt,
             config.model,
             is_fork,
+            // THIS runtime's live style, not `cfg.output_style`: a fork
+            // inherits the conversation it forks, including a style selected
+            // mid-session with `/output-style`. See `applySubagentScope`.
+            self.output_style,
         );
         // hooks-permissions-09: the child inherits this turn's `prompt_id` by
         // value (same user prompt, same correlator) and gets its own fresh
@@ -13151,6 +13166,12 @@ pub const AgentRuntime = struct {
     /// for a forked subagent, which is the documented exception ("apart from
     /// a forked subagent, which reuses the conversation's own prompt").
     ///
+    /// `parent_output_style` is the SPAWNING runtime's live `output_style` --
+    /// its field, not `cfg.output_style`. It has to be threaded in because
+    /// `cfg` is shared `*const` state fixed at session start, so the one
+    /// thing a fork is documented to inherit is invisible there the moment
+    /// the session switches style. See the output-style block below.
+    ///
     /// `explicit_model` is the model the caller passed with the tool call.
     /// `CLAUDE_CODE_SUBAGENT_MODEL` is the LAST resort: "Two sources take
     /// precedence over it: a model Claude passes when it spawns the agent,
@@ -13190,6 +13211,7 @@ pub const AgentRuntime = struct {
         append_system_prompt: []const u8,
         explicit_model: ?[]const u8,
         model_pinned: bool,
+        parent_output_style: []const u8,
     ) void {
         // `model_pinned` IS "this child is a fork" at this seam, and the
         // subagent-scoped defaults have the same exemption the model does:
@@ -13202,25 +13224,43 @@ pub const AgentRuntime = struct {
         // system prompt. Other subagents run their own system prompt, so
         // styles don't change how they respond."
         //
-        // A child runtime is constructed from the PARENT's `cfg`, and `init`
-        // dupes `cfg.output_style` onto it, so the selected style's body
-        // reached a definition-file subagent's system prompt -- a style
-        // written for a human reader ("lead with a diagram", "ask me to write
-        // some of the code") leaking into every delegated task. Clearing it
-        // to `default` here, rather than at `init`, is what keeps the fork
-        // arm intact: `init` cannot tell the two apart, and this is the one
-        // seam every spawn mode passes through knowing which it is.
+        // The child's style is SET here on both arms, from the spawning
+        // runtime's live `output_style`, rather than being left at whatever
+        // `init` put there. A child runtime is constructed from the parent's
+        // `cfg` and `init` dupes `cfg.output_style` onto it, which is the
+        // style the session STARTED on -- and `cfg` is `*const` for every
+        // runtime, so `switchOutputStyle` writes only the runtime field. A
+        // cfg-keyed inheritance therefore held only for a style named in
+        // settings: after `/output-style X` the fork carried the startup
+        // style and never saw X. It also undid the clear one layer down -- a
+        // non-fork subagent is cleared to `default`, and a fork it then
+        // spawned was re-inited from the same unchanged `cfg`, so the session
+        // style reappeared below the point it had been dropped.
+        //
+        // Writing both arms from `parent_output_style` is what makes the rule
+        // transitive: a fork inherits the conversation it is a fork OF, and
+        // whatever that conversation's style is -- "default" included -- is
+        // what it gets.
         //
         // `default` is the documented spelling of "no output style selected"
         // ("Default means no output style is selected"), and it is what
         // `output_styles.resolve` maps to the built-in default -- without
         // disturbing a plugin style that sets `force-for-plugin: true`, which
-        // that resolver applies whatever name it is handed.
-        if (!model_pinned) {
-            if (child.allocator.dupe(u8, "default")) |cleared| {
-                child.allocator.free(child.output_style);
-                child.output_style = cleared;
-            } else |_| {}
+        // that resolver applies whatever name it is handed. Clearing to it
+        // here, rather than at `init`, is what keeps the fork arm intact:
+        // `init` cannot tell the two spawn modes apart, and this is the one
+        // seam every spawn passes through knowing which it is.
+        //
+        // Best-effort like the rest of this function: an OOM on the dupe
+        // leaves the child on the style `init` gave it.
+        {
+            const next: []const u8 = if (model_pinned) parent_output_style else "default";
+            if (!std.mem.eql(u8, child.output_style, next)) {
+                if (child.allocator.dupe(u8, next)) |owned| {
+                    child.allocator.free(child.output_style);
+                    child.output_style = owned;
+                } else |_| {}
+            }
         }
 
         if (append_system_prompt.len > 0) {
@@ -13440,6 +13480,14 @@ pub const AgentRuntime = struct {
         // The notice is now embedded in prompt_owned; free the standalone copy.
         if (iso.notice) |n| self.allocator.free(n);
 
+        // This runtime's LIVE output style, duped for the thread: the one
+        // thing a forked child inherits from the conversation, and the one
+        // thing every other child has cleared. Owned, not borrowed from
+        // `self`, because `switchOutputStyle` frees the name it replaces and
+        // the session can switch style while this agent is still running.
+        const output_style_owned = try self.allocator.dupe(u8, self.output_style);
+        errdefer self.allocator.free(output_style_owned);
+
         // The repo root that owns the worktree (for cleanup on the thread).
         const repo_cwd_owned: ?[]u8 = if (iso.worktree_path != null)
             try self.allocator.dupe(u8, self.cwd)
@@ -13513,6 +13561,12 @@ pub const AgentRuntime = struct {
             /// `cfg.append_subagent_system_prompt`, or "" for a fork. Borrowed
             /// from `cfg`, which outlives every background thread.
             subagent_system_prompt_append: []const u8,
+            /// The spawning runtime's live `output_style` (owned), for
+            /// `applySubagentScope`. OWNED rather than borrowed because the
+            /// parent's field is not `cfg`: `switchOutputStyle` frees the old
+            /// name the moment the session switches style, which can happen
+            /// at any point while this thread runs.
+            output_style: []u8,
             /// True for a fork, whose `model` is the conversation's own model
             /// rather than a selection: it is applied even under
             /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, and the force does not
@@ -13561,6 +13615,7 @@ pub const AgentRuntime = struct {
                     if (ctx.repo_cwd) |rc| ctx.allocator.free(rc);
                     ctx.allocator.free(ctx.cwd);
                     ctx.allocator.free(ctx.prompt);
+                    ctx.allocator.free(ctx.output_style);
                     if (ctx.agent) |a| ctx.allocator.free(a);
                     if (ctx.model) |m| ctx.allocator.free(m);
                     ctx.allocator.free(ctx.task_id);
@@ -13643,7 +13698,7 @@ pub const AgentRuntime = struct {
                 // two sources that outrank CLAUDE_CODE_SUBAGENT_MODEL -- and
                 // which it in turn outranks under
                 // CLAUDE_CODE_SUBAGENT_MODEL_FORCE.
-                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model, ctx.model_pinned);
+                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model, ctx.model_pinned, ctx.output_style);
 
                 const result = child.handlePrompt(ctx.prompt) catch |err| {
                     const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed: {s}", .{@errorName(err)}) catch return;
@@ -13688,6 +13743,7 @@ pub const AgentRuntime = struct {
             .depth = self.depth,
             .session_interactive = self.session_interactive,
             .subagent_system_prompt_append = if (is_fork) "" else self.cfg.append_subagent_system_prompt,
+            .output_style = output_style_owned,
             .model_pinned = is_fork,
             .prompt = prompt_owned,
             .agent = agent_name,
@@ -14204,7 +14260,91 @@ test "sub-agents: a fork can't spawn further forks, and fork mode off refuses on
     try testing.expect(std.mem.indexOf(u8, on, "subagent_rounds=") != null);
 }
 
-test "output-styles: a fork inherits the session's output style and other subagents do not" {
+test "output-styles: a fork inherits the style the session SWITCHED to, and other subagents do not" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const mock_provider = @import("providers/mock.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // The style the session switches to mid-run. Nothing writes it into
+    // settings, so `cfg.output_style` stays "default" for the whole test and
+    // an inherited style below can only have come from the runtime's own
+    // field -- which is the point: `cfg` is `*const` shared state fixed at
+    // session start, and `switchOutputStyle` cannot write to it.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/output-styles");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/output-styles/bench-live-style.md",
+        .data = "---\nname: BenchLiveStyle\ndescription: a style selected mid-session\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename FORK-LIVE-STYLE-4E71.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Pin the parent onto the network-free mock provider: both children below
+    // run a real turn, and a fork is pinned to the CALLER's provider/model.
+    try h.runtime.applyModelOverride("mock/mock-agent");
+
+    // `/output-style BenchLiveStyle`.
+    const switched = try h.runtime.switchOutputStyle("BenchLiveStyle");
+    defer alloc.free(switched);
+    try testing.expectEqualStrings("BenchLiveStyle", h.runtime.output_style);
+    try testing.expectEqualStrings("default", h.cfg.output_style);
+
+    // "Output styles apply to the main conversation and to a fork, which
+    // inherits the parent's whole conversation and system prompt." Asserted on
+    // the child's own REQUEST, not on a field: the style's body is rendered
+    // into the system policy and nowhere else, so the request is the only
+    // place the inheritance is observable -- and a spawn that read
+    // `cfg.output_style` passed every field-level assertion while sending the
+    // startup style.
+    mock_provider.resetWireRecordForTest();
+    const forked = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), .{
+        .prompt = "continue the investigation",
+        .agent = "fork",
+        .run_in_background = false,
+    });
+    defer alloc.free(forked);
+    try testing.expect(!tool_error_mod.isError(forked));
+    // The parent issues no request inside the spawn, so the last request the
+    // mock answered is the fork child's.
+    try testing.expect(mock_provider.requestCountForTest() > 0);
+    const fork_system = mock_provider.lastSystemPromptForTest();
+    try testing.expect(std.mem.indexOf(u8, fork_system, "output_style=BenchLiveStyle") != null);
+    try testing.expect(std.mem.indexOf(u8, fork_system, "FORK-LIVE-STYLE-4E71") != null);
+
+    // "Other subagents run their own system prompt, so styles don't change how
+    // they respond": the same live style stays out of a definition-file
+    // subagent's request, cleared to the documented spelling of no style at
+    // all. The completeness check is what makes the absence sound -- a
+    // truncated record would make a present marker look absent.
+    mock_provider.resetWireRecordForTest();
+    const delegated = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), .{
+        .prompt = "take this one",
+        .agent = "general-purpose",
+        // Only a fork is pinned to the caller's live model; name the mock here.
+        .model = "mock/mock-agent",
+        .run_in_background = false,
+    });
+    defer alloc.free(delegated);
+    try testing.expect(!tool_error_mod.isError(delegated));
+    try testing.expect(mock_provider.requestCountForTest() > 0);
+    const sub_system = mock_provider.lastSystemPromptForTest();
+    try testing.expect(mock_provider.lastSystemPromptCompleteForTest());
+    try testing.expect(std.mem.indexOf(u8, sub_system, "FORK-LIVE-STYLE-4E71") == null);
+    try testing.expect(std.mem.indexOf(u8, sub_system, "output_style=Default") != null);
+
+    // The parent itself is untouched by either spawn.
+    try testing.expectEqualStrings("BenchLiveStyle", h.runtime.output_style);
+}
+
+test "output-styles: the style a child inherits is the SPAWNING runtime's, not the session's cfg" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
 
@@ -14217,32 +14357,45 @@ test "output-styles: a fork inherits the session's output style and other subage
     defer env_mod.clearOverrides();
 
     // `AgentRuntime.init` dupes `cfg.output_style` onto every runtime it
-    // builds, and a child is built from the PARENT's cfg -- so this is the
-    // state a freshly spawned child really arrives in. What splits the two
-    // spawn modes is `applySubagentScope`.
+    // builds, and a child is built from the PARENT's cfg -- so "BenchCfgStyle"
+    // below is the state a freshly spawned child really arrives in, whatever
+    // style the conversation is actually on. What splits the two spawn modes,
+    // and what reads the spawning runtime's LIVE style, is
+    // `applySubagentScope`.
     var sub = try SkillGuardHarness.init(alloc, root, root);
     defer sub.deinit();
     alloc.free(sub.runtime.output_style);
-    sub.runtime.output_style = try alloc.dupe(u8, "BenchSubStyle");
+    sub.runtime.output_style = try alloc.dupe(u8, "BenchCfgStyle");
 
-    // "Other subagents run their own system prompt, so styles don't change
-    // how they respond": the inherited style is cleared to the documented
-    // spelling of no style at all. Without this a style written for a human
-    // reader reached every delegated task's system prompt.
-    AgentRuntime.applySubagentScope(&sub.runtime, "", null, false);
+    AgentRuntime.applySubagentScope(&sub.runtime, "", null, false, "BenchLiveStyle");
     try testing.expectEqualStrings("default", sub.runtime.output_style);
     try testing.expect(!sub.runtime.fork_scope);
 
-    // "Output styles apply to the main conversation and to a fork, which
-    // inherits the parent's whole conversation and system prompt."
+    // A fork takes the style of the conversation it is a fork OF, which is the
+    // spawning runtime's live field and not the startup value `init` left on
+    // the child.
     var fork = try SkillGuardHarness.init(alloc, root, root);
     defer fork.deinit();
     alloc.free(fork.runtime.output_style);
-    fork.runtime.output_style = try alloc.dupe(u8, "BenchForkStyle");
+    fork.runtime.output_style = try alloc.dupe(u8, "BenchCfgStyle");
 
-    AgentRuntime.applySubagentScope(&fork.runtime, "", "mock/caller-model", true);
-    try testing.expectEqualStrings("BenchForkStyle", fork.runtime.output_style);
+    AgentRuntime.applySubagentScope(&fork.runtime, "", "mock/caller-model", true, "BenchLiveStyle");
+    try testing.expectEqualStrings("BenchLiveStyle", fork.runtime.output_style);
     try testing.expect(fork.runtime.fork_scope);
+
+    // The re-leak the cfg-keyed read caused one layer DOWN. A non-fork
+    // subagent has the style cleared (the first arm above), and the fork it
+    // then spawns is re-inited from the same unchanged `cfg` -- so a fork arm
+    // that merely left `init`'s value alone brought the session style back
+    // below the point it had been dropped. Reading the spawning runtime makes
+    // the rule transitive: what travels is "default".
+    var nested = try SkillGuardHarness.init(alloc, root, root);
+    defer nested.deinit();
+    alloc.free(nested.runtime.output_style);
+    nested.runtime.output_style = try alloc.dupe(u8, "BenchCfgStyle");
+
+    AgentRuntime.applySubagentScope(&nested.runtime, "", "mock/caller-model", true, sub.runtime.output_style);
+    try testing.expectEqualStrings("default", nested.runtime.output_style);
 }
 
 test "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH refuses the spawn that would cross the boundary" {
@@ -15426,7 +15579,7 @@ test "applySubagentScope appends the subagent prompt and defers to every model s
 
     // No agent spec and no explicit model: the appended text is the whole
     // session system prompt, and the environment default applies.
-    AgentRuntime.applySubagentScope(child, "Cite file paths.", null, false);
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", null, false, "default");
     try testing.expectEqualStrings("Cite file paths.", child.sessionSystemPrompt());
     try testing.expectEqualStrings("env-default-model", child.active_model);
 
@@ -15435,14 +15588,14 @@ test "applySubagentScope appends the subagent prompt and defers to every model s
     // passes when it spawns the agent, and a `model` field in the agent's
     // definition."
     try child.applyModelOverride("mock/explicit-model");
-    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model", false);
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model", false, "default");
     try testing.expectEqualStrings("explicit-model", child.active_model);
 
     // Nothing to append: the session prompt stays whatever the agent spec
     // (here: none) supplies, so the main-loop shape is untouched.
     var fresh = try SkillGuardHarness.init(alloc, root, root);
     defer fresh.deinit();
-    AgentRuntime.applySubagentScope(&fresh.runtime, "", null, false);
+    AgentRuntime.applySubagentScope(&fresh.runtime, "", null, false, "default");
     try testing.expectEqualStrings("", fresh.runtime.sessionSystemPrompt());
 }
 
@@ -15467,7 +15620,7 @@ test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE inverts the subagent model precedence" {
     var h = try SkillGuardHarness.init(alloc, root, root);
     defer h.deinit();
     try h.runtime.applyModelOverride("mock/model-claude-passed");
-    AgentRuntime.applySubagentScope(&h.runtime, "", "mock/model-claude-passed", false);
+    AgentRuntime.applySubagentScope(&h.runtime, "", "mock/model-claude-passed", false, "default");
     try testing.expectEqualStrings("fleet-model", h.runtime.active_model);
 
     // A fork is the documented exemption: it "always runs on your model", so
@@ -15475,7 +15628,7 @@ test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE inverts the subagent model precedence" {
     var forked = try SkillGuardHarness.init(alloc, root, root);
     defer forked.deinit();
     try forked.runtime.applyModelOverride("mock/caller-model");
-    AgentRuntime.applySubagentScope(&forked.runtime, "", "mock/caller-model", true);
+    AgentRuntime.applySubagentScope(&forked.runtime, "", "mock/caller-model", true, "default");
     try testing.expectEqualStrings("caller-model", forked.runtime.active_model);
 
     // A force with nothing to force is a half-finished configuration, not an
@@ -15485,7 +15638,7 @@ test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE inverts the subagent model precedence" {
     var unforced = try SkillGuardHarness.init(alloc, root, root);
     defer unforced.deinit();
     try unforced.runtime.applyModelOverride("mock/caller-model");
-    AgentRuntime.applySubagentScope(&unforced.runtime, "", "mock/caller-model", false);
+    AgentRuntime.applySubagentScope(&unforced.runtime, "", "mock/caller-model", false, "default");
     try testing.expectEqualStrings("caller-model", unforced.runtime.active_model);
 }
 
@@ -15554,7 +15707,7 @@ test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE ignores an agent definition's provider, n
     try testing.expect(std.mem.indexOf(u8, forced_msg, "model=<ignored>") != null);
 
     // ...so the forced model lands on the provider it actually lives on.
-    AgentRuntime.applySubagentScope(&forced.runtime, "", null, false);
+    AgentRuntime.applySubagentScope(&forced.runtime, "", null, false, "default");
     try testing.expectEqualStrings(inherited_provider, forced.runtime.active_provider);
     try testing.expectEqualStrings(model_alias_mod.getDefaultOpusModel(), forced.runtime.active_model);
 
