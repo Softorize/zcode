@@ -2072,6 +2072,14 @@ pub const AgentRuntime = struct {
     /// `--append-subagent-system-prompt`. Set by `applySubagentScope` for a
     /// `/subtask` fork (where `model_pinned` already marks it) and by
     /// `runForkedSkill`, which builds its child by hand.
+    ///
+    /// It carries a second duty, in `spawnChildAgentWithAdmission`'s `fork`
+    /// intercept: "A fork can't spawn further forks." The two readers agree on
+    /// a conversation fork, which is the case the rule is written about, and
+    /// the guard is deliberately the BROADER of the two for the others -- a
+    /// forked skill is refused a fork of its own as well. That is the
+    /// fail-closed side: a fork duplicates the whole parent context, and no
+    /// documented behaviour depends on a forked skill being able to fork.
     fork_scope: bool = false,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
@@ -9418,15 +9426,54 @@ pub const AgentRuntime = struct {
                 return std.fmt.allocPrint(self.allocator, "agent type '{s}' is denied by a permission rule", .{requested});
             }
             // tools-23: `subagent_type: "fork"` is a spawn MODE, not a
-            // registered agent spec -- reference: "\"fork\" forks yourself
-            // (the fork inherits your full conversation context and always
-            // runs on your model -- a `model` override is ignored); any
-            // other type -- or omitting it -- starts a fresh agent
+            // registered agent spec -- "a fork sees the same system prompt,
+            // tools, model, and message history as its parent conversation";
+            // "any other type -- or omitting it -- starts a fresh agent
             // (general-purpose by default)." Intercept it here, before the
-            // normal foreground/background branch below, since a fork is
-            // unconditionally a background spawn regardless of
-            // `run_in_background`.
+            // normal foreground/background branch below, because the mode
+            // rewrites the config that branch reads (see `spawnForkAgent`) --
+            // but NOT the branch itself: a fork honours `run_in_background`
+            // like any other spawn, and its documented output is that "only
+            // its final result comes back", which for a foreground call means
+            // a `tool_result` for this exact `tool_use`.
             if (parse_helpers.eqlIgnoreCase(requested, "fork")) {
+                // "A fork can't spawn further forks." A flat rule, not a
+                // depth: a fork carries the WHOLE parent conversation, so
+                // each further layer duplicates the context window again --
+                // which is why this is unconditional and sits ahead of even
+                // the fork-mode switch below. `fork_scope` is what marks this
+                // runtime as a fork (set by `applySubagentScope`, and by
+                // `runForkedSkill` for a forked skill).
+                //
+                // Carries `tool_error.marker` for the same reason the depth
+                // and concurrency refusals do: it reaches the model as a
+                // `tool_result` with `is_error: true` rather than as prose it
+                // has to interpret. Note the Agent tool stays in a fork's
+                // inherited tool list ("A fork at the limit keeps `Agent` in
+                // its inherited tool list, but the tool returns an error
+                // instead of spawning") -- the refusal is the tool's answer,
+                // not a missing tool.
+                if (self.fork_scope) {
+                    return std.fmt.allocPrint(
+                        self.allocator,
+                        "{s}\nA fork can't spawn further forks: this agent is itself a fork of the conversation.\nDo not retry this spawn. Do the work in this agent, or delegate it to a non-fork subagent type.",
+                        .{tool_error_mod.marker},
+                    );
+                }
+                // "Turn fork mode off: set `CLAUDE_CODE_FORK_SUBAGENT` to
+                // `0`." With the mode off there is no fork to launch, so the
+                // call is refused rather than quietly downgraded to a fresh
+                // subagent -- a downgrade would hand the model a child that
+                // does NOT have the conversation it asked to fork, under the
+                // same tool call, which is the one outcome the switch exists
+                // to prevent.
+                if (!subagent_scope.forkSubagentEnabled()) {
+                    return std.fmt.allocPrint(
+                        self.allocator,
+                        "{s}\nFork mode is off for this session: {s}=0.\nDo not retry this spawn. Do the work in this agent, or delegate it to a non-fork subagent type.",
+                        .{ tool_error_mod.marker, subagent_scope.FORK_SUBAGENT_ENV },
+                    );
+                }
                 return spawnForkAgent(self, config, &slot_handed_off);
             }
         }
@@ -9482,6 +9529,34 @@ pub const AgentRuntime = struct {
             return spawnBackgroundAgent(self, config, false, &slot_handed_off);
         }
 
+        return self.runForegroundChildAgent(config, false);
+    }
+
+    /// The FOREGROUND child spawn: build a child runtime, run its turn loop
+    /// inline on THIS thread, and return its handoff text -- which the Agent
+    /// tool dispatch hands straight back as this `tool_use`'s `tool_result`.
+    ///
+    /// Split out of `spawnChildAgentWithAdmission` so the fork mode can reach
+    /// it too. A fork is "a subagent that inherits the entire conversation so
+    /// far instead of starting fresh", and its documented output is "the
+    /// fork's own tool calls stay out of its parent conversation and only its
+    /// final result comes back" -- a result that comes BACK is a
+    /// `tool_result`, so a `run_in_background: false` fork has to run here
+    /// rather than on a detached thread whose only reply to the model is
+    /// "Agent spawned in background". See `spawnForkAgent`.
+    ///
+    /// `is_fork` carries the two documented exemptions and the one documented
+    /// inheritance that separate a fork from a definition-file subagent; they
+    /// are listed on `AgentRuntime.fork_scope` and applied in
+    /// `applySubagentScope`, plus the model arm just below. The concurrency
+    /// slot is NOT threaded in: a foreground child runs inside this call, so
+    /// returning from it IS the child finishing and the caller's own `defer`
+    /// is what gives the slot back.
+    fn runForegroundChildAgent(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        is_fork: bool,
+    ) anyerror![]u8 {
         // swarm-tasks-11: resolve the child's working directory from the
         // requested isolation/cwd. `worktree` creates a fresh git worktree we
         // clean up on finish; a `cwd` override runs in an arbitrary absolute
@@ -9534,8 +9609,14 @@ pub const AgentRuntime = struct {
         // `applyModelOverride` also reads a `provider/model` prefix, so an
         // applied-then-overwritten value would have left the child pointed at
         // a provider the operator's forced model does not live on.
+        //
+        // A fork is exempt: "Model | Fork: Same as the parent conversation",
+        // and a fork's `config.model` is the conversation's OWN
+        // provider/model that `spawnForkAgent` pinned -- not a model Claude
+        // passed -- so the force has nothing to ignore here. Same rule, for
+        // the same reason, as the background path's `model_pinned` arm.
         if (config.model) |model_ref| {
-            if (subagent_scope.forcedModelFromEnv() == null) {
+            if (is_fork or subagent_scope.forcedModelFromEnv() == null) {
                 try child.applyModelOverride(model_ref);
             }
         }
@@ -9544,7 +9625,18 @@ pub const AgentRuntime = struct {
         // `CLAUDE_CODE_SUBAGENT_MODEL` fallback. Runs after
         // activateAgentByName / applyModelOverride so both of the sources
         // that outrank the environment default are already in place.
-        applySubagentScope(&child, self.cfg.append_subagent_system_prompt, config.model, false);
+        //
+        // A fork takes neither: "apart from a forked subagent, which reuses
+        // [the parent's]" for the append, "always runs on your model" for the
+        // model. It is also where the one thing a fork KEEPS and a
+        // definition-file subagent does not -- the session's output style --
+        // is settled. See `applySubagentScope`.
+        applySubagentScope(
+            &child,
+            if (is_fork) "" else self.cfg.append_subagent_system_prompt,
+            config.model,
+            is_fork,
+        );
         // hooks-permissions-09: the child inherits this turn's `prompt_id` by
         // value (same user prompt, same correlator) and gets its own fresh
         // `agent_id` (the reference `Se` base schema's optional per-agent
@@ -13103,6 +13195,34 @@ pub const AgentRuntime = struct {
         // subagent-scoped defaults have the same exemption the model does:
         // "it doesn't apply to forks, forked skills, or teammates".
         child.fork_scope = model_pinned;
+
+        // The one piece of the conversation a fork KEEPS and every other
+        // subagent drops. "Output styles apply to the main conversation and
+        // to a fork, which inherits the parent's whole conversation and
+        // system prompt. Other subagents run their own system prompt, so
+        // styles don't change how they respond."
+        //
+        // A child runtime is constructed from the PARENT's `cfg`, and `init`
+        // dupes `cfg.output_style` onto it, so the selected style's body
+        // reached a definition-file subagent's system prompt -- a style
+        // written for a human reader ("lead with a diagram", "ask me to write
+        // some of the code") leaking into every delegated task. Clearing it
+        // to `default` here, rather than at `init`, is what keeps the fork
+        // arm intact: `init` cannot tell the two apart, and this is the one
+        // seam every spawn mode passes through knowing which it is.
+        //
+        // `default` is the documented spelling of "no output style selected"
+        // ("Default means no output style is selected"), and it is what
+        // `output_styles.resolve` maps to the built-in default -- without
+        // disturbing a plugin style that sets `force-for-plugin: true`, which
+        // that resolver applies whatever name it is handed.
+        if (!model_pinned) {
+            if (child.allocator.dupe(u8, "default")) |cleared| {
+                child.allocator.free(child.output_style);
+                child.output_style = cleared;
+            } else |_| {}
+        }
+
         if (append_system_prompt.len > 0) {
             const base: []const u8 = if (child.active_agent) |spec| spec.system_prompt else "";
             if (subagent_scope.joinSystemPrompt(child.allocator, base, append_system_prompt)) |joined| {
@@ -13139,21 +13259,31 @@ pub const AgentRuntime = struct {
         child.applyModelOverride(resolved.model) catch {};
     }
 
-    /// tools-23: `subagent_type: "fork"`. Reference: "\"fork\" forks
-    /// yourself (the fork inherits your full conversation context and
-    /// always runs on your model -- a `model` override is ignored)." zcode
-    /// has no in-process conversation-context clone (the background spawn
-    /// path always constructs a brand-new `AgentRuntime` on its own thread),
-    /// so the fork's "full conversation context" is reproduced by rendering
-    /// the caller's own turn-by-turn transcript into a text block and
-    /// seeding the child's prompt with it -- the child genuinely sees every
-    /// prior turn, just as plain text context rather than replayed
-    /// structured history entries.
+    /// tools-23: `subagent_type: "fork"`. "A fork is a subagent that inherits
+    /// the entire conversation so far instead of starting fresh": "a fork
+    /// sees the same system prompt, tools, model, and message history as its
+    /// parent conversation", and "the fork's own tool calls stay out of its
+    /// parent conversation and only its final result comes back". zcode has
+    /// no in-process conversation-context clone (every spawn path constructs
+    /// a brand-new `AgentRuntime`), so the fork's "message history" is
+    /// reproduced by rendering the caller's own turn-by-turn transcript into a
+    /// text block and seeding the child's prompt with it -- the child
+    /// genuinely sees every prior turn, just as plain text context rather
+    /// than replayed structured history entries.
+    ///
+    /// The mode rewrites the config and then goes through the SAME
+    /// foreground/background branch as any other spawn, because
+    /// `run_in_background` means the same thing for a fork as it does for a
+    /// definition-file subagent. A fork pinned to the background regardless
+    /// answered every foreground call with "Agent spawned in background" and
+    /// no `tool_result` at all, so the one output the fork is documented to
+    /// produce -- "only its final result comes back" -- never came back.
     ///
     /// `slot_handed_off` is the concurrency slot `spawnChildAgentWithAdmission`
-    /// took; see
-    /// the gate there. A fork is always a background spawn, so the slot goes
-    /// the same way as for any other background child.
+    /// took; see the gate there. Only the background arm hands it over (the
+    /// child's own thread gives it back); a foreground fork runs inside this
+    /// call, so the caller's `defer` releases it, exactly as for a foreground
+    /// subagent.
     fn spawnForkAgent(
         self: *AgentRuntime,
         config: @import("tools/agent.zig").AgentRunConfig,
@@ -13162,9 +13292,9 @@ pub const AgentRuntime = struct {
         const seeded_prompt = try buildForkSeededPrompt(self.allocator, self.history.view(), config.prompt);
         defer self.allocator.free(seeded_prompt);
 
-        // "always runs on your model -- a model override is ignored": pin to
-        // the CALLER's current active provider/model regardless of any
-        // `model` argument the tool call carried alongside subagent_type.
+        // "Model | Fork: Same as the parent conversation": pin to the
+        // CALLER's current active provider/model regardless of any `model`
+        // argument the tool call carried alongside subagent_type.
         const pinned_model = try pinnedForkModel(self.allocator, self.active_provider, self.active_model);
         defer self.allocator.free(pinned_model);
 
@@ -13172,12 +13302,16 @@ pub const AgentRuntime = struct {
         forked.prompt = seeded_prompt;
         forked.agent = null; // "fork" is a spawn mode, not a registered agent spec
         forked.model = pinned_model;
-        forked.run_in_background = true; // a fork always runs in the background
 
-        // "apart from a forked subagent, which reuses the conversation's own
-        // prompt": --append-subagent-system-prompt is the one piece of
-        // subagent scope a fork does NOT take.
-        return self.spawnBackgroundAgent(forked, true, slot_handed_off);
+        // `is_fork: true` on either arm. It carries the two documented
+        // exemptions -- "apart from a forked subagent, which reuses [the
+        // parent's]" for `--append-subagent-system-prompt`, "always runs on
+        // your model" for the model -- and the one documented inheritance,
+        // the session's output style. See `applySubagentScope`.
+        if (forked.run_in_background) {
+            return self.spawnBackgroundAgent(forked, true, slot_handed_off);
+        }
+        return self.runForegroundChildAgent(forked, true);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -13937,7 +14071,7 @@ test "tools-23: fork pins to the caller's own provider/model" {
     try testing.expectEqualStrings("anthropic/claude-opus-4-6", pinned);
 }
 
-test "tools-23: AgentRun subagent_type=fork always spawns in background even when run_in_background is unset" {
+test "tools-23: a fork honours run_in_background, so a foreground fork's own result comes back" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
 
@@ -13946,12 +14080,20 @@ test "tools-23: AgentRun subagent_type=fork always spawns in background even whe
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
 
+    // Registered AHEAD of the harness so it runs AFTER `h.deinit()`, which is
+    // what joins the background thread this test spawns. `env.getenv` hands
+    // back a slice borrowing the override map's own storage, so clearing the
+    // map while a background agent is still reading env frees that slice under
+    // the running thread.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
     var h = try SkillGuardHarness.init(alloc, root, root);
     defer h.deinit(); // joins the background thread this test spawns before tearing down
 
-    // Pin the parent onto the network-free mock provider so the spawned
-    // fork's real handlePrompt round-trip in its background thread cannot
-    // reach out to a real model API during `zig build test`.
+    // Pin the parent onto the network-free mock provider so the fork's real
+    // handlePrompt round-trip -- inline here, on its own thread there --
+    // cannot reach out to a real model API during `zig build test`.
     try h.runtime.applyModelOverride("mock/mock-agent");
     try testing.expectEqualStrings("mock", h.runtime.active_provider);
 
@@ -13959,17 +14101,148 @@ test "tools-23: AgentRun subagent_type=fork always spawns in background even whe
         .prompt = "continue the investigation",
         .agent = "fork",
         // A model override alongside subagent_type="fork" must be ignored --
-        // reference: "always runs on your model -- a model override is
-        // ignored". If this leaked through, the child would try to talk to
-        // a real (non-mock) provider/model and the background thread would
-        // report failure instead of a clean spawn.
+        // "Model | Fork: Same as the parent conversation". If this leaked
+        // through, the child would try to talk to a real (non-mock)
+        // provider/model instead of the conversation's own.
         .model = "anthropic/claude-not-a-real-model",
         .run_in_background = false,
     };
 
-    const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
-    defer alloc.free(result);
-    try testing.expect(std.mem.indexOf(u8, result, "background_agent_id=") != null);
+    // "Output: the fork's own tool calls stay out of its parent conversation
+    // and only its final result comes back." A result that comes BACK is the
+    // `tool_result` for this `tool_use`, so a foreground fork runs inline and
+    // returns the child's handoff -- not "Agent spawned in background", which
+    // is no result at all and left the model's next request carrying no
+    // tool_result for the call it made.
+    const foreground = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(foreground);
+    try testing.expect(std.mem.indexOf(u8, foreground, "background_agent_id=") == null);
+    try testing.expect(std.mem.indexOf(u8, foreground, "subagent_rounds=") != null);
+    try testing.expect(!tool_error_mod.isError(foreground));
+
+    // `run_in_background: true` still backgrounds it: the switch means the
+    // same thing for a fork as for any other spawn ("Background subagents run
+    // with a smaller built-in tool set than foreground subagents, except for
+    // conversation forks" -- a sentence that only has content if a fork can
+    // run either way).
+    var background = config;
+    background.run_in_background = true;
+    const spawned = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), background);
+    defer alloc.free(spawned);
+    try testing.expect(std.mem.indexOf(u8, spawned, "background_agent_id=") != null);
+}
+
+test "sub-agents: a fork can't spawn further forks, and fork mode off refuses one outright" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Ahead of the harness on purpose: see the ordering note in the
+    // run_in_background test above. The clear has to happen after the join.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try h.runtime.applyModelOverride("mock/mock-agent");
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "split this further",
+        .agent = "fork",
+        .run_in_background = false,
+    };
+
+    // "A fork can't spawn further forks." `fork_scope` is what marks a
+    // runtime as a fork, and it is read here -- before this fix it was set on
+    // the fork child and then consulted by nothing on the spawn path, so a
+    // fork's own fork call spawned a second fork carrying the whole
+    // conversation again.
+    h.runtime.fork_scope = true;
+    const nested = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(nested);
+    try testing.expect(tool_error_mod.isError(nested));
+    try testing.expect(std.mem.indexOf(u8, nested, "further forks") != null);
+    h.runtime.fork_scope = false;
+
+    // It is a flat rule on the fork, not the depth cap: a NON-fork spawn from
+    // the same runtime at the same depth is still admitted, so the two gates
+    // stay distinguishable.
+    var plain = config;
+    plain.agent = "general-purpose";
+    plain.run_in_background = true;
+    const admitted = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), plain);
+    defer alloc.free(admitted);
+    try testing.expect(!tool_error_mod.isError(admitted));
+
+    // That child runs a real turn on its own thread, and every env read inside
+    // it borrows the override map's storage, so it is joined BEFORE this test
+    // sets an override: `setOverride` frees the value it replaces and
+    // `clearOverrides` frees them all, either of which would pull the bytes
+    // out from under a live reader.
+    h.runtime.joinBackgroundThreadsForTest();
+
+    // "Turn fork mode off: set `CLAUDE_CODE_FORK_SUBAGENT` to `0`." The call
+    // is refused as an error result, not quietly downgraded to a fresh
+    // subagent that does NOT have the conversation it was asked to fork.
+    try env_mod.setOverride(subagent_scope.FORK_SUBAGENT_ENV, "0");
+    const off = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(off);
+    try testing.expect(tool_error_mod.isError(off));
+    try testing.expect(std.mem.indexOf(u8, off, subagent_scope.FORK_SUBAGENT_ENV) != null);
+
+    // "Fork mode is on by default", so the same call runs with the variable
+    // back at its documented default.
+    try env_mod.setOverride(subagent_scope.FORK_SUBAGENT_ENV, "1");
+    const on = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(on);
+    try testing.expect(!tool_error_mod.isError(on));
+    try testing.expect(std.mem.indexOf(u8, on, "subagent_rounds=") != null);
+}
+
+test "output-styles: a fork inherits the session's output style and other subagents do not" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // `AgentRuntime.init` dupes `cfg.output_style` onto every runtime it
+    // builds, and a child is built from the PARENT's cfg -- so this is the
+    // state a freshly spawned child really arrives in. What splits the two
+    // spawn modes is `applySubagentScope`.
+    var sub = try SkillGuardHarness.init(alloc, root, root);
+    defer sub.deinit();
+    alloc.free(sub.runtime.output_style);
+    sub.runtime.output_style = try alloc.dupe(u8, "BenchSubStyle");
+
+    // "Other subagents run their own system prompt, so styles don't change
+    // how they respond": the inherited style is cleared to the documented
+    // spelling of no style at all. Without this a style written for a human
+    // reader reached every delegated task's system prompt.
+    AgentRuntime.applySubagentScope(&sub.runtime, "", null, false);
+    try testing.expectEqualStrings("default", sub.runtime.output_style);
+    try testing.expect(!sub.runtime.fork_scope);
+
+    // "Output styles apply to the main conversation and to a fork, which
+    // inherits the parent's whole conversation and system prompt."
+    var fork = try SkillGuardHarness.init(alloc, root, root);
+    defer fork.deinit();
+    alloc.free(fork.runtime.output_style);
+    fork.runtime.output_style = try alloc.dupe(u8, "BenchForkStyle");
+
+    AgentRuntime.applySubagentScope(&fork.runtime, "", "mock/caller-model", true);
+    try testing.expectEqualStrings("BenchForkStyle", fork.runtime.output_style);
+    try testing.expect(fork.runtime.fork_scope);
 }
 
 test "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH refuses the spawn that would cross the boundary" {
