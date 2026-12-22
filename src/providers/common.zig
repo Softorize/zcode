@@ -2095,6 +2095,11 @@ pub const ADAPTER_RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
 /// The base and cap of an adapter `send` loop's own exponential schedule:
 /// 100ms doubling to 30s. Named so the one test that asserts the schedule
 /// states the relationship instead of restating the numbers.
+///
+/// The base is the BUILT-IN one. An overload is the one class an operator can
+/// move the base of (`backoff.baseDelayMsFor`), and this loop is the layer
+/// that actually rides out a 529 for every provider but Anthropic, so the
+/// resolved base comes from there, not from this constant directly.
 pub const ADAPTER_RETRY_BASE_MS: u64 = 100;
 pub const ADAPTER_RETRY_MAX_MS: u64 = 30 * 1000;
 
@@ -2119,15 +2124,33 @@ pub const ADAPTER_RETRY_MAX_MS: u64 = 30 * 1000;
 ///      disobeying it.
 ///   3. Clamped either way, so a hostile `retry-after: 86400` cannot park the
 ///      turn for a day.
-pub fn adapterRetryDelayMs(headers: []const HeaderPair, retries: u8) u64 {
+///
+/// `err` is the failure being retried, or null where there is no Zig error to
+/// name it -- the branch that retries a 200 whose BODY carried a provider
+/// error. It only decides the base: an operator who pinned
+/// `CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS` moved the 529 base for THIS
+/// loop too, which is the one that rides out an overload on every provider
+/// but Anthropic (`shouldRetryHttpError` lists `error.ServerOverloaded` as
+/// retriable, so `send` retries it before the turn-level loop ever sees it).
+/// Wiring the pin into the turn-level branch alone left seven adapters coming
+/// back at the at-capacity endpoint 100 ms later.
+pub fn adapterRetryDelayMs(headers: []const HeaderPair, retries: u8, err: ?anyerror) u64 {
     if (retry_after.serverRequestedDelayMs(headers, clock.nowMillis())) |asked| {
         return @min(asked, ADAPTER_RETRY_DELAY_CEILING_MS);
     }
-    const computed = circuit_breaker_mod.backoffDelayMs(retries, ADAPTER_RETRY_BASE_MS, ADAPTER_RETRY_MAX_MS);
+    const base_ms = if (err) |e| backoff.baseDelayMsFor(e, ADAPTER_RETRY_BASE_MS) else ADAPTER_RETRY_BASE_MS;
+    const computed = circuit_breaker_mod.backoffDelayMs(
+        retries,
+        base_ms,
+        // A pin above this loop's own 30s cap must not come back as a
+        // SHORTER first wait than the operator asked for.
+        backoff.capAtLeastBase(ADAPTER_RETRY_MAX_MS, base_ms),
+    );
     return @min(computed, ADAPTER_RETRY_DELAY_CEILING_MS);
 }
 
 const retry_after = @import("../core/retry_after.zig");
+const backoff = @import("../core/backoff.zig");
 
 const circuit_breaker_mod = @import("circuit_breaker.zig");
 
@@ -5330,7 +5353,7 @@ test "the error-response header stash is per attempt, not per request" {
     };
     setLastResponseHeadersForTest(&from_attempt_one);
     try testing.expect(!shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
-    try testing.expectEqual(@as(u64, 60_000), adapterRetryDelayMs(lastResponseHeaders(), 0));
+    try testing.expectEqual(@as(u64, 60_000), adapterRetryDelayMs(lastResponseHeaders(), 0, null));
 
     // Attempt 2 never reached a server: curl could not connect, so there is no
     // response and therefore no header to read.
@@ -5347,7 +5370,7 @@ test "the error-response header stash is per attempt, not per request" {
     // (2) And promptly: the computed schedule's first step plus at most the
     // documented +25% of jitter, not the minute the EARLIER response asked
     // for. (`core/backoff.zig` owns the exhaustive test of the arithmetic.)
-    const delay = adapterRetryDelayMs(lastResponseHeaders(), 0);
+    const delay = adapterRetryDelayMs(lastResponseHeaders(), 0, null);
     try testing.expect(delay >= ADAPTER_RETRY_BASE_MS);
     try testing.expect(delay <= ADAPTER_RETRY_BASE_MS * 5 / 4);
 }

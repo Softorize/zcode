@@ -235,7 +235,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // transport fills on every >= 400 response.
             const response_headers = common.lastResponseHeaders();
             if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
-            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries, err);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
