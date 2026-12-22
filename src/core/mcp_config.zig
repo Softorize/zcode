@@ -736,6 +736,53 @@ pub fn parseServerToolTimeout(value: ?std.json.Value) ?u32 {
     return std.math.cast(u32, ms) orelse std.math.maxInt(u32);
 }
 
+// ── Automatic backgrounding of a long tool call ──────────────────────────
+//
+// Documented (env-vars reference): `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` is
+// "elapsed time in milliseconds before a still-running MCP tool call moves to
+// a background task (default: 120000, or 2 minutes). Set to 0 to turn
+// automatic backgrounding off." `CLAUDE_AUTO_BACKGROUND_TASKS` "also enables
+// automatic backgrounding of long MCP tool calls in non-interactive mode" --
+// so the deadline above says HOW LONG, and that one says whether a headless
+// run honours it at all.
+//
+// This is a SECOND, shorter deadline on the same call the `MCP_TOOL_TIMEOUT`
+// wall budget bounds, and the two are not interchangeable. The wall deadline
+// ends the call with an error; this one ends the WAIT and hands the model a
+// result that says the call was moved off the turn. Documented (headless, "MCP
+// work when a non-interactive run ends"): for "MCP calls that automatic
+// backgrounding moved: the call's result is lost", so the turn goes on without
+// the server's answer rather than waiting the call out.
+pub const MCP_AUTO_BACKGROUND_MS_ENV = "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS";
+/// "Also enables automatic backgrounding of long MCP tool calls in
+/// non-interactive mode."
+pub const AUTO_BACKGROUND_TASKS_ENV = "CLAUDE_AUTO_BACKGROUND_TASKS";
+/// "default: 120000, or 2 minutes".
+pub const DEFAULT_MCP_AUTO_BACKGROUND_MS: u32 = 120_000;
+
+/// Parse the raw value of `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` into the soft
+/// deadline a tool call gets, or null for "no automatic backgrounding".
+///
+/// Why this cannot go through the shared `parseTimeoutMs` reader in
+/// `mcp/client.zig`: that one folds `0` into the default, mirroring the
+/// reference's `parseInt(env) || default` for `MCP_TOOL_TIMEOUT`. Here `0` is
+/// the documented way to turn the feature OFF, so it has to survive to the
+/// caller -- the same reason `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` and
+/// `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` have readers of their own. A missing,
+/// empty or unparseable value falls back to the documented default.
+///
+/// Pure, so the `0`-means-off threshold is directly testable without touching
+/// the environment.
+pub fn parseAutoBackgroundMs(raw: ?[]const u8) ?u32 {
+    const value = raw orelse return DEFAULT_MCP_AUTO_BACKGROUND_MS;
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return DEFAULT_MCP_AUTO_BACKGROUND_MS;
+    const parsed = std.fmt.parseInt(u64, trimmed, 10) catch return DEFAULT_MCP_AUTO_BACKGROUND_MS;
+    // "Set to 0 to turn automatic backgrounding off."
+    if (parsed == 0) return null;
+    return std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+}
+
 fn finalizeServer(
     allocator: std.mem.Allocator,
     acc: *Accum,
@@ -2458,6 +2505,27 @@ test "mcp config: a timeout below 1000 is ignored" {
     try testing.expectEqual(@as(?u32, 600_000), parseServerToolTimeout(.{ .integer = 600_000 }));
     try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .string = "600000" }));
     try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(null));
+}
+
+test "mcp config: CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS defaults to two minutes and 0 turns it off" {
+    // "default: 120000, or 2 minutes".
+    try testing.expectEqual(@as(?u32, 120_000), parseAutoBackgroundMs(null));
+    try testing.expectEqual(@as(?u32, 120_000), parseAutoBackgroundMs(""));
+    try testing.expectEqual(@as(?u32, 120_000), parseAutoBackgroundMs("   "));
+    // "Set to 0 to turn automatic backgrounding off." Null, not the default --
+    // a reader that folded 0 into 120000 would background every call the
+    // operator just asked it to leave alone.
+    try testing.expectEqual(@as(?u32, null), parseAutoBackgroundMs("0"));
+    try testing.expectEqual(@as(?u32, null), parseAutoBackgroundMs(" 0 "));
+    // An explicit deadline is taken as given, with no 1000ms floor: unlike the
+    // idle window, nothing documents one for this knob.
+    try testing.expectEqual(@as(?u32, 2000), parseAutoBackgroundMs("2000"));
+    try testing.expectEqual(@as(?u32, 1), parseAutoBackgroundMs("1"));
+    // Garbage falls back to the default rather than turning the feature off.
+    try testing.expectEqual(@as(?u32, 120_000), parseAutoBackgroundMs("soon"));
+    try testing.expectEqual(@as(?u32, 120_000), parseAutoBackgroundMs("-1"));
+    // An over-large value clamps instead of overflowing the deadline math.
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseAutoBackgroundMs("99999999999999"));
 }
 
 test "mcp config: a url entry with no type is skipped as url_missing_type" {

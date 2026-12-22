@@ -34,6 +34,7 @@ pub const taskUpdate = task_mod.taskUpdate;
 pub const taskStop = task_mod.taskStop;
 pub const taskOutput = task_mod.taskOutput;
 pub const taskRun = task_mod.taskRun;
+pub const taskUpdateInternal = task_mod.taskUpdateInternal;
 pub const taskPoll = task_mod.taskPoll;
 pub const blockTask = task_mod.blockTask;
 pub const taskDelete = task_mod.taskDelete;
