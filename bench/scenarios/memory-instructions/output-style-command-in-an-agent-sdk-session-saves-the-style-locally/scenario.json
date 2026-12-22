@@ -1,0 +1,49 @@
+{
+  "id": "output-style-command-in-an-agent-sdk-session-saves-the-style-locally",
+  "category": "memory-instructions",
+  "title": "/output-style sent down an Agent SDK session selects a built-in style and records it in local settings",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#change-your-output-style",
+  "notes": "output-styles says the command 'also works in non-interactive mode and Agent SDK sessions'. The other two output-style-command-* scenarios cover non-interactive mode (text and json output); this one covers the second half of that sentence: an Agent SDK host, which opens one --input-format stream-json session and sends the command as a `user` message over stdin. It is a third code path in zcode -- a session runs many turns on one runtime, through a different turn function than the single-turn print transports -- so the command has to be answered there too. Same observables: the local settings file names the chosen style under its canonical spelling, and no model request is spent.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": null,
+    "stdin": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"/output-style concise\"}}\n",
+    "args": ["--input-format", "stream-json"]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Unused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "outputStyle"
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "Concise"
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

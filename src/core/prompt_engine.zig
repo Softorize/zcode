@@ -4252,7 +4252,11 @@ test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from th
     defer allocator.free(rendered);
     try testing.expect(std.mem.indexOf(u8, rendered, "ZCODE_UNIQUE_MARKER_XYZ123") == null);
     // The custom "investigative" output style did not leak through either.
-    try testing.expect(std.mem.indexOf(u8, rendered, "output_style=investigative") == null);
+    // Matched case-INSENSITIVELY on purpose: the env line prints the resolved
+    // style's own spelling (`Investigative` since bench-r27 gave the built-in
+    // roster its documented capitalisation), so an exact lower-case needle
+    // would pass here whether the style leaked or not.
+    try testing.expect(std.ascii.findIgnoreCase(rendered, "output_style=investigative") == null);
 }
 
 test "--bare drops CLAUDE.md/instruction-file content from the rendered prompt" {
@@ -4410,7 +4414,9 @@ test "prompt build includes configured output style and orchestration reminder" 
     var rendered = try renderPromptPacket(allocator, &built.envelope.envelope);
     defer rendered.deinit(allocator);
 
-    try testing.expect(std.mem.indexOf(u8, rendered.system, "output_style=investigative") != null);
+    // bench-r27: the env block prints the RESOLVED style's own name, and the
+    // built-in roster now carries the documented capitalisation.
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "output_style=Investigative") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-orchestration-playbook") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "task checklist") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "AgentRun") != null);

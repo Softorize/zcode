@@ -2661,7 +2661,7 @@ test "bench-r22: the empty-workspace protocol is per-round, not part of the syst
     // The lines either side of where it used to sit are still there, so this
     // is a relocation and not a silent deletion of the surrounding policy.
     try testing.expect(std.mem.indexOf(u8, prefix, "block_destructive_shell=") != null);
-    try testing.expect(std.mem.indexOf(u8, prefix, "output_style=default") != null);
+    try testing.expect(std.mem.indexOf(u8, prefix, "output_style=Default") != null);
 
     // The advisory itself still exists, with the same text, for the round loop
     // to install in its own volatile wire slot (`WIRE_EMPTY_WORKSPACE_TAG`).
