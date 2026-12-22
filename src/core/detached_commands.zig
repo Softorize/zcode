@@ -242,45 +242,53 @@ fn signalCommandGroup(pid: i32, sig: std.posix.SIG) bool {
     return true;
 }
 
-/// How `terminateGroups` freezes a group: this many SIGSTOP passes, this far
-/// apart. One pass is not enough (see there); four at 2 ms lost none of 1600
-/// fork-dense groups on a loaded machine where a bare SIGTERM lost 7%.
-const freeze_passes: usize = 4;
-const freeze_gap_ns: u64 = 2 * std.time.ns_per_ms;
+/// How `signalUntilGone` repeats a signal: this many sends at most, this far
+/// apart.
+const resend_passes: usize = 6;
+const resend_gap_ns: u64 = 4 * std.time.ns_per_ms;
 
-/// SIGTERM the process group of every pid in `pids`, zeroing the entries it
-/// will not aim at. Returns how many groups were signalled.
+/// Send `sig` to every group in `pids` until it has no members left, a bounded
+/// number of times. Entries are zeroed as their groups empty.
 ///
-/// A bare `kill(-pgid, SIGTERM)` is not atomic against `fork`: a child being
-/// born while the kernel walks the group can be missed, and since the wrapper
-/// that leads the group dies of the signal, `leadsOwnGroup` then refuses any
-/// second attempt and the child runs for ever under pid 1.
+/// One `kill(-pgid, sig)` is not enough, because it can miss a process that is
+/// being forked: on macOS the kernel's walk of the group can pass it by, and on
+/// Linux a libc that blocks signals around `fork` lets the parent finish the
+/// fork with the signal still pending, which a child does not inherit. The
+/// wrapper leading the group dies of the signal, `leadsOwnGroup` then refuses
+/// any later attempt, and the child runs for ever under pid 1.
 ///
-/// So the group is frozen first. A stopped process cannot fork, and a child
-/// one pass missed is visible to the next. SIGTERM is then delivered to a
-/// group that is standing still, and SIGCONT lets every member act on it.
-/// Sending SIGTERM repeatedly instead would also catch the straggler, but
-/// plenty of servers read a second one as "stop being graceful".
+/// Freezing the group with SIGSTOP first, so that one send would do, was tried
+/// and lost MORE groups on Linux: a parent frozen inside that blocked window
+/// completes its fork on SIGCONT, after the signal has been and gone.
 ///
-/// Async-signal-safe: atomics, `getpgid`, `kill` and `nanosleep`. Bounded by
-/// `freeze_passes * freeze_gap_ns` in total, not per group, and free when
-/// there is nothing to stop.
+/// Async-signal-safe: `kill` and `nanosleep`. Bounded in total, not per group,
+/// and it returns as soon as every group is empty.
+fn signalUntilGone(pids: *[max_adopted]i32, sig: std.posix.SIG) void {
+    var pass: usize = 0;
+    while (pass < resend_passes) : (pass += 1) {
+        if (pass > 0) sleepNs(resend_gap_ns);
+        var any_alive = false;
+        for (pids) |*pid| {
+            if (pid.* == 0) continue;
+            if (!groupHasMembers(pid.*)) {
+                pid.* = 0;
+                continue;
+            }
+            any_alive = true;
+            signalKnownGroup(pid.*, sig);
+        }
+        if (!any_alive) return;
+    }
+}
+
+/// SIGTERM, once, the process group of every pid in `pids`, zeroing the entries
+/// it will not aim at. Returns how many groups were signalled.
 fn terminateGroups(pids: *[max_adopted]i32) u32 {
     var aimed: u32 = 0;
     for (pids) |*pid| {
         if (pid.* == 0) continue;
-        if (signalCommandGroup(pid.*, std.posix.SIG.STOP)) {
-            aimed += 1;
-        } else pid.* = 0;
+        if (signalCommandGroup(pid.*, std.posix.SIG.TERM)) aimed += 1 else pid.* = 0;
     }
-    if (aimed == 0) return 0;
-    var pass: usize = 0;
-    while (pass < freeze_passes) : (pass += 1) {
-        sleepNs(freeze_gap_ns);
-        for (pids) |pid| signalKnownGroup(pid, std.posix.SIG.STOP);
-    }
-    for (pids) |pid| signalKnownGroup(pid, std.posix.SIG.TERM);
-    for (pids) |pid| signalKnownGroup(pid, std.posix.SIG.CONT);
     return aimed;
 }
 
@@ -311,10 +319,12 @@ fn adoptedSnapshot() [max_adopted]i32 {
     return pids;
 }
 
-/// SIGTERM every `run_in_background` command still tracked, without waiting
-/// for any of them to exit.
+/// SIGTERM every `run_in_background` command still tracked, resending for a few
+/// milliseconds to whatever is left (see `signalUntilGone`). It does not wait
+/// out a graceful shutdown. The resend is for this path only: the process is
+/// about to exit, so nothing else will ever stop a child the first send missed.
 ///
-/// Async-signal-safe (see `terminateGroups`), so this is what the
+/// Async-signal-safe (see `signalUntilGone`), so this is what the
 /// SIGINT/SIGTERM/SIGHUP/SIGQUIT handler in `main.zig` calls. Deliberately
 /// does NOT clear the slots of the commands it signals: a signal handler exits
 /// the process straight afterwards, and a non-handler caller wants
@@ -326,7 +336,9 @@ fn adoptedSnapshot() [max_adopted]i32 {
 pub fn killAdoptedGroups() void {
     pruneDead();
     var pids = adoptedSnapshot();
-    _ = terminateGroups(&pids);
+    if (terminateGroups(&pids) == 0) return;
+    sleepNs(resend_gap_ns);
+    signalUntilGone(&pids, std.posix.SIG.TERM);
 }
 
 /// Stop every `run_in_background` command still tracked: SIGTERM the group,
@@ -379,7 +391,7 @@ pub fn stopAdopted() u32 {
         if (!any_alive) break;
         sleepNs(grace_poll_ns);
     }
-    for (pids) |pid| signalKnownGroup(pid, std.posix.SIG.KILL);
+    signalUntilGone(&pids, std.posix.SIG.KILL);
     // Released only now, so a signal landing during the grace period above
     // still finds these commands in the registry.
     for (&adopted) |*slot| slot.store(0, .release);
@@ -1529,7 +1541,7 @@ test "the signal-handler sweep does not lose a child that is being forked" {
 
     // A bounded chain of subshells, each forking the next, so the sweep almost
     // always lands inside a fork. A single SIGTERM lost about 7% of these; the
-    // loop is what turns that into a test that fails without the freeze.
+    // loop is what turns that into a test that fails without the resend.
     var i: u64 = 0;
     while (i < 60) : (i += 1) {
         const pgid = try startScriptGroupForTest(&tmp, "f(){ [ $1 -gt 30 ] && exec sleep 20; (f $(($1+1)); :); }\n: > ready\nf 0\n:\n");
