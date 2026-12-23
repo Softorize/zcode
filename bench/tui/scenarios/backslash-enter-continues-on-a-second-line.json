@@ -1,0 +1,37 @@
+{
+  "id": "backslash-enter-continues-on-a-second-line",
+  "title": "Backslash then Enter continues the prompt on a second line instead of sending it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The oracle is the request body, not the screen: a CLI that treated the first Enter as a send would make two requests, and the first of them would carry only the first line. One request carrying both markers is the documented multi-line behaviour.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-MULTILINE-OK", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "Line one is BENCHTUI-FIRSTLINE-A"},
+    {"op": "quiet", "seconds": 0.5, "timeout_sec": 20},
+    {"op": "key", "name": "backslash-enter"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 20},
+    {"op": "type", "text": "Line two is BENCHTUI-SECONDLINE-B"},
+    {"op": "quiet", "seconds": 0.5, "timeout_sec": 20},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-MULTILINE-OK", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "the first Enter continued the line, so only one prompt was sent"},
+    {"type": "request_marker", "value": "BENCHTUI-FIRSTLINE-A", "where": "messages"},
+    {"type": "request_marker", "value": "BENCHTUI-SECONDLINE-B", "where": "messages"},
+    {"type": "process_running"}
+  ]
+}

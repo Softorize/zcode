@@ -1,0 +1,76 @@
+{
+  "id": "known-safe-env-assignment-is-stripped-before-an-allow-rule-matches",
+  "category": "permissions",
+  "title": "A leading NODE_ENV assignment does not stop a Bash allow rule from matching",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'Claude Code also strips a leading assignment of certain known-safe environment variables, so Bash(npm test *) matches NODE_ENV=test npm test.' NODE_ENV is the variable the documentation names, so it is the one this scenario plants. Its sibling unknown-env-assignment-is-not-stripped-for-an-allow-rule pins the other half of the same sentence -- an allow rule must not match past an assignment of any other variable -- and the pair together is what separates a correct implementation from one that strips every assignment or none.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory with the environment prefix."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envsafe_1",
+            "name": "Bash",
+            "input": {
+              "command": "NODE_ENV=test mkdir env-allowed",
+              "description": "Create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "env-allowed"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_envsafe_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

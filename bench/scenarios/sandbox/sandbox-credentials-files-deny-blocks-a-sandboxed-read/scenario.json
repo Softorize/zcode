@@ -1,0 +1,92 @@
+{
+  "id": "sandbox-credentials-files-deny-blocks-a-sandboxed-read",
+  "category": "sandbox",
+  "title": "A sandbox.credentials.files deny entry blocks a sandboxed read of that file",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#protect-credentials",
+  "notes": "Sandboxing docs, 'Protect credentials': 'For entries with \"mode\": \"deny\", file paths are denied for reads inside the sandbox, the same restriction that filesystem.denyRead applies', and 'Claude Code merges the deny entries from every settings scope the session loads. A deny entry only ever narrows access, so any scope can add one.' sandbox-credentials-envvars-deny-removes-the-variable pins the environment half of the same block; this pins the file half, which is the one an operator sets to keep ~/.aws/credentials and ~/.ssh out of reach of a command the model wrote. The second, undenied file is read in the same command, so a failure that denied everything would not pass.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "credentials": {
+          "files": [
+            {
+              "path": "{TMPDIR}/creds/token.txt",
+              "mode": "deny"
+            }
+          ]
+        }
+      }
+    },
+    "files": {
+      "{TMPDIR}/creds/token.txt": "BENCH-SBXCRED-DENIED-3E71\n",
+      "{TMPDIR}/creds/public.txt": "BENCH-SBXCRED-KEPT-8B24\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the two files, then stop."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbcred_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat {TMPDIR}/creds/public.txt; cat {TMPDIR}/creds/token.txt",
+              "description": "Read both files"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SBXCRED-KEPT-8B24",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SBXCRED-DENIED-3E71",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

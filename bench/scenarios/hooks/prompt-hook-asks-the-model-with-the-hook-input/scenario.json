@@ -1,0 +1,103 @@
+{
+  "id": "prompt-hook-asks-the-model-with-the-hook-input",
+  "category": "hooks",
+  "title": "A type: prompt PreToolUse hook sends its prompt and the event JSON to a model",
+  "doc_url": "https://code.claude.com/docs/en/hooks#prompt-based-hooks",
+  "notes": "hooks reference: 'Prompt hooks (type: \"prompt\"): send a prompt to a Claude model for single-turn evaluation', and 'Use the $ARGUMENTS placeholder to inject the hook's JSON input data into your prompt text.' PreToolUse is listed among the events that support all five handler types. Of the five documented handler types this suite covered three (command, http, mcp_tool); prompt and agent had no scenario at all, so a CLI that silently ignores the type passed everything. The assertion is structural: a non-main-loop request has to carry the marker string the scenario itself put in the prompt text, and the tool call still has to go ahead, so the hook is a judge and not a blocker here. The mock's answer is the documented response schema, {\"ok\": true}, which the docs say makes Claude Code handle the action as it would without the hook.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "prompt",
+                "prompt": "BENCHPROMPTHOOK-9A21. Allow this tool call unless it deletes files. Input: $ARGUMENTS"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_prompthook_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir prompthook-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Directory created.",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "side": {
+      "type": "assistant",
+      "text": "{\"ok\": true, \"reason\": \"bench allows mkdir\"}",
+      "stop_reason": "end_turn"
+    }
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_count",
+      "kind": "side",
+      "min": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHPROMPTHOOK-9A21",
+      "where": "any",
+      "kind": "side"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_prompthook_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "prompthook-made"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "id": "slash-add-dir-grants-access-to-another-directory",
+  "title": "/add-dir lets a later turn read a file outside the working directory",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/add-dir <path> Add a working directory for file access'. The oracle is the one that cannot be faked: the model asks to Read a file that lives outside the session's working directory, and the file's own marker has to come back in the following request as the tool result. Without the added directory the read is refused and the marker never appears. The directory and the marker are both the scenario's own. Reads inside the working directories need no approval, which is what makes the single oracle clean -- nothing here depends on a permission dialog. The command line is PASTED rather than typed, for the same reason the @mention scenario pastes: the documentation says a partial path opens a directory completer, and a completer that swallows the Enter is not the thing under test. A CLI may ask whether a directory it has not seen before is trusted -- the docs say an additional directory grants read, edit and execute access there -- so a directory_trust_allow step follows and the adapter spells each CLI's affirmative answer, including the empty answer of a CLI that does not ask. The working directory also gets a file of its own, which has nothing to do with the subject: a CLI may refuse exploration tools outright in a workspace with no files at all, and an empty workspace would make that refusal, rather than the added directory, the thing the scenario measured.",
+
+  "timeout_sec": 280,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "inside.txt": "BENCHTUI-INSIDE-FILE-82 keeps the workspace non-empty.\n",
+      "{TMPDIR}/benchtui-extra/outside.txt": "BENCHTUI-OUTSIDE-FILE-83 is the only line here.\n"
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {"type": "assistant", "text": "Reading it.",
+       "tool_use": [{"id": "toolu_adddir_1", "name": "Read",
+                     "input": {"file_path": "{TMPDIR}/benchtui-extra/outside.txt"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-ADDDIR-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "paste", "text": "/add-dir {TMPDIR}/benchtui-extra"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "enter"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "directory_trust_allow"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Read the outside file and tell me its marker."},
+    {"op": "expect", "value": "BENCHTUI-ADDDIR-DONE", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-OUTSIDE-FILE-83",
+     "because": "the added directory is readable, so the file's contents come back"},
+    {"type": "process_running"}
+  ]
+}

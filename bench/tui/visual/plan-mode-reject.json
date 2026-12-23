@@ -1,0 +1,74 @@
+{
+ "id": "plan-mode-reject",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "# Plan\n\n1. Create notes.txt\n2. Run the tests\n",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_pm1",
+      "name": "ExitPlanMode",
+      "input": {}
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Creating it.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_pm2",
+      "name": "Write",
+      "input": {
+       "file_path": "notes.txt",
+       "content": "notes\n"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Done. MARKER-PLAN-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Plan it."
+  },
+  {
+   "op": "snapshot",
+   "label": "review",
+   "quiet": 3.0
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "rejected",
+   "quiet": 3.0
+  }
+ ],
+ "cli": {
+  "permission_mode": "plan"
+ }
+}

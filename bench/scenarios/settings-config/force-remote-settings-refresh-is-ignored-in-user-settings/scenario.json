@@ -1,0 +1,51 @@
+{
+  "id": "force-remote-settings-refresh-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "forceRemoteSettingsRefresh in user settings does not block or fail startup",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#forceremotesettingsrefresh",
+  "notes": "settings-reference, 'forceRemoteSettingsRefresh': 'Block CLI startup until Claude Code has freshly fetched server-managed settings. If the fetch fails, Claude Code exits instead of continuing with cached or no settings', with 'Scope: Managed. Claude Code honors a true from any admin-controlled managed source'. managed-settings.md lists it under 'Keys only a managed source can set', whose rule is that 'placing them in user or project settings files has no effect'. In the benchmark no server-managed settings endpoint exists, so a honoured user-scope copy would hang the run and then exit non-zero; the run has to start, make its one request and finish. This is the fail-closed startup gate an enterprise deploys, and a reimplementation that reads it from the wrong scope turns every developer's own settings file into a denial of service.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "forceRemoteSettingsRefresh": true
+    },
+    "settings": {
+      "forceRemoteSettingsRefresh": true
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Started anyway.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

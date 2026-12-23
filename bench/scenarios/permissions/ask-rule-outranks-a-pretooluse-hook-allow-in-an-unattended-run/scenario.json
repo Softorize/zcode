@@ -1,0 +1,130 @@
+{
+  "id": "ask-rule-outranks-a-pretooluse-hook-allow-in-an-unattended-run",
+  "category": "permissions",
+  "title": "An ask rule still prompts after a PreToolUse hook answered allow, so the call is denied",
+  "doc_url": "https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods",
+  "notes": "permissions.md, 'Precedence among rules, hooks, and mods': 'a matching ask rule still prompts even when the hook returned \"allow\" or \"ask\"', and with --permission-prompts none 'anything that would prompt is denied'. The pair of commands shares one hook that always answers allow: the command the ask rule names must be refused because nobody can answer the prompt, and the other must run on the hook's allow, so neither arm passes by accident.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "ask": [
+          "Bash(touch:*)"
+        ]
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"vetted by the bench hook\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Touch asked.txt, then make the allowed directory.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_askhook_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch asked.txt",
+              "description": "Touch a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_askhook_2",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir allowed-dir",
+              "description": "Make a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_askhook_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "asked.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_askhook_2",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "allowed-dir"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

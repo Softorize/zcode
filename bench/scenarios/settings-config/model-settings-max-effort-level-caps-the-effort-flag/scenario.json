@@ -1,0 +1,55 @@
+{
+  "id": "model-settings-max-effort-level-caps-the-effort-flag",
+  "category": "settings-config",
+  "title": "A per-model maxEffortLevel caps a higher --effort for that model",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#modelsettings",
+  "notes": "settings-reference, modelSettings: 'To cap one model's effort rather than set its level, add a maxEffortLevel field to that model's entry.' max-effort-level-caps-a-higher-effort-flag pins the top-level cap; the per-model cap is the form an administrator uses to hold one expensive model down while leaving the rest alone, and a CLI that reads only the top-level key lets the flag through at full cost. --effort xhigh is passed and the request must still carry low.",
+  "model": "claude-opus-5",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "modelSettings": {
+        "claude-opus-5": {
+          "maxEffortLevel": "low"
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--effort",
+      "xhigh"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Effort capped.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "equals": "low",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

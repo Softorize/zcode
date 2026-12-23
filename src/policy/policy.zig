@@ -3,6 +3,8 @@ const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 const tool_name_map = @import("../core/tool_name_map.zig");
+const mcp_name = @import("../core/mcp_name.zig");
+const bash_read_only = @import("../core/bash_read_only.zig");
 
 pub const Policy = struct {
     allocator: std.mem.Allocator,
@@ -205,6 +207,33 @@ pub const Policy = struct {
             if (self.block_destructive_shell and isDestructiveShell(args)) {
                 return .HIGH;
             }
+
+            // The built-in read-only command set. Documented (permissions,
+            // "Read-only commands"): "Claude Code recognizes a built-in set
+            // of Bash commands as read-only and runs them without a
+            // permission prompt in every mode ... The set includes `ls`,
+            // `cat`, `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`,
+            // `which`, `diff`, `stat`, `du`, `cd`, and read-only forms of
+            // `git`."
+            //
+            // Priced at MEDIUM -- which is what every Bash call got before
+            // this -- `default` mode asks, and an unattended run has nobody
+            // to ask, so `approval.evaluate` refused a bare `cat seed.txt`
+            // unless the settings carried a `Bash` allow rule the documented
+            // behaviour does not require. LOW is what makes the documented
+            // "in every mode" true.
+            //
+            // A tier, deliberately, and not a rule: `permission_decision`
+            // resolves a `deny` and an `ask` rule ABOVE the tier, so the
+            // docs' escape hatch -- "to require a prompt for one of these
+            // commands, add an `ask` or `deny` rule for it" -- still works.
+            // `core/bash_read_only.zig` fails closed on everything it is not
+            // certain about, which is the only safe posture for a
+            // classification nobody is shown.
+            if (bash_read_only.isReadOnly(arg_parse.getArg(args, "command") orelse args)) {
+                return .LOW;
+            }
+
             return .MEDIUM;
         }
 
@@ -256,7 +285,10 @@ pub const Policy = struct {
             return .HIGH;
         }
 
-        if (std.mem.startsWith(u8, tool_name, "mcp::")) {
+        // bench-r9: both MCP name spellings. This read `mcp::` only, so a
+        // call to a real `mcp__<server>__<tool>` name fell through to the
+        // final `.HIGH` and was NOT blocked with `allow_network = false`.
+        if (mcp_name.isMcpToolName(tool_name)) {
             if (!self.allow_network) return .BLOCKED;
             return .HIGH;
         }
@@ -498,7 +530,7 @@ fn isKnownToolName(name: []const u8) bool {
         "JsonQuery",         "json_query",     "Config",
         "config",            "network",
     })) return true;
-    if (std.mem.startsWith(u8, name, "mcp::")) return true;
+    if (mcp_name.isMcpToolName(name)) return true;
     return false;
 }
 
@@ -547,8 +579,18 @@ test "a bash call asking to disable its own sandbox classifies HIGH" {
     try testing.expect(p.classifyTool("bash", "command=ls,dangerouslyDisableSandbox=1") == .HIGH);
 
     // An ordinary bash call is untouched, and so is an explicit opt-out.
-    try testing.expect(p.classifyTool("Bash", "command=ls") == .MEDIUM);
-    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=false") == .MEDIUM);
+    // `mkdir` rather than `ls`: `ls` is in the built-in read-only set
+    // (`core/bash_read_only.zig`) and prices at LOW by design, so it can no
+    // longer stand for "an ordinary bash call".
+    try testing.expect(p.classifyTool("Bash", "command=mkdir out") == .MEDIUM);
+    try testing.expect(p.classifyTool("Bash", "command=mkdir out,dangerouslyDisableSandbox=false") == .MEDIUM);
+
+    // And the read-only set does not lower a sandbox-disabling call: the
+    // sandbox-disable branch resolves above it, which is the ordering the
+    // first three assertions above would not have caught on their own once
+    // `ls` became LOW.
+    try testing.expect(p.classifyTool("Bash", "command=ls") == .LOW);
+    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=true") == .HIGH);
 }
 
 test "merge-resolutions-003: an admin deny list covers every spelling of a tool" {
@@ -728,6 +770,24 @@ test "WebFetch preapproved is still blocked when allow_network is off" {
     // The preapproved list is a LOW/HIGH downgrade, NOT a network
     // policy override. allow_network=false still wins.
     try testing.expect(p.classifyTool("WebFetch", "url=https://docs.python.org/3/") == .BLOCKED);
+}
+
+test "bench-r9: allow_network=false blocks a canonical mcp__<server>__<tool> call" {
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+    p.allow_network = false;
+
+    // Regression: the classifier's MCP arm read `mcp::` only, so a call to a
+    // real `mcp__<server>__<tool>` name fell through to the trailing `.HIGH`
+    // and ran with networking denied. Both spellings must be BLOCKED.
+    try testing.expect(p.classifyTool("mcp__bench__echo", "text=hi") == .BLOCKED);
+    try testing.expect(p.classifyTool("mcp::bench::echo", "text=hi") == .BLOCKED);
+
+    // ...and both are still HIGH (not blocked) when networking is allowed.
+    p.allow_network = true;
+    try testing.expect(p.classifyTool("mcp__bench__echo", "text=hi") == .HIGH);
+    try testing.expect(p.classifyTool("mcp::bench::echo", "text=hi") == .HIGH);
 }
 
 test "a length-prefixed value cannot hide a Config write from the classifier" {

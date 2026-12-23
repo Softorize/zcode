@@ -1,0 +1,106 @@
+{
+  "id": "max-mcp-output-tokens-env-persists-a-smaller-result",
+  "category": "mcp",
+  "title": "MAX_MCP_OUTPUT_TOKENS lowers the token ceiling that sends a result to a file",
+  "doc_url": "https://code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings",
+  "notes": "Docs, 'MCP output limits and warnings': 'you can adjust the maximum allowed MCP output tokens using the MAX_MCP_OUTPUT_TOKENS environment variable', default 25,000, and 'when a successful result with no image content exceeds the token limit, Claude Code saves it to a file and replaces it in the conversation with a message that names the file path'. The result here is 4,000 characters -- comfortably under the separate 50,000-character rule mcp-large-output-persisted covers -- so only the lowered token ceiling can push it out of line. Its tail is the scenario's own marker, which must therefore not be in the tool_result.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__big"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the big tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "MAX_MCP_OUTPUT_TOKENS": "100"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__big"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mmot_1",
+            "name": "mcp__bench__big",
+            "input": {
+              "chars": 4000,
+              "marker": "BENCH-MMOT-TAIL-7B52"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was large.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mmot_1",
+      "is_error": false,
+      "content_not_contains": "BENCH-MMOT-TAIL-7B52"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "id": "mcp-tool-call-round-trips-in-an-interactive-session",
+  "title": "An MCP tool called during an interactive turn returns its result to the model",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "The scripted tier proves the stdio round trip in a headless run; this is the interactive arm, where the call has to survive a session that is also painting a screen and reading a keyboard. The server echoes the marker the mock asked it to echo, so the string asserted in the following request exists only if the call really went out over stdio and the content really came back -- it is neither in the prompt nor anywhere in either CLI's own text. The allow rule is the documented full-name form at user scope, and the server is passed with --mcp-config so the session opens on its prompt rather than on a project-approval dialog. /mcp is opened first, and waited on until the server's own name shows up, purely as a barrier: an interactive session connects its servers in the background, and the first draft sent the prompt before the tool was registered, so the turn went out without it. Waiting for the server to be listed is the one observable signal that the connection has settled, and it is the same signal the scenario before this one asserts on.",
+
+  "timeout_sec": 280,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryEnabled": false,
+      "permissions": {"allow": ["mcp__benchtuisrv__echo"]}
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../scenarios/mcp/.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "benchtuisrv": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {"args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]},
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__benchtuisrv__echo"]},
+    "turns": [
+      {"type": "assistant",
+       "tool_use": [{"id": "toolu_tui_mcp_1", "name": "mcp__benchtuisrv__echo",
+                     "input": {"text": "BENCHTUI-MCP-ECHO-64"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-MCP-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "/mcp"},
+    {"op": "expect", "value": "benchtuisrv", "timeout_sec": 60},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 45},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Echo the marker through the bench server."},
+    {"op": "expect", "value": "BENCHTUI-MCP-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "echo:BENCHTUI-MCP-ECHO-64",
+     "because": "the server's own answer came back as the tool result"},
+    {"type": "process_running"}
+  ]
+}

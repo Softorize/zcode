@@ -1,0 +1,37 @@
+{
+  "id": "session-state-events-env-adds-the-idle-state-message",
+  "category": "headless-output",
+  "title": "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS adds session_state_changed messages to the stream",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript#sdksessionstatechangedmessage",
+  "notes": "env-vars: 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS | Set to 1 to add session_state_changed messages, which carry the session's state, to the message stream. Requires either the Agent SDK or --print, --output-format stream-json, and --verbose.' SDKSessionStateChangedMessage pins the shape: type system, subtype session_state_changed, state one of running|idle|requires_action, plus uuid and session_id. A headless run that finishes its turn reaches idle, and 'a turn's idle message and its result message can arrive in either order', so the assertion counts a matching line rather than naming an index -- and the reference does put the idle message after the result line, so the result is counted rather than read off the last line. This is the signal a host uses to tell 'still working' from 'waiting for you' without parsing partial deltas; nothing covered it.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "State events checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "stdout_jsonl_any",
+     "match": {"$.type": "system", "$.subtype": "session_state_changed", "$.state": "idle"},
+     "exists": ["$.uuid", "$.session_id"], "min": 1},
+    {"type": "stdout_jsonl_any", "match": {"$.type": "result", "$.subtype": "success"}, "equals": 1},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

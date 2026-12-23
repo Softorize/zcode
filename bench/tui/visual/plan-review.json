@@ -1,0 +1,62 @@
+{
+ "id": "plan-review",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "# Plan\n\n1. Read the code\n2. Change `calc.py`\n3. Run the tests\n",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/mode planning"
+  },
+  {
+   "op": "expect",
+   "value": "Switched to planning mode",
+   "timeout_sec": 30
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "submit",
+   "text": "Plan it."
+  },
+  {
+   "op": "expect",
+   "value": "Plan review",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "review",
+   "quiet": 2.0
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "cancelled",
+   "quiet": 2.0
+  }
+ ]
+}

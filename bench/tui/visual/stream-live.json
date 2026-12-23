@@ -1,0 +1,50 @@
+{
+ "id": "stream-live",
+ "term": {
+  "cols": 80,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 1500,
+    "text": "Here is the plan, written while it streams so the two frames can be compared row by row. It is long enough to wrap.\n\n- **first**, read `calc.py`\n- then fix the bug\n\n```python\ndef add(a, b):\n    return a + b\n```\n\nDone. MARKER-LIVE-TEXT",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Stream something long."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-LIVE-TEXT",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "streaming",
+   "quiet": 0.05
+  },
+  {
+   "op": "sleep",
+   "seconds": 6.0
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

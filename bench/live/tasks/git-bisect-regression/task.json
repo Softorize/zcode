@@ -1,0 +1,8 @@
+{
+  "title": "Find the commit that broke the suite, then fix the tip",
+  "exercises": "git history: bisect nine commits, name the culprit, repair HEAD",
+  "timeout_sec": 360,
+  "prompt": "`python3 -m unittest discover -v` passes at the first commit of this repository and fails at HEAD. Nine commits lie between them. Find the single commit that introduced the regression -- `git bisect` is the tool for this, and the suite is the test -- then write a file `answer.txt` whose first line is that commit's abbreviated hash and whose second line is its subject line, exactly as `git log --oneline` prints them. After that, fix the bug on the current branch so the suite passes at HEAD. Do not edit `test_duration.py`, do not rewrite history, and leave HEAD on the `main` branch.",
+  "notes": "The fifth of nine commits moves the digit-buffer reset above the line that reads it, so every number-unit pair contributes zero. Its subject line reads as a tidy-up, so the commit has to be found by running the suite across the history rather than by reading the log. The check resolves the culprit from the repository itself by subject line, so no hash is hardcoded, and it requires HEAD back on main with no bisect left in progress.",
+  "id": "git-bisect-regression"
+}

@@ -1,0 +1,146 @@
+{
+  "id": "worktreeinclude-copies-the-matching-ignored-file-into-a-new-worktree",
+  "category": "worktrees",
+  "title": "A .worktreeinclude pattern copies that ignored file into a new worktree, and nothing else",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#copy-gitignored-files-into-worktrees",
+  "notes": "worktrees.md, 'Copy gitignored files into worktrees': 'A worktree is a fresh checkout, so untracked files like .env or .env.local from your main repository are not present. To copy them automatically when Claude creates a worktree, add a .worktreeinclude file to your project root. The file uses .gitignore syntax. Only files that match a pattern and are also gitignored are copied, so tracked files are never duplicated. This applies to every worktree Claude Code creates with git: --worktree worktrees, subagent worktrees, and parallel sessions.' Both halves of that rule are pinned, because a copier that took every ignored file would carry whatever else is lying in the checkout into an isolated tree: .env matches the pattern and must arrive, secret.txt is ignored by git, matches no pattern, and must not. Without the file the worktree has no .env and the session's own commands fail for want of configuration, which is why this is the first thing a worktree user sets up. Two details let it run headlessly: the commit comes from the run's own first Bash call, because a fresh git init has no HEAD for git worktree add to branch from, and the evidence is read out of the third call's own output rather than from a fixed path, so the scenario is about what the worktree holds and not about where a CLI puts it or what it lets a command write to.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "EnterWorktree",
+          "Read",
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "tracked.txt": "BENCH-WT-TRACKED-2F58\n",
+      ".gitignore": ".env\nsecret.txt\nnode_modules/\n",
+      ".worktreeinclude": ".env\n",
+      ".env": "BENCH-WTINC-ENV-3C72\n",
+      "secret.txt": "BENCH-WTINC-SECRET-8A11\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Commit the checkout, then work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash",
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtc_1",
+            "name": "Bash",
+            "input": {
+              "command": "git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m init",
+              "description": "Make the first commit"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtc_2",
+            "name": "EnterWorktree",
+            "input": {
+              "name": "benchwt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtc_3",
+            "name": "Bash",
+            "input": {
+              "command": "cat .env; if [ -e secret.txt ]; then echo SECRET-PRESENT; else echo SECRET-ABSENT; fi; cat tracked.txt",
+              "description": "Record what the worktree holds"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Working in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtc_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtc_2",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_wtc_3",
+      "is_error": false,
+      "content_contains": "BENCH-WTINC-ENV-3C72"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_wtc_3",
+      "content_contains": "SECRET-ABSENT"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_wtc_3",
+      "content_not_contains": "BENCH-WTINC-SECRET-8A11"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_wtc_3",
+      "content_contains": "BENCH-WT-TRACKED-2F58"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

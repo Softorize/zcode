@@ -1,0 +1,95 @@
+{
+  "id": "pretooluse-onfailure-block-blocks-the-call-when-the-hook-fails",
+  "category": "hooks",
+  "title": "onFailure block stops the tool call when a PreToolUse hook exits non-zero",
+  "doc_url": "https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails",
+  "notes": "Docs, 'Block the action when a hook fails': 'On most events, when a hook fails or times out, Claude Code still carries out the action... To block the action instead, set \"onFailure\": \"block\"', and the failure list includes 'Exit code other than 0 or 2'. The hook exits 1, which is neither the allow path nor the documented exit-2 block, so only onFailure can explain a refusal. Its sibling scenario runs the same hook without the field and the command goes ahead, which is what makes this pair the policy-hook contract rather than one more exit-code test.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/failing-hook.sh",
+                "onFailure": "block"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "failing-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\necho ran >> \"{WORKDIR}/hook.log\"\nexit 1\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_onfail_block",
+            "name": "Bash",
+            "input": {
+              "command": "touch made.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "ran"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "made.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_onfail_block",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

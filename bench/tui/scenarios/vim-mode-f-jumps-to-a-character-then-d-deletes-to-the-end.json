@@ -1,0 +1,49 @@
+{
+  "id": "vim-mode-f-jumps-to-a-character-then-d-deletes-to-the-end",
+  "title": "With vim mode on, f jumps to a character and D deletes from there to the end",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Two documented NORMAL-mode rows: navigation 'f{char} Jump to next occurrence of character on the current line' and editing 'D Delete to end of line'. Pairing them gives f a wire oracle it cannot have alone -- a pure cursor motion changes no text, so nothing on the wire could witness it, and the only way to see where f landed is to delete from there and read what survived. The separator is a character that occurs exactly once in the line, so the landing position is unambiguous, and the two markers give the assertion a positive and a negative half.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {"autoMemoryEnabled": false, "editorMode": "vim"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-VIMF-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIKEPT91|BENCHTUIDROPPED92"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "0"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "f"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "|"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "D"},
+    {"op": "expect_gone", "value": "BENCHTUIDROPPED92", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-VIMF-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIKEPT91",
+     "because": "everything before the character f landed on survived"},
+    {"type": "request_no_marker", "where": "messages", "kind": "any",
+     "value": "BENCHTUIDROPPED92",
+     "because": "D deleted from f's landing position to the end of the line"},
+    {"type": "process_running"}
+  ]
+}

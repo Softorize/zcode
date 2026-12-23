@@ -67,9 +67,21 @@ pub fn parseRateLimitResetMs(headers: []const HeaderPair, now_unix_ms: i64) ?u64
 /// override our guess, while preserving the existing behavior when no timing
 /// header is present.
 pub fn effectiveDelayMs(headers: []const HeaderPair, now_unix_ms: i64, computed_fallback_ms: u64) u64 {
+    return serverRequestedDelayMs(headers, now_unix_ms) orelse computed_fallback_ms;
+}
+
+/// The wait the SERVER asked for, or null when it asked for none -- the same
+/// precedence as `effectiveDelayMs` without folding in the caller's guess.
+///
+/// Split out so a caller can tell the two apart, which matters for jitter: a
+/// client-computed backoff SHOULD be spread so simultaneous failures do not
+/// retry in lockstep (`backoff.withJitter`), while a server-supplied wait is
+/// an instruction to obey exactly -- "if the response has a `retry-after`
+/// header, the SDK waits as long as the header says".
+pub fn serverRequestedDelayMs(headers: []const HeaderPair, now_unix_ms: i64) ?u64 {
     if (parseRateLimitResetMs(headers, now_unix_ms)) |reset| return reset;
     if (parseRetryAfterMs(headers)) |ra| return ra;
-    return computed_fallback_ms;
+    return null;
 }
 
 // --- Tests ---

@@ -1,0 +1,101 @@
+{
+  "id": "hook-system-message-reaches-the-stream-json-output",
+  "category": "hooks",
+  "title": "A hook's systemMessage arrives in the stream-json output",
+  "doc_url": "https://code.claude.com/docs/en/hooks#json-output",
+  "notes": "Docs, JSON output: 'systemMessage | none | Warning message shown to the user. In Agent SDK and --output-format stream-json output, it can arrive as an SDKInformationalMessage.' The field is the only way a hook tells the operator something without telling the model, and nothing in this suite looked for it on the one output format the docs name. The message is a marker this scenario invented, so asserting it appeared on stdout reads nothing the reference authored, and the paired assertion that the marker never reaches a request is the half that separates systemMessage from additionalContext.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"systemMessage\":\"BENCH-SYSMSG-2F71 the bench hook has a note\"}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Create made-sysmsg.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_sysmsg_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch made-sysmsg.txt",
+              "description": "create the file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PostToolUse"
+    },
+    {
+      "type": "file_exists",
+      "path": "made-sysmsg.txt"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-SYSMSG-2F71"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SYSMSG-2F71",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

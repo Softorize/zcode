@@ -1,0 +1,116 @@
+{
+  "id": "skill-listing-budget-fraction-drops-descriptions-and-keeps-names",
+  "category": "settings-config",
+  "title": "A tiny skillListingBudgetFraction drops the skill descriptions while the names stay listed",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#skilllistingbudgetfraction",
+  "notes": "settings-reference, 'skillListingBudgetFraction': 'Each turn, Claude sees a listing of your skills with their descriptions, and Claude Code caps that listing at a share of the context window. When the listing is over the cap, Claude Code keeps every skill's name but drops the descriptions of the least-used skills, so Claude can still invoke those skills but is less likely to choose one on its own.' skill-listing-max-desc-chars-cuts-the-description pins the per-skill character cap; the whole-listing budget is a different mechanism with a different failure mode -- over the cap the descriptions go and the names stay -- and nothing covered it. Both halves are asserted on markers this scenario planted: the folder and frontmatter names, and the description tokens.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillListingBudgetFraction": 0.0001
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-sk-alpha/SKILL.md": "---\nname: bench-sk-alpha\ndescription: SKLIST-DESC-ALPHA-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-alpha.\n",
+      "{SKILLS_DIR}/bench-sk-bravo/SKILL.md": "---\nname: bench-sk-bravo\ndescription: SKLIST-DESC-BRAVO-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-bravo.\n",
+      "{SKILLS_DIR}/bench-sk-charlie/SKILL.md": "---\nname: bench-sk-charlie\ndescription: SKLIST-DESC-CHARLIE-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-charlie.\n",
+      "{SKILLS_DIR}/bench-sk-delta/SKILL.md": "---\nname: bench-sk-delta\ndescription: SKLIST-DESC-DELTA-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-delta.\n",
+      "{SKILLS_DIR}/bench-sk-echo/SKILL.md": "---\nname: bench-sk-echo\ndescription: SKLIST-DESC-ECHO-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-echo.\n",
+      "{SKILLS_DIR}/bench-sk-foxtrot/SKILL.md": "---\nname: bench-sk-foxtrot\ndescription: SKLIST-DESC-FOXTROT-MARK -- This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. This description is long on purpose so that six of them together go past a one-ten-thousandth share of the context window. \n---\n\nBody of bench-sk-foxtrot.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-alpha",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-bravo",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-charlie",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-delta",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-echo",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-foxtrot",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-ALPHA-MARK",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-BRAVO-MARK",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-CHARLIE-MARK",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-DELTA-MARK",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-ECHO-MARK",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKLIST-DESC-FOXTROT-MARK",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

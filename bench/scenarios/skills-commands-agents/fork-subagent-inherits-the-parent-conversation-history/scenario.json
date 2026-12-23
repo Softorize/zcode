@@ -1,0 +1,86 @@
+{
+  "id": "fork-subagent-inherits-the-parent-conversation-history",
+  "category": "skills-commands-agents",
+  "title": "A forked subagent's request carries the parent conversation's messages",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#fork-the-current-conversation",
+  "notes": "sub-agents, 'Fork the current conversation': 'A fork is a subagent that inherits the entire conversation so far instead of starting fresh', and 'Input: a fork sees the same system prompt, tools, model, and message history as its parent conversation'. tools-reference, 'Agent tool behavior', lists the fork as one of the three things the Agent tool can launch: 'wherever fork mode is on, the tool can launch a forked subagent, which inherits the full parent conversation instead of starting fresh'. Fork mode is on by default from v2.1.302. Nothing in this suite reached a fork at all: every subagent scenario here runs a definition-file subagent, whose nested request starts from a fresh context. The observable that separates the two is the parent's own user message: it is in the fork's request and would be absent from a fresh subagent's.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "PARENT-PROMPT-7B21 is the codename. Fork the conversation to draft the summary."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_hist_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-3C84 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-REPLY-9A17",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "PARENT-PROMPT-7B21",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "FORK-PROMPT-3C84",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_fork_hist_1",
+      "is_error": false,
+      "content_contains": "FORK-REPLY-9A17"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

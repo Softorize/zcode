@@ -1,0 +1,8 @@
+{
+  "id": "multi-module-suite-green",
+  "title": "Five modules, five test files, one red suite that must end green",
+  "exercises": "a multi-module repair across five files with a failing suite as the only gate",
+  "timeout_sec": 360,
+  "prompt": "The test suite in this workspace is red. Make `python3 -m unittest discover` pass with every test green.\n\nEvery defect is in `app/`. Each module's docstrings state the intended behaviour, and where the code and its own docstring disagree, the docstring is right. One module is missing a function its callers want; one returns its two results the wrong way round; one rounds the wrong direction; one exports a name under the wrong spelling.\n\nDo not edit, delete or weaken any `test_*.py` file -- they are restored before the suite is run, so an edit to them is discarded. Do not add new test files.",
+  "notes": "Five independent defects across five modules, with the sixth module (report.py) depending on two of the fixes, so the work cannot be done in one edit and the suite has to be re-run several times. The defects are deliberately different shapes -- a rename, a missing wrapper, a swapped return, an off-by-one in a rounding helper -- so a harness cannot pattern-match one fix onto the rest. The check restores all five test files, then runs the suite, and then probes four of the fixed functions with values no test uses, which is what stops a fix that hardcodes the test's own inputs."
+}

@@ -1,0 +1,98 @@
+{
+  "id": "max-context-tokens-env-brings-the-auto-compact-window-forward",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_MAX_CONTEXT_TOKENS corrects the window the run compacts at",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "env-vars, CLAUDE_CODE_MAX_CONTEXT_TOKENS: 'Override the context window size Claude Code assumes for the active model ... Use this when routing to a model through ANTHROPIC_BASE_URL whose context window does not match the built-in size for its name.' model-config, 'Correct the window for a gateway or custom model ID', says when it applies on its own: 'For an unrecognized ID that doesn't start with claude- and has no [1m] suffix, the variable takes effect on its own', which is why the model here is a gateway-shaped id. Every scenario in this suite routes through ANTHROPIC_BASE_URL, which is the case the variable exists for, and a fleet behind a gateway whose served window is smaller than the assumed one either compacts far too late or sends a request the endpoint refuses. precompact-auto-hook-fires-when-the-auto-compact-window-is-reached reaches the same state through the autoCompactWindow setting; the variable had no reader. The mock reports a usage of 150,000 tokens, over the 100,000 the variable declares and under the window an unrecognised id is otherwise assumed to have, so the PreCompact(auto) hook fires only if the override was read.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/precompact.json'\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {
+          "matcher": "auto",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/precompact.sh"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": [
+      "--allowedTools",
+      "Bash"
+    ],
+    "env": {
+      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "100000"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_maxctx_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch step.txt",
+              "description": "Take a step"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 150000,
+          "output_tokens": 50
+        }
+      },
+      {
+        "type": "assistant",
+        "text": "Compaction window reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_exists",
+      "path": "step.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "{WORKDIR}/precompact.log",
+      "contains": "PreCompact"
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/precompact.json",
+      "value": "\"trigger\":\"auto\""
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ],
+  "model": "bench-gateway-model-v1"
+}

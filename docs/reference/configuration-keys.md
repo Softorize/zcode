@@ -14,6 +14,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `default_provider` | string | any |
 | `default_model` | string | any |
 | `available_models` | string | any |
+| `enforce_available_models` | boolean | any |
 | `fallback_provider` | string | any |
 | `fallback_model` | string | any |
 | `small_fast_model` | string | any |
@@ -26,7 +27,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `provider_timeout_ms` | integer | any |
 | `provider_retry_count` | integer | any |
 | `profile` | string | any |
-| `approval_mode` | string | `tiered-auto`, `manual`, `strict` |
+| `approval_mode` | string | `default`, `tiered-auto`, `manual`, `strict`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto` |
 | `default_mode` | string | `auto` |
 | `sandbox` | string | `workspace-write`, `read-only`, `no-network`, `danger-full-access`, `none` |
 | `interactive_streaming` | boolean | any |
@@ -43,6 +44,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `ui_density` | string | `full`, `clean` |
 | `ui_leader_key` | string | any |
 | `ui_show_top_bar` | boolean | any |
+| `ui_mouse_capture` | boolean | any |
 | `ui_legacy_banner` | boolean | any |
 | `ui_legacy_footer` | boolean | any |
 | `ui_legacy_transcript` | boolean | any |
@@ -130,6 +132,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `spinner_tips_enabled` | boolean | any |
 | `spinner_tips_custom` | string | any |
 | `spinner_tips_exclude_default` | boolean | any |
-| `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `max` |
+| `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` |
+| `max_effort_level` | string | `low`, `medium`, `high`, `xhigh`, `max` |
 
-120 keys accepted.
+123 keys accepted.

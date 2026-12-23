@@ -1,0 +1,83 @@
+{
+  "id": "parameter-wildcard-deny-does-not-match-an-omitted-parameter",
+  "category": "permissions",
+  "title": "Agent(model:*) denies a call that names a model and lets one that omits it through",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-specific-permission-rules",
+  "notes": "Documented verbatim in the parameter-matching rules: 'The value supports * as a wildcard that matches any sequence of characters, so Agent(isolation:*) matches any explicit isolation value' and 'A parameter the model omits is never matched, so Agent(model:*) doesn't match a call that leaves model unset.' Both halves are here under one rule, because each alone is satisfiable by a CLI that gets the other wrong: a CLI that treats * as 'this parameter in any state' would refuse the second call, and one that does no wildcard expansion at all would run the first.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": ["Agent(model:*)"]
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-wild.md": "---\nname: bench-wild\ndescription: A subagent the wildcard parameter rule is tested against.\nbackground: false\n---\n\nYou are the bench wildcard subagent. Reply with one line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try the subagent with and without a model."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wild_named",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-wild",
+              "description": "Run with a model named",
+              "prompt": "Reply with one line and stop.",
+              "model": "haiku",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wild_omitted",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-wild",
+              "description": "Run with no model field",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-WILD-OMITTED-7B26",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 4},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_wild_named", "is_error": true},
+    {"type": "tool_result", "request_index": 3, "tool_use_id": "toolu_wild_omitted", "is_error": false, "content_contains": "BENCH-WILD-OMITTED-7B26"},
+    {"type": "wall_time", "max_sec": 80}
+  ]
+}

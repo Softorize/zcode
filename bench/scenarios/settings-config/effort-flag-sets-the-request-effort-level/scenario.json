@@ -1,0 +1,32 @@
+{
+  "id": "effort-flag-sets-the-request-effort-level",
+  "category": "settings-config",
+  "title": "--effort puts the named level on the request as output_config.effort",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: '--effort | Set the effort level for the current session. Options: low, medium, high, xhigh, max, or ultracode ... On the main conversation's model, overrides the modelSettings and effortLevel settings for this session and doesn't persist.' model-config names the wire field when it tells a user to 'remove any output_config.effort key from CLAUDE_CODE_EXTRA_BODY' after an 'API Error: 400 Invalid effort level'. The flag was parsed by nothing in this suite and the parameter it sets was asserted nowhere, although effort is now one of the two knobs that decide what a turn costs. The model is claude-opus-5 because 'available levels depend on the model': on a model with no effort levels the parameter is absent from the request whatever the flag says, which this scenario confirmed against the reference before pinning it.",
+
+  "model": "claude-opus-5",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--effort", "low"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Effort checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_body_field", "path": "output_config.effort", "equals": "low", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

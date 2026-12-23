@@ -1,0 +1,50 @@
+{
+  "id": "disable-workflows-setting-removes-the-workflow-tool",
+  "category": "settings-config",
+  "title": "disableWorkflows in a settings file takes the Workflow tool away",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#disableworkflows",
+  "notes": "settings-reference, disableWorkflows: 'true: Claude Code turns off dynamic workflows and the bundled workflow commands for everyone your settings reach', with 'Per-session overrides: CLAUDE_CODE_DISABLE_WORKFLOWS turns workflows off for one session'. The variable has its own scenario in tools/; this is the fleet arm, the one an organisation deploys, and a settings reader that parsed the key and dropped it would leave every machine with the feature on. Workflow is in the default headless tool set, so no --tools list is needed.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "disableWorkflows": true
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Workflow"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

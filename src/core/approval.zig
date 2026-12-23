@@ -3,6 +3,7 @@ const types = @import("types.zig");
 const permission_decision = @import("permission_decision.zig");
 const sandbox = @import("sandbox.zig");
 const path_safety = @import("path_safety.zig");
+const path_safety_mode = @import("path_safety_mode.zig");
 
 pub const Decision = struct {
     approved: bool,
@@ -157,12 +158,51 @@ pub fn pathSafetyVerdicts(
     var n: usize = 0;
     for (sandbox.path_arg_keys) |key| {
         const value = sandbox.pathArg(args, key) orelse continue;
-        const verdict = path_safety.check(value);
+        // `path_safety_mode`, not `path_safety`: the gate has to see the
+        // protected-path exceptions qualified on the session's mode, or the
+        // agent is prompted (and, unattended, refused) for every write the
+        // auto-memory feature is made of. See `core/path_safety_mode.zig`.
+        const verdict = path_safety_mode.check(value);
         if (verdict.isSafe()) continue;
         out[n] = .{ .path = value, .key = key, .verdict = verdict };
         n += 1;
     }
     return out[0..n];
+}
+
+/// Does ANY path-bearing argument of this call name a path the bypass-immune
+/// floor calls unsafe -- a credential directory (`.ssh`, `.aws`, `.gnupg`,
+/// `.kube`), a credential or shell-startup FILE (`id_rsa`, `.netrc`,
+/// `.bashrc`), zcode's own config, a persistence directory or a suspicious
+/// path pattern?
+///
+/// Deliberately NOT gated on `isPathSafetyTool`, which is the one difference
+/// from `pathSafetyVerdicts`. That function answers the floor's own question
+/// -- "can this call clobber a path?" -- and so is keyed to the tools that
+/// write. This one answers a different question for a caller that is not the
+/// floor: "would a GRANT over this call hand out a protected path?" The
+/// caller (`agent_tools.bareAllowRuleWidensTool`) asks it about the READ
+/// tools, which is exactly the set the floor does not cover: `path_safety`
+/// is consulted nowhere on the read path, neither at the agent gate
+/// (`pathSafetyGate` -> `isPathSafetyTool`) nor in the tool layer
+/// (`tools/file.zig` calls `pathSafetyRefusal` only from `write`/`edit`/
+/// `multiEdit`). Reading `~/.ssh/id_rsa` is not a clobber, so there is
+/// nothing to add to the floor; pre-approving it unprompted is a different
+/// matter, and this is the predicate for that.
+///
+/// Values are trimmed of quoting the same way `sandbox.callNamesNetworkPath`
+/// trims them, and read through the one `path_arg_keys`/`pathArg` pair
+/// containment uses, so a path cannot hide under a spelling only the
+/// dispatcher looks at.
+pub fn callNamesProtectedPath(args: []const u8) bool {
+    for (sandbox.path_arg_keys) |key| {
+        const value = sandbox.pathArg(args, key) orelse continue;
+        // Mode-aware for the same reason the floor is: a bare allow rule that
+        // would widen onto this run's own auto-memory markdown is not handing
+        // out a protected path, because that path is not one in this mode.
+        if (!path_safety_mode.check(std.mem.trim(u8, value, " \t\"'")).isSafe()) return true;
+    }
+    return false;
 }
 
 /// Does this call reach the point where somebody has to answer for it?

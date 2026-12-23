@@ -61,7 +61,10 @@ from . import Layout, base_env, resolve_binary
 
 NAME = "zcode"
 BINARY_ENV = "BENCH_ZCODE_BIN"
-DEFAULT_BINARY = "/Users/lilityervandyan/Projects/zcode/zig-out/bin/zcode"
+# The tree this benchmark sits in, wherever it is checked out.
+DEFAULT_BINARY = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "zig-out", "bin", "zcode")
 
 # A fixed, throwaway session key.  It protects nothing: every scenario home is
 # deleted after the run, and the mock holds no secrets.

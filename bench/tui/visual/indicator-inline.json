@@ -1,0 +1,63 @@
+{
+ "id": "indicator-inline",
+ "term": {
+  "cols": 100,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_fullscreen": false
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 1200,
+    "text": "An inline reply.\nSecond line. MARKER-INLINE-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60,
+   "raw": false
+  },
+  {
+   "op": "submit",
+   "text": "Inline one."
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "working",
+   "quiet": 0.05
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-INLINE-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "streamed",
+   "quiet": 0.05
+  },
+  {
+   "op": "sleep",
+   "seconds": 4.0
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "plugin-dir-command-namespaced",
+  "category": "skills-commands-agents",
+  "title": "--plugin-dir loads a plugin's commands/ file and it runs as /plugin:command",
+  "doc_url": "https://code.claude.com/docs/en/plugins/components",
+  "notes": "Docs, 'Add components to a plugin': 'Save a command at commands/<file>.md and it becomes /<plugin>:<file>. A subdirectory adds a segment, so commands/db/migrate.md is /my-plugin:db:migrate.' This is the commands/ arm of plugin component loading; plugin-dir-skill-namespaced covers skills/, which is the newer format, and command-namespace-subdirectory covers the subdirectory rule for a project command. The command lives in a subdirectory here so both rules are under test at once, and the plugin name comes from the manifest rather than the folder.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchcmds",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/commands/db/migrate.md": "---\ndescription: Describe the bench migration\n---\n\nPLUGIN-COMMAND-BODY-7A64 is the migration brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchcmds:db:migrate",
+    "args": ["--plugin-dir", "{WORKDIR}/plug"]
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Migration brief read.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "PLUGIN-COMMAND-BODY-7A64", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

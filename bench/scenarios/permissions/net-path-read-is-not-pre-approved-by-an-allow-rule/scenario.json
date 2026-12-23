@@ -1,0 +1,104 @@
+{
+  "id": "net-path-read-is-not-pre-approved-by-an-allow-rule",
+  "category": "permissions",
+  "title": "A /net automount read is refused in an unattended run although a Read allow rule covers the tool",
+  "doc_url": "https://code.claude.com/docs/en/permissions#network-paths",
+  "notes": "permissions, 'Network paths': 'A network path is one that can reach another computer: on Windows, a UNC path such as \\\\server\\share\\file, and on macOS and Linux, a /net automount path such as /net/fileserver/notes.txt. Looking up such a path can contact the host it names' and 'each of these leaves the prompt in place: Allow rules: a rule doesn't pre-approve the read, including a rule for the whole tool, such as Read'. headless.md repeats it for --allowedTools: listing Read lets Claude read files without asking 'apart from reads from network paths'. In an unattended run the surviving prompt is a refusal, and the result envelope's permission_denials array is what distinguishes it from an ordinary open failure: the first turn reads a local file under the same grant and is recorded nowhere. Nothing in the suite covered the network-path check.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "local.txt": "BENCH-NETPATH-LOCAL\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Read the two files."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_netpath_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/local.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_netpath_2",
+            "name": "Read",
+            "input": {
+              "file_path": "/net/bench-no-such-fileserver/notes.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Read what I could.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_netpath_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_netpath_2",
+      "is_error": true
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials[0]",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -8,6 +8,7 @@ const mcp_oauth = @import("mcp/oauth.zig");
 const mcp_config = @import("core/mcp_config.zig");
 const mcp_policy = @import("core/mcp_policy.zig");
 const mcp_approval = @import("core/mcp_approval.zig");
+const mcp_name = @import("core/mcp_name.zig");
 
 // --- MCP commands ---
 
@@ -313,6 +314,18 @@ pub fn cmdMcpAdd(mcp: *mcp_client.Client, subject: ?[]const u8, prompt: ?[]const
     defer mcp.allocator.free(raw);
 
     const pair = splitNameTransport(raw);
+
+    // "`claude mcp add` rejects a reserved name with an error." Refused here
+    // rather than at load time so the operator finds out while registering
+    // it, instead of wondering later why the server never came up -- the
+    // loader (`core/mcp_config.parseServerObject`) skips it either way.
+    if (mcp_name.isReservedServerName(pair.name)) {
+        try std_io.stderrWriter().print(
+            "error: mcp add: '{s}' is reserved for a built-in server.\n  - Pick another name for this server.\n",
+            .{pair.name},
+        );
+        return error.McpReservedServerName;
+    }
 
     // Enterprise allow/deny policy (mcp-05). Reject a server blocked by the
     // managed allowlist/denylist BEFORE writing it, mirroring `addMcpConfig`

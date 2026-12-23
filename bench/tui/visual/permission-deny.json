@@ -1,0 +1,58 @@
+{
+ "id": "permission-deny",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_b4",
+      "name": "Bash",
+      "input": {
+       "command": "rm -rf build",
+       "description": "Remove the build directory"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "OK, I won't.",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Run it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_deny"
+  },
+  {
+   "op": "snapshot",
+   "label": "denied",
+   "quiet": 2.0
+  }
+ ]
+}

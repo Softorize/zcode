@@ -1,0 +1,51 @@
+{
+  "id": "disable-auto-memory-env-skips-the-memory-index",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_DISABLE_AUTO_MEMORY keeps the auto memory index out of the request",
+  "doc_url": "https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory",
+  "notes": "Docs, 'Enable or disable auto memory': 'To disable auto memory via environment variable, set CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', and the autoMemoryEnabled entry: 'When false, Claude doesn't read from or write to the auto memory directory.' Byte-identical to auto-memory-directory-setting-loads-the-memory-index apart from the variable, so the pair says the switch works rather than that the directory was never read: that scenario asserts the same marker present. Read the two together: on a CLI that loads no auto memory at all this one passes vacuously, and only the paired present/absent result says the switch is implemented.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryDirectory": "{TMPDIR}/automem"
+    },
+    "files": {
+      "{TMPDIR}/automem/MEMORY.md": "# Memory index\n\n- The deploy target is BENCH-AUTOMEM-OFF-9A34.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-AUTOMEM-OFF-9A34",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

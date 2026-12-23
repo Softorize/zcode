@@ -3,7 +3,7 @@
   "category": "headless-output",
   "title": "--max-budget-usd stops a looping run once the estimated spend passes the cap",
   "doc_url": "https://code.claude.com/docs/en/cli-reference",
-  "notes": "Documented: '--max-budget-usd | Stop the run once estimated spend on API calls reaches this amount (print mode only). Claude Code checks the cap against its client-side cost estimate.' The mock loops forever and reports a large token usage on every turn, so only the cap can end the run. The assertion is a request-count window plus a non-success result, never an exact cost, because the documentation says spend can pass the cap. This is the guard rail a team puts on an unattended job, and nothing covered it.",
+  "notes": "Documented: '--max-budget-usd | Stop the run once estimated spend on API calls reaches this amount (print mode only). Claude Code checks the cap against its client-side cost estimate.' The mock loops forever and reports a large token usage on every turn, so only the cap can end the run. The assertion is a request-count window plus a non-success result, never an exact cost, because the documentation says spend can pass the cap. This is the guard rail a team puts on an unattended job, and nothing covered it. Round-23 note: the request-count window and the bare is_error/exit-code pair were satisfied by ANY non-success ending, so the scenario could pass on a run the no-progress stall guard ended inside the window with the budget never mentioned -- which is how it passed on a3ae543 while caps.max_budget_usd reached only the result builders. agent-sdk/configuration names the ending: 'The result's subtype is error_max_turns for the turn cap and error_max_budget_usd for the spend cap', so the subtype is now asserted and the cap has to be the thing that stopped the run. max-turns-error-result asserts the sibling subtype the same way.",
   "timeout_sec": 60,
   "setup": {
     "git_init": true,
@@ -58,6 +58,16 @@
     },
     {
       "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "error_max_budget_usd"
     },
     {
       "type": "json_path",

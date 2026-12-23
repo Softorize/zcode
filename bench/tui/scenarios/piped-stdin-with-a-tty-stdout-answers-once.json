@@ -1,0 +1,33 @@
+{
+  "id": "piped-stdin-with-a-tty-stdout-answers-once",
+  "title": "A prompt piped on stdin with a terminal on stdout is read as the prompt and answered once",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "The awkward middle case: fd 0 is a pipe that closes after one line, while fd 1 and fd 2 are a real pty, so isatty() disagrees between input and output. A CLI that only looks at stdout concludes 'interactive' and sits at a prompt nothing can ever reach; a CLI that only looks at stdin concludes 'headless' and paints nothing. Calibration showed the documented middle behaviour: the piped line is taken as the first prompt, answered on the terminal, and the session then stays up -- so nothing here asserts an exit. What is pinned is that the piped marker reached the model exactly once and the answer was painted.",
+
+  "timeout_sec": 200,
+
+  "setup": {
+    "git_init": true,
+    "stdin": "Answer with the marker. BENCHTUI-PIPED-IN-42\n"
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-PIPED-OUT-43", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "expect", "value": "BENCHTUI-PIPED-OUT-43", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-PIPED-OUT-43",
+     "because": "the answer goes to the terminal on stdout"},
+    {"type": "request_marker", "value": "BENCHTUI-PIPED-IN-42", "where": "messages",
+     "because": "the piped line is the prompt"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "a closed stdin is one prompt, not a loop"}
+  ]
+}

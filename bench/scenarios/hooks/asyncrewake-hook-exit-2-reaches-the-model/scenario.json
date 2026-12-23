@@ -1,0 +1,114 @@
+{
+  "id": "asyncrewake-hook-exit-2-reaches-the-model",
+  "category": "hooks",
+  "title": "asyncRewake: true feeds a background hook's exit-2 stderr back to the model",
+  "doc_url": "https://code.claude.com/docs/en/hooks#command-hook-fields",
+  "notes": "hooks reference, command hook fields, 'asyncRewake': 'If true, runs in the background and wakes Claude on exit code 2. The hook's stderr, or stdout if stderr is empty, is shown to Claude as a system reminder so it can react to a long-running background failure.' This is the exact mirror of async-posttooluse-hook-does-not-feed-its-exit-2-stderr-to-the-model, which pins that a plain async hook's exit 2 reaches nobody: the two fields differ only in whether the background failure is delivered, and nothing in this suite exercised the delivering one. The marker is the scenario's own string, so the assertion is on delivery and not on any prose the CLI wrote. The second turn sleeps so the hook has a turn boundary to wake into.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)",
+          "Bash(sleep:*)"
+        ]
+      }
+    },
+    "hooks": {
+      "PostToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/rewake-hook.sh",
+              "asyncRewake": true
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "rewake-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nprintf 'REWAKE-HOOK-RAN\\n' > \"{WORKDIR}/rewake-hook.log\"\ncat > /dev/null\nprintf 'BENCHREWAKE-6D02 the background check failed\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory, then wait."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_rewake_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir rewake-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_rewake_2",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 4",
+              "description": "wait"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done waiting.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "file_exists",
+      "path": "rewake-made"
+    },
+    {
+      "type": "hook_fired",
+      "path": "rewake-hook.log",
+      "contains": "REWAKE-HOOK-RAN"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHREWAKE-6D02",
+      "where": "messages",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

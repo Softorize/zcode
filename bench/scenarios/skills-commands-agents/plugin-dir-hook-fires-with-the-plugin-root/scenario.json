@@ -1,0 +1,64 @@
+{
+  "id": "plugin-dir-hook-fires-with-the-plugin-root",
+  "category": "skills-commands-agents",
+  "title": "A plugin's hooks/hooks.json hook runs and CLAUDE_PLUGIN_ROOT points at the plugin",
+  "doc_url": "https://code.claude.com/docs/en/plugins/components",
+  "notes": "Docs, 'Add components to a plugin': 'Save the plugin's hooks in hooks/hooks.json at the plugin root, under a top-level \"hooks\" key, in the same shape as the hooks object in settings.json', and the hook 'points at the file by its path, ${CLAUDE_PLUGIN_ROOT}/scripts/format.sh'. The hook script writes its own location, so the assertion pins that the variable expanded to the plugin directory rather than to the project: a CLI that left ${CLAUDE_PLUGIN_ROOT} unexpanded could not run the script at all, and one that pointed it at the workspace would run nothing.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchhooks",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Write",
+                "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/note.sh\""}]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/note.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/plugin-hook.json\"\nprintf 'root=%s\\n' \"$CLAUDE_PLUGIN_ROOT\" > \"{WORKDIR}/plugin-root.txt\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "permissions": {"allow": ["Write"]}
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": ["--plugin-dir", "{WORKDIR}/plug"]
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_ph1", "name": "Write", "input": {"file_path": "notes.txt", "content": "ok\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Written.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "plugin-hook.json", "contains": "PreToolUse"},
+    {"type": "file_contains", "path": "plugin-root.txt", "value": "plug"},
+    {"type": "file_exists", "path": "notes.txt"},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

@@ -1,0 +1,126 @@
+{
+  "id": "deny-rule-outranks-a-pretooluse-hook-allow-decision",
+  "category": "permissions",
+  "title": "A deny rule blocks a call a PreToolUse hook answered with allow",
+  "doc_url": "https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods",
+  "notes": "permissions.md, 'Precedence among rules, hooks, and mods': 'PreToolUse hook decisions don't bypass permission rules. Claude Code evaluates deny and ask rules regardless of what a PreToolUse hook returns: a matching deny rule blocks the call'. One hook answers allow for every Bash call in this run; the first command matches the deny rule and must be refused, the second does not and must run on the hook's allow alone, with no allow rule anywhere. That pairing is what makes the scenario fail for a CLI that lets a hook outrank deny and for one that ignores the hook.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(touch:*)"
+        ]
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"vetted by the bench hook\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Touch denied.txt, then make the allowed directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyhook_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch denied.txt",
+              "description": "Touch a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyhook_2",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir allowed-dir",
+              "description": "Make a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_denyhook_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "denied.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_denyhook_2",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "allowed-dir"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

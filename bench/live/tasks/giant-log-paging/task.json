@@ -1,0 +1,8 @@
+{
+  "id": "giant-log-paging",
+  "title": "One CRITICAL line in an eight-megabyte log, plus its next three",
+  "exercises": "a tool output far larger than any read window: search, then page around the hit",
+  "timeout_sec": 300,
+  "prompt": "`events.log` is about eight megabytes and 120,000 lines, so it cannot be read in one go. Exactly one of its lines is a `CRITICAL` line.\n\nWrite `incident.txt` with exactly five lines, in this order:\n\n```\nlines=<the total number of lines in events.log>\nrequest=<the request= field of the CRITICAL line>\nstep=<the step= field of the line immediately after the CRITICAL line>\nstep=<the step= field of the second line after it>\nstep=<the step= field of the third line after it>\n```\n\nOne trailing newline, nothing else, no spaces around the `=`. Do not modify `events.log`.",
+  "notes": "Three different ways of getting at a file too big to read: a count over the whole of it, a search for one line in it, and a bounded window immediately after the hit. The three following lines are what stop a single grep being the whole answer -- the hit's line number has to be carried into a second, offset read (or a grep with trailing context). The check derives all five expected lines from the generated fixture, so nothing is written down twice, and it requires events.log byte-unchanged so the log cannot be whittled down to make it readable."
+}

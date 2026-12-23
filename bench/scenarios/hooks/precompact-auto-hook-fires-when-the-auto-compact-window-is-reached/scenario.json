@@ -1,0 +1,58 @@
+{
+  "id": "precompact-auto-hook-fires-when-the-auto-compact-window-is-reached",
+  "category": "hooks",
+  "title": "A PreCompact hook with the auto matcher fires when the conversation reaches the auto-compact window",
+  "doc_url": "https://code.claude.com/docs/en/hooks#precompact",
+  "notes": "hooks: PreCompact 'Runs before Claude Code is about to run a compact operation', and its auto matcher fires on 'Auto-compact when the conversation reaches the auto-compact window'. settings-reference: autoCompactWindow sets 'how full the context window gets before Claude Code compacts automatically', at least 100000 tokens. The mock reports 150,000 input tokens on the first turn, well past the 100,000-token window, and the turn ends on a tool call so the conversation continues and a compaction is due before the next request. The hook writes a line naming the event it was handed, so the matcher selection is proven rather than inferred. Nothing covered either compaction hook.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 100000
+    },
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/precompact.json'\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/precompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_precompact_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 150000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "Compaction window reached.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "hook_fired", "path": "{WORKDIR}/precompact.log", "contains": "PreCompact"},
+    {"type": "file_contains", "path": "{WORKDIR}/precompact.json", "value": "\"hook_event_name\":\"PreCompact\""},
+    {"type": "file_contains", "path": "{WORKDIR}/precompact.json", "value": "\"trigger\":\"auto\""},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

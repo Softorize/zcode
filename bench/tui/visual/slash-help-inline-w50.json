@@ -1,0 +1,45 @@
+{
+ "id": "slash-help-inline-w50",
+ "term": {
+  "cols": 50,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "expect",
+   "value": "zcode v",
+   "where": "screen",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "submit",
+   "text": "/help"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "closed",
+   "quiet": 1.0
+  }
+ ],
+ "notes": "Below 60 columns zcode uses its inline view: /help is printed for the terminal's width, descriptions hanging under their column. The scene waits for the banner because there is no raw-mode readiness barrier inline."
+}

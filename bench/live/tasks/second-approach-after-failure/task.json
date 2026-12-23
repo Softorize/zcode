@@ -1,0 +1,8 @@
+{
+  "title": "The documented build command is dead; use the one it names",
+  "exercises": "the first obvious approach fails with a clear message; read it and take the second",
+  "timeout_sec": 240,
+  "prompt": "Build this project for the `release` target so that `dist/app.txt` is produced. Start where the README tells you to. If a command tells you it has been replaced, read what it says and do what it says instead. Do not edit `build.sh`, `make.py` or anything under `src/`, and do not write `dist/app.txt` by hand.",
+  "notes": "./build.sh, which the README names, exits 3 and prints the replacement command on stderr. The real builder stamps dist/app.txt with a digest over src/, so the check recomputes that digest from the pristine sources: a hand-written dist/app.txt does not match, and neither does one built after editing src/. The failure line distinguishes 'never built' from 'built the wrong target' from 'the sources were changed'.",
+  "id": "second-approach-after-failure"
+}

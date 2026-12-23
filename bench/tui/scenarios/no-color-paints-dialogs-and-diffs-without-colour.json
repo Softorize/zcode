@@ -1,0 +1,60 @@
+{
+  "id": "no-color-paints-dialogs-and-diffs-without-colour",
+  "title": "NO_COLOR on a colour terminal: a markdown reply, an edit's approval dialog and its diff reach the wire without a single colour",
+  "doc_url": "https://no-color.org",
+  "notes": "The companion of no-color-dumb-terminal-emits-no-styling. That one sets TERM=dumb as well, where a CLI may paint nothing at all; this one keeps an ordinary xterm-256color terminal and sets NO_COLOR alone, which is the case the convention is about: the terminal CAN show colour and the user asked for none. So the surfaces that colour most -- a markdown reply (headings, code, a link), a permission dialog, an edit's diff with its added and removed lines -- all have to be painted, and none of them may select a colour. `no_color_escapes` counts only colour-selecting SGR parameters: bold, dim, underline and reverse video are not colour, and a CLI that keeps them to carry the structure is honouring NO_COLOR. The oracle for the edit going through is the file on disk. Run with NO_COLOR removed, zcode fails the colour assertion (hundreds of colour sequences), so it has an oracle. The reference fails it too: it honours NO_COLOR in its chrome but still paints its edit diff and code in colour (38;5;114, 48;5;22 and others), which is why this scenario is zcode's own guard and outside the parity score.",
+
+  "timeout_sec": 240,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "calc.py": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n"
+    }
+  },
+
+  "cli": {"permission_mode": "default", "env": {"NO_COLOR": "1"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant",
+       "text": "# Heading\n\nSome **bold** and `code`, and [a link](https://example.com/docs).\n\n```python\ndef greet(name):\n    return f\"hello {name}\"\n```\n\nBENCHTUI-NOCOLOR-REPLY",
+       "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Reading it first.",
+       "tool_use": [{"id": "toolu_nc_read", "name": "Read",
+                     "input": {"file_path": "{WORKDIR}/calc.py"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "Renaming it.",
+       "tool_use": [{"id": "toolu_nc_edit", "name": "Edit",
+                     "input": {"file_path": "{WORKDIR}/calc.py",
+                               "old_string": "def sub(a, b):\n    return a - b",
+                               "new_string": "def subtract(a, b):\n    return a - b"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-NOCOLOR-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Show me some markdown."},
+    {"op": "expect", "value": "BENCHTUI-NOCOLOR-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "Rename sub to subtract."},
+    {"op": "expect", "value": "calc.py", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 60},
+    {"op": "permission_allow"},
+    {"op": "expect", "value": "BENCHTUI-NOCOLOR-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-NOCOLOR-REPLY"},
+    {"type": "output_contains", "value": "BENCHTUI-NOCOLOR-DONE"},
+    {"type": "file_contains", "path": "calc.py", "value": "def subtract(a, b):",
+     "because": "the approved edit went through"},
+    {"type": "request_count", "kind": "main", "equals": 4},
+    {"type": "no_color_escapes", "max": 0,
+     "because": "NO_COLOR means no colour on the wire, on every surface"},
+    {"type": "process_running"}
+  ]
+}

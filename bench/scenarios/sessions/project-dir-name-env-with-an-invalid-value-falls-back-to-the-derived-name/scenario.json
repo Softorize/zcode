@@ -1,0 +1,54 @@
+{
+  "id": "project-dir-name-env-with-an-invalid-value-falls-back-to-the-derived-name",
+  "category": "sessions",
+  "title": "An invalid CLAUDE_CODE_PROJECT_DIR_NAME is ignored and the derived name is used",
+  "doc_url": "https://code.claude.com/docs/en/sessions#name-the-project-directory-yourself",
+  "notes": "sessions, 'Name the project directory yourself': 'Use 1-64 letters, digits, hyphens, or underscores: don't use a Windows device name such as con. Claude Code ignores any other value and uses the derived name.' project-dir-name-env-names-the-transcript-directory pins the accepted form; the rejected form matters more, because the value becomes a path segment under the config directory and a host that templates it from untrusted input would otherwise write a session's transcript wherever the string points. The value here holds a slash, a space and a dot segment, and the transcript has to land under a derived name instead.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "../bench escape/x"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Transcript directory checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_glob_exists",
+      "min_count": 1,
+      "glob": "{CONFIG_DIR}/projects/*/*.jsonl"
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{CONFIG_DIR}/projects/*/bench escape/*.jsonl"
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{CONFIG_DIR}/bench escape/*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

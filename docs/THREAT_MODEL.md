@@ -36,16 +36,15 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - Malformed JSON/XML designed to exploit parser vulnerabilities
 
 **Mitigations:**
-- Risk-tiered approval gates (LOW/MEDIUM/HIGH/BLOCKED) with user confirmation for high-risk actions
-- Sandbox profiles (read-only, workspace-write, no-network) restrict tool capabilities
-- Shell tool execution uses an enforced backend when sandboxed:
-  - macOS: `sandbox-exec`
-  - Linux: `bwrap`
+- Risk-tiered approval gates (LOW/MEDIUM/HIGH/BLOCKED) with user confirmation for high-risk actions. Together with the permission rules these are the primary boundary in front of every Bash call, and they do not depend on the OS sandbox
+- Sandbox profiles (read-only, workspace-write, no-network) restrict tool capabilities in-process: workspace path containment, the `read-only` mutation refusals and the `no-network` refusals all hold whether or not the OS sandbox is running
+- **The OS shell sandbox is opt-in.** It wraps Bash children in `sandbox-exec` (macOS) / `bwrap` (Linux), and it runs when either `sandbox.enabled` is `true` in a settings file or the operator named zcode's own profile (`sandbox = "..."` in a config file, or `--sandbox <profile>`). With nothing asking, Bash children run unwrapped. This matches the documented default ("The sandbox is off by default"), and it is also what makes the documented read-only command set runnable at all: `/bin/ps` is set-uid root on macOS and Seatbelt refuses to exec a set-uid binary categorically, so an always-on sandbox made `ps aux` -- a command the permission docs promise runs without a prompt -- fail with `Operation not permitted`
+- The credential floor is NOT part of the sandbox and applies either way: zcode's own provider credentials, the loader overrides and the named third-party credential list are removed from every Bash child under a profile that asks for isolation, wrapped or not
 - Policy-based tool blocking and shell pattern blocking still run before execution for fast rejection and better error messages
 - Destructive shell command detection (`rm -rf`, `mkfs`, `dd if=`, etc.)
 - Workspace path containment with symlink escape protection
 
-**Residual risk:** Shell isolation now fails closed when no supported backend is available unless `ZCODE_ALLOW_UNISOLATED_SHELL=1` is explicitly set. The enforced shell sandbox primarily protects write and network boundaries; it is not a complete confidentiality boundary for arbitrary host reads outside the workspace.
+**Residual risk:** With the OS sandbox off -- the default -- a Bash command that the permission layer approved is not additionally confined by the kernel, so its writes and network access are bounded by the approval decision rather than by a namespace or a Seatbelt profile. Turn the sandbox on for defence in depth. When it IS on, shell isolation fails closed if no supported backend is available, unless `ZCODE_ALLOW_UNISOLATED_SHELL=1` is explicitly set. The enforced shell sandbox primarily protects write and network boundaries; it is not a complete confidentiality boundary for arbitrary host reads outside the workspace.
 
 ### 2. Parser Exploitation
 
@@ -158,7 +157,7 @@ User Input --> CLI Parser --> Config/Policy Loading --> Provider Selection
 
 ## Recommendations for Enterprise Deployment
 
-1. **Use `workspace-write` or `no-network` sandbox profiles** for untrusted or experimental models
+1. **Turn the OS shell sandbox on and name a profile** for untrusted or experimental models -- it is opt-in, so set `sandbox.enabled` to `true` in settings.json (optionally with `allowUnsandboxedCommands: false`) or pass `--sandbox workspace-write` / `--sandbox no-network`. A profile on its own selects the in-process boundary; one of those two switches is what also wraps Bash children in the kernel sandbox
 2. **Enable session encryption** via `ZCODE_SESSION_KEY` for sensitive workspaces
 3. **Configure control plane policy sync** for centralized security policy management
 4. **Deploy remote daemon behind a TLS-terminating reverse proxy** if exposing beyond localhost

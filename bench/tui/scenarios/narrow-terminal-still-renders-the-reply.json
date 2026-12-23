@@ -1,0 +1,35 @@
+{
+  "id": "narrow-terminal-still-renders-the-reply",
+  "title": "A 40-column terminal still takes a prompt, sends a turn and shows the answer",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Forty columns is narrow enough that a layout written for eighty has to reflow, clip, or give up and go line-based. Deliberately NO readiness barrier: that barrier waits for the CLI to put the terminal in raw mode, and a CLI is entitled to answer a very narrow terminal by staying in the line discipline's canonical mode instead -- which is a design choice, not the documented behaviour under test. What is under test is that a narrow terminal is still usable: the prompt is accepted, the turn happens, the answer is readable, the session survives, and the screen model saw no escape it could not account for. The marker is short on purpose; a long one would wrap, and a wrapped marker would turn the assertion into a test of the harness's line joining.",
+
+  "timeout_sec": 200,
+  "term": {"cols": 40, "rows": 20},
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCH40OK", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "type", "text": "Short answer please."},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCH40OK", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCH40OK",
+     "because": "the answer has to be readable at 40 columns"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "process_running",
+     "because": "a narrow terminal must not crash the session"},
+    {"type": "no_unknown_escapes", "max": 0}
+  ]
+}

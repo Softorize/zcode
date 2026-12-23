@@ -1,0 +1,45 @@
+{
+  "id": "git-status-snapshot-reaches-the-first-request",
+  "category": "memory-instructions",
+  "title": "The git status snapshot is part of the first request by default",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#includegitinstructions",
+  "notes": "Docs, includeGitInstructions: Claude Code gives Claude 'a git status snapshot of your repository. The snapshot holds the current branch, the main branch, git status output, and recent commits. Claude Code reads it when a conversation starts', and the key defaults to true. The scenario plants an untracked file whose NAME is the marker, so the only way the marker can reach the request is through git status output -- nothing else in the run mentions the file. This is the control for the two scenarios that assert the snapshot is gone.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "BENCH-GITSTATUS-DEFAULT-1D57.txt": "untracked\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-GITSTATUS-DEFAULT-1D57",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

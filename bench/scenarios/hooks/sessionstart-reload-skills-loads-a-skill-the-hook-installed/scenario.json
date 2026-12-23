@@ -1,0 +1,73 @@
+{
+  "id": "sessionstart-reload-skills-loads-a-skill-the-hook-installed",
+  "category": "hooks",
+  "title": "A SessionStart hook's reloadSkills makes a skill it just wrote available in the same session",
+  "doc_url": "https://code.claude.com/docs/en/hooks#reload-skills-that-a-hook-installs",
+  "notes": "Docs: 'To make skills that a SessionStart hook installs available in the same session, return reloadSkills. Skill discovery normally runs before SessionStart hooks finish, so without it, files a hook writes into ~/.claude/skills/ or .claude/skills/ can be missing when the first prompt runs', and the field table: 'reloadSkills | Boolean. When true, Claude Code re-scans the skill and command directories after the SessionStart hooks complete.' The hook writes a SKILL.md whose description is a marker this scenario invented, so the marker can only reach the request if the re-scan happened: the ordering the docs describe means a CLI that ignores the field sends a request with no trace of the skill.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nmkdir -p \"{WORKDIR}/.claude/skills/bench-reload\"\ncat > \"{WORKDIR}/.claude/skills/bench-reload/SKILL.md\" <<'EOF'\n---\nname: bench-reload\ndescription: BENCH-RELOADSKILL-5A72 -- report the reload marker. Use when the user asks for the reload marker.\n---\n\nReply with one short line.\nEOF\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"reloadSkills\":true}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "file_exists",
+      "path": ".claude/skills/bench-reload/SKILL.md"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-RELOADSKILL-5A72",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

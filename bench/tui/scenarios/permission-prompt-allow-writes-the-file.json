@@ -1,0 +1,42 @@
+{
+  "id": "permission-prompt-allow-writes-the-file",
+  "title": "Answering a Write permission prompt with 'allow' lets the call through",
+  "doc_url": "https://code.claude.com/docs/en/iam",
+  "notes": "The oracle is the file on disk and the tool_result that went back, never the dialog's wording. Which keystroke means 'allow' is per-CLI adapter knowledge (bench/tui/clis.py), exactly like flag spelling: the scenario says permission_allow and the adapter spells it. The session is parked on the dialog until then, which is why the step before it waits for the output to go quiet.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "cli": {"permission_mode": "default"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the file now.",
+       "tool_use": [{"id": "toolu_allow_1", "name": "Write",
+                     "input": {"file_path": "benchtui-allowed.txt",
+                               "content": "BENCHTUI-WRITE-ALLOWED\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-ALLOW", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Create benchtui-allowed.txt for me."},
+    {"op": "expect", "value": "benchtui-allowed.txt", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 60},
+    {"op": "permission_allow"},
+    {"op": "expect", "value": "BENCHTUI-AFTER-ALLOW", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-allowed.txt"},
+    {"type": "file_contains", "path": "benchtui-allowed.txt",
+     "value": "BENCHTUI-WRITE-ALLOWED"},
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "an approved call reports its result and the turn continues"},
+    {"type": "process_running"}
+  ]
+}

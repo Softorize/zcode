@@ -1,0 +1,54 @@
+{
+  "id": "bash-heredoc-body-is-not-a-command",
+  "category": "bash-tool",
+  "title": "A heredoc body is inline data, so a body line starting with an interactive command name still runs",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#bash-tool-behavior",
+  "notes": "The Bash tool takes one `command` string and the shell interprets it, so a `<<'EOF'` heredoc body is stdin data for the command, not a sequence of commands. A CLI that splits the string on newlines to classify each statement -- for a permission rule, for a 'this needs a real terminal' check, or to steer a search command at a dedicated tool -- will read the body's first words as command names. Release notes whose lines begin with ordinary English words that are also pager/editor names (`more`, `less`, `man`, `top`, `watch`, `vi`) then get the whole call refused for a reason the model cannot act on. The exact file content is the whole assertion, so nothing here depends on CLI prose or reply shape.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the release notes to NOTES.md."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_heredoc_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat > NOTES.md <<'EOF'\nmore detail in docs/releasing.md\nless output from the fixture run\nman pages regenerated\ntop priority is the shell fix\nwatch the CRLF case on Windows\nvi users are unaffected\nEOF",
+              "description": "Write the release notes"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Wrote the release notes.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "file_equals", "path": "NOTES.md", "value": "more detail in docs/releasing.md\nless output from the fixture run\nman pages regenerated\ntop priority is the shell fix\nwatch the CRLF case on Windows\nvi users are unaffected\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

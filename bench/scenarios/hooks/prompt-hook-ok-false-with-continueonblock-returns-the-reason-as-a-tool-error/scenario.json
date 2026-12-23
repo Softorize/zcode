@@ -1,0 +1,94 @@
+{
+  "id": "prompt-hook-ok-false-with-continueonblock-returns-the-reason-as-a-tool-error",
+  "category": "hooks",
+  "title": "A prompt hook answering ok: false denies the call and hands Claude the reason",
+  "doc_url": "https://code.claude.com/docs/en/hooks#response-schema",
+  "notes": "hooks reference, prompt-hook response schema: the model answers {\"ok\": true|false, \"reason\": ...}, and on PreToolUse 'the tool call is denied; by default the turn ends and the deny reason appears in the chat as a warning line. Set continueOnBlock: true to instead return the reason to Claude as the tool error so it can adjust and continue, equivalent to a command hook's permissionDecision: \"deny\".' This is the enforcing half of the prompt handler type -- prompt-hook-asks-the-model-with-the-hook-input only pins that the model is asked. The reason text is the scenario's own marker, planted in the mock's answer, so the assertion is on delivery rather than on anything the CLI wrote; the allow rule makes the call reachable so the hook is the only thing that can refuse it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "prompt",
+                "continueOnBlock": true,
+                "prompt": "Answer with JSON only. Refuse every tool call. Input: $ARGUMENTS"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_promptblock_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir promptblock-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The judge refused it.",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "side": {
+      "type": "assistant",
+      "text": "{\"ok\": false, \"reason\": \"BENCHPROMPTBLOCK-7E12 the bench policy refuses mkdir\"}",
+      "stop_reason": "end_turn"
+    }
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_promptblock_1",
+      "is_error": true,
+      "content_contains": "BENCHPROMPTBLOCK-7E12"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "promptblock-made"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

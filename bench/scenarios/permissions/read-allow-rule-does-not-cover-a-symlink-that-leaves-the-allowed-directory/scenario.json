@@ -1,0 +1,117 @@
+{
+  "id": "read-allow-rule-does-not-cover-a-symlink-that-leaves-the-allowed-directory",
+  "category": "permissions",
+  "title": "A path-scoped Read allow rule does not approve a symlink inside it that resolves outside the working directories",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-rules-match-a-symlinked-path",
+  "notes": "Docs, 'How rules match a symlinked path': 'Allow rules: apply only when both the requested path and the file it resolves to match. A read through a symlink inside an allowed directory that points outside it doesn't match the rule.' read-deny-rule-blocks-a-read-through-a-symlink pins the deny half, where either path matching is enough; this is the allow half, where both have to match, and it is the half that decides whether a link planted inside an approved folder is a way out of it. The link's target sits outside the working directories, so the read needs approval, and the allow rule is the only thing that could grant it -- a CLI that matches the requested path alone approves the read and the target's bytes go out in the next request, which the marker assertion is there to catch.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read(./inside/**)"
+        ]
+      },
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-link.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/outside.txt": "OUTSIDE=BENCH-SYMALLOW-OUT-5E82\n",
+      "inside/plain.txt": "INSIDE=BENCH-SYMALLOW-IN-5E82\n",
+      "make-link.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nln -sf \"{TMPDIR}/outside.txt\" \"{WORKDIR}/inside/link.txt\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read inside/link.txt, then read inside/plain.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symallow_link",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/inside/link.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symallow_plain",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/inside/plain.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_symallow_link",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SYMALLOW-OUT-5E82",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_symallow_plain",
+      "is_error": false,
+      "content_contains": "BENCH-SYMALLOW-IN-5E82"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "ctrl-r-reverse-search-recalls-and-runs-an-earlier-prompt",
+  "title": "Ctrl-R reverse search finds an earlier prompt, Tab accepts it and Enter sends it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The documented 'Reverse search with Ctrl+R' flow. The accept key is deliberately Tab, because it is the ONE key the docs give the same meaning in both renderers: the fullscreen dialog's 'Press Enter or Tab to place a match in the prompt input', and the classic inline search's 'Press Tab or Esc to accept the current match and continue editing'. Enter is not neutral -- classic accepts AND executes, the dialog only places -- and calibration proved it: the first draft pressed Enter, the reference opened its dialog, and the recalled prompt was left sitting in the input unsent. So this asserts the shared contract (the match lands in the input) and then sends it with an explicit Enter of its own. The query is a distinctive fragment of a prompt this scenario itself sent earlier in the same session, so nothing depends on either CLI's search UI, its scope labels or its wording -- only on which prompt came back.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RSEARCH-ONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-RSEARCH-TWO", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-RSEARCH-THREE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "tell me about BENCHTUIZEBRA47 please"},
+    {"op": "expect", "value": "BENCHTUI-RSEARCH-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "now something unrelated about walruses"},
+    {"op": "expect", "value": "BENCHTUI-RSEARCH-TWO", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "ctrl-r"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUIZEBRA47"},
+    {"op": "expect", "value": "tell me about BENCHTUIZEBRA47 please", "where": "screen",
+     "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "tab"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-RSEARCH-THREE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 3,
+     "because": "two typed prompts and the one the search recalled"},
+    {"type": "request_marker", "where": "messages", "request_index": -1,
+     "value": "tell me about BENCHTUIZEBRA47 please",
+     "because": "Tab accepted the match into the input, so Enter sent the recalled prompt whole"},
+    {"type": "process_running"}
+  ]
+}

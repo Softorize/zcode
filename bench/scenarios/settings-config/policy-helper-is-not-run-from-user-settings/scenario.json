@@ -1,0 +1,66 @@
+{
+  "id": "policy-helper-is-not-run-from-user-settings",
+  "category": "settings-config",
+  "title": "A policyHelper named in user settings is never executed",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#policyhelper",
+  "notes": "settings-reference lists policyHelper with Scope 'Managed': it is 'an executable your MDM policy or managed settings file names, and Claude Code runs it to compute managed settings at startup', and managed-settings adds that 'any schema violation that survives fails the whole helper run, and at startup Claude Code refuses to start, the same as for a helper that exits non-zero'. An executable path read from a user-writable file is therefore both arbitrary code execution at startup and a startup gate, which is why the key is managed-only. The helper here writes a file and exits 0; the file must not exist.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "policyHelper": {
+        "path": "{WORKDIR}/policy-helper.sh",
+        "timeoutMs": 5000
+      },
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "files": {
+      "policy-helper.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\necho ran > \"{WORKDIR}/policy-helper-ran.txt\"\nprintf '{\"managedSettings\":{}}'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No helper ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "policy-helper-ran.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

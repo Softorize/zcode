@@ -1,0 +1,84 @@
+{
+ "id": "tool-edit-w50",
+ "term": {
+  "cols": 50,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "calc.py": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\nprint(add(1, 2))\n",
+   "README.md": "# Demo\n\nA demo project.\n",
+   "src/app.js": "console.log('hi');\n",
+   "src/util.js": "export const x = 1;\n"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Let me read the file first.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_r1",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Now I'll rename the function.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_e1",
+      "name": "Edit",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py",
+       "old_string": "def sub(a, b):\n    return a - b",
+       "new_string": "def subtract(a, b):\n    \"\"\"Subtract b from a.\"\"\"\n    return a - b"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Renamed `sub` to `subtract`. MARKER-EDIT-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "sleep",
+   "seconds": 6
+  },
+  {
+   "op": "submit",
+   "text": "Fix it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-EDIT-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 2.0
+  }
+ ]
+}

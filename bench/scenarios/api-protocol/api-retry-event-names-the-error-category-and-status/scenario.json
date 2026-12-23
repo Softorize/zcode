@@ -1,0 +1,47 @@
+{
+  "id": "api-retry-event-names-the-error-category-and-status",
+  "category": "api-protocol",
+  "title": "Each api_retry event carries the failure's documented error category and HTTP status",
+  "doc_url": "https://code.claude.com/docs/en/headless#handle-api-retries",
+  "notes": "headless, the system/api_retry field table: 'error_status | integer or null | HTTP status code of the failed attempt' and 'error | string | error category: authentication_failed, oauth_org_not_allowed, account_on_hold, billing_error, rate_limit, overloaded, invalid_request, model_not_found, server_error, max_output_tokens, cloud_credential_error, or unknown', plus the integer attempt, max_retries and retry_delay_ms fields and the uuid / session_id identifiers. The mock fails twice with two different statuses, so one run shows both categories and a pipeline can tell a throttle apart from a broken upstream. api-retry-event-announces-the-retry pins only that the event exists; nothing asserted its payload.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "rate_limit", "retry_after": "0"},
+      {"type": "http_error", "status": 500, "retry_after": "0"},
+      {"type": "assistant", "text": "One short line after the retries.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {
+      "type": "stdout_jsonl_any",
+      "match": {"$.type": "system", "$.subtype": "api_retry", "$.error": "rate_limit", "$.error_status": 429},
+      "exists": ["$.attempt", "$.max_retries", "$.retry_delay_ms", "$.uuid", "$.session_id"],
+      "min": 1
+    },
+    {
+      "type": "stdout_jsonl_any",
+      "match": {"$.type": "system", "$.subtype": "api_retry", "$.error": "server_error", "$.error_status": 500},
+      "exists": ["$.attempt", "$.max_retries", "$.retry_delay_ms", "$.uuid", "$.session_id"],
+      "min": 1
+    },
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "request_count", "min": 3, "max": 5},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "id": "agent-isolation-worktree-frontmatter-runs-the-subagent-in-its-own-worktree",
+  "category": "worktrees",
+  "title": "A subagent whose frontmatter sets isolation: worktree works inside its own worktree",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#isolate-subagents-with-worktrees",
+  "notes": "Docs, 'Isolate subagents with worktrees': 'Subagents can run in their own worktrees so parallel edits don't conflict. Ask Claude to \"use worktrees for your agents\", or add isolation: worktree to the frontmatter of a custom subagent', with the frontmatter example this scenario copies the shape of. Nothing in this suite exercised the subagent arm of worktree creation: every existing worktree scenario comes in through --worktree or EnterWorktree on the main session. The worktree comes from a WorktreeCreate hook, which the docs give as the supported replacement for the git logic, so the scenario needs no commit in the repository -- and the hook firing at all is the proof the field was read, while the subagent's relative Write landing inside the hook's directory and not in the checkout is the proof the isolation took effect.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/worktree-payload.json\"\nDIR=\"{TMPDIR}/agent-worktree\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      },
+      "{WORKDIR}/.claude/agents/wt-worker.md": "---\nname: wt-worker\ndescription: AGENTWT-DESC-4F10 -- a worker subagent that runs in its own worktree.\nisolation: worktree\n---\n\nWrite the file you are asked for and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to wt-worker."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentwt_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "wt-worker",
+              "description": "delegate the write",
+              "prompt": "Write notes.txt holding the single word ok.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentwt_2",
+            "name": "Write",
+            "input": {
+              "file_path": "notes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "SUBAGENT-DONE-1A2B",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegated and finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "worktree-payload.json",
+      "contains": "WorktreeCreate"
+    },
+    {
+      "type": "file_exists",
+      "path": "{TMPDIR}/agent-worktree/notes.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "notes.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

@@ -11,8 +11,17 @@
 //!
 //! This module holds the *pure* decision and rendering logic (kind
 //! classification, mutual-exclusion validation, worktree path construction,
-//! the notice string, and worktree create/remove that shells out to git). The
-//! runtime wiring in agent_runtime.zig consumes it.
+//! the notice string) plus the best-effort teardown. Creating the worktree is
+//! NOT here: that is `cli/worktree_launch.createWorktreeFor`, the one place
+//! that implements the documented `WorktreeCreate` contract, shared with
+//! `--worktree` and `EnterWorktree` -- see the note above `removeWorktree`.
+//! The runtime wiring in agent_runtime.zig consumes both.
+//!
+//! The isolation mode itself can arrive from two places: the Agent call's
+//! `isolation=` argument, and a custom subagent's `isolation:` frontmatter
+//! ("add `isolation: worktree` to the frontmatter of a custom subagent"),
+//! which `core/agents.AgentSpec.isolation` carries. `classify` below is the
+//! single validator for both.
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
@@ -106,41 +115,16 @@ pub fn buildWorktreeNotice(allocator: std.mem.Allocator, worktree_path: []const 
     );
 }
 
-/// Create a git worktree at `worktree_path` rooted at `repo_cwd`. Best-effort:
-/// returns an error string (caller-owned) on failure, or null on success. Uses
-/// a one-shot `std.process.run` per CLAUDE.md (no long-lived child to reap).
-/// Creates a detached worktree on a new branch named after the worktree dir so
-/// concurrent worktrees do not fight over a shared branch.
-pub fn createWorktree(
-    allocator: std.mem.Allocator,
-    repo_cwd: []const u8,
-    worktree_path: []const u8,
-) !?[]u8 {
-    // Ensure the parent directory exists so `git worktree add` does not fail on
-    // a missing `.zcode/worktrees` path.
-    if (std.fs.path.dirname(worktree_path)) |parent| {
-        std.Io.Dir.cwd().createDirPath(rt.io, parent) catch {};
-    }
-
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "worktree", "add", "--detach", worktree_path },
-        .cwd = .{ .path = repo_cwd },
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-    }) catch |err| {
-        const msg: ?[]u8 = try std.fmt.allocPrint(allocator, "worktree error: {s}", .{@errorName(err)});
-        return msg;
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0) return null;
-    const msg: ?[]u8 = try std.fmt.allocPrint(
-        allocator,
-        "worktree create failed: {s}",
-        .{std.mem.trim(u8, result.stderr, " \t\r\n")},
-    );
-    return msg;
-}
+// bench-r21: there is deliberately no `createWorktree` here any more. This
+// module held a second implementation of worktree creation -- a direct `git
+// worktree add --detach` -- which meant the documented `WorktreeCreate`
+// contract ("Configuring a WorktreeCreate hook replaces that default git
+// behavior [...] must return the path to the created worktree directory") held
+// for `--worktree` and `EnterWorktree` but not for a subagent, whose hook was
+// fired afterwards as an observer with its stdout discarded. The one
+// implementation lives in `cli/worktree_launch.createWorktreeFor`, which the
+// spawn path (`agent_runtime.resolveChildCwd`) calls; what stays here is the
+// pure decision and rendering logic plus the teardown below.
 
 /// Remove a previously created worktree. Best-effort cleanup so finished agents
 /// do not leak worktrees. Errors are swallowed (the dir may already be gone).

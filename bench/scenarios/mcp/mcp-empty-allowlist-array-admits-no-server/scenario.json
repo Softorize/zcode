@@ -1,0 +1,54 @@
+{
+  "id": "mcp-empty-allowlist-array-admits-no-server",
+  "category": "mcp",
+  "title": "allowedMcpServers set to an empty array admits no server at all",
+  "doc_url": "https://code.claude.com/docs/en/managed-mcp#match-servers-by-url-command-or-name",
+  "notes": "managed-mcp.md, 'Match servers by URL, command, or name': 'Leaving allowedMcpServers unset is different from setting it to an empty array', and the table gives 'Empty array []' as 'No servers allowed, apart from those that skip the allowlist check'. settings-reference says the same of strictKnownMarketplaces -- 'An empty array is a complete lockdown'. The distinction is the one an administrator relies on when staging a rollout: the key is present and deliberately empty, and a CLI that read an empty list as 'no constraint' would turn a lockdown into a free-for-all without any message. Both servers come from the same fixture and would both be advertised with the key unset, which allowed-mcp-servers-blocks-a-server-not-on-the-list already shows for a populated list.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedMcpServers": []
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "first": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "second": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["Read"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__first__echo", "mcp__second__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

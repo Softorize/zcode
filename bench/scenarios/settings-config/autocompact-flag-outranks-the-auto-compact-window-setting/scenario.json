@@ -1,0 +1,58 @@
+{
+  "id": "autocompact-flag-outranks-the-auto-compact-window-setting",
+  "category": "settings-config",
+  "title": "--autocompact 100k compacts at the flag's window, not the larger one in settings",
+  "doc_url": "https://code.claude.com/docs/en/model-config#set-the-auto-compact-window",
+  "notes": "model-config, Set the auto-compact window: 'For one launch: start Claude Code with the --autocompact flag ... The flag overrides a window set in any settings scope, including managed settings, without changing your saved setting', and the flag accepts 'a k or M suffix, such as 500k or 1M'. The mock reports 110,000 input tokens: under the 190,000-token window the settings file asks for, over the 100,000-token window the flag asks for. So a CLI that honours the flag compacts and the PreCompact(auto) hook runs, while one that keeps the settings window does not -- which is the paired assertion in auto-compact-window-env-outranks-the-autocompact-flag, where the same 110,000 tokens must NOT compact at a 190,000-token window.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 190000
+    },
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/precompact.json'\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/precompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash", "--autocompact", "100k"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_acflag_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 110000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "Compaction window reached.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "hook_fired", "path": "{WORKDIR}/precompact.log", "contains": "PreCompact"},
+    {"type": "file_contains", "path": "{WORKDIR}/precompact.json", "value": "\"trigger\":\"auto\""},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

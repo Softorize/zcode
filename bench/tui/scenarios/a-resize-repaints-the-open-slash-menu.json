@@ -1,0 +1,99 @@
+{
+  "id": "a-resize-repaints-the-open-slash-menu",
+  "title": "A resize while the slash-command menu is open repaints the menu at the new size",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "Typing /add opens the command menu with /add-dir in it; the typed text is only /add, so add-dir on the screen is the menu. The terminal is resized twice while the menu is open, and after each resize the menu entry must be on the screen again without a key being pressed. Escape then closes the menu and the session is still at a prompt.",
+  "timeout_sec": 200,
+  "term": {
+    "cols": 100,
+    "rows": 40
+  },
+  "setup": {
+    "git_init": true
+  },
+  "mock": {
+    "turns": []
+  },
+  "steps": [
+    {
+      "op": "ready",
+      "timeout_sec": 60
+    },
+    {
+      "op": "type",
+      "text": "/add"
+    },
+    {
+      "op": "expect",
+      "value": "add-dir",
+      "where": "screen",
+      "timeout_sec": 30
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "resize",
+      "cols": 60,
+      "rows": 20
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "expect",
+      "value": "add-dir",
+      "where": "screen",
+      "timeout_sec": 20
+    },
+    {
+      "op": "resize",
+      "cols": 140,
+      "rows": 50
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    },
+    {
+      "op": "expect",
+      "value": "add-dir",
+      "where": "screen",
+      "timeout_sec": 20
+    },
+    {
+      "op": "key",
+      "name": "escape"
+    },
+    {
+      "op": "key",
+      "name": "escape"
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 30
+    }
+  ],
+  "assertions": [
+    {
+      "type": "request_count",
+      "kind": "main",
+      "equals": 0,
+      "because": "nothing was submitted"
+    },
+    {
+      "type": "process_running",
+      "because": "a resize must not end the session"
+    },
+    {
+      "type": "no_unknown_escapes",
+      "max": 0
+    }
+  ]
+}

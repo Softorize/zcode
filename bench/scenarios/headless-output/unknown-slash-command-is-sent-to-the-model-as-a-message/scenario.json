@@ -1,0 +1,32 @@
+{
+  "id": "unknown-slash-command-is-sent-to-the-model-as-a-message",
+  "category": "headless-output",
+  "title": "An unmatched slash name in a print run is sent to the model as an ordinary message",
+  "doc_url": "https://code.claude.com/docs/en/errors#unknown-command",
+  "notes": "errors, under Unknown command: 'Claude Code answers an unmatched / name this way only in an interactive terminal session. In every other session, it sends the prompt to Claude as a normal message instead, with a note that the command didn't run and a list of commands Claude can run in the session. Those sessions include: -p runs.' A headless pipeline whose prompt came from a template that happened to start with a slash must therefore still get an answer rather than an Unknown command refusal, which is the opposite of what the interactive tier does with the same text. The assertion is that the typed name reached the request and the run succeeded; the note's wording is the reference's prose and is not read.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-no-such-command-7f31 summarise the repository"
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Treated as a message.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "/bench-no-such-command-7f31", "where": "messages", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

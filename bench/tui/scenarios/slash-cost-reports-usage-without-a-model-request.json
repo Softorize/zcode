@@ -1,0 +1,40 @@
+{
+  "id": "slash-cost-reports-usage-without-a-model-request",
+  "title": "/cost reports the session's token usage locally after a turn",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The mock reports a usage object the scenario itself chose, so the numbers on the screen are the scenario's own planted markers rather than anything either CLI authored. Both counts are deliberately under a thousand: a usage display is free to abbreviate larger figures (7777 renders as '7.8k'), and an assertion must not depend on which side of that line a CLI rounds. The second half of the check is that /cost costs nothing -- the turn count must not move -- and that the report can be dismissed, leaving the session usable.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-COST-TURN", "stop_reason": "end_turn",
+       "usage": {"input_tokens": 913, "output_tokens": 457}}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "One short turn please."},
+    {"op": "expect", "value": "BENCHTUI-COST-TURN", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/cost"},
+    {"op": "expect", "value": "913", "timeout_sec": 45},
+    {"op": "expect", "value": "457", "timeout_sec": 20},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "913",
+     "because": "/cost reports the input tokens the API reported"},
+    {"type": "output_contains", "value": "457",
+     "because": "/cost reports the output tokens the API reported"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "/cost is answered locally, so the turn count does not move"},
+    {"type": "process_running"}
+  ]
+}

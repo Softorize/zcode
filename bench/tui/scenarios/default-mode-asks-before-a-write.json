@@ -1,0 +1,38 @@
+{
+  "id": "default-mode-asks-before-a-write",
+  "title": "With no permission mode given, an interactive Write waits to be asked about",
+  "doc_url": "https://code.claude.com/docs/en/iam",
+  "notes": "The one scenario that passes NO --permission-mode, because the documented default is the thing under test: 'prompts for permission on first use of each tool' (docs/en/iam, Permission modes). Nothing is typed in answer, and after six quiet seconds the file must still not exist and the turn must still be its first request -- which is what 'it is waiting for a human' looks like from outside. A CLI whose real default auto-approves file edits fails here, and should.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the file now.",
+       "tool_use": [{"id": "toolu_default_1", "name": "Write",
+                     "input": {"file_path": "benchtui-unasked.txt",
+                               "content": "BENCHTUI-WROTE-WITHOUT-ASKING\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-SHOULD-NOT-REACH", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Create benchtui-unasked.txt for me."},
+    {"op": "expect", "value": "benchtui-unasked.txt", "timeout_sec": 90},
+    {"op": "sleep", "seconds": 6.0}
+  ],
+
+  "assertions": [
+    {"type": "file_not_exists", "path": "benchtui-unasked.txt",
+     "because": "the default mode asks before the first use of a tool"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "the turn is parked on a question, so no tool_result has gone back"},
+    {"type": "output_not_contains", "value": "BENCHTUI-SHOULD-NOT-REACH",
+     "because": "the second turn cannot have run while the first is waiting"},
+    {"type": "process_running"}
+  ]
+}

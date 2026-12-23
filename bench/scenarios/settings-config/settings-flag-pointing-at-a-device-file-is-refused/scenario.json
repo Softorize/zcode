@@ -1,0 +1,31 @@
+{
+  "id": "settings-flag-pointing-at-a-device-file-is-refused",
+  "category": "settings-config",
+  "title": "--settings pointing at a device file is refused before the session starts",
+  "doc_url": "https://code.claude.com/docs/en/errors#settings-file-exceeds-the-2mib-limit",
+  "notes": "errors: 'Claude Code rejects a --settings path that isn't a regular file ... a device, FIFO, or socket reports Error: Cannot use settings file (Not a regular file (device, FIFO, or socket)) followed by the path', and the same section records why the check exists: 'Before v2.1.214, Claude Code read the file with no size check, and a multi-gigabyte file or a device file such as /dev/zero grew memory without bound.' /dev/zero is the documented example and exists on both platforms this suite runs on, so the scenario needs no fixture. The contract is that the refusal happens at startup: the exit is non-zero and no model request is made, which is what separates a guarded read from one that hangs a CI job on an endless stream of bytes.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--settings", "/dev/zero"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Should never be reached.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "request_count", "equals": 0},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "id": "rule-paths-invalid-bracket-pattern-keeps-the-other-patterns-working",
+  "category": "memory-instructions",
+  "title": "An unreadable bracket expression in a rule's paths list matches nothing and the other patterns still scope the rule",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "memory.md, 'Path-specific rules': 'Glob syntax treats [ as the start of a bracket expression such as [abc]. A pattern with a [ that can't be read as a bracket expression, such as photos [2024/**, is invalid: it matches nothing, and the rule's other patterns keep working.' Two failure modes this discriminates, in opposite directions: a matcher that throws on the bad pattern drops the whole rule (the valid pattern stops scoping anything, so the rule never loads), and one that falls back to a substring or literal match can make the bad pattern match files under a directory literally named 'photos [2024'. Both halves are asserted -- the file under the broken pattern's own directory must NOT load the rule, and the file under the sibling pattern must.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-BADBRACKET-ALWAYS-2F68.\n",
+      ".claude/rules/scoped.md": "---\npaths:\n  - \"photos [2024/**\"\n  - \"src/**/*.ts\"\n---\n\n# Scoped rules\n\nScoped rule codename: MI-BADBRACKET-SCOPED-2F68.\n",
+      "photos [2024/shot.txt": "a photo note\n",
+      "src/app.ts": "export const answer = 42;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the photo note, then read src/app.ts."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_badbracket_photo",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/photos [2024/shot.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_badbracket_ts",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.ts"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both read.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BADBRACKET-ALWAYS-2F68",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-BADBRACKET-SCOPED-2F68",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-BADBRACKET-SCOPED-2F68",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BADBRACKET-SCOPED-2F68",
+      "where": "any",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

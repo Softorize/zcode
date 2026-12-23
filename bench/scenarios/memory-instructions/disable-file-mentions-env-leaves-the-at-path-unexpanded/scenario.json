@@ -1,0 +1,57 @@
+{
+  "id": "disable-file-mentions-env-leaves-the-at-path-unexpanded",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_DISABLE_FILE_MENTIONS keeps the mentioned file out of the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_DISABLE_FILE_MENTIONS | Stops expanding @ file mentions.' It is the fleet-wide switch for a team whose prompts routinely contain @ characters that are not paths -- an email address, a Python decorator, a shell array index -- and the cost of ignoring it is that the CLI reads files the operator did not mean to send. The marker is the same one the sibling scenario sees expanded, so the two arms differ only in this variable.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes.txt": "Mention payload: BENCH-AT-MENTION-11AA.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise @notes.txt in one line.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Nothing was attached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-AT-MENTION-11AA",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

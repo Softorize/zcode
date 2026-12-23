@@ -1,0 +1,51 @@
+{
+  "id": "legacy-model-remap-rewrites-a-retired-opus-id",
+  "category": "settings-config",
+  "title": "A retired Opus 4.1 id passed to --model is remapped to a current Opus on the Anthropic API",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: 'Set to 1 to prevent automatic remapping of Opus 4 and Opus 4.1 to the current Opus version on the Anthropic API' -- so with the variable unset the remap runs, which is what this scenario pins. The assertion deliberately does not name the current Opus id, because that id moves with each release: it asserts only that the request went out on some Opus model and not on the retired id the flag named. A CLI that forwards a retired id untouched gets a model-not-found error from a real provider, which is the failure this behaviour exists to prevent.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--model",
+      "claude-opus-4-1-20250805"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Remapped model checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "contains": "opus"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "not_equals": "claude-opus-4-1-20250805"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

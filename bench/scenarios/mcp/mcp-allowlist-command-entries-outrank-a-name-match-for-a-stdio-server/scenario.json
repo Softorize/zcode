@@ -1,0 +1,58 @@
+{
+  "id": "mcp-allowlist-command-entries-outrank-a-name-match-for-a-stdio-server",
+  "category": "mcp",
+  "title": "Once the allowlist has a serverCommand entry, a stdio server's allowed name is not enough",
+  "doc_url": "https://code.claude.com/docs/en/managed-mcp#how-a-server-is-evaluated",
+  "notes": "managed-mcp.md, 'How a server is evaluated', gives the table: a stdio server is 'Allowed when it matches' 'A serverCommand entry. A serverName match counts only when the allowlist contains no serverCommand entries.' Its 'Mixed name and command allowlist' walkthrough spells out the case this pins: a 'Stdio server named github with [\"node\", \"server.js\"]' is 'Blocked: stdio servers must match commands when command entries exist'. The warning on serverName says why -- 'the name is the label a user assigns ... so a user can call any server github' -- so a CLI that treated the two entry kinds as alternatives would let any local command in under a borrowed name, which is the exact bypass the command entry exists to close. The allowlist here names the loose server by name and the other server by command, and only the command match may count.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedMcpServers": [
+        {"serverName": "named"},
+        {"serverCommand": ["python3", "-I", "-u", "{WORKDIR}/mcp_server.py"]}
+      ]
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "other_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "named": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/other_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "bycommand": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__bycommand__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__named__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

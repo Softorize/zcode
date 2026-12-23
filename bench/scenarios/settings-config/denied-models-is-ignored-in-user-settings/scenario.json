@@ -1,0 +1,28 @@
+{
+  "id": "denied-models-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "deniedModels is a managed-only key and is ignored from user settings",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#deniedmodels",
+  "notes": "deniedModels: 'Scope: Managed. Claude Code ignores the key in user, project, and local settings and in --settings, with a warning.' A model block is a fleet policy, not something a developer's own file can impose -- and, read the other way, not something a checked-in repository can impose on whoever runs it. The benchmark cannot place a file in the system managed-settings directory, so this pins the scope half: the key is in user settings and names the session's own model, the run still goes out on that model, and the run still succeeds. A CLI that honoured the key from any file would refuse the model or swap it, and the request_model assertion would fail.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {"deniedModels": ["claude-sonnet-4-5-20250929", "sonnet"]}
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Model unchanged.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_model", "request_index": 0, "equals": "claude-sonnet-4-5-20250929"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

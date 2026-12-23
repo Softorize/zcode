@@ -1,0 +1,33 @@
+{
+  "id": "skill-listing-max-desc-chars-cuts-the-description",
+  "category": "skills-commands-agents",
+  "title": "skillListingMaxDescChars cuts a long skill description in the listing",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars",
+  "notes": "skillListingMaxDescChars: 'Each turn, Claude sees a listing of your skills that shows each skill's description and when_to_use text. This key caps how many characters of that text Claude Code shows per skill; longer text is cut at the cap.' The description plants two of the scenario's own markers, one inside the 48-character cap and one far past it, so the pair pins the cap itself rather than the listing: a CLI that ignored the key would send both, and one that dropped the skill would send neither. Sibling of skill-description-listed, which pins the uncapped default.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillListingMaxDescChars": 48
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-long/SKILL.md": "---\nname: bench-long\ndescription: HEAD-MARKER-A1 summarise the bench notes and then keep going for a while so the text runs well past the cap before it reaches TAIL-MARKER-Z9 at the very end.\n---\n\nBody of the bench-long skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello from the bench mock.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "HEAD-MARKER-A1", "where": "any"},
+    {"type": "request_marker_absent", "value": "TAIL-MARKER-Z9", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

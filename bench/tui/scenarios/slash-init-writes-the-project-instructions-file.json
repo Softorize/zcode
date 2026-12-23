@@ -1,0 +1,39 @@
+{
+  "id": "slash-init-writes-the-project-instructions-file",
+  "title": "/init runs as a prompt and the CLAUDE.md the model writes lands on disk",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/init Initialize project with a CLAUDE.md guide'. Nothing about what the command asks the model is asserted -- that prompt is each CLI's own text and must never be stored -- only that /init is routed into the agent loop at all and that the file the model then writes really appears. The mock answers with a Write whose content is the scenario's own marker, and acceptEdits is on so the edit does not park on a question. A CLI that answers /init locally with a notice never writes the file, and one that does not recognise it at all never gets as far as the Write. Nothing asserts that the literal '/init' is absent from the request: calibration showed the reference does send the typed line along with the expansion, which is a presentation choice rather than documented behaviour.",
+
+  "timeout_sec": 260,
+
+  "cli": {"permission_mode": "acceptEdits"},
+
+  "setup": {"git_init": true, "files": {"app.txt": "BENCHTUI-INIT-PROJECT-FILE\n"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the guide.",
+       "tool_use": [{"id": "toolu_init_1", "name": "Write",
+                     "input": {"file_path": "CLAUDE.md",
+                               "content": "# Guide\n\nBENCHTUI-INIT-WROTE-81\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-INIT-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/init"},
+    {"op": "expect", "value": "BENCHTUI-INIT-DONE", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "CLAUDE.md",
+     "because": "/init produces a project instructions file"},
+    {"type": "file_contains", "path": "CLAUDE.md", "value": "BENCHTUI-INIT-WROTE-81"},
+    {"type": "request_count", "kind": "main", "min": 2,
+     "because": "/init is a prompt command: it asks the model and reports the tool result"},
+    {"type": "process_running"}
+  ]
+}

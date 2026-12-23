@@ -1,0 +1,30 @@
+{
+  "id": "one-prompt-makes-one-model-request-by-default",
+  "title": "With no settings at all, one interactive prompt is one model request",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The only scenario in this tier that declares an EMPTY user_settings, which is how it asks for the CLI's real defaults instead of the tier's deterministic ones (see clis.SHARED_USER_SETTINGS). Every other scenario turns auto-memory off so a two-turn script cannot have its second turn eaten; this one is about what a fresh install does, where a second full-tool-set request per turn is a real cost and a real divergence.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true, "user_settings": {}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-DEFAULT-ONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Answer with the marker only."},
+    {"op": "expect", "value": "BENCHTUI-DEFAULT-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-DEFAULT-ONE"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "a default install must not spend a second full request per turn"},
+    {"type": "process_running"}
+  ]
+}

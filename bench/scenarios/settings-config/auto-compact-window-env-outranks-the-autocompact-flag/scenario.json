@@ -1,0 +1,56 @@
+{
+  "id": "auto-compact-window-env-outranks-the-autocompact-flag",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_AUTO_COMPACT_WINDOW wins over --autocompact on the same launch",
+  "doc_url": "https://code.claude.com/docs/en/model-config#set-the-auto-compact-window",
+  "notes": "model-config, Set the auto-compact window: 'In scripts and cloud environments: set CLAUDE_CODE_AUTO_COMPACT_WINDOW to a token count such as 200000 ... the variable takes precedence over the command, the flag, and the autoCompactWindow setting'. The flag here asks for a 100,000-token window and the variable for 190,000, and the mock reports 110,000 input tokens -- between the two. A CLI that lets the flag win compacts and the PreCompact(auto) hook writes its file; one that honours the documented precedence does not, so the absent file is the assertion. The mirror image, with the flag winning over a settings key, is autocompact-flag-outranks-the-auto-compact-window-setting.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/precompact.json'\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/precompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash", "--autocompact", "100k"],
+    "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "190000"}
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_acenv_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 110000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "No compaction happened.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/precompact.log"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/precompact.json"},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

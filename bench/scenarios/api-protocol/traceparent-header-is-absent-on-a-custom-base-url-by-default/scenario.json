@@ -1,0 +1,52 @@
+{
+  "id": "traceparent-header-is-absent-on-a-custom-base-url-by-default",
+  "category": "api-protocol",
+  "title": "No traceparent header reaches a custom base URL unless the operator asks for one",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_PROPAGATE_TRACEPARENT: 'By default, propagation is enabled only when connected directly to the Anthropic API.' A trace id is a correlation handle for whoever can read it, so sending one to an endpoint the operator has not opted in for would hand a third-party proxy a thread it can join requests on. This is the default half of the pair whose opt-in half is propagate-traceparent-env-adds-the-traceparent-header: the same run, the same custom base URL, no variable set, and no header. Tracing itself is the documented precondition (monitoring-usage.md, 'Traces (beta)': set CLAUDE_CODE_ENABLE_TELEMETRY=1 and CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1, then OTEL_TRACES_EXPORTER), so all three scenarios in this family turn it on and point the span exporter at the same loopback mock; only the propagate switch differs between them.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+      "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+      "OTEL_TRACES_EXPORTER": "otlp",
+      "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+      "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "{BASE_URL}/bench-otel/v1/traces",
+      "OTEL_METRICS_EXPORTER": "none",
+      "OTEL_LOGS_EXPORTER": "none"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Untraced reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_header",
+      "name": "traceparent",
+      "request_index": 0,
+      "absent": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

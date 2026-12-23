@@ -1,0 +1,83 @@
+{
+  "id": "deny-rule-matches-past-a-bare-xargs-wrapper",
+  "category": "permissions",
+  "title": "A bare xargs is stripped, so a deny rule for the inner command still refuses the call",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'Bare xargs is also stripped, so Bash(grep *) matches xargs grep pattern.' Stripping happens 'before matching Bash rules', so it governs deny as much as allow -- and the deny direction is the one with a consequence: a CLI that does not know xargs is a wrapper sees only the program name xargs, matches the allow rule written for it, and runs whatever the wrapper launches. The allow rule for xargs at user scope is what makes the call reachable at all, so the only thing that can refuse it is the deny rule reaching past the wrapper. The tool_result error flag is the oracle rather than a file on disk, because this platform's xargs runs its utility only once it has input.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(xargs:*)"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(touch:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create created.txt with touch, through xargs."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_xargs_bare",
+            "name": "Bash",
+            "input": {
+              "command": "xargs touch created.txt",
+              "description": "Touch a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "created.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_xargs_bare",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

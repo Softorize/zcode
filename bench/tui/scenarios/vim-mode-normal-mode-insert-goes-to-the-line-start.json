@@ -1,0 +1,42 @@
+{
+  "id": "vim-mode-normal-mode-insert-goes-to-the-line-start",
+  "title": "With vim mode on, Esc then I inserts at the start of the prompt line",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: vim mode is turned on by the editorMode setting, 'Esc or Ctrl+[' enters NORMAL mode from INSERT, and 'I' means 'Insert at beginning of line'. Three documented facts have to hold together for this to pass, which is why it is one scenario: Esc must switch modes rather than clear the draft (the non-vim meaning of the key), I must move to the very start of the line, and Enter from INSERT mode must still submit. The oracle is the request: the head has to arrive before the body, which is impossible if Esc cleared the input or if I was taken as a literal character.",
+
+  "timeout_sec": 240,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {"autoMemoryEnabled": false, "editorMode": "vim"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-VIM-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIVIMBODY"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "type", "text": "I"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUIVIMHEAD-"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-VIM-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUIVIMHEAD-BENCHTUIVIMBODY",
+     "because": "I inserted at the start of the line, so the head precedes the body"},
+    {"type": "process_running"}
+  ]
+}

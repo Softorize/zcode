@@ -1,0 +1,56 @@
+{
+  "id": "strict-plugin-only-customization-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "strictPluginOnlyCustomization in user settings does not hide the user's own skill",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#strictpluginonlycustomization",
+  "notes": "settings-reference lists strictPluginOnlyCustomization with Scope 'Managed': it blocks 'skills, agents, hooks and MCP servers from user and project sources' so that only plugin-delivered customization loads. Read from a user-writable file it would quietly remove the customization the same file asks for, and read from a project file a cloned repository could blank out a developer's own skills. The skill's description marker must still reach the request, which is the same observable skill-description-listed uses.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "strictPluginOnlyCustomization": true
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-strict/SKILL.md": "---\nname: bench-strict\ndescription: STRICT-SKILL-DESC-8A42 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nSTRICT-SKILL-BODY-1D90 is the body of the bench-strict skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Greeting.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "STRICT-SKILL-DESC-8A42",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

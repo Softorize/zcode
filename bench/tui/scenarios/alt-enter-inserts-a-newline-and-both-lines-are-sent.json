@@ -1,0 +1,38 @@
+{
+  "id": "alt-enter-inserts-a-newline-and-both-lines-are-sent",
+  "title": "Option-Enter inserts a newline, so one Enter sends both lines as one prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The 'Option key | Option+Enter' row of the multiline-input table, which the docs qualify with 'After enabling Option as Meta on macOS'. Option as Meta is exactly the ESC-prefix encoding the harness sends here (ESC then CR), so this drives the configured case rather than assuming a terminal mapping. Same conjunction oracle as the Ctrl-J scenario. The interesting failure it catches is a CLI that decodes ESC+CR as two separate keys, Esc then Enter, which clears or submits instead of inserting a newline.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-ALTENTER-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUI-ALTENTER-LINE-ONE-31"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "alt-enter"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUI-ALTENTER-LINE-TWO-32"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-ALTENTER-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "Option-Enter is a newline, not a submit"},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUI-ALTENTER-LINE-ONE-31\nBENCHTUI-ALTENTER-LINE-TWO-32",
+     "because": "both lines arrived in one prompt, separated by the inserted newline"},
+    {"type": "process_running"}
+  ]
+}

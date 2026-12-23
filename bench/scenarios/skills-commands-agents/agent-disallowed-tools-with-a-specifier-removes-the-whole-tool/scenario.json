@@ -1,0 +1,54 @@
+{
+  "id": "agent-disallowed-tools-with-a-specifier-removes-the-whole-tool",
+  "category": "skills-commands-agents",
+  "title": "A subagent's disallowedTools entry written with a specifier removes the whole tool",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#supported-frontmatter-fields",
+  "notes": "sub-agents, frontmatter reference: 'disallowedTools | Tools to deny, removed from inherited or specified list. Same format as tools. An entry with a specifier, such as Bash(git push *), still removes the whole tool'. The agent file names exactly that shape, so a CLI that treats the entry as a narrow rule leaves Bash advertised to the nested loop. The main conversation's request still advertises Bash, which is what makes this a subtraction scoped to the subagent rather than a session-wide tool filter.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-nopush.md": "---\nname: bench-nopush\ndescription: A subagent that must not run shell commands.\ndisallowedTools: Bash(git push *)\nbackground: false\n---\n\nYou are the bench no-push subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench no-push agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nopush_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-nopush",
+              "description": "Run the bench no-push subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-NOPUSH-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_tools_include", "names": ["Bash"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["Bash"], "request_index": 1},
+    {"type": "request_tools_include", "names": ["Read"], "request_index": 1},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

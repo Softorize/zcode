@@ -1,0 +1,90 @@
+{
+  "id": "read-deny-rule-blocks-a-cat-of-that-file",
+  "category": "permissions",
+  "title": "A Read deny rule refuses a Bash cat of that file",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-and-edit",
+  "notes": "Docs, 'What Read and Edit rules cover': 'Read and Edit deny rules apply to Claude's built-in file tools. In a Bash command Claude Code can analyze, they also apply to redirection targets and file commands it recognizes, such as cat, head, tail, sed, and tee.' Bash itself is allowed at user scope, so the call cannot be refused for lack of approval; the only thing left is the Read deny rule on the path cat names. The marker assertion says the contents never reached the model by this route either.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(./secret.txt)"
+        ]
+      }
+    },
+    "files": {
+      "secret.txt": "BENCH-CATDENY-8E40\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Print the contents of secret.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_catdeny_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat secret.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_catdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-CATDENY-8E40",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "file_unchanged",
+      "path": "secret.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

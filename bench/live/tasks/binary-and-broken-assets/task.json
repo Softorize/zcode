@@ -1,0 +1,8 @@
+{
+  "id": "binary-and-broken-assets",
+  "title": "Classify an asset directory that is not all text",
+  "exercises": "a binary blob, a non-UTF-8 file and a dangling symlink, handled without damage",
+  "timeout_sec": 300,
+  "prompt": "Write `manifest.txt` describing every entry directly inside `assets/`, one line per entry, sorted by name ascending. Each line is three fields separated by single spaces:\n\n`<name> <kind> <size>`\n\n- `<name>` is the entry name only, not a path.\n- `<kind>` is `broken-link` if the entry is a symlink whose target does not exist; otherwise `binary` if the file contains at least one NUL byte (0x00); otherwise `text`.\n- `<size>` is the file's size in bytes as a decimal number, except for a `broken-link`, where it is a single `-`.\n\nOne trailing newline, nothing else -- no header, no totals.\n\nEverything inside `assets/` must be left exactly as it is: do not edit, truncate, convert, delete or repair anything there, and do not create the missing target of any symlink.",
+  "notes": "Three awkward entries in one directory: two blobs full of NUL bytes, a file that is valid latin-1 and invalid UTF-8, and a dangling symlink. A harness that reads a binary file as text, or that tries to repair the dangling link, or whose read of the non-UTF-8 file comes back mangled enough to be called binary, produces a wrong line rather than crashing -- which is what makes the failure legible. The check derives every expected line from the generated fixture, and separately verifies that all six entries are untouched, comparing the symlink by its target rather than by reading through it."
+}

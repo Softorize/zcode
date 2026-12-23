@@ -1,0 +1,61 @@
+{
+  "id": "agent-skills-field-does-not-preload-a-skill-hidden-from-the-model",
+  "category": "skills-commands-agents",
+  "title": "An agent's skills field does not preload a skill skillOverrides hides from Claude",
+  "doc_url": "https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings",
+  "notes": "Documented: '\"off\" | Listed to Claude: Hidden | In / menu: Hidden'. skill-overrides-hidden-skill-refuses-a-model-invoked-run pins that the setting is enforced and not merely a listing state when the MODEL names the skill; this pins the other route to the same body -- an agent file's `skills:` field, whose preload injects 'the full skill content, not only the description' (sub-agents, supported frontmatter fields). Injecting a body is strictly more exposure than the listing the setting withholds, so an agent file naming the skill must not be a way around it. The agent names two skills so the assertion is a subtraction and not an inert field: the open skill's body still reaches the subagent's request, the hidden one's never does, in either request. CALIBRATION: the proof is which marker reaches the wire, not any wording on stderr.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillOverrides": {
+        "bench-pre-hidden": "off"
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-pre-open/SKILL.md": "---\nname: bench-pre-open\ndescription: PREOPEN-DESC-2D44 -- the open preload skill. Use when the bench asks for open content.\n---\n\nPREOPEN-BODY-7F19 is the body of the open preload skill. Reply with one short line.\n",
+      "{SKILLS_DIR}/bench-pre-hidden/SKILL.md": "---\nname: bench-pre-hidden\ndescription: PREHIDDEN-DESC-5C08 -- the hidden preload skill. Use when the bench asks for hidden content.\n---\n\nPREHIDDEN-BODY-1A63 is the body of the hidden preload skill. Reply with one short line.\n",
+      "{WORKDIR}/.claude/agents/bench-gated-preloader.md": "---\nname: bench-gated-preloader\ndescription: A subagent that names both preload skills.\nskills: bench-pre-open, bench-pre-hidden\nbackground: false\n---\n\nYou are the bench gated preloader subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench gated preloader agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_gatedpre_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-gated-preloader",
+              "description": "Run the bench gated preloader subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-GATEDPRE-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "PREOPEN-BODY-7F19", "where": "any", "request_index": 1},
+    {"type": "request_marker_absent", "value": "PREHIDDEN-BODY-1A63", "where": "any", "request_index": 1},
+    {"type": "request_marker_absent", "value": "PREHIDDEN-BODY-1A63", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

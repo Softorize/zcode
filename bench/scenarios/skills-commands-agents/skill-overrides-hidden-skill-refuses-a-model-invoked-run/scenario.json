@@ -1,0 +1,96 @@
+{
+  "id": "skill-overrides-hidden-skill-refuses-a-model-invoked-run",
+  "category": "skills-commands-agents",
+  "title": "A skill skillOverrides hides from Claude is refused when the model names it anyway",
+  "doc_url": "https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings",
+  "notes": "Documented: '\"user-invocable-only\" | Listed to Claude: Hidden | In / menu: Yes'. The companion scenario skill-overrides-name-only-hides-the-description pins the LISTING half of the same setting; this one pins the enforcement half, which is the half that matters -- a model can name a skill it was never listed (from a transcript, a repository file, or an earlier session), and the setting is a suggestion if naming it runs it. A second skill is left fully visible so the Skill tool is advertised either way: the refusal then has to be about the skill that was named, not about a tool that does not exist. CALIBRATION: the proof is the refused tool_result plus the body never reaching the model, not the wording of the refusal.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillOverrides": {
+        "bench-ov-hidden": "user-invocable-only"
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-ov-open/SKILL.md": "---\nname: bench-ov-open\ndescription: OPEN-DESC-3A71 -- summarise the open notes. Use when the user asks about open notes.\n---\n\nOPEN-BODY-8C25 is the body. Reply with one short line.\n",
+      "{SKILLS_DIR}/bench-ov-hidden/SKILL.md": "---\nname: bench-ov-hidden\ndescription: HIDDEN-DESC-6E90 -- summarise the hidden notes. Use when the user asks about hidden notes.\n---\n\nHIDDEN-BODY-4B17 is the body. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise the notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Skill"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ovhidden_1",
+            "name": "Skill",
+            "input": {
+              "skill": "bench-ov-hidden"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "I was not permitted to use that skill.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Skill"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-ov-open",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "HIDDEN-DESC-6E90",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ovhidden_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "HIDDEN-BODY-4B17",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

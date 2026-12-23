@@ -1,0 +1,41 @@
+{
+  "id": "ctrl-d-with-text-deletes-the-character-after-the-cursor",
+  "title": "Ctrl-D with text in the prompt deletes a character instead of exiting",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The second half of the documented Ctrl+D row: 'When the prompt has text, Ctrl+D deletes the character after the cursor instead' of exiting. This is the exact complement of ctrl-d-on-empty-input-exits, and the pair is what makes either meaningful -- one key, two documented behaviours chosen by whether the input is empty. The oracle has three parts: the process is still at a prompt (it did not take the exit branch), the request carries the line without its first character, and the line WITH that character reached no request at all. Ctrl-A goes first so the character after the cursor is a known one.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CTRLD-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "QBENCHTUI-CTRLD-KEPT-41"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-a"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-d"},
+    {"op": "expect_gone", "value": "QBENCHTUI-CTRLD-KEPT-41", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-CTRLD-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "process_running",
+     "because": "with text in the prompt Ctrl-D edits; it must not exit the session"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUI-CTRLD-KEPT-41",
+     "because": "the rest of the line survived"},
+    {"type": "request_no_marker", "where": "messages", "kind": "any",
+     "value": "QBENCHTUI-CTRLD-KEPT-41",
+     "because": "the character after the cursor was deleted, so the original line never went out"}
+  ]
+}

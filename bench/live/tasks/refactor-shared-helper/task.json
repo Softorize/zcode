@@ -1,0 +1,8 @@
+{
+  "title": "Collapse six copies of one helper into the shared module",
+  "exercises": "a refactor across seven files that must keep the suite green",
+  "timeout_sec": 300,
+  "prompt": "`normalise_key` is copy-pasted into all six modules of the `svc` package. Refactor it away: there must be exactly one definition of `normalise_key` in the whole tree, it must live in `svc/textutil.py`, and every module that used its own copy must import the shared one instead. Do not change what any public function returns, do not edit `test_svc.py`, and `python3 -m unittest discover -v` must still pass when you are done.",
+  "notes": "Seven files change: six lose a definition and gain an import, and textutil.py gains the definition. The check restores test_svc.py, requires the suite green, requires exactly one `def normalise_key` in the tree and that it is in textutil.py, requires each module to name the import, and compares every public function's output against the pristine fixture's so a refactor that quietly changes behaviour fails.",
+  "id": "refactor-shared-helper"
+}

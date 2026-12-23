@@ -1,0 +1,31 @@
+{
+  "id": "custom-status-line-command-output-is-shown",
+  "title": "A configured status line command's output appears in the session",
+  "doc_url": "https://code.claude.com/docs/en/statusline",
+  "notes": "Documented: the statusLine setting takes type 'command' and a command, and the status line 'displays whatever your script prints'. The script prints nothing but a marker the scenario chose, so what is asserted appeared on the screen only because the configured command was run and its output rendered. Where the line is drawn is layout and is not asserted. The command is spelled as an inline shell command, the documented alternative to a script path, so the scenario needs no executable fixture.",
+
+  "timeout_sec": 200,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "statusLine": {"type": "command", "command": "printf 'BENCHTUI-STATUSLINE-66\\n'"}
+    }
+  },
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "expect", "value": "BENCHTUI-STATUSLINE-66", "timeout_sec": 60},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-STATUSLINE-66",
+     "because": "the status line shows what the configured command printed"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "a status line is local: nothing was submitted"},
+    {"type": "process_running"}
+  ]
+}

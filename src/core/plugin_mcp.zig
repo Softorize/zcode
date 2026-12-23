@@ -92,15 +92,53 @@ fn findServer(servers: []mcp_config.ServerConfig, name: []const u8) ?*mcp_config
     return null;
 }
 
+/// Install a plugin manifest at USER scope -- `{HOME}/.zcode/plugins/<dir>`,
+/// with HOME pinned to the tmp root -- and return the session cwd, a SIBLING
+/// directory so the same plugin is not also discovered as a workspace plugin
+/// (which would double-count its servers).
+///
+/// User scope rather than `<cwd>/.zcode/plugins`, because a workspace-scope
+/// plugin can no longer be switched on from inside the workspace: every file
+/// that could do so (`<cwd>/.zcode/plugin_settings.json`, the project/local
+/// `settings.json`) ships with the repository, so
+/// `plugin_settings.effectiveEnabled` treats the workspace trust status as a
+/// ceiling and withholds the grant until `zcode trust allow`. These tests are
+/// about `collect`'s namespacing and path handling, not about trust, so they
+/// use the scope that needs none -- and pinning HOME also makes them
+/// deterministic, which relying on the ambient trust store never was (a tmp
+/// dir under `.zig-cache/tmp` resolves up to THIS repo's root).
+///
+/// Caller owns the returned cwd and must `deinit` the returned override.
+fn installUserPlugin(
+    allocator: std.mem.Allocator,
+    tmp: *testing.TmpDir,
+    dir: []const u8,
+    manifest: []const u8,
+    home_ov: *test_helpers.HomeOverride,
+) ![]u8 {
+    const home = try test_helpers.tmpDirCwd(allocator, tmp);
+    defer allocator.free(home);
+    home_ov.* = try test_helpers.HomeOverride.install(allocator, home);
+
+    const plugin_dir = try std.fmt.allocPrint(allocator, ".zcode/plugins/{s}", .{dir});
+    defer allocator.free(plugin_dir);
+    try tmp.dir.createDirPath(rt.io, plugin_dir);
+
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/plugin.json", .{plugin_dir});
+    defer allocator.free(manifest_path);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = manifest_path, .data = manifest });
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    return test_helpers.tmpDirPath(allocator, tmp, "proj");
+}
+
 test "plugin_mcp.collect: enabled plugin server is namespaced and command resolves under root" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/demo");
-    try tmp.dir.writeFile(rt.io, .{
-        .sub_path = ".zcode/plugins/demo/plugin.json",
-        .data =
+    var home_ov: test_helpers.HomeOverride = undefined;
+    const cwd = try installUserPlugin(allocator, &tmp, "demo",
         \\{
         \\  "name": "demo",
         \\  "version": "1.0.0",
@@ -108,15 +146,9 @@ test "plugin_mcp.collect: enabled plugin server is namespaced and command resolv
         \\    "db": { "transport": "stdio", "command": "./srv.sh" }
         \\  }
         \\}
-        ,
-    });
-
-    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    , &home_ov);
     defer allocator.free(cwd);
-
-    // A workspace plugin in an untrusted tmp dir defaults to disabled; toggle it
-    // on so collect (which skips disabled plugins) sees it.
-    try plugin_settings.setEnabled(allocator, cwd, .workspace, "demo@local", true);
+    defer home_ov.deinit();
 
     const servers = try collect(allocator, cwd);
     defer mcp_config.freeServerConfigs(allocator, servers);
@@ -177,10 +209,8 @@ test "plugin_mcp.collect: command escaping the plugin root with .. is rejected" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/demo");
-    try tmp.dir.writeFile(rt.io, .{
-        .sub_path = ".zcode/plugins/demo/plugin.json",
-        .data =
+    var home_ov: test_helpers.HomeOverride = undefined;
+    const cwd = try installUserPlugin(allocator, &tmp, "demo",
         \\{
         \\  "name": "demo",
         \\  "version": "1.0.0",
@@ -189,13 +219,9 @@ test "plugin_mcp.collect: command escaping the plugin root with .. is rejected" 
         \\    "ok":   { "transport": "stdio", "command": "./srv.sh" }
         \\  }
         \\}
-        ,
-    });
-
-    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    , &home_ov);
     defer allocator.free(cwd);
-
-    try plugin_settings.setEnabled(allocator, cwd, .workspace, "demo@local", true);
+    defer home_ov.deinit();
 
     const servers = try collect(allocator, cwd);
     defer mcp_config.freeServerConfigs(allocator, servers);
@@ -213,22 +239,16 @@ test "plugin_mcp.collect: server colliding with a user-registered name does not 
     // Plugin declares a server whose namespaced id is plugin:demo:db. A user
     // server named "db" (different name once namespaced) is merged after the
     // plugin scope, so even the bare-name path keeps the user entry winning.
-    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/demo");
-    try tmp.dir.writeFile(rt.io, .{
-        .sub_path = ".zcode/plugins/demo/plugin.json",
-        .data =
+    var home_ov: test_helpers.HomeOverride = undefined;
+    const cwd = try installUserPlugin(allocator, &tmp, "demo",
         \\{
         \\  "name": "demo",
         \\  "version": "1.0.0",
         \\  "mcpServers": { "db": { "command": "./plugin-srv.sh" } }
         \\}
-        ,
-    });
-
-    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    , &home_ov);
     defer allocator.free(cwd);
-
-    try plugin_settings.setEnabled(allocator, cwd, .workspace, "demo@local", true);
+    defer home_ov.deinit();
 
     // `mergeScopes` MOVES the plugin slice in (and frees it), so it must NOT be
     // freed separately here (that would double-free).

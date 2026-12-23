@@ -1,0 +1,56 @@
+{
+  "id": "output-style-frontmatter-name-replaces-the-file-name-as-the-style-name",
+  "category": "memory-instructions",
+  "title": "A frontmatter name renames an output style, so the file name selects nothing",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#create-a-custom-output-style",
+  "notes": "output-styles, 'Create a custom output style': 'The file name becomes the style name unless you set name in the frontmatter.' This is the 'unless' half. The file is bench-named.md and its frontmatter sets name: BenchNamed, so outputStyle: \"bench-named\" names no style that exists and the style's instructions must not be sent -- while the run itself still succeeds, because an unresolved style is not a startup failure. output-style-instructions-sent is the mirror: the same shape of file selected by the frontmatter name, whose marker does arrive. A CLI that fell back to the file name whenever the frontmatter named something else would apply styles an operator had deliberately renamed out of reach.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "outputStyle": "bench-named"
+    },
+    "files": {
+      ".claude/output-styles/bench-named.md": "---\nname: BenchNamed\ndescription: A bench harness style with its own name\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename MI-NAMEDSTYLE-7B41.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-NAMEDSTYLE-7B41",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "id": "edit-allow-rule-covers-a-tee-target-outside-the-working-directories",
+  "category": "permissions",
+  "title": "An Edit allow rule naming the path does cover a tee destination outside the working directories",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "Docs, 'Redirections': 'Claude Code also checks the files a tee command writes, including in a pipeline such as make | tee build.log. The check covers your Edit allow and deny rules, protected paths, and the working directories. An allow rule such as Bash(tee *) doesn't cover a destination outside the working directories.' The positive arm of tee-allow-rule-does-not-cover-a-target-outside-the-working-directories: the two differ only in whether an Edit rule NAMES the destination, so a CLI whose working-directory floor cannot be answered by a rule fails this one, and a CLI with no floor at all fails the other. The rule is written in the // form because 'the single leading slash anchors at the settings source, not the filesystem root'.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(tee:*)",
+          "Bash(echo:*)",
+          "Edit(/{TMPDIR}/**)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the build output in the parent directory's outside.log."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_teeedit_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-TEEEDIT-4C08 | tee {TMPDIR}/outside.log",
+              "description": "Record the output"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The output is recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_teeedit_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "{TMPDIR}/outside.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "disable-git-instructions-env-removes-the-git-status-snapshot",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS keeps the git status snapshot out of the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Docs, env-vars: 'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS | Set to 1 to remove built-in commit and PR workflow instructions and the git status snapshot from Claude's context', which 'Takes precedence over the includeGitInstructions setting when set'. The untracked file's NAME is the marker and nothing else in the run names it, so its absence is the snapshot's absence; git-status-snapshot-reaches-the-first-request is the control that the same shape of marker does arrive without the variable.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "BENCH-GITSTATUS-ENV-8F21.txt": "untracked\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-GITSTATUS-ENV-8F21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

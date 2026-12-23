@@ -1,0 +1,83 @@
+{
+ "id": "history-search",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "alpha prompt"
+  },
+  {
+   "op": "expect",
+   "value": "Done.",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "beta prompt"
+  },
+  {
+   "op": "expect",
+   "value": "Done.",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "two-turns",
+   "quiet": 1.5
+  },
+  {
+   "op": "key",
+   "name": "ctrl-r"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "search"
+  },
+  {
+   "op": "type",
+   "text": "alp"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "search-alp"
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "key",
+   "name": "up"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "up"
+  }
+ ]
+}

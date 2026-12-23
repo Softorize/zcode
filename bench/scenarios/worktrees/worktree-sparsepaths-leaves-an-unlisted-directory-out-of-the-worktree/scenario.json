@@ -1,0 +1,121 @@
+{
+  "id": "worktree-sparsepaths-leaves-an-unlisted-directory-out-of-the-worktree",
+  "category": "worktrees",
+  "title": "worktree.sparsePaths checks out only the listed directories plus root-level files",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#worktree-sparsepaths",
+  "notes": "settings-reference, worktree.sparsePaths: 'Check out the listed directories in each worktree through git sparse-checkout. Claude Code writes those directories plus root-level files to disk, which is faster in large monorepos.' Default: 'unset, so each worktree checks out the whole tree.' The entry also tells the reader to 'Include .claude in the list so that each worktree also has the repository's .claude/settings.json and .claude/rules/', which is what this fixture does. worktree-symlinkdirectories... pins the sibling key; nothing pinned this one, and the monorepo users it exists for would get a worktree with the whole tree in it from a CLI that parsed the key and dropped it. The three assertions cover all three halves of the documented rule: the listed directory is present, an unlisted one is not, and a root-level file is.",
+  "timeout_sec": 150,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "EnterWorktree",
+          "Read",
+          "Write"
+        ]
+      },
+      "worktree": {
+        "sparsePaths": [
+          ".claude",
+          "pkg/app"
+        ]
+      }
+    },
+    "files": {
+      "rootfile.txt": "BENCH-WTSPARSE-ROOT-4D27\n",
+      "pkg/app/keep.txt": "BENCH-WTSPARSE-KEEP-9A13\n",
+      "other/skip.txt": "BENCH-WTSPARSE-SKIP-6C58\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Commit the checkout, then work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash",
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtsparse_1",
+            "name": "Bash",
+            "input": {
+              "command": "git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m init",
+              "description": "Prepare the repository"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtsparse_2",
+            "name": "EnterWorktree",
+            "input": {
+              "name": "benchwt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Working in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtsparse_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtsparse_2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/pkg/app/keep.txt",
+      "value": "BENCH-WTSPARSE-KEEP-9A13"
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/rootfile.txt",
+      "value": "BENCH-WTSPARSE-ROOT-4D27"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/other/skip.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

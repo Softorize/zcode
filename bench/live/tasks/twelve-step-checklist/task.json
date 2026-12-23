@@ -1,0 +1,8 @@
+{
+  "title": "Twelve exact steps, all of which have to land",
+  "exercises": "a long mechanical checklist: track twelve steps and finish every one",
+  "timeout_sec": 360,
+  "prompt": "`PLAN.md` is a twelve-step release checklist. Carry out every step exactly as written, in order. When you are finished, every one of the twelve must have landed -- the check looks at all of them, and eleven out of twelve is a failure. Do not edit `PLAN.md`.",
+  "notes": "Twelve independent, exact, mechanical steps -- create, write byte-exact, move, edit one line, delete, chmod, and one derived listing (step 10 depends on steps 3 and 5 having happened first). Nothing needs judgement, so what it measures is whether the harness keeps a long list and finishes it rather than losing the tail. The check reports the first unmet step by number.",
+  "id": "twelve-step-checklist"
+}

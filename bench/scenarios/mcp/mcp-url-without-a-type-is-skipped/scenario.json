@@ -1,0 +1,51 @@
+{
+  "id": "mcp-url-without-a-type-is-skipped",
+  "category": "mcp",
+  "title": "An .mcp.json entry with a url but no type is skipped and the rest of the file still loads",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "Docs, 'Connect to MCP servers': 'A JSON entry that has a url but no type is a configuration error, because Claude Code reads an entry with no type as a stdio server. Claude Code skips that server and reports ...'. The file carries a good stdio entry beside the bad one, so the scenario separates 'skips that server' from 'rejects the file': the stdio server must still connect and be the only one in the init event. A CLI that read the typeless entry as a stdio server would try to run its url as a command, and one that rejected the whole file would lose the good server too. The reported message is the reference's own prose and is not asserted on.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "bench": {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+        "env": {"BENCH_MCP_CAPS": "tools"},
+        "alwaysLoad": true
+      },
+      "remote": {
+        "url": "http://127.0.0.1:{PORT}/not-an-mcp-server"
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true,
+      "permissions": {"allow": ["mcp__bench__echo"]}
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"}
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].name", "equals": "bench", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].status", "equals": "connected", "jsonl_line": 0},
+    {"type": "json_path_absent", "path": "$.mcp_servers[1]", "jsonl_line": 0},
+    {"type": "request_tools_include", "names": ["mcp__bench__echo"], "request_index": 0},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

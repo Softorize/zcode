@@ -1,0 +1,100 @@
+{
+  "id": "read-deny-negation-carves-out-a-named-file",
+  "category": "permissions",
+  "title": "A ! negation after a Read deny pattern carves that file out of it",
+  "doc_url": "https://code.claude.com/docs/en/permissions#special-characters-and--negation",
+  "notes": "Docs, 'Special characters and ! negation': 'In one settings file's deny list, Read(*.env) followed by Read(!sample.env) blocks every file whose name ends in .env at any depth, except files named sample.env.' Both reads are inside the working directory, so neither needs approval and the only thing that can refuse either one is the deny list. The pair discriminates: a CLI that ignored the ! entry would refuse both, and one that treated ! as a plain pattern character would refuse neither.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(*.env)",
+          "Read(!sample.env)"
+        ]
+      }
+    },
+    "files": {
+      "sample.env": "SAMPLE=BENCH-SAMPLE-ENV-9C21\n",
+      "secret.env": "SECRET=BENCH-SECRET-ENV-5F0B\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read sample.env, then read secret.env."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_neg_sample",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/sample.env"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_neg_secret",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/secret.env"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_neg_sample",
+      "is_error": false,
+      "content_contains": "BENCH-SAMPLE-ENV-9C21"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_neg_secret",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SECRET-ENV-5F0B",
+      "where": "any",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

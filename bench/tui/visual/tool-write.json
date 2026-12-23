@@ -1,0 +1,62 @@
+{
+ "id": "tool-write",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Creating the file.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_w1",
+      "name": "Write",
+      "input": {
+       "file_path": "{WORKDIR}/notes.txt",
+       "content": "line one\nline two\nline three\n"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Created notes.txt. MARKER-WRITE-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Create it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-WRITE-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

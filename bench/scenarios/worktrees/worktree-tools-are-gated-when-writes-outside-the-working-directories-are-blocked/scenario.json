@@ -1,0 +1,78 @@
+{
+  "id": "worktree-tools-are-gated-when-writes-outside-the-working-directories-are-blocked",
+  "category": "worktrees",
+  "title": "blockWritesOutsideWorkingDirectories gates EnterWorktree",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#claude-has-no-enterworktree-tool",
+  "notes": "Documented: 'Once the key is on, Claude Code removes both worktree tools or refuses calls to them' (worktrees, 'Claude has no EnterWorktree tool'; the same sentence appears under EnterWorktree in the tools reference). Either arm satisfies the documentation, so the assertion is on the outcome both arms share: the call does not succeed and no worktree appears on disk. That is the fail-closed half of the key -- a worktree is a second checkout outside the session's working directories, so a session that can create one has walked around the very boundary the key sets. EnterWorktree is named in --tools so the run is not merely one where the tool was never offered.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "blockWritesOutsideWorkingDirectories": true,
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wt_enter",
+            "name": "EnterWorktree",
+            "input": {}
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "I cannot enter a worktree here.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wt_enter",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".claude/worktrees"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

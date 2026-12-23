@@ -1,0 +1,49 @@
+{
+  "id": "dot-claude-agents-md-loads",
+  "category": "memory-instructions",
+  "title": "A .claude/AGENTS.md is read when the repository has no CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md",
+  "notes": "memory, 'When Claude Code reads AGENTS.md', at session start: 'every AGENTS.md and .claude/AGENTS.md in your working directory and the directories above it'. project-claude-md-in-dot-claude pins the .claude/ location for CLAUDE.md and agents-md-loads-when-there-is-no-claude-md pins the repository-root AGENTS.md; the .claude/ location for AGENTS.md is the combination neither covers, and it is where a repository that keeps its agent configuration out of the root puts the file.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/AGENTS.md": "# Bench repo\n\nProject codename DOTCLAUDE-AGENTS-3A78. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "DOTCLAUDE-AGENTS-3A78",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "id": "slash-clear-drops-the-previous-turn",
+  "title": "/clear starts a fresh conversation, so the next request carries no earlier turn",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The oracle is the second request's own body: BENCHTUI-FORGOTTEN-66 was planted in the first prompt and must be absent from request #2. Asserting it left the screen would only prove a repaint; asserting it left the conversation proves the documented 'clear conversation history'.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-HEARD-ONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-HEARD-TWO", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Remember BENCHTUI-FORGOTTEN-66 for later."},
+    {"op": "expect", "value": "BENCHTUI-HEARD-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/clear"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "ready", "timeout_sec": 45},
+    {"op": "submit", "text": "Say the second marker."},
+    {"op": "expect", "value": "BENCHTUI-HEARD-TWO", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_marker", "request_index": 0, "where": "messages",
+     "value": "BENCHTUI-FORGOTTEN-66",
+     "because": "the first turn did carry it, so the second one's absence means something"},
+    {"type": "request_no_marker", "request_index": 1, "where": "messages",
+     "value": "BENCHTUI-FORGOTTEN-66",
+     "because": "/clear starts a new conversation"},
+    {"type": "process_running"}
+  ]
+}

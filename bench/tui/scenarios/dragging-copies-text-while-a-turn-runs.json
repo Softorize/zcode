@@ -1,0 +1,104 @@
+{
+  "id": "dragging-copies-text-while-a-turn-runs",
+  "title": "Dragging selects and copies transcript text while a turn runs",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The clipboard command is a stand-in on PATH that writes a file. The turn must survive the drag.",
+  "timeout_sec": 150,
+  "scored": false,
+  "unscored_reason": "Mouse reporting is a renderer choice, so the raw mouse bytes this sends mean something only to a CLI that asked for them.",
+  "term": {
+    "cols": 100,
+    "rows": 30
+  },
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/bin/pbcopy": {
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/clip.txt\"\n",
+        "mode": "0755"
+      },
+      "{WORKDIR}/bin/xclip": {
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/clip.txt\"\n",
+        "mode": "0755"
+      }
+    }
+  },
+  "cli": {
+    "env": {
+      "PATH": "{WORKDIR}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "- row 001 of the long reply\n- row 002 of the long reply\n- row 003 of the long reply\n- row 004 of the long reply\n- row 005 of the long reply\n- row 006 of the long reply\n- row 007 of the long reply\n- row 008 of the long reply\n- row 009 of the long reply\n- row 010 of the long reply\n- row 011 of the long reply\n- row 012 of the long reply\n- row 013 of the long reply\n- row 014 of the long reply\n- row 015 of the long reply\n- row 016 of the long reply\n- row 017 of the long reply\n- row 018 of the long reply\n- row 019 of the long reply\n- row 020 of the long reply\n- row 021 of the long reply\n- row 022 of the long reply\n- row 023 of the long reply\n- row 024 of the long reply\n- row 025 of the long reply\n- row 026 of the long reply\n- row 027 of the long reply\n- row 028 of the long reply\n- row 029 of the long reply\n- row 030 of the long reply\n- row 031 of the long reply\n- row 032 of the long reply\n- row 033 of the long reply\n- row 034 of the long reply\n- row 035 of the long reply\n- row 036 of the long reply\n- row 037 of the long reply\n- row 038 of the long reply\n- row 039 of the long reply\n- row 040 of the long reply\n- row 041 of the long reply\n- row 042 of the long reply\n- row 043 of the long reply\n- row 044 of the long reply\n- row 045 of the long reply\n- row 046 of the long reply\n- row 047 of the long reply\n- row 048 of the long reply\n- row 049 of the long reply\n- row 050 of the long reply\n- row 051 of the long reply\n- row 052 of the long reply\n- row 053 of the long reply\n- row 054 of the long reply\n- row 055 of the long reply\n- row 056 of the long reply\n- row 057 of the long reply\n- row 058 of the long reply\n- row 059 of the long reply\n- row 060 of the long reply\n- row 061 of the long reply\n- row 062 of the long reply\n- row 063 of the long reply\n- row 064 of the long reply\n- row 065 of the long reply\n- row 066 of the long reply\n- row 067 of the long reply\n- row 068 of the long reply\n- row 069 of the long reply\n- row 070 of the long reply\n- row 071 of the long reply\n- row 072 of the long reply\n- row 073 of the long reply\n- row 074 of the long reply\n- row 075 of the long reply\n- row 076 of the long reply\n- row 077 of the long reply\n- row 078 of the long reply\n- row 079 of the long reply\n- row 080 of the long reply",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "slow",
+        "delay_ms": 1500,
+        "text": "MARK-SLOW-DONE",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "ready",
+      "timeout_sec": 60
+    },
+    {
+      "op": "submit",
+      "text": "Long list."
+    },
+    {
+      "op": "expect",
+      "value": "row 080",
+      "timeout_sec": 60
+    },
+    {
+      "op": "quiet",
+      "seconds": 1.0,
+      "timeout_sec": 20
+    },
+    {
+      "op": "submit",
+      "text": "Slow one."
+    },
+    {
+      "op": "expect",
+      "value": "esc to interrupt",
+      "where": "screen",
+      "timeout_sec": 20
+    },
+    {
+      "op": "type",
+      "text": "\u001b[<0;1;10M\u001b[<32;40;11M\u001b[<32;60;12M\u001b[<0;60;12m"
+    },
+    {
+      "op": "expect_file",
+      "path": "clip.txt",
+      "timeout_sec": 10
+    },
+    {
+      "op": "expect",
+      "value": "MARK-SLOW-DONE",
+      "timeout_sec": 60
+    }
+  ],
+  "assertions": [
+    {
+      "type": "file_contains",
+      "path": "clip.txt",
+      "value": "of the long reply"
+    },
+    {
+      "type": "no_unknown_escapes",
+      "max": 0
+    },
+    {
+      "type": "process_running"
+    }
+  ]
+}

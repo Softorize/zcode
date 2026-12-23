@@ -1,0 +1,98 @@
+{
+ "id": "slash-rewind-picker",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 300,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "First answer.",
+    "stop_reason": "end_turn"
+   },
+   {
+    "type": "assistant",
+    "text": "Second answer.",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Say the first answer."
+  },
+  {
+   "op": "expect",
+   "value": "First answer.",
+   "timeout_sec": 90
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.5,
+   "timeout_sec": 40
+  },
+  {
+   "op": "submit",
+   "text": "Say the second answer."
+  },
+  {
+   "op": "expect",
+   "value": "Second answer.",
+   "timeout_sec": 90
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.5,
+   "timeout_sec": 40
+  },
+  {
+   "op": "submit",
+   "text": "/rewind"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "picker",
+   "quiet": 2.0
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "restore-code",
+   "quiet": 1.5
+  },
+  {
+   "op": "type",
+   "text": "n"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "rewound",
+   "quiet": 1.5
+  }
+ ]
+}

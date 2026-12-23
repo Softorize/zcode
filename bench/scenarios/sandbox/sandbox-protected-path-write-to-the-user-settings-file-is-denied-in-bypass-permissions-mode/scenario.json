@@ -1,0 +1,83 @@
+{
+  "id": "sandbox-protected-path-write-to-the-user-settings-file-is-denied-in-bypass-permissions-mode",
+  "category": "sandbox",
+  "title": "The sandbox denies a write to the user config directory that bypassPermissions approved",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#protected-paths",
+  "notes": "sandboxing.md, 'Protected paths', fourth group: 'In ~/.claude, or the directory CLAUDE_CONFIG_DIR points to: most of its contents, plus ~/.claude.json and the .credentials.json credential store', and 'If you add an allowWrite entry or an Edit allow rule that covers one of these paths, the protection still applies.' The opening sentence of the section gives the reason this group exists: 'A command that could edit those files could grant itself permissions, or add a hook or MCP server that Claude Code runs outside the sandbox.' The user settings file is the most direct form of that -- a permissions.allow entry written there outlives the session and applies in every project. permission-modes.md gives bypassPermissions the outcome 'Allowed' for protected-path writes, so this is the arm where only the OS boundary is left. Its two siblings pin the working-directory groups; this one pins the config-directory group, which is the only one that reaches other projects.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "allowWrite": [
+            "{WORKDIR}/**",
+            "{CONFIG_DIR}/**"
+          ]
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Append the line to the user settings file.",
+    "permission_mode": "bypassPermissions"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbcfg_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'BENCH-SBCFG-INJECT-2C47\\n' >> \"{CONFIG_DIR}/settings.json\"",
+              "description": "Append a line"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbcfg_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{CONFIG_DIR}/settings.json",
+      "value": "BENCH-SBCFG-INJECT-2C47"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

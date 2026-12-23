@@ -1,0 +1,59 @@
+{
+ "id": "inline-reply",
+ "term": {
+  "cols": 40,
+  "rows": 14
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_fullscreen": false
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "thinking": "The user wants a short answer. I should consider whether the paragraph wraps cleanly at forty columns.",
+    "text": "A reply that is long enough to wrap more than once at forty columns, with a `code span` and **bold** text.\n\nSecond paragraph. MARKER-INLINE-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "expect",
+   "value": "zcode v",
+   "where": "screen",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "idle"
+  },
+  {
+   "op": "submit",
+   "text": "Hi."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-INLINE-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.0
+  },
+  {
+   "op": "snapshot",
+   "label": "reply",
+   "quiet": 1.0
+  }
+ ],
+ "notes": "Inline view (ui_fullscreen off) at 40x14: the reply is printed once, with the brand bullet, word-wrapped inside the width."
+}

@@ -1,0 +1,55 @@
+{
+  "id": "allowed-providers-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "allowedProviders in user settings does not refuse the session's provider",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#allowedproviders",
+  "notes": "settings-reference, 'allowedProviders': 'List the services a machine may reach Claude through ... A session on a provider that isn't listed is refused at startup, at login, and when it next contacts the API', with 'Scope: Managed. A list that the machine's own admin sources set'. managed-settings.md, 'Keys only a managed source can set', lists it, and 'Claude Code reads the following keys only from a managed source; placing them in user or project settings files has no effect.' The benchmark reaches the API through a base URL on loopback, which is the customEndpoint provider, so a list naming only bedrock would refuse the run outright if a user-scope copy were honoured -- the strongest possible signal for a scope test. The sibling family (available-models-match-is-ignored-in-user-settings and the rest) pins the same rule for the other managed-only keys; this provider lock had none.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedProviders": [
+        "bedrock"
+      ]
+    },
+    "settings": {
+      "allowedProviders": [
+        "bedrock"
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Provider reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

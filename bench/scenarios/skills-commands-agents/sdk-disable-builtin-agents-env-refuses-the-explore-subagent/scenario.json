@@ -1,0 +1,70 @@
+{
+  "id": "sdk-disable-builtin-agents-env-refuses-the-explore-subagent",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS refuses an Agent call for a built-in subagent type",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS | Disables all built-in subagent types in non-interactive mode.' It is the variable an SDK host sets when the only subagents it wants are the ones it shipped itself, and it is a wider switch than CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: every built-in type goes, not just Explore and Plan. The two therefore have to be read separately -- a CLI that implemented one and not the other would leave half the lockdown unenforced -- and the Explore type is the one both can be asked about, with the control scenario showing it answering when neither variable is set.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Explore the repository.",
+    "env": {
+      "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_explore_3",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "Explore",
+              "description": "explore the repository",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The subagent type is unavailable.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_explore_3",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "question-mark-after-text-is-inserted-not-a-help-toggle",
+  "title": "A question mark typed after text is inserted as a character, not read as the help toggle",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The qualification on the quick-commands row for '?': 'Toggle the shortcut help panel' applies on EMPTY input, and 'Typing ? when the input already contains text inserts the character'. That makes '?' the one quick-command prefix with a wire oracle, because the discriminating case produces a prompt whose exact text is known: a CLI that treats '?' as a toggle whatever the input holds sends the question without its question mark, which the request marker catches. The help panel itself is deliberately not asserted -- it is each CLI's own prose, and the README's ground rules forbid that.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-QMARK-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "is BENCHTUIQMARK81 a word"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "?"},
+    {"op": "expect", "value": "is BENCHTUIQMARK81 a word?", "where": "screen",
+     "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-QMARK-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "is BENCHTUIQMARK81 a word?",
+     "because": "with text already in the input the question mark is a character"},
+    {"type": "process_running"}
+  ]
+}

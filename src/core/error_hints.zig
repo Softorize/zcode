@@ -18,7 +18,7 @@ pub fn describeUiError(err: anyerror) ?[]const u8 {
         error.OutOfMemory => "out of memory — try /compact to trim history, or restart zcode",
         error.BrokenPipe => "pipe closed by the reader — expected when piping to `head` etc, usually safe to ignore",
         error.ConnectionRefused => "connection refused — is the server running? check base_url in config",
-        error.ConnectionTimedOut, error.ConnectionTimeout => "connection timed out — check network, or raise provider_timeout_ms in config",
+        error.ConnectionTimedOut, error.ConnectionTimeout => "the connection went quiet — check network, or raise provider_timeout_ms (an idle budget, not a cap on how long a reply may take)",
         error.NetworkUnreachable => "network unreachable — check VPN / connectivity",
         error.DnsResolutionFailed => "DNS lookup failed — check connectivity, or use an IP in base_url",
         error.SslError => "SSL/TLS error - behind a TLS proxy? set CURL_CA_BUNDLE or SSL_CERT_FILE to your CA bundle, or run /doctor",

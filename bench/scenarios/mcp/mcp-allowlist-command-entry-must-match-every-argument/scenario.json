@@ -1,0 +1,56 @@
+{
+  "id": "mcp-allowlist-command-entry-must-match-every-argument",
+  "category": "mcp",
+  "title": "A serverCommand allowlist entry matches only the exact argument vector",
+  "doc_url": "https://code.claude.com/docs/en/managed-mcp#how-servercommand-entries-match",
+  "notes": "managed-mcp.md, 'How serverCommand entries match': 'A serverCommand entry holds the command and its arguments as one array ... Commands match exactly. Every argument, in order.' The page spells out the two near-misses that must not match -- a dropped argument and an added one -- and the reason is the whole point of preferring serverCommand over serverName: 'To enforce which servers actually run, add serverCommand or serverUrl entries.' A matcher that compared only the program, or treated the entry as a prefix, would let a user append an argument that changes what the interpreter loads and still pass the policy. Both servers here come from the same fixture and differ only by one trailing argument, so the exact-match rule is the only thing that can separate them.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedMcpServers": [
+        {"serverCommand": ["python3", "-I", "-u", "{WORKDIR}/mcp_server.py"]}
+      ]
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "exact": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "extraarg": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py", "--bench-extra"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__exact__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__extraarg__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

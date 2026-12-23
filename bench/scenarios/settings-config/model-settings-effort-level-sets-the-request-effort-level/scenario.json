@@ -1,0 +1,51 @@
+{
+  "id": "model-settings-effort-level-sets-the-request-effort-level",
+  "category": "settings-config",
+  "title": "modelSettings.<model>.effortLevel puts that level on the request",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#modelsettings",
+  "notes": "settings-reference, modelSettings: 'Save an effort level for each model you use ... object mapping a model name to an object with any of these fields: effortLevel: one of \"low\", \"medium\", \"high\", or \"xhigh\"', and 'A model's effortLevel here takes precedence over the top-level effortLevel in the same settings file.' effort-level-setting-sets-the-request-effort-level pins the top-level key; the per-model map is the one the /effort and /model pickers actually write, so it is what a developer's settings file holds in practice and what a fleet inherits, and it had no reader in this suite. The model is claude-opus-5 because the parameter is only on the request for a model with effort levels.",
+  "model": "claude-opus-5",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "modelSettings": {
+        "claude-opus-5": {
+          "effortLevel": "low"
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Effort checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "equals": "low",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

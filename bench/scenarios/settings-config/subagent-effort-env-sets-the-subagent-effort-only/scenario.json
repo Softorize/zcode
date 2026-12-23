@@ -1,0 +1,78 @@
+{
+  "id": "subagent-effort-env-sets-the-subagent-effort-only",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_SUBAGENT_EFFORT sets the effort level of the subagent's request only",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_SUBAGENT_EFFORT | The default effort level for subagents and workflow agents: low, medium, high, xhigh, or max. It doesn't apply to forks, forked skills, or teammates.' The paired assertions are what the word 'subagent' in that row means: the nested request carries the level and the main conversation's request does not, so a CLI that read the variable into the global effort setting fails on the second assertion. subagent-model-env-sets-the-subagent-model is the same shape for the model. Calibration: on claude-opus-5 the main conversation already carries a default effort level, so the main-request assertion pins that it is NOT the subagent level rather than that the parameter is missing -- which is still the whole claim of the variable's row.",
+  "model": "claude-opus-5",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-subeffort.md": "---\nname: bench-subeffort\ndescription: A subagent used to check the effort level.\nbackground: false\n---\n\nYou are the bench subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench subeffort agent.",
+    "env": {
+      "CLAUDE_CODE_SUBAGENT_EFFORT": "low"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_subeff_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-subeffort",
+              "description": "Run the bench subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBEFFORT-REPLY-2D47",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "equals": "low",
+      "request_index": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "request_index": 0,
+      "not_equals": "low"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

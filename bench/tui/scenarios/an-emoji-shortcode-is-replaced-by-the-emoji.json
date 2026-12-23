@@ -1,0 +1,37 @@
+{
+  "id": "an-emoji-shortcode-is-replaced-by-the-emoji",
+  "title": "A complete emoji shortcode is replaced by the emoji before the prompt is sent",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented under Emoji shortcodes: 'Type a complete shortcode such as :heart: and Claude Code replaces it with the emoji as soon as you type the closing :'. The shortcode and its emoji are the docs' own worked example, so naming both is public-docs vocabulary rather than either CLI's prose. The oracle is a pair on the wire that cannot both hold by accident: the emoji character is in the prompt and the literal shortcode is in no request at all, so a CLI that leaves the text alone fails the negative and one that deletes the token without substituting fails the positive. The shortcode follows a space, which is the position the docs require for it to be recognised. The closing colon is typed as a step of its own: the docs make the substitution a reaction to THAT keystroke, and a first draft that sent the whole shortcode in one write did not trigger it on the reference.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-EMOJI-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIEMOJI64 :heart"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "type", "text": ":"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "snapshot", "label": "after-closing-colon"},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-EMOJI-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIEMOJI64 ❤",
+     "because": "the closing colon substituted the emoji in place"},
+    {"type": "request_no_marker", "where": "messages", "kind": "any", "value": ":heart:",
+     "because": "the literal shortcode was replaced, not forwarded"},
+    {"type": "process_running"}
+  ]
+}

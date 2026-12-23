@@ -1,0 +1,58 @@
+{
+  "id": "worktreecreate-hook-replaces-the-default-git-worktree",
+  "category": "worktrees",
+  "title": "A WorktreeCreate hook supplies the worktree and the session runs in it",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, WorktreeCreate: the event runs when a session starts with --worktree, 'configuring a WorktreeCreate hook replaces that default git behavior', the hook reads the worktree 'name' from its stdin payload, and 'the hook must return the path to the created worktree directory' as the last non-empty line of stdout -- which Claude Code then uses as the working directory for the isolated session. The hook here makes the directory itself, so the scenario needs no commit in the repo and does not depend on git worktree at all. A relative Write therefore has to land inside the hook's directory; a CLI that ignored the hook would create the file in the main checkout.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Write"]},
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [{"type": "command", "command": "{WORKDIR}/make-worktree.sh"}]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/worktree-payload.json\"\nNAME=$(sed -n 's/.*\"name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"{WORKDIR}/worktree-payload.json\" | head -n 1)\nDIR=\"{TMPDIR}/copy-of-$NAME\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": ["--worktree", "benchwt"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wt1", "name": "Write", "input": {"file_path": "notes.txt", "content": "ok\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Written.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "hook_fired", "path": "worktree-payload.json", "contains": "WorktreeCreate"},
+    {"type": "file_contains", "path": "worktree-payload.json", "value": "benchwt"},
+    {"type": "file_exists", "path": "{TMPDIR}/copy-of-benchwt/notes.txt"},
+    {"type": "file_not_exists", "path": "notes.txt"},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

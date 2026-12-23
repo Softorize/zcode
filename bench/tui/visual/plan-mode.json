@@ -1,0 +1,52 @@
+{
+ "id": "plan-mode",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Here is the plan.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_p1",
+      "name": "ExitPlanMode",
+      "input": {
+       "plan": "# Plan\n\n1. Read the code\n2. Change `calc.py`\n3. Run the tests\n"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "OK.",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Plan it."
+  },
+  {
+   "op": "snapshot",
+   "label": "plan",
+   "quiet": 3.0
+  }
+ ],
+ "cli": {
+  "permission_mode": "plan"
+ }
+}

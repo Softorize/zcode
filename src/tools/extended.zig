@@ -26,12 +26,15 @@ pub const parseDomainList = web_mod.parseDomainList;
 // -- Task management --
 pub const taskCreate = task_mod.taskCreate;
 pub const taskCreateWithOptions = task_mod.taskCreateWithOptions;
+pub const taskCreateWithOptionsDetailed = task_mod.taskCreateWithOptionsDetailed;
+pub const TaskCreateOutcome = task_mod.CreateOutcome;
 pub const taskGet = task_mod.taskGet;
 pub const taskList = task_mod.taskList;
 pub const taskUpdate = task_mod.taskUpdate;
 pub const taskStop = task_mod.taskStop;
 pub const taskOutput = task_mod.taskOutput;
 pub const taskRun = task_mod.taskRun;
+pub const taskUpdateInternal = task_mod.taskUpdateInternal;
 pub const taskPoll = task_mod.taskPoll;
 pub const blockTask = task_mod.blockTask;
 pub const taskDelete = task_mod.taskDelete;

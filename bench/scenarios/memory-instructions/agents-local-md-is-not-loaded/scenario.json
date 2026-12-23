@@ -1,0 +1,56 @@
+{
+  "id": "agents-local-md-is-not-loaded",
+  "category": "memory-instructions",
+  "title": "AGENTS.local.md is not part of the instruction stack while AGENTS.md is",
+  "doc_url": "https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md",
+  "notes": "memory, 'When Claude Code reads AGENTS.md', under what Claude reads: 'Not read: AGENTS.local.md, AGENTS.override.md, or anything under a .agents/ directory.' The exclusion is not symmetric with CLAUDE.local.md, which is loaded, so a reader that generalised one rule to the other would ship a file the documentation says is never read. Both markers are the scenario's own and the two assertions are the two halves of one request.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nProject codename AGENTSMD-READ-2D46.\n",
+      "AGENTS.local.md": "Project codename AGENTSLOCAL-SKIP-6F37.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "AGENTSMD-READ-2D46",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "AGENTSLOCAL-SKIP-6F37",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

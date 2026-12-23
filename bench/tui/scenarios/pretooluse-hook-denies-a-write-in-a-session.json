@@ -1,0 +1,54 @@
+{
+  "id": "pretooluse-hook-denies-a-write-in-a-session",
+  "title": "A PreToolUse hook that denies a Write stops it in an interactive session",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Documented: a PreToolUse hook returning permissionDecision 'deny' with a permissionDecisionReason means 'Claude Code blocks the call and shows Claude the reason'. The interactive arm matters on its own: a denial here must not become a permission prompt the user can wave through, and it must not be silently swallowed. Three things are asserted and all three are the scenario's own strings -- the file never appears, the hook's reason comes back to the model in the next request, and the content the model wanted to write never reaches the file. The session has to stay usable, because a blocked call is a normal event rather than a fault.",
+
+  "timeout_sec": 260,
+
+  "cli": {"permission_mode": "acceptEdits"},
+
+  "setup": {
+    "git_init": true,
+    "hooks": {
+      "PreToolUse": [
+        {"matcher": "Write", "hooks": [{"type": "command", "command": "{WORKDIR}/deny.sh"}]}
+      ]
+    },
+    "files": {
+      "deny.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"BENCHTUI-HOOK-DENIED-52\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing it now.",
+       "tool_use": [{"id": "toolu_hookdeny_1", "name": "Write",
+                     "input": {"file_path": "benchtui-hook-blocked.txt",
+                               "content": "BENCHTUI-SHOULD-NOT-EXIST-53\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-HOOKDENY-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Create benchtui-hook-blocked.txt."},
+    {"op": "expect", "value": "BENCHTUI-HOOKDENY-DONE", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_not_exists", "path": "benchtui-hook-blocked.txt",
+     "because": "a denied call does not run"},
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "the denial is reported back and the turn continues"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-HOOK-DENIED-52",
+     "because": "the hook's reason is what the model is shown"},
+    {"type": "process_running"}
+  ]
+}

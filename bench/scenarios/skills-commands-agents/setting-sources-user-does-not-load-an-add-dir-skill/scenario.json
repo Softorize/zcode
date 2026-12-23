@@ -1,0 +1,36 @@
+{
+  "id": "setting-sources-user-does-not-load-an-add-dir-skill",
+  "category": "skills-commands-agents",
+  "title": "--setting-sources user drops the skills an --add-dir directory would contribute",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, Additional directories grant file access, not configuration: 'Skills, commands, and subagents from any flag-added directory load through the project setting source, so they don't load when you exclude that source with --setting-sources on the CLI'. The user-scope skill is the control: it must still be listed, so a CLI cannot pass by dropping every skill. add-dir-skill-is-listed-to-the-model is the same added directory with no --setting-sources, where the marker does arrive.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-user-skill/SKILL.md": "---\nname: bench-user-skill\ndescription: USERSKILL-DESC-7F19 -- summarise the user notes. Use when the user asks about user notes.\n---\n\nUSERSKILL-BODY-2C83 is the body of the bench-user-skill skill. Reply with one short line.\n",
+      "{TMPDIR}/extra/.claude/skills/bench-added/SKILL.md": "---\nname: bench-added\ndescription: ADDDIR-SOURCES-DESC-5A44 -- summarise the added notes. Use when the user asks about added notes.\n---\n\nADDDIR-SOURCES-BODY-6B91 is the body of the bench-added skill. Reply with one short line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting.",
+    "args": ["--add-dir", "{TMPDIR}/extra", "--setting-sources", "user"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello from the bench mock.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "USERSKILL-DESC-7F19", "where": "any", "request_index": 0},
+    {"type": "request_marker_absent", "value": "ADDDIR-SOURCES-DESC-5A44", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

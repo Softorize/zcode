@@ -1,36 +1,32 @@
 const std = @import("std");
-const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const builtin = @import("builtin");
+const external_editor = @import("repl_external_editor.zig");
 
 pub const EditResult = struct {
-    text: []u8,
+    /// The saved draft, or null when the editor did not close cleanly: an
+    /// editor that fails to start, or exits non-zero (vim's `:cq`, a GUI
+    /// editor's window closed with an error), leaves the draft as it was.
+    text: ?[]u8,
     editor: []u8,
 
     pub fn deinit(self: *EditResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.text);
+        if (self.text) |text| allocator.free(text);
         allocator.free(self.editor);
     }
 };
 
+/// Hand the draft to the user's editor on the terminal and read it back once
+/// the editor exits. The terminal hand-off, and the status-line notice when
+/// the editor fails, are `repl_external_editor.open`'s.
 pub fn editPromptInExternalEditor(allocator: std.mem.Allocator, initial_text: []const u8) !EditResult {
-    const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
-    const editor = pickEditor();
+    const editor = external_editor.pickEditor();
 
     var path: ?[]u8 = null;
     var attempt: usize = 0;
     while (attempt < 4 and path == null) : (attempt += 1) {
-        const candidate = try std.fmt.allocPrint(
-            allocator,
-            "{s}/zcode-prompt-{d}-{d}-{d}.md",
-            .{
-                tmp_dir,
-                if (builtin.os.tag == .linux) @as(i32, @intCast(std.os.linux.getpid())) else std.c.getpid(),
-                clock.nowNanos(),
-                attempt,
-            },
-        );
+        const candidate = try promptDraftPath(allocator, attempt);
         errdefer allocator.free(candidate);
 
         if (std.Io.Dir.cwd().createFile(rt.io, candidate, .{ .exclusive = true, .permissions = std.Io.File.Permissions.fromMode(0o600) })) |file| {
@@ -49,65 +45,92 @@ pub fn editPromptInExternalEditor(allocator: std.mem.Allocator, initial_text: []
         allocator.free(temp_path);
     }
 
-    const shell_command = try buildShellCommand(allocator, editor, temp_path);
-    defer allocator.free(shell_command);
-
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &.{ "/bin/sh", "-lc", shell_command },
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
+    // The draft is read back the moment the editor returns and then deleted,
+    // so a GUI editor that would hand it to a window and return at once is
+    // told to wait for the file to close.
+    const outcome = external_editor.open(allocator, .{
+        .editor = editor,
+        .path = temp_path,
+        .wait = .until_closed,
+        .consequence = "your draft is unchanged",
     });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
 
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.ExternalEditorFailed,
-        else => return error.ExternalEditorFailed,
-    }
-
-    return .{
-        .text = try std.Io.Dir.cwd().readFileAlloc(rt.io, temp_path, allocator, .limited(1_048_576)),
-        .editor = try allocator.dupe(u8, editor),
-    };
+    const owned_editor = try allocator.dupe(u8, editor);
+    errdefer allocator.free(owned_editor);
+    const text = if (outcome.ok())
+        try std.Io.Dir.cwd().readFileAlloc(rt.io, temp_path, allocator, .limited(1_048_576))
+    else
+        null;
+    return .{ .text = text, .editor = owned_editor };
 }
 
-fn pickEditor() []const u8 {
-    if (@import("../core/env.zig").getenv("VISUAL")) |value| {
-        if (value.len > 0) return value;
-    }
-    if (@import("../core/env.zig").getenv("EDITOR")) |value| {
-        if (value.len > 0) return value;
-    }
-    return "vi";
-}
-
-fn buildShellCommand(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-
-    try out.appendSlice(editor);
-    try out.append(' ');
-    try appendSingleQuoted(&out, path);
-    return out.toOwnedSlice();
-}
-
-fn appendSingleQuoted(out: *std_io.StringBuilder, text: []const u8) !void {
-    try out.append('\'');
-    for (text) |ch| {
-        if (ch == '\'') {
-            try out.appendSlice("'\"'\"'");
-        } else {
-            try out.append(ch);
-        }
-    }
-    try out.append('\'');
+/// Where one attempt at the editor draft goes: under `claude-<uid>`, the
+/// directory the startup gate in `core/temp_dir.zig` safety-checks, rather
+/// than the shared temp root beside it. A prompt draft is the user's own text
+/// on its way to the model, so it has no business being world-readable, and
+/// `exclusive = true` on the create means the name has to stay unguessable:
+/// another local user who can plant the file first turns a draft into a
+/// four-attempt failure.
+fn promptDraftPath(allocator: std.mem.Allocator, attempt: usize) ![]u8 {
+    const tmp_dir = try @import("../core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(tmp_dir);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}/zcode-prompt-{d}-{d}-{d}.md",
+        .{
+            tmp_dir,
+            if (builtin.os.tag == .linux) @as(i32, @intCast(std.os.linux.getpid())) else std.c.getpid(),
+            clock.nowNanos(),
+            attempt,
+        },
+    );
 }
 
 const testing = std.testing;
 
-test "build shell command quotes prompt path" {
+test "an editor that exits non-zero leaves the draft unchanged; one that closes hands back its edits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const command = try buildShellCommand(allocator, "vim", "/tmp/has space/it's.md");
-    defer allocator.free(command);
-    try testing.expectEqualStrings("vim '/tmp/has space/it'\"'\"'s.md'", command);
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    // Edits the file it is handed, then fails: the edit must not come back.
+    try env.setOverride("VISUAL", "sh -c 'printf \" and discarded\" >> \"$0\"; exit 1'");
+    var failed = try editPromptInExternalEditor(allocator, "typed");
+    defer failed.deinit(allocator);
+    try testing.expect(failed.text == null);
+
+    try env.setOverride("VISUAL", "sh -c 'printf \" and edited\" >> \"$0\"'");
+    var closed = try editPromptInExternalEditor(allocator, "typed");
+    defer closed.deinit(allocator);
+    try testing.expectEqualStrings("typed and edited", closed.text.?);
+}
+
+test "the prompt draft lands in the temp directory startup checked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("../core/temp_dir.zig");
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const path = try promptDraftPath(allocator, 0);
+    defer allocator.free(path);
+
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, path, checked));
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(path), "zcode-prompt-"));
 }

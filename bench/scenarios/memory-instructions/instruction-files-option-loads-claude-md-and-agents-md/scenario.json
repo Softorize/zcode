@@ -1,0 +1,38 @@
+{
+  "id": "instruction-files-option-loads-claude-md-and-agents-md",
+  "category": "memory-instructions",
+  "title": "The claude-md-and-agents-md instruction-files option loads both files",
+  "doc_url": "https://code.claude.com/docs/en/memory",
+  "notes": "Docs, 'Choose which instruction files load': the Project instructions value claude-md-and-agents-md loads 'your CLAUDE.md and AGENTS.md files together', and the value can be set in a settings file 'under cc-plugin-agents-md@builtin, the ID of the built-in plugin that reads AGENTS.md', read from '~/.claude/settings.json, a --settings file, or managed settings'. Both markers must come back, which is exactly what claude-md-outranks-agents-md forbids under the default value -- so the pair pins the option and not just the file loader.",
+  "setup": {
+    "git_init": true,
+    "instructions": "# Bench repo\n\nProject codename CLAUDEMD-MARKER-4A52. Reply in one short line.\n",
+    "user_settings": {
+      "pluginConfigs": {
+        "cc-plugin-agents-md@builtin": {
+          "options": {"instructionFiles": "claude-md-and-agents-md"}
+        }
+      }
+    },
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nSecond codename AGENTSMD-MARKER-8E35. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What are the codenames?"
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Noted.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "CLAUDEMD-MARKER-4A52", "where": "any"},
+    {"type": "request_marker", "value": "AGENTSMD-MARKER-8E35", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "id": "output-style-with-unparseable-frontmatter-loads-under-its-file-name",
+  "category": "memory-instructions",
+  "title": "An output style whose YAML does not parse still loads, under its file name",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#frontmatter-reference",
+  "notes": "output-styles, 'Frontmatter reference': 'If the YAML doesn't parse, the style still loads under its file name with no fields set; run claude --debug to see the parse error.' So a malformed style is not a dropped style -- the instructions still go out, and the name to select it by is the file name, which is what outputStyle names here. output-style-instructions-sent covers the well-formed case only. The parallel for rules files, rule-with-unparseable-frontmatter-loads-at-launch, pins the same fail-open-by-design shape one directory over; a CLI that treated bad YAML as a missing file would silently drop an operator's house style.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "outputStyle": "bench-broken"
+    },
+    "files": {
+      ".claude/output-styles/bench-broken.md": "---\nname: [unclosed\n  : : :\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename MI-BROKENSTYLE-4E09.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.output_style",
+      "equals": "bench-broken",
+      "jsonl_line": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BROKENSTYLE-4E09",
+      "where": "any"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "id": "disable-compact-env-skips-the-automatic-compaction",
+  "category": "settings-config",
+  "title": "DISABLE_COMPACT stops the compaction an autoCompactWindow would have made due",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, DISABLE_COMPACT: 'Set to 1 to disable all compaction, including /compact and the rewind menu's summarize options.' It is a separately documented variable from DISABLE_AUTO_COMPACT and autoCompactEnabled, each of which already has a scenario, and 'all compaction' has to include the automatic kind or the broadest of the three switches is the weakest. The settings file turns auto-compaction explicitly on with a 100,000-token window, so the 150,000-token turn makes compaction due and only the variable can stop it; the PreCompact(auto) hook writes its log only when it runs, so the absent file is the assertion and the finished turn separates 'compaction off' from 'the run broke'.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 100000,
+      "autoCompactEnabled": true
+    },
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "text": "#!/bin/sh\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {
+          "matcher": "auto",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/precompact.sh"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": [
+      "--allowedTools",
+      "Bash"
+    ],
+    "env": {
+      "DISABLE_COMPACT": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_discompact_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch step.txt",
+              "description": "Take a step"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 150000,
+          "output_tokens": 50
+        }
+      },
+      {
+        "type": "assistant",
+        "text": "No compaction happened.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_exists",
+      "path": "step.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{WORKDIR}/precompact.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ]
+}

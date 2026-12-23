@@ -1,0 +1,51 @@
+{
+  "id": "effort-level-env-outranks-the-effort-flag",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_EFFORT_LEVEL outranks --effort on the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_EFFORT_LEVEL | Set the effort level for supported models. Values: low, medium, high, xhigh, or max ... Takes precedence over --effort, /effort, and the modelSettings and effortLevel settings.' The same page states the direction explicitly: '--model and /model override ANTHROPIC_MODEL, while CLAUDE_CODE_EFFORT_LEVEL overrides --effort'. The two are set to different levels in one run, so the request can only carry one of them and the precedence is observable on the wire rather than inferred.",
+  "model": "claude-opus-5",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--effort",
+      "high"
+    ],
+    "env": {
+      "CLAUDE_CODE_EFFORT_LEVEL": "low"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Effort checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "equals": "low",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

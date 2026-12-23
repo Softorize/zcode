@@ -1,0 +1,87 @@
+{
+  "id": "append-subagent-system-prompt-does-not-reach-a-fork",
+  "category": "memory-instructions",
+  "title": "--append-subagent-system-prompt is not applied to a forked subagent",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "cli-reference, --append-subagent-system-prompt: 'Append custom text to the end of every subagent's system prompt, nested subagents included, apart from a forked subagent, which reuses [the parent's]'. append-subagent-system-prompt-reaches-the-subagent pins the positive half for a definition-file subagent; the documented exception had no reader, and it is the half an operator relies on when the appended text names tools or rules that must not reach a conversation that already has the main system prompt. The main conversation must not carry it either, which is the other assertion.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation to draft the summary.",
+    "args": [
+      "--append-subagent-system-prompt",
+      "SUBAGENT-APPEND-8F33 only the subagent sees this."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_noappend_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-2A90 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-REPLY-7C14",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SUBAGENT-APPEND-8F33",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SUBAGENT-APPEND-8F33",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_fork_noappend_1",
+      "is_error": false,
+      "content_contains": "FORK-REPLY-7C14"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

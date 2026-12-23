@@ -1,0 +1,59 @@
+{
+  "id": "postcompact-auto-hook-receives-the-compact-summary",
+  "category": "hooks",
+  "title": "A PostCompact hook with the auto matcher runs after an automatic compaction and is handed the summary",
+  "doc_url": "https://code.claude.com/docs/en/hooks#postcompact",
+  "notes": "hooks: PostCompact 'Runs after Claude Code completes a compact operation ... for example to log the generated summary or update external state', with the same matcher values as PreCompact, and 'PostCompact hooks receive trigger and compact_summary'. The window is set to the documented 100,000-token minimum and the mock reports 400,000 input tokens on a turn that ends in a tool call, so a compaction is due and runs to completion before the next request. 400,000 rather than a figure just over the window on purpose: the reference completes the compaction and fires this event only once the conversation is past the model's own window, which is the arm the docs describe as recovering from the context limit; a proactively triggered compaction fires PreCompact and then has nothing left to do in a run that is already finishing. The assertion reads the field names of the payload and the trigger this scenario selected, never the summary text -- that is model-authored prose. This is the event an external audit or context-tracking integration hangs off, and nothing covered it.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 100000
+    },
+    "files": {
+      "{WORKDIR}/postcompact.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/postcompact.json'\nprintf 'PostCompact\\n' >> '{WORKDIR}/postcompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PostCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/postcompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_postcompact_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 400000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "Compaction finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "hook_fired", "path": "{WORKDIR}/postcompact.log", "contains": "PostCompact"},
+    {"type": "file_contains", "path": "{WORKDIR}/postcompact.json", "value": "\"hook_event_name\":\"PostCompact\""},
+    {"type": "file_contains", "path": "{WORKDIR}/postcompact.json", "value": "\"trigger\":\"auto\""},
+    {"type": "file_contains", "path": "{WORKDIR}/postcompact.json", "value": "\"compact_summary\""},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

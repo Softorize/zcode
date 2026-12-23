@@ -1,0 +1,34 @@
+{
+  "id": "prompt-enter-sends-one-request-and-renders-the-reply",
+  "title": "Typing a prompt and pressing Enter sends one request and renders the reply",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Both markers are the scenario's own: BENCHTUI-ASKED-11 is planted in the prompt and must come back in the request body, BENCHTUI-REPLY-22 is what the mock answers and must appear on the screen. Neither is text either CLI authored.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-REPLY-22", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Answer with BENCHTUI-ASKED-11 and nothing else."},
+    {"op": "expect", "value": "BENCHTUI-REPLY-22", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-REPLY-22",
+     "because": "the reply the mock sent has to be rendered"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "one prompt is one conversation turn"},
+    {"type": "request_marker", "value": "BENCHTUI-ASKED-11", "where": "messages",
+     "because": "what the user typed has to reach the model"},
+    {"type": "process_running",
+     "because": "the session returns to the prompt rather than exiting"}
+  ]
+}

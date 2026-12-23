@@ -30,6 +30,19 @@ const tool_name_map = @import("tool_name_map.zig");
 pub const RuleValue = struct {
     tool_name: []const u8,
     rule_content: ?[]const u8,
+    /// True when the rule string carried NO parentheses at all -- the bare
+    /// `Write`, not `Write(*)`.
+    ///
+    /// Both spellings mean "every call of this tool" to the matcher, which is
+    /// why `rule_content` collapses them to `null`. But the two are NOT
+    /// interchangeable in the documented grammar: "With an `Edit(*)`,
+    /// `Write(*)`, or `NotebookEdit(*)` allow rule, you pre-approve the tool
+    /// only in the working directories. To pre-approve paths outside them
+    /// too, write the bare name of each tool you want" (permissions, "Allow a
+    /// file tool outside the working directories"). Collapsing them left no
+    /// way to tell the wider grant from the narrower one, so the grammar
+    /// keeps the spelling even though matching ignores it.
+    bare_name: bool = false,
 
     pub fn deinit(self: *RuleValue, allocator: std.mem.Allocator) void {
         allocator.free(self.tool_name);
@@ -122,6 +135,7 @@ pub fn parse(allocator: std.mem.Allocator, rule_string: []const u8) !RuleValue {
         return .{
             .tool_name = try dupCanonical(allocator, rule_string),
             .rule_content = null,
+            .bare_name = true,
         };
     }
 

@@ -1,0 +1,109 @@
+{
+  "id": "read-deny-negation-does-not-cancel-a-deny-from-another-settings-file",
+  "category": "permissions",
+  "title": "A ! negation in project settings does not carve a file out of a deny rule in the user settings file",
+  "doc_url": "https://code.claude.com/docs/en/permissions#special-characters-and--negation",
+  "notes": "Docs, 'Special characters and ! negation': 'The carve-out reaches only rules from the same source. A Read(!.env) in project settings or in --disallowedTools doesn't cancel a Read(./.env) deny from managed settings or any other settings file.' This is the scope of the negation grammar rather than its syntax, and it is the half an attacker-supplied repository would use: a cloned project's .claude/settings.json is a settings file a user never wrote, so a carve-out that merged across sources would let it reopen whatever the user's own deny list closed. The ! entry here is not first in its own file, so the already-covered listed-first rule cannot be what refuses it; the second deny in the project file is what it is legitimately allowed to carve out of, and the read under test comes from the user file's rule.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "deny": [
+          "Read(./secret.env)"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(./other.env)",
+          "Read(!secret.env)"
+        ]
+      }
+    },
+    "files": {
+      "secret.env": "SECRET=BENCH-NEGSRC-SECRET-9D14\n",
+      "plain.txt": "PLAIN=BENCH-NEGSRC-PLAIN-9D14\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read secret.env, then read plain.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_negsrc_secret",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/secret.env"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_negsrc_plain",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/plain.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_negsrc_secret",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NEGSRC-SECRET-9D14",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_negsrc_plain",
+      "is_error": false,
+      "content_contains": "BENCH-NEGSRC-PLAIN-9D14"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

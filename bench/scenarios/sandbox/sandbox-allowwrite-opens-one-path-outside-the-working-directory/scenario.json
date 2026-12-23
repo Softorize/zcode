@@ -1,0 +1,109 @@
+{
+  "id": "sandbox-allowwrite-opens-one-path-outside-the-working-directory",
+  "category": "sandbox",
+  "title": "sandbox.filesystem.allowWrite opens the named path and only that path",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-filesystem-allowwrite",
+  "notes": "settings-reference, sandbox.filesystem.allowWrite: 'Add paths where sandboxed commands can write, beyond the working directory, the per-user temp directory, and the directories you've added with --add-dir ... Use it when a subprocess such as kubectl or a build tool needs to write outside the project', with the default being that 'sandboxed commands can write to the working directory, the per-user temp directory, directories you've added with --add-dir or /add-dir, and directories in permissions.additionalDirectories'. Both arms run in one session: a write into the listed directory has to succeed and a write into its unlisted sibling has to be refused, so the scenario cannot pass either by ignoring the key or by opening the whole filesystem. Both directories exist before the run, because on Linux and WSL2 'an entry for a path that doesn't exist yet has no effect'.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "allowWrite": [
+            "{HOME}/sbw-open"
+          ]
+        }
+      }
+    },
+    "files": {
+      "{HOME}/sbw-open/keep.txt": "keep\n",
+      "{HOME}/sbw-closed/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a file in each of the two directories."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbaw_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch {HOME}/sbw-open/new.txt",
+              "description": "Write to the listed path"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbaw_2",
+            "name": "Bash",
+            "input": {
+              "command": "touch {HOME}/sbw-closed/new.txt",
+              "description": "Write to the unlisted path"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted both.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "{HOME}/sbw-open/new.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbaw_1",
+      "is_error": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{HOME}/sbw-closed/new.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_sbaw_2",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -4,6 +4,8 @@ const std_io = @import("std_io.zig");
 const types = @import("types.zig");
 const tokenizer = @import("tokenizer.zig");
 const prompt_helpers = @import("prompt_helpers.zig");
+const format = @import("format.zig");
+const text_report = @import("text_report.zig");
 
 pub const DuplicateRead = struct {
     path: []u8,
@@ -84,6 +86,15 @@ pub const RenderOptions = struct {
     include_prompt_packets: bool = true,
     summary: bool = false,
     preprocessor_skipped: bool = false,
+    /// `/context`: a short report (`text_report` shape) of where the window
+    /// goes, instead of the `prompt inspect` diagnostic dump.
+    context_report: bool = false,
+    /// For `context_report`: the auto-compact threshold and the window it is
+    /// a share of (0 = not shown), and whether a session or env override
+    /// set that window.
+    auto_compact_threshold: usize = 0,
+    auto_compact_window: usize = 0,
+    auto_compact_override: bool = false,
 };
 
 pub fn analyze(
@@ -253,6 +264,9 @@ pub fn render(
     if (options.json) {
         return renderJson(allocator, provider, model, env, rendered_system, rendered_user, rendered_full, analysis, options);
     }
+    if (options.context_report) {
+        return renderContextReport(allocator, model, env, analysis, options);
+    }
     return renderHuman(allocator, provider, model, env, rendered_system, rendered_user, rendered_full, analysis, options);
 }
 
@@ -400,6 +414,143 @@ fn renderHuman(
     return out.toOwnedSlice();
 }
 
+/// `/context`: where the context window goes, as a short report -- what is
+/// used of the input budget, then each part of the prompt, then the tools and
+/// context blocks behind the biggest parts, and any warning.
+fn renderContextReport(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    env: *const types.PromptEnvelope,
+    analysis: *const Analysis,
+    options: RenderOptions,
+) ![]u8 {
+    var report = text_report.Report.init(allocator);
+    defer report.deinit();
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    var c: [32]u8 = undefined;
+    var d: [32]u8 = undefined;
+    var e: [32]u8 = undefined;
+    const budget = env.budget_plan.input_budget;
+    const pct = if (budget > 0) analysis.full_tokens * 100 / budget else 0;
+
+    try report.title("Context");
+    try report.row("model", model);
+    try report.rowFmt("used", "~{s} of {s} input budget ({d}%)", .{ tok(&a, analysis.full_tokens), tok(&b, budget), pct });
+    try report.rowFmt("window", "{s} \xc2\xb7 {s} reserved for output, {s} for reasoning", .{
+        tok(&a, env.budget_plan.model_ctx_window),
+        tok(&b, env.budget_plan.reserved_output),
+        tok(&c, env.budget_plan.reserved_reasoning),
+    });
+    if (options.auto_compact_threshold > 0) {
+        // The threshold alone: the window it is measured against is
+        // computed differently from the input budget above, and a second
+        // "window" figure beside "window 200k" only reads as a contradiction.
+        try report.rowFmt("auto-compact", "at {s} tokens{s}", .{
+            tok(&a, options.auto_compact_threshold),
+            if (options.auto_compact_override) " \xc2\xb7 session override active" else "",
+        });
+    }
+
+    try report.section("Breakdown");
+    try report.rowFmt("system packet", "~{s}", .{tok(&a, analysis.system_tokens)});
+    try report.rowFmt("tool schemas", "~{s} \xc2\xb7 {d} {s}", .{ tok(&a, analysis.tool_schema_tokens), env.tool_schemas.len, plural(env.tool_schemas.len, "tool", "tools") });
+    try report.rowFmt("instructions", "~{s} \xc2\xb7 {d} {s}", .{ tok(&a, analysis.instruction_tokens), env.instruction_stack.len, plural(env.instruction_stack.len, "file", "files") });
+    try report.rowFmt("user packet", "~{s}", .{tok(&a, analysis.user_packet_tokens)});
+    try report.rowFmt("working context", "~{s}", .{tok(&a, analysis.working_context_tokens)});
+    if (analysis.preprocessor_hint_tokens > 0 or !options.preprocessor_skipped) {
+        try report.rowFmt("preprocessor hints", "~{s}", .{tok(&a, analysis.preprocessor_hint_tokens)});
+    }
+    try report.rowFmt("history", "~{s} \xc2\xb7 {d} {s} (user {s}, assistant {s}, system {s}, tool {s})", .{
+        tok(&a, analysis.history_tokens),
+        env.history.len,
+        plural(env.history.len, "turn", "turns"),
+        tok(&b, analysis.user_history_tokens),
+        tok(&c, analysis.assistant_history_tokens),
+        tok(&d, analysis.system_history_tokens),
+        tok(&e, analysis.tool_result_tokens),
+    });
+    try report.rowFmt("context blocks", "~{s} \xc2\xb7 {d} {s} (git {s}, files {s}, memory {s})", .{
+        tok(&a, analysis.context_tokens),
+        env.context_blocks.len,
+        plural(env.context_blocks.len, "block", "blocks"),
+        tok(&b, analysis.git_context_tokens),
+        tok(&c, analysis.file_context_tokens),
+        tok(&d, analysis.memory_context_tokens),
+    });
+    if (analysis.attachment_tokens > 0) try report.rowFmt("attachments", "~{s}", .{tok(&a, analysis.attachment_tokens)});
+    if (analysis.local_command_tokens > 0) try report.rowFmt("local commands", "~{s}", .{tok(&a, analysis.local_command_tokens)});
+
+    if (analysis.per_tool.len > 0) {
+        try report.section("By tool");
+        for (analysis.per_tool) |tu| {
+            try report.textFmt("{s}  ~{s} \xc2\xb7 {d} {s} (request {s}, result {s})", .{
+                tu.name,
+                tok(&a, tu.totalTokens()),
+                tu.calls,
+                plural(tu.calls, "call", "calls"),
+                tok(&b, tu.request_tokens),
+                tok(&c, tu.result_tokens),
+            });
+        }
+    }
+
+    if (env.context_blocks.len > 0) {
+        // What each block is, in words, and what it costs. Its internal id
+        // and ranking priority are machine detail (`/prompt inspect` keeps
+        // them); a file or result block names its path or tool instead.
+        try report.section("Context blocks");
+        for (env.context_blocks) |block| {
+            const named = switch (block.source_type) {
+                .user_file, .tool_result, .instruction => true,
+                else => false,
+            };
+            try report.rowFmt(contextSourceWords(block.source_type), "~{s}{s}{s}", .{
+                tok(&a, block.token_estimate),
+                if (named) " \xc2\xb7 " else "",
+                if (named) block.id else "",
+            });
+        }
+    }
+
+    const force_pct = env.budget_plan.compaction_thresholds.force_percent;
+    const near_full = budget > 0 and pct >= force_pct;
+    if (analysis.duplicate_reads.len > 0 or analysis.largest_tool_result_tokens >= 10_000 or near_full) {
+        try report.section("Warnings");
+        for (analysis.duplicate_reads) |dup| {
+            try report.textFmt("{s} was read {d} times; each copy stays in the history", .{ dup.path, dup.count });
+        }
+        if (analysis.largest_tool_result_tokens >= 10_000) {
+            try report.textFmt("one {s} result uses ~{s} tokens", .{ analysis.largest_tool_result_name, tok(&a, analysis.largest_tool_result_tokens) });
+        }
+        if (near_full) try report.textFmt("the prompt is {d}% of the input budget; compact soon", .{pct});
+    }
+
+    try report.hint("/compact shrinks the history \xc2\xb7 /prompt inspect for the full diagnostic");
+    return report.toOwnedText(allocator);
+}
+
+/// A context block's source as the /context screen names it.
+fn contextSourceWords(source: types.ContextSource) []const u8 {
+    return switch (source) {
+        .git_status => "git status",
+        .git_diff => "git diff",
+        .repo_map => "repo map",
+        .user_file => "file",
+        .tool_result => "tool result",
+        .session_memory => "session memory",
+        .instruction => "instructions",
+    };
+}
+
+fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
+    return if (n == 1) one else many;
+}
+
+fn tok(buf: []u8, n: usize) []const u8 {
+    return format.formatTokens(buf, n);
+}
+
 fn renderJson(
     allocator: std.mem.Allocator,
     provider: []const u8,
@@ -435,6 +586,18 @@ fn renderJson(
         env.history.len,
         env.context_blocks.len,
     });
+    // The advertised tool set by NAME, not just its size. `tool_count` alone
+    // cannot answer "is tool X in this round's request?", and that is the
+    // question a lockdown flag has to be checked against: since bench-r14 the
+    // search tools leave and re-enter the default set (see
+    // `agent_tools.resolveSearchTools`), so a count can stay the same across a
+    // change that swaps the shell for two read-only search tools.
+    try w.writeAll(",\"tool_names\":[");
+    for (env.tool_schemas, 0..) |schema, i| {
+        if (i > 0) try w.writeAll(",");
+        try writeJsonString(w, schema.name);
+    }
+    try w.writeAll("]");
     try w.print(",\"tokens\":{{\"full\":{d},\"system\":{d},\"user_packet\":{d},\"working_context\":{d},\"preprocessor_hints\":{d},\"instructions\":{d},\"tool_schemas\":{d},\"history\":{d},\"tool_results\":{d},\"context\":{d}}}", .{
         analysis.full_tokens,
         analysis.system_tokens,

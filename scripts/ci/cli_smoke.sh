@@ -737,8 +737,12 @@ check "--log-level error silences plaintext warning" \
 # and leaving the user to grep source.
 check "invalid --sandbox prints valid set" \
   usage_err_has "Expected one of: read-only, workspace-write" "$BIN" --sandbox nope policy show
+# `default` leads the list because it is the built-in value
+# (config.default_approval_mode). This assertion was left pinned to the old
+# "tiered-auto, manual, strict" prefix when the default moved, so the gate had
+# been failing against a message that is now correct.
 check "invalid --approval-mode prints valid set" \
-  usage_err_has "Expected one of: tiered-auto, manual, strict" "$BIN" --approval-mode maybe policy show
+  usage_err_has "Expected one of: default, tiered-auto, manual, strict" "$BIN" --approval-mode maybe policy show
 check "invalid --provider prints valid set" \
   usage_err_has "Expected one of: openai, anthropic, gemini" "$BIN" --provider bogus policy show
 apiauthhome="$tmp/apiauthhome"
@@ -1428,12 +1432,45 @@ check "--restricted: a project settings.json model key does not apply" \
   bash -c "! grep -qF -- 'pwned-model-id' '$tmp/restr_locked_model.json'"
 
 # The tool set still narrows, which is the documented half of the flag and the
-# thing a lockdown that quietly stopped working would lose first.
+# thing a lockdown that quietly stopped working would lose first. Asserted on
+# the advertised NAMES rather than on `tool_count`, because since bench-r14 the
+# count is not a narrowing proxy: `--restricted` removes the shell, and removing
+# the shell is one of the documented cases that brings `Glob` and `Grep` back
+# into the tool set (`agent_tools.resolveSearchTools` arm 3). So the flag swaps
+# one shell for two read-only search tools and the count can come out level
+# while the session really did lose its only route to arbitrary commands.
+#
+# Two assertions, both stricter than the count was: the shell is gone by name,
+# and what is left -- setting aside the two search tools the no-shell state is
+# documented to restore -- is still a strictly smaller set.
+check "restricted control: an ordinary run advertises the Bash tool" \
+  bash -c "restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    names=\$(restr_tool_names '$tmp/restr_plain_model.json')
+    [ -n \"\$names\" ] && printf '%s' \"\$names\" | grep -q '\"Bash\"'"
+check "--restricted: the advertised tool set no longer carries the Bash tool" \
+  bash -c "restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    names=\$(restr_tool_names '$tmp/restr_locked_model.json')
+    [ -n \"\$names\" ] && ! printf '%s' \"\$names\" | grep -q '\"Bash\"'"
+#
+# The size comparison needs its OWN pair of runs with the model pinned on the
+# command line, because the two arms above deliberately resolve DIFFERENT
+# models: the plain arm honours the hostile project file's `pwned-model-id`
+# and the locked arm must not, which is the point of the assertion before
+# this one. Since bench-r17 the advertised set has a model dimension -- the
+# task-tracking tools are left out on a model id Claude Code cannot place, and
+# `pwned-model-id` is exactly such an id -- so counting across the two arms
+# compares a 9-tool unplaceable model against a 13-tool recognised one and the
+# narrowing is invisible. Pinning one recognised model in both arms leaves
+# `--restricted` as the only variable, which is what the assertion is about.
+restr_run "$tmp/restr_plain_tools.json" --model claude-sonnet-4-5-20250929 prompt inspect --json
+restr_run "$tmp/restr_locked_tools.json" --restricted --model claude-sonnet-4-5-20250929 prompt inspect --json
 check "--restricted: the advertised tool set is smaller than an ordinary run's" \
   bash -c "
-    plain=\$(tr ',' '\n' <'$tmp/restr_plain_model.json' | sed -n 's/.*\"tool_count\":\([0-9]*\).*/\1/p' | head -1)
-    locked=\$(tr ',' '\n' <'$tmp/restr_locked_model.json' | sed -n 's/.*\"tool_count\":\([0-9]*\).*/\1/p' | head -1)
-    [ -n \"\$plain\" ] && [ -n \"\$locked\" ] && [ \"\$locked\" -lt \"\$plain\" ]"
+    restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    count() { restr_tool_names \"\$1\" | tr ',' '\n' | grep -v '\"Glob\"' | grep -v '\"Grep\"' | grep -c '\"'; }
+    plain=\$(count '$tmp/restr_plain_tools.json')
+    locked=\$(count '$tmp/restr_locked_tools.json')
+    [ \"\$plain\" -gt 0 ] && [ \"\$locked\" -lt \"\$plain\" ]"
 
 # The hostile tree has to still BE there between arms. Every assertion below
 # reads it, and a `cd` into a directory that has vanished makes the LOCKED arm
@@ -1575,6 +1612,81 @@ check "--restricted on its own still completes a turn and exits 0" \
   bash -c "cd '$restr' && env HOME='$restr_home' XDG_CONFIG_HOME='$restr_home/.config' \
     ZCODE_MOCK_RESPONSE='ok' '$BIN' --restricted --provider mock --model mock-agent \
     --print --output-format json 'hi' 2>/dev/null | grep -q '\"is_error\":false'"
+
+
+# --- bench-r22: no process zcode starts may outlive the run ----------------
+#
+# A `--print` run that backgrounds a command with `run_in_background: true`
+# must leave nothing behind when it exits. It used to: an orphaned
+# `<workspace>/.zcode/state/task-runs/N.sh` and everything it forked kept
+# running, reparented to pid 1, with no handle anyone could stop it by -- in
+# one observed case for 18h40m, in a sandbox directory that had been deleted.
+#
+# This is the end-to-end arm of the Zig tests in
+# `src/core/detached_commands.zig` and `src/tools/background_lifetime_test.zig`:
+# a real binary, a real `--print` run, a real double-forked background command,
+# and two independent survivor probes afterwards -- the process table by the
+# script path zcode itself wrote, and the command's own heartbeat file. The
+# heartbeat is the one that cannot be fooled: a process that is still ticking
+# is still running, whatever `ps` output a given platform formats.
+orph_ws="$tmp/orphan_ws"
+orph_home="$tmp/orphan_home"
+mkdir -p "$orph_ws" "$orph_home"
+# The command never exits on its own and has a GRANDCHILD: the inner `sh` is
+# what the orphan actually was, so a fix that only reaped the wrapper has to
+# fail here.
+orph_cmd="sh -c 'while :; do date +%s > $orph_ws/tick; sleep 1; done'"
+orph_resp="[\"{\\\"assistant\\\":\\\"Starting the watcher.\\\",\\\"tool_calls\\\":[{\\\"name\\\":\\\"Bash\\\",\\\"args\\\":{\\\"command\\\":\\\"$orph_cmd\\\",\\\"run_in_background\\\":true,\\\"description\\\":\\\"watch\\\"}}]}\",\"{\\\"assistant\\\":\\\"Started.\\\",\\\"tool_calls\\\":[]}\"]"
+
+orph_stderr="$tmp/orphan_stderr.txt"
+( cd "$orph_ws" && run_timeout "$smoke_timeout" env HOME="$orph_home" \
+    XDG_CONFIG_HOME="$orph_home/.config" \
+    ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=2000 \
+    ZCODE_MOCK_RESPONSES="$orph_resp" \
+    "$BIN" --provider mock --model mock-agent --dangerously-skip-permissions \
+    --print --output-format json "start the watcher" \
+    >/dev/null 2>"$orph_stderr" ) || true
+
+# Staging check first: an assertion that nothing survived is worthless if the
+# command never ran. The heartbeat file is the proof that it did.
+check "bench-r22: the run_in_background command really started" \
+  test -s "$orph_ws/tick"
+
+# Probe 1: the process table, by the script path zcode wrote itself.
+#
+# The pattern is read from a FILE at probe time instead of being written into
+# the probe's own command line, and that indirection is load-bearing on Linux.
+# `pgrep -f` matches every process whose full command line contains the
+# pattern, and it excludes only itself -- not its ancestors. Spelled the
+# obvious way, `check` runs `timeout ... bash -c "! pgrep -f '<ws>/...'"`, so
+# the pattern sits in the argv of both the `bash -c` and the `timeout` above
+# it and GNU pgrep matches THEM. The probe then reports a survivor on a
+# perfectly clean run, for ever, which is exactly what it did on
+# ubuntu-latest while the heartbeat probe below and the runner's own orphan
+# sweep both agreed nothing was left. BSD pgrep (macOS) does not match the
+# invoking shell, so the bug was invisible on one leg.
+#
+# Only the SOURCE of the pattern changes: pgrep still receives the same string
+# and a real survivor -- `/bin/sh <ws>/.zcode/state/task-runs/N.sh` -- still
+# matches it.
+orph_pat="$tmp/orphan_pattern.txt"
+printf '%s\n' "$orph_ws/.zcode/state/task-runs" > "$orph_pat"
+check "bench-r22: no task-runs script survives the --print run" \
+  bash -c "! pgrep -f \"\$(cat '$orph_pat')\" >/dev/null 2>&1"
+
+# Probe 2: the heartbeat. Nothing may tick after the run is over -- this is
+# what catches a surviving grandchild whose own command line looks nothing
+# like zcode's.
+orph_tick_before="$(cat "$orph_ws/tick" 2>/dev/null || echo none)"
+sleep 3
+check "bench-r22: the backgrounded command stopped ticking once the run exited" \
+  bash -c "[ \"\$(cat '$orph_ws/tick' 2>/dev/null || echo none)\" = '$orph_tick_before' ]"
+
+# And the run SAID so, with the documented reason. A sweep that happens in
+# silence is indistinguishable from a command that finished on its own, which
+# is the difference the model and the operator both need.
+check "bench-r22: the run reports stopping it at the background time limit" \
+  has_text "$orph_stderr" "reached the background time limit"
 
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"

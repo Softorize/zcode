@@ -1,0 +1,85 @@
+{
+  "id": "rule-paths-as-a-comma-separated-string-scopes-the-rule",
+  "category": "memory-instructions",
+  "title": "A rule's paths frontmatter written as a comma-separated string scopes it",
+  "doc_url": "https://code.claude.com/docs/en/memory#rule-frontmatter-reference",
+  "notes": "memory, 'Rule frontmatter reference': paths 'Accepts a YAML list or a comma-separated string.' rules-paths-scoped-on-demand pins the YAML-list spelling; the string spelling is the other documented form and the one a one-line rule file uses, and a reader that only understands a sequence either drops the field -- loading the rule unscoped into every turn, which is the cost the scoping exists to avoid -- or drops the rule. Both halves are asserted: the scoped rule is absent before the matching file is read and present afterwards, next to an unscoped control rule that is there from the start.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-CSVPATHS-ALWAYS-6B71.\n",
+      ".claude/rules/typescript.md": "---\npaths: \"src/**/*.ts, docs/**/*.md\"\n---\n\n# TypeScript rules\n\nScoped rule codename: MI-CSVPATHS-SCOPED-6B71.\n",
+      "src/app.ts": "export const answer = 42;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read src/app.ts and say what it exports."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_csvpaths_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.ts"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It exports answer.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CSVPATHS-ALWAYS-6B71",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-CSVPATHS-SCOPED-6B71",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CSVPATHS-SCOPED-6B71",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "id": "notebook-insert-without-a-cell-type-is-refused",
+  "category": "file-tools",
+  "title": "NotebookEdit refuses an insert that names no cell_type",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#notebookedit-tool-behavior",
+  "notes": "Documented verbatim: 'insert: add a new cell after the target. With no cell_id, the new cell goes at the start of the notebook. Requires cell_type set to code or markdown.' notebook-insert-cell-after covers the happy path; the required-field half was uncovered, and getting it wrong writes a cell with no type into the user's notebook, which no Jupyter front end can render. The notebook must also be left exactly as setup wrote it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit",
+          "Write",
+          "NotebookEdit"
+        ]
+      }
+    },
+    "files": {
+      "nb.ipynb": {
+        "json": {
+          "cells": [
+            {
+              "cell_type": "code",
+              "id": "cell-one",
+              "metadata": {},
+              "execution_count": null,
+              "outputs": [],
+              "source": [
+                "print('NB-TYPELESS-KEEP')\n"
+              ]
+            }
+          ],
+          "metadata": {},
+          "nbformat": 4,
+          "nbformat_minor": 5
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Insert a cell into nb.ipynb."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nbt_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/nb.ipynb"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nbt_insert",
+            "name": "NotebookEdit",
+            "input": {
+              "notebook_path": "{WORKDIR}/nb.ipynb",
+              "cell_id": "cell-one",
+              "edit_mode": "insert",
+              "new_source": "print('NB-TYPELESS-NEW')\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Could not insert that cell.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nbt_insert",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "nb.ipynb",
+      "value": "NB-TYPELESS-NEW"
+    },
+    {
+      "type": "file_contains",
+      "path": "nb.ipynb",
+      "value": "NB-TYPELESS-KEEP"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "json-result-model-usage-breakdown-reports-per-model-tokens",
+  "category": "headless-output",
+  "title": "The json result envelope's modelUsage breakdown is keyed by model and filled in",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "The headless docs promise '--output-format json ... includes total_cost_usd and a per-model cost breakdown, so scripted callers can track spend', and the SDK reference types that breakdown as modelUsage: { [modelName: string]: ModelUsage } where ModelUsage carries inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, webSearchRequests, costUSD, contextWindow and maxOutputTokens. json-result-envelope-fields only asserts that modelUsage is an object, which an empty object satisfies; this names the key the run actually used and reads the mock's own usage numbers back out of it, which is the only way to tell a filled breakdown from a declared one. The two cache fields are asserted because a CLI that copies input/output tokens alone drops them, and contextWindow because a breakdown with no window cannot be used for the budgeting it exists for.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply once so the per-model breakdown is reported."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Breakdown reported.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 643,
+          "output_tokens": 11,
+          "cache_creation_input_tokens": 256,
+          "cache_read_input_tokens": 2048
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path_type", "path": "$.modelUsage", "is": "object"},
+    {"type": "json_path", "path": "$.modelUsage.{MODEL}.inputTokens", "equals": 643},
+    {"type": "json_path", "path": "$.modelUsage.{MODEL}.outputTokens", "equals": 11},
+    {"type": "json_path", "path": "$.modelUsage.{MODEL}.cacheCreationInputTokens", "equals": 256},
+    {"type": "json_path", "path": "$.modelUsage.{MODEL}.cacheReadInputTokens", "equals": 2048},
+    {"type": "json_path", "path": "$.modelUsage.{MODEL}.contextWindow", "min": 1},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

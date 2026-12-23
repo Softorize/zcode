@@ -1,0 +1,59 @@
+{
+  "id": "personal-skill-outranks-a-project-skill-of-the-same-name",
+  "category": "skills-commands-agents",
+  "title": "With the same skill name at user and project scope, /name runs the personal one",
+  "doc_url": "https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name",
+  "notes": "skills.md, 'Resolve skills that share a name': 'Two of enterprise, personal, and project | Enterprise over personal, and personal over project. With deploy in both ~/.claude/skills/ and the project's .claude/skills/, /deploy runs the personal one.' project-command-outranks-an-add-dir-command-of-the-same-name pins the command-scope ordering; the skill-scope ordering had no scenario, and it runs the other way round, which is exactly the kind of thing a reimplementation gets backwards. Both bodies carry their own marker, so the assertion names which one loaded and which one did not.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-deploy/SKILL.md": "---\nname: bench-deploy\ndescription: SKILL-SCOPE-USER-DESC -- deploy from the personal skill.\n---\n\nSKILL-SCOPE-USER-BODY-7C45 is the personal deploy brief. Reply with one line.\n",
+      "{WORKDIR}/.claude/skills/bench-deploy/SKILL.md": "---\nname: bench-deploy\ndescription: SKILL-SCOPE-PROJECT-DESC -- deploy from the project skill.\n---\n\nSKILL-SCOPE-PROJECT-BODY-1E90 is the project deploy brief. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-deploy"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Deployed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-SCOPE-USER-BODY-7C45",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKILL-SCOPE-PROJECT-BODY-1E90",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

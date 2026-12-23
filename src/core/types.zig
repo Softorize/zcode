@@ -1,6 +1,7 @@
 const std = @import("std");
 const common = @import("../providers/common.zig");
 const wire_protocol = @import("wire_protocol.zig");
+const gateway_hints = @import("gateway_hints.zig");
 
 pub const StreamChunkCallback = common.StreamChunkCallback;
 
@@ -296,14 +297,60 @@ pub const PromptEnvelope = struct {
     preprocessor_intent: []const u8 = "",
     focus_directive: []const u8 = "",
     mcp_server_instructions: []const McpServerInstruction = &.{},
+    /// The `mcp__<server>__<tool>` names this session keeps behind
+    /// `ToolSearch`: "Tool search keeps MCP context usage low by deferring
+    /// tool definitions until Claude needs them. Only tool names and server
+    /// instructions load at session start." Their full schemas are NOT in
+    /// `tool_schemas`; the MCP system-reminder block lists the names so the
+    /// model knows what it can load, and `ToolSearch` resolves them against
+    /// the live MCP client. Empty when tool search is off
+    /// (`ENABLE_TOOL_SEARCH=false`) or no server has deferred tools.
+    deferred_mcp_tool_names: []const []const u8 = &.{},
     /// Per-turn model-awareness skill listing (empty = none). Rendered as a
     /// <system-reminder name="zcode-skills"> section so the model discovers and
     /// invokes skills. See core/skills.renderModelListing.
     skills_listing: []const u8 = "",
+    /// True when this turn is running non-interactively (`-p` / the SDK), so
+    /// there is no prompt for the user to type into between turns. The
+    /// sections that only make sense when there is -- the `/!` passthrough
+    /// hint and the `/<skill-name>` routing rule -- are omitted from the
+    /// system prompt then. `renderDynamicSystemPolicy` takes the same answer
+    /// as its own `is_headless` argument; this field carries it to the
+    /// sections `prompt_engine` renders directly.
+    headless: bool = false,
     /// When true, omit the JSON response-contract section: the provider does
     /// native tool-calling, so telling the model to emit JSON is redundant and
     /// off-spec vs Claude Code (PRD #533). Set for native-capable providers.
     suppress_response_contract: bool = false,
+    /// True when this turn's wire path puts the SAME `tool_schemas` on the
+    /// request as a native tools array (`provider_caps.nativeToolsReliable`).
+    ///
+    /// The prose `[TOOLS]` registry in the user packet then carries tool NAMES
+    /// only: the per-tool description, usage hint and `schema=` JSON are an
+    /// exact, verbatim second copy of bytes the request already carries in its
+    /// own `tools` field, so sending both spends roughly a quarter of every
+    /// request on duplication the model gains nothing from. The names stay
+    /// because the tool-protocol reminder tells the model to "use only tools
+    /// listed in [TOOLS]" -- that sentence needs a list to point at.
+    ///
+    /// False for providers that get no native tools array (local/ollama
+    /// without the override, and the unknown/mock providers), where the prose
+    /// registry is the only schema the model ever sees.
+    native_tools_advertised: bool = false,
+    /// Per-user context relocated out of the system prompt by
+    /// `--exclude-dynamic-system-prompt-sections` (empty = flag absent, so the
+    /// sections render in the system block as usual).
+    ///
+    /// Documented: "Move per-user context, such as the auto memory location,
+    /// out of the system prompt and into the first user message. Improves
+    /// prompt-cache reuse across different users and machines running the same
+    /// task." The auto-memory region names the running user's home directory,
+    /// so leaving it in the system block makes the cacheable system prefix
+    /// differ per user even when the task is identical. `prompt_engine`
+    /// renders this as the packet's `[USER_CONTEXT]` block, above the user
+    /// packet's static boundary so it is sent once per session rather than per
+    /// round.
+    per_user_context: []const u8 = "",
     /// cli-flags-10: `--system-prompt`/`--system-prompt-file`'s full-replacement
     /// text (empty = flag absent). When non-empty,
     /// `prompt_engine.renderSystemPromptPacket` returns this verbatim instead
@@ -363,11 +410,23 @@ pub const SessionSnapshot = struct {
     /// or replay snapshots that pass 0 through appendSnapshot; the
     /// consistency check treats 0 as "skip, no reference available".
     message_count_at_snapshot: usize = 0,
-    /// Names of conditional (`paths`-gated) skills that have matched a touched
-    /// file at some point this session (skills-04 sticky activation). Once a
-    /// skill is here it stays visible to the model even after the matching file
-    /// leaves `file_focus`. Persisted on the snapshot so activation survives
-    /// compaction and resume. Defaults to empty for legacy/replay snapshots.
+    /// What a touched file has activated at some point this session
+    /// (skills-04 sticky activation). Once an entry is here it stays, so the
+    /// thing it names keeps reaching the model even after the matching file
+    /// leaves `file_focus` -- which it does quickly, that list being a 20-entry
+    /// most-recent-first window. Persisted on the snapshot so activation
+    /// survives compaction and resume. Defaults to empty for legacy/replay
+    /// snapshots.
+    ///
+    /// Two kinds of entry, told apart by a trailing `:` (`core/skills.zig`
+    /// `nestedRootMarker` owns the convention, and
+    /// `computeActivatedConditionalSkills` is the only writer):
+    ///
+    ///   * the NAME of a conditional (`paths`-gated) skill whose globs matched;
+    ///   * `"<dir>:"` for a nested `.claude/skills` root below the session root
+    ///     that has loaded -- skills.md: "They load the first time Claude reads
+    ///     or edits a file in that subdirectory and stay available for the rest
+    ///     of the session."
     activated_conditional_skills: []const []const u8 = &.{},
 };
 
@@ -391,19 +450,31 @@ pub const ModelInfo = struct {
     window_is_authoritative: bool = false,
 };
 
+/// The effort level a turn runs at. The documented `--effort` vocabulary is
+/// `low`, `medium`, `high`, `xhigh`, `max` or `ultracode`, plus zcode's own
+/// `auto` ("no opinion; the model's own default applies"), which is also what
+/// the documented `CLAUDE_CODE_EFFORT_LEVEL=unset` spelling means.
+///
+/// Declaration order is NOT the dial: `ultracode` is the deepest-looking name
+/// but asks for `xhigh` effort, so every ordering question goes through
+/// `rank()` and every wire question through `wireName()`.
 pub const ReasoningEffort = enum {
     auto,
     low,
     medium,
     high,
+    xhigh,
     max,
+    ultracode,
 
     pub fn fromString(value: []const u8) ?ReasoningEffort {
         if (std.ascii.eqlIgnoreCase(value, "auto") or std.ascii.eqlIgnoreCase(value, "unset")) return .auto;
         if (std.ascii.eqlIgnoreCase(value, "low")) return .low;
         if (std.ascii.eqlIgnoreCase(value, "medium") or std.ascii.eqlIgnoreCase(value, "med")) return .medium;
         if (std.ascii.eqlIgnoreCase(value, "high")) return .high;
+        if (std.ascii.eqlIgnoreCase(value, "xhigh") or std.ascii.eqlIgnoreCase(value, "x-high")) return .xhigh;
         if (std.ascii.eqlIgnoreCase(value, "max") or std.ascii.eqlIgnoreCase(value, "maximum")) return .max;
+        if (std.ascii.eqlIgnoreCase(value, "ultracode")) return .ultracode;
         return null;
     }
 
@@ -413,7 +484,9 @@ pub const ReasoningEffort = enum {
             .low => "low",
             .medium => "medium",
             .high => "high",
+            .xhigh => "xhigh",
             .max => "max",
+            .ultracode => "ultracode",
         };
     }
 
@@ -423,7 +496,40 @@ pub const ReasoningEffort = enum {
             .low => "fastest, cheapest; minimal reasoning",
             .medium => "balanced reasoning budget for most tasks",
             .high => "more reasoning, slower, better on hard problems",
+            .xhigh => "deeper reasoning at higher token spend",
             .max => "maximum reasoning (Opus-class models only)",
+            .ultracode => "xhigh reasoning with ultracode turned on",
+        };
+    }
+
+    /// Where this level sits on the dial, for the `maxEffortLevel` cap and for
+    /// the per-model level sets in `core/effort_level.zig`. `auto` is not a
+    /// position on it -- it means "no opinion" -- so it has no rank.
+    ///
+    /// `ultracode` shares `xhigh`'s rank on purpose: the flag is documented as
+    /// requesting "`xhigh` effort with ultracode turned on", so it spends the
+    /// same reasoning and a cap at `xhigh` has nothing to lower.
+    pub fn rank(self: ReasoningEffort) ?u8 {
+        return switch (self) {
+            .auto => null,
+            .low => 1,
+            .medium => 2,
+            .high => 3,
+            .xhigh, .ultracode => 4,
+            .max => 5,
+        };
+    }
+
+    /// The value this level writes to the request's `output_config.effort`, or
+    /// null when the request carries no effort parameter at all. `auto` sends
+    /// nothing (the model's own default stands) and `ultracode` sends `xhigh`,
+    /// which is the effort it asks for -- the "ultracode" half is a local
+    /// workflow switch, not a level the API knows.
+    pub fn wireName(self: ReasoningEffort) ?[]const u8 {
+        return switch (self) {
+            .auto => null,
+            .ultracode => "xhigh",
+            else => self.toString(),
         };
     }
 
@@ -432,24 +538,49 @@ pub const ReasoningEffort = enum {
     /// src/constants/figures.ts: empty ring for low, half-fill for
     /// medium, full disc for high, bullseye for max. auto gets a
     /// dashed-circle hint so the user can tell it apart from an
-    /// explicit choice at a glance.
+    /// explicit choice at a glance. `xhigh` sits between high and max on the
+    /// same dial, and `ultracode` is off it (it is `xhigh` plus a workflow
+    /// switch), so those two carry glyphs of zcode's own choosing.
     pub fn glyph(self: ReasoningEffort) []const u8 {
         return switch (self) {
             .auto => "\xe2\x97\x8c", // ◌ dotted circle
             .low => "\xe2\x97\x8b", // ○ white circle
             .medium => "\xe2\x97\x90", // ◐ left half black
             .high => "\xe2\x97\x8f", // ● black circle
+            .xhigh => "\xe2\x97\x8e", // ◎ bullseye
             .max => "\xe2\x97\x89", // ◉ fisheye
+            .ultracode => "\xe2\x9c\xb3", // ✳ eight-spoked asterisk
         };
     }
 };
+
+/// Fallback sampling temperature for a `ModelRequest` that names none.
+///
+/// Kept at the historical value so the internal single-shot callers that rely
+/// on the struct default are unchanged. It is deliberately NOT raised on
+/// evidence this thin: the live replay that prompted bench-r20 measured 3/5
+/// correct at 0.2 against 2/3 at 0.6 on the same body, which separates
+/// nothing. What changed is that the agent loop no longer reaches this value
+/// by omission -- see `ModelRequest.temperature`.
+pub const default_temperature: f32 = 0.2;
 
 pub const ModelRequest = struct {
     model: []const u8,
     system_prompt: []const u8 = "",
     prompt: []const u8,
     max_output_tokens: usize,
-    temperature: f32 = 0.2,
+    /// Sampling temperature. The default suits the deterministic internal
+    /// callers that leave it alone -- compaction, the preprocessor, the
+    /// tool-use summarizer, session titles -- and NOT the agent loop.
+    ///
+    /// bench-r20: the agent loop used to leave it alone too, so every main
+    /// model call went out at 0.2 by accident rather than by decision, and no
+    /// setting could change it. The loop now resolves it explicitly through
+    /// `core/model_tuning.effectiveTemperature`, which is also where a
+    /// per-model pin and the operator's `ZCODE_TEMPERATURE` are applied. A
+    /// caller that wants the agent loop's temperature must go through that
+    /// resolver; this field default is only the floor it falls back to.
+    temperature: f32 = default_temperature,
     /// Optional context-window size to pass to the provider. Currently
     /// only the local (Ollama) adapter emits this as `num_ctx`; other
     /// providers fall back to their own defaults. 0 = omit (use the
@@ -463,6 +594,17 @@ pub const ModelRequest = struct {
     /// provider-specific request payload -- OpenAI o-series uses
     /// `reasoning_effort`, Anthropic uses extended_thinking budget bands.
     reasoning_effort: ReasoningEffort = .auto,
+    /// The `maxEffortLevel` cap in force for this session, or null for no cap.
+    ///
+    /// It travels beside the level instead of being folded INTO it because
+    /// the two are read by different knobs: "Claude Code applies the cap
+    /// itself before each request", so the cap binds the effort parameter the
+    /// request carries -- but `.auto` means "send no level", and lowering a
+    /// level nobody asked for would turn a cap into an opt-IN to extended
+    /// thinking (the band budgets 0 for `.auto` and 2048 for `.low`). So the
+    /// session level stays what the user chose and the provider resolves the
+    /// two together; see `core/effort_level.zig`'s `resolveWireEffort`.
+    effort_cap: ?ReasoningEffort = null,
     /// Structured conversation history. Providers that support native
     /// multi-turn messages (OpenAI, Anthropic, Gemini) can use this to
     /// build proper role-alternating message arrays instead of relying
@@ -507,6 +649,25 @@ pub const ModelRequest = struct {
     /// header line. The provider adapter appends them to the curl header
     /// array verbatim. Empty by default. Borrowed; the adapter does not own.
     custom_headers: []const []const u8 = &.{},
+    /// What kind of request this is, for the `x-claude-code-request-class`
+    /// gateway hint header: a turn of the main conversation, a subagent's
+    /// turn, the summarisation that compacts a conversation, or a side request
+    /// (session titles, classifiers, summaries).
+    ///
+    /// It cannot be derived here. A subagent turn and a main-loop turn are the
+    /// same shape on the wire, so the only layer that knows which this is is
+    /// the one that owns the conversation -- which is why the field travels on
+    /// the request instead of being guessed at by the adapter.
+    ///
+    /// `auxiliary` is the default because it is the truthful answer for the
+    /// many one-shot internal callers that build a `ModelRequest` for a side
+    /// errand and never think about routing; the two callers whose requests
+    /// are something else -- the agent loop (`main`, or `subagent` below the
+    /// root runtime) and `core/compaction.zig` -- say so. Whether the header
+    /// is emitted at all is a
+    /// separate, endpoint-dependent decision the provider adapter makes --
+    /// see `core/gateway_hints.zig`.
+    request_class: gateway_hints.RequestClass = .auxiliary,
     /// Optional native Anthropic context-management edits config. When
     /// non-null, the Anthropic adapter embeds it verbatim into the request
     /// body as the `context_management` field so the server clears old
@@ -625,6 +786,19 @@ pub const ProviderConfig = struct {
     api_key: ?[]const u8,
     base_url: ?[]const u8,
     timeout_ms: u32 = 60_000,
+    /// A deadline for the MODEL LISTING alone, when the caller needs one
+    /// shorter than `timeout_ms`. Null -- the normal case -- means a listing
+    /// shares the generation timeout.
+    ///
+    /// It exists because the two self-hosted adapters floor `timeout_ms` at
+    /// 600_000 ms (a local model loads weights on the first request, and
+    /// generates on hardware nobody sized for latency), and that floor is
+    /// wrong for a `/v1/models` GET: it loads nothing. A user-initiated
+    /// listing -- `/model`, `zcode models` -- may still wait as long as a
+    /// turn, so only a caller that runs BEFORE the user asks for anything
+    /// sets this. Today that is the startup context-window probe
+    /// (`core/context_window.zig`, `PROBE_TIMEOUT_MS`).
+    list_models_timeout_ms: ?u32 = null,
     retry_count: u8 = 2,
     auth_scheme: AuthScheme = .api_key,
 };

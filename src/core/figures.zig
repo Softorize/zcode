@@ -117,14 +117,15 @@ pub const RECORD: []const u8 = "\xe2\x8f\xba";
 /// ⎿ U+23BF SQUARE FOOT -- the reference's flat tool-result connector.
 /// Rendered as "  ⎿  <dim result>" beneath a "⏺ Tool(args)" call line
 /// (repl-ux-02); zcode's card renderer used a bordered rail instead.
-pub const CONNECTOR: []const u8 = "\xe2\x8e\xbf";
+pub const CONNECTOR: []const u8 = "\xe2\x94\x94"; // \xe2\x94\x94 U+2514: the brand's result connector
 
 /// Tool-call bullet glyph, OS-aware to match the reference exactly
 /// (cc_strings.txt: `Ar=P()==="macos"?"⏺":"●"`): RECORD (⏺) renders
 /// with better vertical centering in macOS's default terminal fonts;
 /// BLACK_CIRCLE (●) is the portable fallback used everywhere else.
 pub fn toolCallGlyph() []const u8 {
-    return if (@import("builtin").os.tag == .macos) RECORD else BLACK_CIRCLE;
+    // Brand glyph set: one bullet on every platform.
+    return BLACK_CIRCLE;
 }
 
 /// ⚑ U+2691 BLACK FLAG -- issue flag banner. Claude Code uses
@@ -158,6 +159,10 @@ pub const TEARDROP_ASTERISK: []const u8 = "\xe2\x9c\xbb";
 /// (the live "still working" glimmer): THEREFORE marks reasoning that
 /// has already completed and is sitting in the transcript.
 pub const THEREFORE: []const u8 = "\xe2\x88\xb4";
+
+/// × U+00D7 MULTIPLICATION SIGN -- the brand's "failed" mark, painted rose
+/// in front of a request that did not complete (an API error).
+pub const FAILED_MARK: []const u8 = "\xc3\x97";
 
 /// ↯ U+21AF DOWNWARDS ZIGZAG ARROW -- "fast mode" indicator in
 /// the reference. We flip into fast mode via `/fast`; this glyph
@@ -216,9 +221,11 @@ pub const HEAVY_HORIZONTAL: []const u8 = "\xe2\x94\x81";
 ///   row 1: ▝(U+259D) ▜(U+259C) █ █ █ █ █ (U+2588 x5) ▛(U+259B) ▘(U+2598)
 ///   row 2: ' ' ' ' ▘(U+2598) ▘(U+2598) ' ' ▝(U+259D) ▝(U+259D) ' ' ' '
 pub const CONDENSED_LOGO_ROWS = [3][]const u8{
-    " \xe2\x96\x90\xe2\x96\x9b\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x9c\xe2\x96\x8c ",
-    "\xe2\x96\x9d\xe2\x96\x9c\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x9b\xe2\x96\x98",
-    "  \xe2\x96\x98\xe2\x96\x98 \xe2\x96\x9d\xe2\x96\x9d  ",
+    // The zcode mark: a z and a block cursor, drawn on the terminal's own
+    // cell grid with half blocks (six pixel rows in three text rows).
+    " \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88",
+    "  \xe2\x96\x84\xe2\x96\x88\xe2\x96\x80  \xe2\x96\x88\xe2\x96\x88",
+    " \xe2\x96\x88\xe2\x96\x88\xe2\x96\x84\xe2\x96\x84\xe2\x96\x84 \xe2\x96\x88\xe2\x96\x88",
 };
 
 const testing = std.testing;
@@ -334,7 +341,8 @@ test "CONDENSED_LOGO_ROWS rows are valid UTF-8 and equal cell width" {
     try testing.expectEqual(widths[1], widths[2]);
 }
 
-test "CONDENSED_LOGO_ROWS middle row is the reference's five-wide filled body" {
-    // "▝▜█████▛▘" -- five FULL BLOCK (U+2588) glyphs form the torso.
-    try testing.expect(std.mem.count(u8, CONDENSED_LOGO_ROWS[1], "\xe2\x96\x88") == 5);
+test "CONDENSED_LOGO_ROWS draws the cursor as a two-cell block on every row" {
+    for (CONDENSED_LOGO_ROWS) |row| {
+        try testing.expect(std.mem.endsWith(u8, row, "\xe2\x96\x88\xe2\x96\x88"));
+    }
 }

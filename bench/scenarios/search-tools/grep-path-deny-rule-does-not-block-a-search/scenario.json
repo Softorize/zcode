@@ -1,0 +1,89 @@
+{
+  "id": "grep-path-deny-rule-does-not-block-a-search",
+  "category": "search-tools",
+  "title": "A Grep(path) deny rule is accepted but never matched, so the search still runs",
+  "doc_url": "https://code.claude.com/docs/en/permissions#writepath-globpath-and-greppath-rules-dont-match",
+  "notes": "permissions, 'Write(path), Glob(path), and Grep(path) rules don't match': 'Claude Code checks file permissions against Edit(path) and Read(path) rules. It accepts a rule with a path other than * for one of the tools below but doesn't match a read, search, or edit against it. A Grep(docs/**) deny rule doesn't stop Grep from searching docs. Write the Edit or Read rule in its place.' read-deny-rule-blocks-grep pins the rule that does work; this pins the one that does not, which is the whole point of the warning: an operator who writes Grep(...) believes a directory is closed when it is open. The scenario is deliberately the fail-open direction the docs describe -- the sibling Read rule in the other scenario is what actually closes the path -- and the marker proves the content reached the conversation.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Grep(./docs/**)",
+          "Glob(./docs/**)"
+        ]
+      }
+    },
+    "files": {
+      "docs/hit.txt": "NEEDLE-GREPPATHRULE and BENCH-GREPPATH-3F8C on one line\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search docs for the token.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_greppath_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE-GREPPATHRULE",
+              "path": "{WORKDIR}/docs",
+              "output_mode": "content"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Found it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_greppath_1",
+      "is_error": false
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-GREPPATH-3F8C",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

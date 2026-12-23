@@ -1,0 +1,59 @@
+{
+  "id": "auto-compact-enabled-false-skips-the-automatic-compaction",
+  "category": "settings-config",
+  "title": "autoCompactEnabled false stops the automatic compaction the window would otherwise trigger",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#autocompactenabled",
+  "notes": "settings-reference, autoCompactEnabled: 'false: Claude Code doesn't compact automatically'. This is the negative arm of hooks/precompact-auto-hook-fires-when-the-auto-compact-window-is-reached, which is byte-for-byte the same run except for this key: the mock reports 150,000 input tokens against a 100,000-token window, so a compaction is due before the next request and the PreCompact(auto) hook is the observable proof of whether one happened. The hook writes a file only when it runs, so the absent file is the assertion. The turn still has to finish, which is what separates 'compaction off' from 'the run broke'.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 100000,
+      "autoCompactEnabled": false
+    },
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/precompact.json'\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/precompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_noautocompact_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 150000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "No compaction happened.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/precompact.log"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/precompact.json"},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

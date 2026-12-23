@@ -1,0 +1,80 @@
+{
+  "id": "plugin-errors-entry-names-the-resolved-plugin-dir-path",
+  "category": "skills-commands-agents",
+  "title": "A failed --plugin-dir is reported in plugin_errors with its resolved absolute path",
+  "doc_url": "https://code.claude.com/docs/en/headless#fail-ci-when-a-plugin-or-mcp-server-doesnt-load",
+  "notes": "Headless reference, 'Fail CI when a plugin or MCP server doesn't load': plugin_errors entries each carry 'plugin, type, and message', and 'When a --plugin-dir directory or archive itself fails to load, its plugin_errors entry includes the resolved absolute path as path. Use it to tell which of several --plugin-dir values failed.' plugin-dir-missing-path-reported-not-fatal pins that the run survives; this pins the field that tells a CI job which of its --plugin-dir values was the broken one, which is the whole reason the field exists. Two directories are passed and only the second is missing.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "good-plugin/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "bench-good",
+          "version": "0.1.0"
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/good-plugin",
+      "--plugin-dir",
+      "{TMPDIR}/no-such-plugin-dir-9f21"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.plugin_errors",
+      "is": "array",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.plugin_errors[0].path",
+      "equals": "{TMPDIR}/no-such-plugin-dir-9f21",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.plugin_errors[0].message",
+      "is": "string",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

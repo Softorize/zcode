@@ -123,8 +123,32 @@ the configuration is serialized between them.
 - Overriding the *build* runner is no longer possible. Overriding the **test**
   runner still is: `addTest`'s `test_runner: ?Step.Compile.TestRunner` option
   is unchanged, so `tools/test_runner.zig` is unaffected.
-- `b.graph.io` and `b.graph.arena` still exist, so `readChangelogContent` and
-  `computeVersionString` in `build.zig` needed no changes.
+- `b.graph.io` and `b.graph.arena` still exist, so `readChangelogContent` in
+  `build.zig` compiled unchanged. It was still **wrong**, and this is the trap
+  worth remembering: the configure phase is now *cached*. If `build.zig` would
+  produce an identical configuration, the configurer process is skipped and
+  last run's serialized configuration is reused — so every file a build script
+  reads at configure time is frozen until one of its **declared** configure
+  inputs changes. Declare them:
+
+  ```zig
+  b.dependOnFileContents(b.path("build.zig.zon"));
+  b.dependOnFileContents(b.path("CHANGELOG.md"));
+  ```
+
+  (`dependOnFileMetadata`, `dependOnDirectoryContents` and
+  `dependOnDirectoryMetadata` are the other three; `Graph.poisonCache` is the
+  blunt opt-out that makes every `zig build` a configure miss.)
+
+  Some inputs cannot be declared at all. The old `computeVersionString` shelled
+  out to `git rev-parse`/`git status` during configure, and a commit moves
+  `HEAD`, a loose ref, `packed-refs` or a linked worktree's own gitdir
+  depending on the repository's state, while dirtiness depends on every file in
+  the tree — there is no finite file list to name. That work has to move to a
+  **make**-phase step; `tools/version_stamp.zig` is this tree's, run with
+  `has_side_effects = true` so it executes every build, writing the generated
+  `build_options` module. Since `Compile` keys on the generated file's
+  *contents*, a build where the version did not change is still a no-op.
 - Not hit by this tree but worth knowing: `b.build_root` → `b.root`, the
   `add*Arg` family gained `2` suffixes (`addFileArg` → `addFileArg2`, etc.),
   `Step.Fmt`'s `paths` are now `LazyPath` lists (via `b.pathList`), and

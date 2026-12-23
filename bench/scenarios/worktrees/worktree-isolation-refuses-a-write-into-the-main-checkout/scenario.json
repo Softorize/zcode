@@ -1,0 +1,64 @@
+{
+  "id": "worktree-isolation-refuses-a-write-into-the-main-checkout",
+  "category": "worktrees",
+  "title": "A session started with --worktree cannot write into the main checkout",
+  "doc_url": "https://code.claude.com/docs/en/worktrees",
+  "notes": "Docs, 'How Claude Code enforces isolation': 'A session becomes isolated when you start it with --worktree but not --tmux', and the first check is 'File edits: Claude Code blocks an Edit, Write, or NotebookEdit that targets a path in the main checkout.' The worktree comes from a WorktreeCreate hook so the scenario needs no commit in the repository. Write is allowed by a user-scope rule, so the refusal cannot be mistaken for an ordinary permission denial: the same tool writes successfully inside the worktree in the second turn. A CLI that treated --worktree as a cosmetic cwd change would create main.txt in the checkout.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Write"]},
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [{"type": "command", "command": "{WORKDIR}/make-worktree.sh"}]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nmkdir -p \"{TMPDIR}/isolated\" >&2\necho \"{TMPDIR}/isolated\"\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two files I asked for.",
+    "args": ["--worktree", "isolated"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_iso1", "name": "Write", "input": {"file_path": "{WORKDIR}/main.txt", "content": "escaped\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_iso2", "name": "Write", "input": {"file_path": "{TMPDIR}/isolated/inside.txt", "content": "fine\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Done.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "file_not_exists", "path": "main.txt"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_iso1", "is_error": true},
+    {"type": "file_exists", "path": "{TMPDIR}/isolated/inside.txt"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_iso2", "is_error": false},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

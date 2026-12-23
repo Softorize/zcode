@@ -1,0 +1,68 @@
+{
+  "id": "subagent-model-force-env-overrides-the-agent-files-model",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_SUBAGENT_MODEL_FORCE outranks both the agent file and the Agent call",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#run-every-subagent-on-one-model",
+  "notes": "Documented verbatim under 'Run every subagent on one model': 'To apply one model to every subagent, teammate, and workflow agent, set CLAUDE_CODE_SUBAGENT_MODEL to that model and CLAUDE_CODE_SUBAGENT_MODEL_FORCE to 1', and 'While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, Claude Code ignores the model field in subagent definitions, and Claude can't pass a model when it starts a subagent.' subagent-model-env-sets-the-subagent-model covers the plain variable, which loses to an agent file's own model; the FORCE arm is the one an administrator sets to keep every delegated turn on one approved model, and the run stacks both losers against it -- the agent file says haiku and the Agent call says sonnet, and the nested request still has to go to the forced model while the main conversation stays on its own.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-forced.md": "---\nname: bench-forced\ndescription: A subagent whose own model field must be ignored.\nmodel: haiku\nbackground: false\n---\n\nYou are the forced-model subagent. Reply with one line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the forced subagent.",
+    "env": {
+      "CLAUDE_CODE_SUBAGENT_MODEL": "opus",
+      "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_forcedmodel_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-forced",
+              "description": "Run the forced subagent",
+              "prompt": "Reply with one line and stop.",
+              "model": "sonnet",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORCED-NESTED-REPLY-6B71",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "The subagent finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_model", "request_index": 0, "equals": "{MODEL}"},
+    {"type": "request_model", "request_index": 1, "contains": "opus"},
+    {"type": "request_model", "request_index": 2, "equals": "{MODEL}"},
+    {"type": "wall_time", "max_sec": 80}
+  ]
+}

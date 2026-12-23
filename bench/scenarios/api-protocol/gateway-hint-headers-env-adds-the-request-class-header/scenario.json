@@ -1,0 +1,53 @@
+{
+  "id": "gateway-hint-headers-env-adds-the-request-class-header",
+  "category": "api-protocol",
+  "title": "CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 sends the gateway hint headers to a custom base URL",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_GATEWAY_HINT_HEADERS: 'Set to 1 to send the gateway hint headers, such as x-claude-code-request-class and x-claude-code-compaction, on a custom proxy or a third-party provider', and 'Set to 0 to stop sending them on every connection, including a direct connection to the Anthropic API, where Claude Code sends them by default.' Every run in this harness goes to a loopback base URL, which is the custom-proxy case, so the headers are off until an operator asks for them -- which is what the sibling scenario custom-base-url-sends-no-gateway-hint-headers-by-default pins. A gateway that routes or meters by request class cannot do it if the switch has no reader, and the header name is the operator-facing contract, not model-facing text.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_header",
+      "name": "x-claude-code-request-class",
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

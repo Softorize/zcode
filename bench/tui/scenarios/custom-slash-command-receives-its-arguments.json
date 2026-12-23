@@ -1,0 +1,35 @@
+{
+  "id": "custom-slash-command-receives-its-arguments",
+  "title": "A custom slash command typed at the prompt expands with its arguments",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "Documented: a command file is Markdown in the commands directory with frontmatter, and '$ARGUMENTS expands to everything typed after the command'. Every asserted string is the scenario's own. The marker is the SUBSTITUTED form, BENCHTUIARG[...]END, so a CLI that appends the arguments after the body instead of substituting them in place still fails. The file is written through the {COMMANDS_DIR} placeholder, which lands in each CLI's own user-scope commands directory rather than a path this scenario picked for one of them. What this adds over the scripted tier's version of the same contract is that the command is TYPED AT A PROMPT rather than passed as argv: an interactive session has a completer in the way, and a CLI that only resolves commands from the command line fails here and nowhere else.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{COMMANDS_DIR}/benchtui-echo.md": "---\ndescription: Echo the arguments back\nargument-hint: [marker]\n---\n\nBENCHTUIARG[$ARGUMENTS]END -- reply with one short line.\n"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CUSTOM-RAN", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/benchtui-echo BENCHTUI-CMDARG-92"},
+    {"op": "expect", "value": "BENCHTUI-CUSTOM-RAN", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "value": "BENCHTUIARG[BENCHTUI-CMDARG-92]END", "where": "any",
+     "because": "the command file's body was expanded with its arguments substituted in place"},
+    {"type": "process_running"}
+  ]
+}

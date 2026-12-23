@@ -1,0 +1,94 @@
+{
+  "id": "pretooluse-hook-failure-without-onfailure-lets-the-call-through",
+  "category": "hooks",
+  "title": "A PreToolUse hook that exits non-zero without onFailure does not block the call",
+  "doc_url": "https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails",
+  "notes": "Docs, 'Block the action when a hook fails': 'On most events, when a hook fails or times out, Claude Code still carries out the action' and 'Without onFailure set, the same missing script is a non-blocking error and ls runs.' Byte-identical to pretooluse-onfailure-block-blocks-the-call-when-the-hook-fails except for the missing field, so the pair pins the default rather than the switch -- a CLI that treated every non-zero exit as a block would fail here, and one that ignored onFailure would fail there.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/failing-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "failing-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\necho ran >> \"{WORKDIR}/hook.log\"\nexit 1\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_onfail_default",
+            "name": "Bash",
+            "input": {
+              "command": "touch made.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "ran"
+    },
+    {
+      "type": "file_exists",
+      "path": "made.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_onfail_default",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

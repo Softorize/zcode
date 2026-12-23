@@ -1,0 +1,65 @@
+{
+  "id": "simple-system-prompt-env-keeps-the-project-claude-md",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT=1 still loads CLAUDE.md and keeps the tool set",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT: 'Choose between Claude Code's full system prompt and a shorter one with abbreviated tool descriptions... Set to 1 to use the shorter prompt on any model... Either prompt keeps the full tool set, hooks, MCP servers, and CLAUDE.md discovery.' The variable is one character away from CLAUDE_CODE_SIMPLE, which simple-env-skips-claude-md pins as doing the opposite -- dropping CLAUDE.md and cutting the tool set -- so the discriminating risk is a CLI that treats the two names as the same switch. The marker is this scenario's own CLAUDE.md string, and the tool check names only tool names, never a description.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project note: BENCH-SIMPLESYSPROMPT-4A83 is the codename.\n"
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Noted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SIMPLESYSPROMPT-4A83",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Bash",
+        "Read",
+        "Write",
+        "Edit"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

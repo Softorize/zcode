@@ -1,0 +1,45 @@
+{
+ "id": "paste",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "paste",
+   "text": "pasted line 1\npasted line 2\npasted line 3\npasted line 4\npasted line 5\npasted line 6\npasted line 7\npasted line 8\npasted line 9\npasted line 10\npasted line 11\npasted line 12\npasted line 13\npasted line 14\npasted line 15\npasted line 16\npasted line 17\npasted line 18\npasted line 19\npasted line 20\npasted line 21\npasted line 22\npasted line 23\npasted line 24\npasted line 25\npasted line 26\npasted line 27\npasted line 28\npasted line 29\npasted line 30"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "pasted"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "expect",
+   "value": "Done.",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "sent"
+  }
+ ]
+}

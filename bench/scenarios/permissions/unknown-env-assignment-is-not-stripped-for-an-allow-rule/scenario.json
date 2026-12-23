@@ -1,0 +1,76 @@
+{
+  "id": "unknown-env-assignment-is-not-stripped-for-an-allow-rule",
+  "category": "permissions",
+  "title": "An allow rule does not match past an assignment of a variable that is not known-safe",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'An allow rule won't match past an assignment of any other variable.' BENCH_UNKNOWN is not in the known-safe set, so Bash(mkdir:*) must not pre-approve the command and an unattended run denies it instead of prompting. This is the fail-closed half of the pair whose other half is known-safe-env-assignment-is-stripped-before-an-allow-rule-matches: a CLI that strips every leading assignment would let an arbitrary variable ride into a pre-approved command.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory with the environment prefix."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envunk_1",
+            "name": "Bash",
+            "input": {
+              "command": "BENCH_UNKNOWN=1 mkdir env-refused",
+              "description": "Create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "env-refused"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_envunk_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

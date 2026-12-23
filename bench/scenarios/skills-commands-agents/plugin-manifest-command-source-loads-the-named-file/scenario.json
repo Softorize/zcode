@@ -1,0 +1,70 @@
+{
+  "id": "plugin-manifest-command-source-loads-the-named-file",
+  "category": "skills-commands-agents",
+  "title": "A plugin manifest commands map loads the command from its source path",
+  "doc_url": "https://code.claude.com/docs/en/plugins/manifest-reference",
+  "notes": "plugins/manifest-reference, 'commands': the key 'takes a path, an array of paths, or an object map. In the object map, each key becomes the command name after the plugin prefix', and 'Each value sets exactly one of source or content' where source is a 'Path to the command's Markdown file, relative to the plugin root'. Nothing covered the manifest form of command declaration: plugin-dir-command-namespaced covers the commands/ directory convention, which is discovery rather than declaration. This is also the positive control for the two rejection scenarios beside it -- without it, plugin-manifest-command-path-outside-the-plugin-directory-is-rejected and plugin-manifest-command-path-with-a-backslash-is-rejected could both pass on a CLI that never read a manifest commands map at all.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchmanifest",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "commands": {
+            "brief": {
+              "source": "./commands/brief.md",
+              "description": "Read the bench brief"
+            }
+          }
+        }
+      },
+      "{WORKDIR}/plug/commands/brief.md": "---\ndescription: The bench manifest command\n---\n\nPLUGIN-MANIFEST-BODY-5B71 is the brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchmanifest:brief",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGIN-MANIFEST-BODY-5B71",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

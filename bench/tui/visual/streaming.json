@@ -1,0 +1,49 @@
+{
+ "id": "streaming",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 700,
+    "text": "This reply arrives slowly so the spinner is visible. MARKER-SLOW-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Slow one."
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.2
+  },
+  {
+   "op": "snapshot",
+   "label": "mid",
+   "quiet": 0.05
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-SLOW-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

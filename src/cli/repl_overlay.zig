@@ -17,6 +17,16 @@ const repl_quick_open = @import("repl_quick_open.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_spinner_mod = @import("repl_spinner.zig");
 const repl_help = @import("repl_help.zig");
+const repl_panel = @import("repl_panel.zig");
+const repl_render = @import("repl_render.zig");
+const repl_edit = @import("repl_edit.zig");
+const external_editor = @import("repl_external_editor.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
+const ask_presentation = @import("../core/ask_presentation.zig");
+const bash_segment_permission = @import("../core/bash_segment_permission.zig");
+const permission_grant_store = @import("../core/permission_grant_store.zig");
+const termios_safe = @import("../core/termios_safe.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 const fuzzy = @import("../core/parse_helpers.zig");
 
 // ── Overlay UI module ──
@@ -72,6 +82,11 @@ pub const ModelPickerData = struct {
 pub const HistorySearchData = struct {
     allocator: std.mem.Allocator,
     items: []repl_history.SearchItem,
+    /// Palette the search paints with (the composer's theme).
+    theme: ui_theme.ThemeName = .dark,
+    /// Input rows the composer had when the search opened; the search row
+    /// takes the composer's place, so the rows above it are blanked.
+    composer_rows: usize = 1,
 
     pub fn deinit(self: *HistorySearchData) void {
         repl_history.freeSearchItems(self.allocator, self.items);
@@ -355,6 +370,9 @@ fn sanitizeText(input: []const u8, out: []u8) []const u8 {
 }
 
 fn readOneByte(fd: std.posix.fd_t) !u8 {
+    // A byte handed back by the prompt's decoder (or by a picker that read
+    // one key too far) comes first, so the two readers never reorder keys.
+    if (repl_input.pendingPushBack().len > 0) return repl_input.readOneByte(fd);
     var byte: [1]u8 = undefined;
     while (true) {
         const n = std.posix.read(fd, &byte) catch |err| switch (err) {
@@ -409,29 +427,169 @@ fn logInputByte(tag: []const u8, byte: u8) void {
 
 // ── Inline approval prompt (non-fullscreen) ──
 
-pub fn runInlineApprovalPrompt(message: []const u8) !ApprovalChoice {
+/// The approval dialog in inline mode: the same panel the fullscreen
+/// overlay paints (`buildApprovalPanel`), under the waiting call's row
+/// ("● Name(args)  needs approval", sand), printed where the cursor is and
+/// repainted in place as the selection moves. The keys are the overlay's
+/// -- arrows and tab move, enter confirms the selected row, y / a / n and
+/// esc answer directly -- plus the digits 1-3, which the old line prompt
+/// took. Nothing is left behind: the dialog is erased once answered, and
+/// the call's own block (its result, or why it did not run) follows.
+///
+/// When stdin is not a terminal the panel is printed once and the answer is
+/// read as a line ("1"/"y", "2"/"a", anything else is no).
+pub fn runInlineApprovalPrompt(message: []const u8, call: ?ApprovalCall) !ApprovalChoice {
+    var view: ApprovalView = undefined;
+    view.init(message, call);
+    var pending_buf: [1024]u8 = undefined;
+    const pending_raw = if (call) |c|
+        repl_edit.formatPendingToolCall(&pending_buf, c.tool_name, approvalCallDetail(c))
+    else
+        "";
+    // Painted the way the transcript paints a waiting call: sand bullet,
+    // bold name, muted arguments.
+    var pending_plain_buf: [1024]u8 = undefined;
+    var pending_styled_buf: [2048]u8 = undefined;
+    const pending_row = blk: {
+        if (pending_raw.len == 0) break :blk pending_raw;
+        const style = repl_panel.activeStyle();
+        const plain_rows = [_][]const u8{repl_markdown.stripAnsiInto(&pending_plain_buf, pending_raw)};
+        var w = std.Io.Writer.fixed(&pending_styled_buf);
+        const painted = repl_render.renderBrandTranscriptRow(&w, &plain_rows, 0, terminalCols(), .{ .color_enabled = style.color, .theme = style.theme }) catch false;
+        break :blk if (painted) std.mem.trimEnd(u8, w.buffered(), "\n") else pending_raw;
+    };
+
+    const fd = std.Io.File.stdin().handle;
+    const saved = if (std.c.isatty(fd) != 0) termios_safe.get(fd) else null;
+    const original = saved orelse return inlineApprovalByLine(&view, pending_row);
+    var raw = original;
+    raw.attrs.lflag.ICANON = false;
+    raw.attrs.lflag.ECHO = false;
+    raw.attrs.lflag.ECHONL = false;
+    raw.attrs.lflag.ISIG = false;
+    raw.attrs.lflag.IEXTEN = false;
+    raw.attrs.iflag.IXON = false;
+    raw.attrs.iflag.ICRNL = false;
+    raw.attrs.cc[@backingInt(std.posix.V.MIN)] = 1;
+    raw.attrs.cc[@backingInt(std.posix.V.TIME)] = 0;
+    if (!termios_safe.set(fd, .NOW, &raw)) return inlineApprovalByLine(&view, pending_row);
+    defer _ = termios_safe.set(fd, .NOW, &original);
+
+    writeAllStdoutRaw("\x1b[?25l");
+    defer writeAllStdoutRaw("\x1b[?25h");
+
+    // Opens on "Yes", like the fullscreen dialog: Enter approves.
+    var selected: usize = 0;
+    var painted: usize = 0;
+    while (true) {
+        painted = paintInlineApproval(&view, pending_row, selected, painted);
+        const nav = inlineApprovalNavEvent(fd) catch {
+            eraseInlineRows(painted);
+            return .cancel;
+        };
+        const choice: ?ApprovalChoice = switch (nav) {
+            .left => blk: {
+                selected = if (selected == 0) 2 else selected - 1;
+                break :blk null;
+            },
+            .right => blk: {
+                selected = (selected + 1) % 3;
+                break :blk null;
+            },
+            .select => switch (selected) {
+                0 => .approve,
+                1 => .approve_always,
+                else => .deny,
+            },
+            .approve => .approve,
+            .approve_always => .approve_always,
+            .deny => .deny,
+            .cancel => .cancel,
+            .cycle_mode, .none => null,
+        };
+        if (choice) |c| {
+            eraseInlineRows(painted);
+            return c;
+        }
+    }
+}
+
+/// The overlay's keys, and the old inline prompt's digits.
+fn inlineApprovalNavEvent(fd: std.posix.fd_t) !ApprovalNavEvent {
+    const ch = try readOneByte(fd);
+    return switch (ch) {
+        '1' => .approve,
+        '2' => .approve_always,
+        '3' => .deny,
+        '\r', '\n' => .select,
+        '\t' => .right,
+        0x03, 0x04 => .cancel,
+        'y', 'Y' => .approve,
+        'a', 'A' => .approve_always,
+        'n', 'N' => .deny,
+        0x1b => parseApprovalEscape(fd),
+        else => .none,
+    };
+}
+
+/// Paint the inline dialog over the `previous_rows` it painted last time
+/// (the cursor sits on the row after them). Returns the rows painted.
+fn paintInlineApproval(view: *const ApprovalView, pending_row: []const u8, selected: usize, previous_rows: usize) usize {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    const term_rows = terminalRows();
+    // The call row and the blank under it, plus one row of slack, stay on
+    // screen with the dialog so the repaint can always reach its top.
+    const room = if (term_rows > 8) term_rows - 4 else term_rows;
+    buildApprovalPanel(&panel, view, selected, null, room);
+
+    var buf: [48 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    if (previous_rows > 0) w.print("\r\x1b[{d}A", .{previous_rows}) catch {} else w.writeAll("\r") catch {};
+    w.writeAll("\x1b[J") catch {};
+    var rows: usize = 0;
+    if (pending_row.len > 0) {
+        w.writeAll(pending_row) catch {};
+        w.writeAll("\r\n\r\n") catch {};
+        rows += 2;
+    }
+    var i: usize = 0;
+    while (i < panel.rowCount()) : (i += 1) {
+        w.writeAll(panel.row(i)) catch break;
+        w.writeAll("\x1b[0m\r\n") catch break;
+        rows += 1;
+    }
+    writeAllStdoutRaw(w.buffered());
+    return rows;
+}
+
+fn eraseInlineRows(rows: usize) void {
+    var buf: [32]u8 = undefined;
+    const seq = if (rows > 0)
+        std.fmt.bufPrint(&buf, "\r\x1b[{d}A\x1b[J", .{rows}) catch "\r\x1b[J"
+    else
+        "\r\x1b[J";
+    writeAllStdoutRaw(seq);
+}
+
+fn writeAllStdoutRaw(bytes: []const u8) void {
+    const out = std.Io.File.stdout().handle;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(out, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) return;
+        off += @intCast(n);
+    }
+}
+
+/// No terminal on stdin: the dialog once, then the answer as a line.
+fn inlineApprovalByLine(view: *const ApprovalView, pending_row: []const u8) !ApprovalChoice {
     const stdout = std_io.stdoutWriter();
     const stdin = std_io.stdinReader();
-
-    var name_buf: [64]u8 = undefined;
-    // repl-ux-03: sized generously (not the old 256) so a full Bash
-    // command/approval body threaded through from agent_tools.zig is not
-    // re-truncated here after already surviving the un-clipped
-    // fullDetailForApproval path.
-    var body_buf: [4096]u8 = undefined;
-    const parts = parseApprovalMessage(message, &name_buf, &body_buf);
-    var dont_ask_label_buf: [200]u8 = undefined;
-    const dont_ask_label = dontAskAgainLabel(&dont_ask_label_buf, parts.tool_name, parts.allow_rule);
-
-    // repl-ux-03: title + body + the reference's literal "Do you want to
-    // proceed?" question, then a numbered Yes / "don't ask again" / No
-    // list -- not the old flat "{name} [{risk}]: {summary}" dump with a
-    // generic 4-way Approve/Always/Deny/Cancel select.
-    try stdout.print("{s}\n\n{s}\n\nDo you want to proceed?\n  1. Yes\n  2. {s}\n  3. No, and tell zcode what to do differently (esc)\nSelect [3]: ", .{
-        dialogTitleForTool(parts.tool_name),
-        parts.body,
-        dont_ask_label,
-    });
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildApprovalPanel(&panel, view, 2, null, 40);
+    if (pending_row.len > 0) try stdout.print("{s}\n\n", .{pending_row});
+    var i: usize = 0;
+    while (i < panel.rowCount()) : (i += 1) try stdout.print("{s}\n", .{panel.row(i)});
 
     var buf: [16]u8 = undefined;
     var len: usize = 0;
@@ -446,7 +604,6 @@ pub fn runInlineApprovalPrompt(message: []const u8) !ApprovalChoice {
             len += 1;
         }
     }
-    try stdout.writeByte('\n');
 
     const trimmed = std.mem.trim(u8, buf[0..len], " \t\r\n");
     if (trimmed.len == 0) return .deny;
@@ -480,24 +637,119 @@ fn dialogTitleForTool(name: []const u8) []const u8 {
     return name;
 }
 
-/// The dynamic "don't ask again" row label. zcode's actual "always
-/// approve" grant is scoped per tool name for the rest of the session
-/// (`session_approved_tools`, agent_tools.zig) rather than the
-/// reference's finer command-prefix rule, so the label names that real
-/// scope instead of promising a specific prefix rule it cannot yet grant.
+/// The dynamic "don't ask again" row label.
+///
 /// repl-ux-03: when `rule` is non-empty (a concrete allow-rule derived by
 /// `agent_tools.buildApprovalDescription`, e.g. "Bash(npm run)" or
 /// "WebFetch(domain:example.com)"), name it directly -- "Yes, and don't
 /// ask again for: <rule>" -- mirroring the reference's Haiku-suggested
-/// prefix row. Falls back to the generic tool-scoped label (zcode's real
-/// grant scope, `session_approved_tools`) only when no concrete rule
-/// could be derived for this call.
+/// prefix row.
+///
+/// That row is not decoration. For Bash -- a tool whose approval
+/// persists (`permission_grant_store.persistsAcrossSessions`) -- the rule
+/// it names is the rule the keypress WRITES to
+/// `.claude/settings.local.json`, so it is the only place the user is told
+/// what they are granting and how widely. The derivation on the two sides
+/// is therefore shared, not parallel: `agent_tools.
+/// buildApprovalDescription` asks `permission_grant_store` for the rule
+/// content rather than re-running a prefix heuristic of its own, and
+/// `agent_tools`' own test pins the two together.
+///
+/// The generic fallback below covers two different cases, and only one of
+/// them is accurate today:
+///
+///   * a session-scoped grant (Edit, Write, an MCP tool --
+///     `session_approved_tools` in agent_tools.zig), or a Bash call that
+///     yielded no safe rule, where the grant really does last only for
+///     the session and "this session" is the truth;
+///   * WebFetch and WebSearch, whose approvals DO persist, but whose ask
+///     message carries no "Suggested allow-rules:" line for
+///     `parseApprovalMessage` to find (the WebFetch note is prose, and
+///     web search has no note at all), so the row understates the grant
+///     as session-scoped. Known gap, not a widening -- the rule written
+///     is still only `WebFetch(domain:<host>)` / `WebSearch` -- but the
+///     fix is to give those two a row naming `permission_grant_store.
+///     ruleFor`'s output, the way Bash has one.
+///
+/// The rule is named in plain words, not in its own syntax. Every
+/// glob-free `Bash(<x>)` rule is a word-aligned PREFIX grant
+/// (`permission_rules.hasWordPrefix`): `Bash(rm -rf build)` also admits
+/// `rm -rf build /`. So each saved rule reads "<x> commands" -- "npm run
+/// commands", "rm -rf build commands" -- and never "this command", which
+/// would claim a narrower grant than the one written. A compound command
+/// saves one rule per segment (`permission_grant_store.bashRuleContents`),
+/// named together: "mkdir -p out and touch out/marker.txt commands". The
+/// saved rules live in the project's local settings, which the row says
+/// ("in this project"). `WebFetch(domain:<host>)` reads as the host.
 fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8) []const u8 {
+    const fallback = "Yes, and don't ask again for this tool this session";
     if (rule.len > 0) {
-        return std.fmt.bufPrint(out, "Yes, and don't ask again for: {s}", .{rule}) catch "Yes, and don't ask again for this tool this session";
+        if (bashRulesInLine(rule)) |parsed| return bashRulesLabel(out, parsed.contents[0..parsed.count]);
+        if (ruleBody(rule, "WebFetch(domain:")) |host| {
+            return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{host}) catch fallback;
+        }
+        return std.fmt.bufPrint(out, "Yes, and don't ask again for {s}", .{rule}) catch fallback;
     }
-    if (tool_name.len == 0) return "Yes, and don't ask again for this tool this session";
-    return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} this session", .{tool_name}) catch "Yes, and don't ask again for this tool this session";
+    return sessionDontAskAgainLabel(out, tool_name);
+}
+
+/// The row for a grant that lasts only for this session: the runtime then
+/// approves the whole tool until zcode exits, and saves nothing.
+fn sessionDontAskAgainLabel(out: []u8, tool_name: []const u8) []const u8 {
+    const fallback = "Yes, and don't ask again for this tool this session";
+    if (tool_name.len == 0) return fallback;
+    return std.fmt.bufPrint(out, "Yes, and don't ask again for {s} this session", .{tool_name}) catch fallback;
+}
+
+const BashRuleList = struct {
+    contents: [8][]const u8 = undefined,
+    count: usize = 0,
+};
+
+/// The contents of a line of shell rules ("Bash(a) Bash(b)"), or null when
+/// `rules` is not one.
+fn bashRulesInLine(rules: []const u8) ?BashRuleList {
+    var list: BashRuleList = .{};
+    var rest = std.mem.trim(u8, rules, " ");
+    while (rest.len > 0) {
+        const open = std.mem.indexOfScalar(u8, rest, '(') orelse return null;
+        const name = rest[0..open];
+        if (!isToolNamed(name, &.{ "Bash", "bash", "shell" })) return null;
+        const close = std.mem.indexOfScalarPos(u8, rest, open, ')') orelse return null;
+        const body = rest[open + 1 .. close];
+        if (body.len == 0 or list.count == list.contents.len) return null;
+        list.contents[list.count] = body;
+        list.count += 1;
+        rest = std.mem.trimStart(u8, rest[close + 1 ..], " ");
+    }
+    if (list.count == 0) return null;
+    return list;
+}
+
+/// "Yes, and don't ask again for a, b and c commands in this project" for
+/// the saved rules' contents. When the names do not fit the row's buffer
+/// the row still tells the truth -- the grant is saved to the project --
+/// without naming each rule.
+fn bashRulesLabel(out: []u8, contents: []const []const u8) []const u8 {
+    const too_long = "Yes, and don't ask again for these commands in this project";
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll("Yes, and don't ask again for ") catch return too_long;
+    for (contents, 0..) |content_raw, i| {
+        // `x:*` is the documented spelling of the same prefix grant.
+        const content = if (std.mem.endsWith(u8, content_raw, ":*")) content_raw[0 .. content_raw.len - 2] else content_raw;
+        if (i > 0) w.writeAll(if (i + 1 == contents.len) " and " else ", ") catch return too_long;
+        w.writeAll(content) catch return too_long;
+    }
+    w.writeAll(" commands in this project") catch return too_long;
+    return w.buffered();
+}
+
+/// The text inside `<open>...)`, or null when `rule` is not that shape.
+fn ruleBody(rule: []const u8, open: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rule, open) or !std.mem.endsWith(u8, rule, ")")) return null;
+    const body = rule[open.len .. rule.len - 1];
+    if (body.len == 0 or std.mem.indexOf(u8, body, ") ") != null) return null;
+    return body;
 }
 
 const ApprovalMessageParts = struct {
@@ -564,10 +816,6 @@ fn parseApprovalMessage(message: []const u8, name_buf: []u8, body_buf: []u8) App
     return .{ .tool_name = tool_name, .body = body_buf[0..body_pos], .allow_rule = allow_rule };
 }
 
-fn stepUpRow(row: usize) usize {
-    return if (row > 1) row - 1 else 1;
-}
-
 /// Pure permission-mode cycle helper, factored out so the overlay state machine
 /// is testable without driving the terminal. Applies getNext `n` times starting
 /// from `initial`, mirroring N Shift+Tab presses inside the overlay (P3, PRD
@@ -588,8 +836,8 @@ pub fn runApprovalOverlayLoop(message: []const u8, bottom_margin_rows: usize) !A
 /// Approval overlay loop with optional live permission-mode cycling. When
 /// `mode` is non-null, Shift+Tab (back-tab) cycles it in place via
 /// `permission_mode_cycle.getNext`, the header re-renders with the new mode's
-/// short label, and the loop continues -- the selected button is unchanged so
-/// the safety default (Deny) is preserved across cycles. The caller re-runs the
+/// short label, and the loop continues -- the selected option is unchanged
+/// across cycles. The caller re-runs the
 /// decision under the mutated mode after the overlay returns.
 pub fn runApprovalOverlayLoopWithMode(
     message: []const u8,
@@ -597,27 +845,50 @@ pub fn runApprovalOverlayLoopWithMode(
     mode: ?*permission_decision.Mode,
     bypass_available: bool,
 ) !ApprovalChoice {
+    return runApprovalOverlayLoopWithCall(message, null, bottom_margin_rows, mode, bypass_available);
+}
+
+/// `runApprovalOverlayLoopWithMode` with the real tool call behind `message`,
+/// when the caller knows it: the dialog then shows the command itself and an
+/// edit's changed lines rather than only the message's one-line summary.
+pub fn runApprovalOverlayLoopWithCall(
+    message: []const u8,
+    call: ?ApprovalCall,
+    bottom_margin_rows: usize,
+    mode: ?*permission_decision.Mode,
+    bypass_available: bool,
+) !ApprovalChoice {
     const fd = std.Io.File.stdin().handle;
     // repl-ux-03: the reference vertical Yes / "don't ask again" / No list
     // has 3 rows (0=Yes, 1=Yes-and-don't-ask-again, 2=No), replacing the
-    // old 4-way Approve/Always/Deny/Cancel button bar. Default to "No" for
-    // safety, same invariant as the old default-to-Deny selection.
-    var selected: usize = 2;
+    // old 4-way Approve/Always/Deny/Cancel button bar. The dialog opens on
+    // "Yes", so Enter approves the call that was asked about; Esc and `n`
+    // still deny, and nothing is approved without a key press.
+    var selected: usize = 0;
+
+    // Everything the dialog shows except the selection and the mode is
+    // worked out once: an edit's preview reads the file.
+    var view: ApprovalView = undefined;
+    view.init(message, call);
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        renderApprovalOverlay(message, selected, bottom_margin_rows, if (mode) |m| m.* else null);
-        const nav = readApprovalNavEvent(fd) catch return .cancel;
+        renderApprovalOverlay(&view, selected, &surface, if (mode) |m| m.* else null);
+        const nav = readApprovalNavEvent(fd) catch {
+            surface.clear();
+            return .cancel;
+        };
         switch (nav) {
             .left => selected = if (selected == 0) 2 else selected - 1,
             .right => selected = (selected + 1) % 3,
             .cycle_mode => {
                 // Cycle the permission mode in place; keep the selected button so
-                // the Deny safety default is not disturbed. No-op when the caller
+                // the selected option is not disturbed. No-op when the caller
                 // did not pass a mode pointer.
                 if (mode) |m| m.* = permission_mode_cycle.getNext(m.*, bypass_available);
             },
             .select => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 return switch (selected) {
                     0 => .approve,
                     1 => .approve_always,
@@ -625,19 +896,19 @@ pub fn runApprovalOverlayLoopWithMode(
                 };
             },
             .approve => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 return .approve;
             },
             .approve_always => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 return .approve_always;
             },
             .deny => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 return .deny;
             },
             .cancel => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 return .cancel;
             },
             .none => {},
@@ -645,136 +916,689 @@ pub fn runApprovalOverlayLoopWithMode(
     }
 }
 
-/// repl-ux-03: the reference's titled dialog -- a tool-specific title
-/// ("Bash command" / "Edit file"), the full body, the literal question
-/// "Do you want to proceed?", then a numbered vertical Yes / "don't ask
-/// again" / No list -- replacing the old single "Permission <summary>"
-/// line above a horizontal Approve/Always/Deny/Cancel button bar.
-fn renderApprovalOverlay(message: []const u8, selected: usize, bottom_margin_rows: usize, mode: ?permission_decision.Mode) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const border_row = if (status_row > 3) status_row - 3 else 1;
-    const opt3_row = stepUpRow(border_row);
-    const opt2_row = stepUpRow(opt3_row);
-    const opt1_row = stepUpRow(opt2_row);
-    const question_row = stepUpRow(opt1_row);
-    const body_row = stepUpRow(question_row);
-    const title_row = stepUpRow(body_row);
+/// The real tool call behind an approval message, when the REPL knows it
+/// (the runtime stamps it through `ApprovalHandler.setPending` right before
+/// the gate may prompt). With it the dialog shows the command itself and an
+/// edit's changed lines; without it, the dialog says what the message says.
+pub const ApprovalCall = struct {
+    tool_name: []const u8 = "",
+    /// zcode's internal tool-args text (`key=value;...`), read with
+    /// `arg_parse.getArg`.
+    args: []const u8 = "",
+    /// The workspace root: a relative path resolves against it and a path
+    /// inside it is shown relative to it.
+    cwd: []const u8 = "",
+};
 
-    var name_buf: [64]u8 = undefined;
-    // repl-ux-03: sized generously (not the old 256) -- the single-row
-    // body is still ultimately clipped to the real terminal width below
-    // (`draw_cols`, a genuine display constraint), but it must not be
-    // re-truncated here, well before that, back down to the old
-    // ~60/80-char summary length.
-    var body_buf: [2048]u8 = undefined;
-    const parts = parseApprovalMessage(message, &name_buf, &body_buf);
+/// Most content rows (command lines or changed lines) an approval shows: the
+/// transcript's edit block stops at the same count.
+const APPROVAL_CONTENT_MAX_ROWS: usize = 12;
+const APPROVAL_MAX_NOTES: usize = 8;
 
-    const draw_cols = if (cols > 1) cols - 1 else cols;
+/// The message `agent_tools.buildApprovalDescription` builds, split into
+/// its parts. Every slice borrows from the message.
+const ApprovalLines = struct {
+    /// The gated tool, from the "{name} [{RISK}]: {summary}" line.
+    tool_name: []const u8 = "",
+    /// That line's text after the risk tag.
+    summary: []const u8 = "",
+    /// Every other non-empty line, in order: why the call needs an answer
+    /// (a rule, a hook) before the summary line, advisories after it. The
+    /// "Suggested allow-rules:" line is not among them.
+    notes: [APPROVAL_MAX_NOTES][]const u8 = undefined,
+    note_count: usize = 0,
+    allow_rule: []const u8 = "",
+    /// The last "Suggested allow-rules:" line's rules: for a command split
+    /// into segments, the segments that need the answer.
+    segment_rules: []const u8 = "",
+};
 
-    // Brand-accent rail (mint) + bold title. When a live permission mode
-    // is supplied (P3, PRD #534), its short label is shown as a dim
-    // trailing chip so the user sees Shift+Tab cycle the mode.
-    var title_buf: [200]u8 = undefined;
-    const title_full = if (mode) |m| std.fmt.bufPrint(
-        &title_buf,
-        "\x1b[38;2;95;212;160m\xe2\x94\x83\x1b[0m \x1b[1m{s}\x1b[0m  \x1b[2m[{s}]\x1b[0m",
-        .{ dialogTitleForTool(parts.tool_name), permission_mode_cycle.shortLabel(m) },
-    ) catch "Tool" else std.fmt.bufPrint(
-        &title_buf,
-        "\x1b[38;2;95;212;160m\xe2\x94\x83\x1b[0m \x1b[1m{s}\x1b[0m",
-        .{dialogTitleForTool(parts.tool_name)},
-    ) catch "Tool";
-    const title_line = title_full[0..@min(title_full.len, draw_cols)];
-
-    var safe_body_buf: [600]u8 = undefined;
-    const safe_body = sanitizeText(parts.body, safe_body_buf[0..]);
-    var body_full_buf: [620]u8 = undefined;
-    const body_full = std.fmt.bufPrint(&body_full_buf, "  {s}", .{safe_body}) catch safe_body;
-    const body_line = body_full[0..@min(body_full.len, draw_cols)];
-
-    const question_full = "  Do you want to proceed?";
-    const question_line = question_full[0..@min(question_full.len, draw_cols)];
-
-    var dont_ask_label_buf: [200]u8 = undefined;
-    const dont_ask_label = dontAskAgainLabel(&dont_ask_label_buf, parts.tool_name, parts.allow_rule);
-
-    var opt1_buf: [64]u8 = undefined;
-    var opt2_buf: [220]u8 = undefined;
-    var opt3_buf: [96]u8 = undefined;
-    const opt1_full = buildApprovalOptionLine(&opt1_buf, 0, selected, "Yes");
-    const opt2_full = buildApprovalOptionLine(&opt2_buf, 1, selected, dont_ask_label);
-    const opt3_full = buildApprovalOptionLine(&opt3_buf, 2, selected, "No, and tell zcode what to do differently (esc)");
-    const opt1_line = opt1_full[0..@min(opt1_full.len, draw_cols)];
-    const opt2_line = opt2_full[0..@min(opt2_full.len, draw_cols)];
-    const opt3_line = opt3_full[0..@min(opt3_full.len, draw_cols)];
-
-    var seq: [4096]u8 = undefined;
-    const frame = std.fmt.bufPrint(
-        &seq,
-        "\x1b7" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b[{d};1H\x1b[2K{s}" ++
-            "\x1b8",
-        .{
-            title_row,    title_line,
-            body_row,     body_line,
-            question_row, question_line,
-            opt1_row,     opt1_line,
-            opt2_row,     opt2_line,
-            opt3_row,     opt3_line,
-        },
-    ) catch return;
-    _ = std.c.write(std.Io.File.stdout().handle, (frame).ptr, (frame).len);
-}
-
-pub fn clearApprovalOverlay(bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const border_row = if (status_row > 3) status_row - 3 else 1;
-    const opt3_row = stepUpRow(border_row);
-    const opt2_row = stepUpRow(opt3_row);
-    const opt1_row = stepUpRow(opt2_row);
-    const question_row = stepUpRow(opt1_row);
-    const body_row = stepUpRow(question_row);
-    const title_row = stepUpRow(body_row);
-
-    var seq: [512]u8 = undefined;
-    const clear = std.fmt.bufPrint(
-        &seq,
-        "\x1b7" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b8",
-        .{ title_row, body_row, question_row, opt1_row, opt2_row, opt3_row },
-    ) catch return;
-    _ = std.c.write(std.Io.File.stdout().handle, (clear).ptr, (clear).len);
-}
-
-/// One row of the numbered Yes / "don't ask again" / No list. The
-/// selected row is bold and bright; the others are dim -- an
-/// inverse-video fill would clip a long "don't ask again" label at
-/// narrow widths, where a plain weight/brightness change does not.
-fn buildApprovalOptionLine(out: []u8, index: usize, selected: usize, label: []const u8) []const u8 {
-    const num = index + 1;
-    if (index == selected) {
-        return std.fmt.bufPrint(out, "\x1b[1m  {d}. {s}\x1b[0m", .{ num, label }) catch label;
+fn splitApprovalMessage(message: []const u8) ApprovalLines {
+    var out = ApprovalLines{};
+    var lines = std.mem.splitScalar(u8, message, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (out.tool_name.len == 0) {
+            if (approvalMainLine(line)) |main| {
+                out.tool_name = main.name;
+                out.summary = main.summary;
+                continue;
+            }
+        }
+        const rule_marker = "Suggested allow-rules: ";
+        if (std.mem.startsWith(u8, line, rule_marker)) {
+            const rule_text = std.mem.trim(u8, line[rule_marker.len..], " \t");
+            if (out.allow_rule.len == 0 and rule_text.len > 0) out.allow_rule = rule_text;
+            if (rule_text.len > 0) out.segment_rules = rule_text;
+            continue;
+        }
+        if (out.note_count < out.notes.len) {
+            out.notes[out.note_count] = line;
+            out.note_count += 1;
+        }
     }
-    return std.fmt.bufPrint(out, "\x1b[2m  {d}. {s}\x1b[0m", .{ num, label }) catch label;
+    // No "{name} [{RISK}]:" line at all: the whole message is the summary.
+    if (out.tool_name.len == 0 and out.summary.len == 0 and out.note_count > 0) {
+        out.summary = out.notes[0];
+        std.mem.copyForwards([]const u8, out.notes[0 .. out.note_count - 1], out.notes[1..out.note_count]);
+        out.note_count -= 1;
+    }
+    return out;
+}
+
+const ApprovalMainLine = struct { name: []const u8, summary: []const u8 };
+
+fn approvalMainLine(line: []const u8) ?ApprovalMainLine {
+    inline for (.{ "LOW", "MEDIUM", "HIGH", "BLOCKED" }) |risk| {
+        const marker = " [" ++ risk ++ "]: ";
+        if (std.mem.indexOf(u8, line, marker)) |idx| {
+            const candidate = line[0..idx];
+            if (candidate.len > 0 and candidate.len <= 64 and std.mem.indexOfScalar(u8, candidate, ' ') == null) {
+                return .{ .name = candidate, .summary = line[idx + marker.len ..] };
+            }
+        }
+    }
+    return null;
+}
+
+/// "No rule allows mkdir or touch yet" from the segment rules
+/// "Bash(mkdir) Bash(touch)"; a general sentence when there are none.
+fn segmentNote(out: []u8, segment_rules: []const u8) []const u8 {
+    const fallback = "No rule allows every part of this command yet";
+    // Shell grammar ("for", "do", "done") is not a command anyone allows.
+    const keywords = [_][]const u8{ "for", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case", "esac", "in", "select", "function", "{", "}" };
+    var names: [6][]const u8 = undefined;
+    var count: usize = 0;
+    var rest = segment_rules;
+    while (count < names.len) {
+        const open = std.mem.indexOfScalar(u8, rest, '(') orelse break;
+        const close = std.mem.indexOfScalarPos(u8, rest, open, ')') orelse break;
+        const name = std.mem.trim(u8, rest[open + 1 .. close], " ");
+        rest = rest[close + 1 ..];
+        if (name.len == 0) continue;
+        const grammar = for (keywords) |k| {
+            if (std.mem.eql(u8, name, k)) break true;
+        } else false;
+        if (grammar) continue;
+        names[count] = name;
+        count += 1;
+    }
+    if (count == 0) return fallback;
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll("No rule allows ") catch return fallback;
+    for (names[0..count], 0..) |name, i| {
+        if (i > 0) w.writeAll(if (i + 1 == count) " or " else ", ") catch return fallback;
+        w.writeAll(name) catch return fallback;
+    }
+    w.writeAll(" yet") catch return fallback;
+    return w.buffered();
+}
+
+/// An advisory the person should read before answering ("WARNING: runs
+/// with the sandbox DISABLED", "Note: recursive force-remove ...") is
+/// shown in the warning tone; every other note is secondary text.
+fn approvalNoteTone(note: []const u8) repl_panel.TextTone {
+    if (std.ascii.startsWithIgnoreCase(note, "warning") or std.ascii.startsWithIgnoreCase(note, "note:")) return .warning;
+    return .muted;
+}
+
+const ApprovalPreviewKind = enum { none, command, diff };
+
+/// What an approval dialog shows, worked out once per dialog.
+const ApprovalView = struct {
+    lines: ApprovalLines,
+    title: []const u8,
+    subject: []const u8,
+    preview: ApprovalPreviewKind,
+    /// The Bash command, for `.command`.
+    command: []const u8,
+    /// Changed lines in the transcript's stored edit-row shape
+    /// ("│ <old no> <new no> <sign> <text>"), for `.diff`.
+    diff_rows: [APPROVAL_CONTENT_MAX_ROWS][]const u8,
+    diff_count: usize,
+    /// Bytes of `diff_buf` the rows so far use (a MultiEdit adds a hunk's
+    /// rows after the last one's).
+    diff_used: usize,
+    /// Changed lines past `APPROVAL_CONTENT_MAX_ROWS`.
+    diff_more: usize,
+    dont_ask: []const u8,
+    subject_buf: [512]u8,
+    diff_buf: [APPROVAL_CONTENT_MAX_ROWS * 256]u8,
+    /// Room for a label naming several rules; the option wraps onto the
+    /// rows under it (`repl_panel.OPTION_WRAP_MAX_ROWS`) and is cut with
+    /// `…` on the last.
+    dont_ask_buf: [600]u8,
+    segment_note_buf: [256]u8,
+
+    fn init(self: *ApprovalView, message: []const u8, call_in: ?ApprovalCall) void {
+        self.lines = splitApprovalMessage(message);
+        // The gate's internal reason for a split command says neither which
+        // part needs the answer nor why; name the parts no rule allows.
+        for (self.lines.notes[0..self.lines.note_count]) |*note| {
+            if (std.mem.eql(u8, note.*, bash_segment_permission.REASON_PER_SEGMENT_ASK)) {
+                note.* = segmentNote(&self.segment_note_buf, self.lines.segment_rules);
+            }
+        }
+        self.title = dialogTitleForTool(self.lines.tool_name);
+        self.subject = self.lines.summary;
+        self.preview = .none;
+        self.command = "";
+        self.diff_count = 0;
+        self.diff_used = 0;
+        self.diff_more = 0;
+
+        // The stamp is trusted only when it names the tool the message is
+        // about: a prompt raised outside a dispatch would otherwise show the
+        // previous call's arguments.
+        const call: ?ApprovalCall = if (call_in) |c|
+            (if (c.args.len > 0 and std.mem.eql(u8, c.tool_name, self.lines.tool_name)) c else null)
+        else
+            null;
+        const name = self.lines.tool_name;
+
+        self.dont_ask = dontAskAgainLabel(&self.dont_ask_buf, name, self.lines.allow_rule);
+        if (call) |c| {
+            if (isToolNamed(name, &.{ "Bash", "bash", "shell" })) {
+                // The row names what the keypress saves, worked out the
+                // way `permission_grant_store.record` works it out. The
+                // message's first "Suggested allow-rules:" line is not
+                // that when no rule can be saved: a split command's ask
+                // then carries only the segment checker's suggestions,
+                // which nothing writes -- the grant is the session-wide one.
+                const command = arg_parse.getArg(c.args, "command") orelse "";
+                if (permission_grant_store.bashRuleContents(rt.gpa, command) catch null) |contents| {
+                    defer permission_grant_store.freeRules(rt.gpa, contents);
+                    var views: [8][]const u8 = undefined;
+                    const n = @min(contents.len, views.len);
+                    for (contents[0..n], 0..) |content, i| views[i] = content;
+                    self.dont_ask = if (contents.len <= views.len)
+                        bashRulesLabel(&self.dont_ask_buf, views[0..n])
+                    else
+                        "Yes, and don't ask again for these commands in this project";
+                } else {
+                    self.dont_ask = sessionDontAskAgainLabel(&self.dont_ask_buf, name);
+                }
+            }
+        }
+
+        if (isToolNamed(name, &.{ "Bash", "bash", "shell" })) {
+            self.preview = .command;
+            if (call) |c| {
+                self.command = std.mem.trim(u8, arg_parse.getArg(c.args, "command") orelse "", " \t\r\n");
+                self.subject = std.mem.trim(u8, arg_parse.getArg(c.args, "description") orelse "", " \t\r\n\"'");
+            } else if (std.mem.indexOf(u8, self.lines.summary, " -- ")) |sep| {
+                // fullDetailForApproval's "{description} -- {command}".
+                self.subject = self.lines.summary[0..sep];
+                self.command = self.lines.summary[sep + 4 ..];
+            } else {
+                self.subject = "";
+                self.command = self.lines.summary;
+            }
+            if (self.command.len == 0) {
+                self.preview = .none;
+                self.subject = self.lines.summary;
+            }
+            return;
+        }
+
+        const c = call orelse {
+            if (isToolNamed(name, &.{ "WebFetch", "web_fetch" }) and std.mem.startsWith(u8, self.subject, "fetch ")) {
+                self.subject = self.subject["fetch ".len..];
+            }
+            return;
+        };
+
+        if (isToolNamed(name, &.{ "Edit", "edit", "file_edit", "Write", "write", "file_write" })) {
+            const path = arg_parse.primaryPathArg(c.args) orelse return;
+            self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
+            var full_buf: [4096]u8 = undefined;
+            const full = if (path.len > 0 and path[0] != '/' and c.cwd.len > 0)
+                std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ c.cwd, path }) catch path
+            else
+                path;
+            if (isToolNamed(name, &.{ "Write", "write", "file_write" })) {
+                const content = arg_parse.getArg(c.args, "content") orelse return;
+                self.buildDiff(full, "", content, 1);
+            } else {
+                const old_text = arg_parse.getArg(c.args, "old_string") orelse return;
+                const new_text = arg_parse.getArg(c.args, "new_string") orelse return;
+                self.buildDiff(full, old_text, new_text, editStartLine(path, c.cwd, old_text));
+            }
+            if (self.diff_count > 0) self.preview = .diff;
+            return;
+        }
+        if (isToolNamed(name, &.{ "MultiEdit", "multi_edit" })) {
+            const path = arg_parse.primaryPathArg(c.args) orelse return;
+            self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
+            var full_buf: [4096]u8 = undefined;
+            const full = absoluteToolPath(&full_buf, path, c.cwd);
+            // Every hunk, in order, as one list of changed lines; the cap
+            // and its "+N more lines" row cover the list as a whole.
+            const edits_json = arg_parse.getArg(c.args, "edits") orelse return;
+            var parsed = std.json.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .array) return;
+            // The whole change at once when it can be worked out: the file
+            // as it is and as it will be after every edit, in order -- one
+            // diff whose hunks are numbered and spaced the way an Edit's
+            // are. Otherwise each edit's own lines, one after another.
+            if (multiEditOutcome(rt.gpa, full, parsed.value.array.items)) |outcome| {
+                defer rt.gpa.free(outcome.before);
+                defer rt.gpa.free(outcome.after);
+                self.buildDiff(full, outcome.before, outcome.after, 1);
+                if (self.diff_count > 0) self.preview = .diff;
+                return;
+            }
+            for (parsed.value.array.items) |edit| {
+                if (edit != .object) continue;
+                const old_text = jsonStringField(edit.object, "old_string") orelse continue;
+                const new_text = jsonStringField(edit.object, "new_string") orelse continue;
+                self.buildDiff(full, old_text, new_text, editStartLine(path, c.cwd, old_text));
+            }
+            if (self.diff_count > 0) self.preview = .diff;
+            return;
+        }
+        if (isToolNamed(name, &.{ "NotebookEdit", "notebook_edit" })) {
+            const path = arg_parse.primaryPathArg(c.args) orelse return;
+            self.subject = displayPathInto(&self.subject_buf, path, c.cwd);
+            var full_buf: [4096]u8 = undefined;
+            const full = absoluteToolPath(&full_buf, path, c.cwd);
+            // The same precedence as the dispatch (`tool_dispatch`'s notebook
+            // handler), so the preview is of the edit that will be made.
+            const source = arg_parse.getArg(c.args, "source") orelse arg_parse.getArg(c.args, "new_source") orelse arg_parse.getArg(c.args, "content") orelse "";
+            const edit_mode = std.mem.trim(u8, arg_parse.getArg(c.args, "edit_mode") orelse "", " \t\r\n");
+            const target = arg_parse.getArg(c.args, "cell_number") orelse arg_parse.getArg(c.args, "cell_id");
+            // The cell's lines as they are now, for a replace or a delete;
+            // a new cell has none. Line numbers count within the cell.
+            const adds_cell = std.ascii.eqlIgnoreCase(edit_mode, "insert") or std.ascii.eqlIgnoreCase(edit_mode, "append");
+            const deletes_cell = std.ascii.eqlIgnoreCase(edit_mode, "delete");
+            const old_owned: ?[]u8 = if (adds_cell) null else notebookCellSource(rt.gpa, full, target);
+            defer if (old_owned) |o| rt.gpa.free(o);
+            self.buildDiff(full, old_owned orelse "", if (deletes_cell) "" else source, 1);
+            if (self.diff_count > 0) self.preview = .diff;
+            return;
+        }
+        if (isToolNamed(name, &.{ "WebFetch", "web_fetch" })) {
+            if (arg_parse.getArg(c.args, "url")) |url| self.subject = url;
+            return;
+        }
+        if (isToolNamed(name, &.{ "WebSearch", "web_search" })) {
+            if (arg_parse.getArg(c.args, "query") orelse arg_parse.getArg(c.args, "q")) |q| self.subject = q;
+            return;
+        }
+    }
+
+    /// The changed lines exactly as the transcript will show them once the
+    /// edit is applied (`repl_edit.formatEditPreview`): the same line diff,
+    /// one number column, the same context lines. The rows are kept plain,
+    /// without the block's call and summary rows.
+    fn buildDiff(self: *ApprovalView, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize) void {
+        var block_buf: [8192]u8 = undefined;
+        const block = repl_edit.formatEditPreview(&block_buf, path, old_text, new_text, start_line);
+        var pos: usize = self.diff_used;
+        defer self.diff_used = pos;
+        var it = std.mem.splitScalar(u8, block, '\n');
+        var index: usize = 0;
+        while (it.next()) |raw| : (index += 1) {
+            // Row 0 is the call, row 1 its "+N -M" summary.
+            if (index < 2 or raw.len == 0) continue;
+            if (self.diff_count >= APPROVAL_CONTENT_MAX_ROWS) {
+                self.diff_more += 1;
+                continue;
+            }
+            if (pos + raw.len > self.diff_buf.len) {
+                self.diff_more += 1;
+                continue;
+            }
+            const row = repl_markdown.stripAnsiInto(self.diff_buf[pos..], raw);
+            self.diff_rows[self.diff_count] = row;
+            self.diff_count += 1;
+            pos += row.len;
+        }
+    }
+};
+
+fn isToolNamed(name: []const u8, names: []const []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// `path` as a person reads it: relative to the workspace when inside it,
+/// `~/...` when under the home directory, as given otherwise.
+fn displayPathInto(out: []u8, path: []const u8, cwd: []const u8) []const u8 {
+    if (cwd.len > 0 and std.mem.startsWith(u8, path, cwd) and path.len > cwd.len + 1 and path[cwd.len] == '/') {
+        return path[cwd.len + 1 ..];
+    }
+    if (@import("../core/env.zig").getenv("HOME")) |home| {
+        if (home.len > 1 and std.mem.startsWith(u8, path, home) and path.len > home.len and path[home.len] == '/') {
+            return std.fmt.bufPrint(out, "~{s}", .{path[home.len..]}) catch path;
+        }
+    }
+    return path;
+}
+
+/// The 1-based line an Edit's `old_string` starts on, read from the file as
+/// it is now; 1 when the file or the text cannot be found (the edit will
+/// then fail, and say so).
+fn editStartLine(path: []const u8, cwd: []const u8, old_text: []const u8) usize {
+    if (old_text.len == 0) return 1;
+    var path_buf: [4096]u8 = undefined;
+    const full = if (path.len > 0 and path[0] != '/' and cwd.len > 0)
+        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ cwd, path }) catch return 1
+    else
+        path;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, full, rt.gpa, .limited(8 * 1024 * 1024)) catch return 1;
+    defer rt.gpa.free(bytes);
+    const at = std.mem.indexOf(u8, bytes, old_text) orelse return 1;
+    return std.mem.count(u8, bytes[0..at], "\n") + 1;
+}
+
+const MultiEditOutcome = struct { before: []u8, after: []u8 };
+
+/// The file at `path` now, and as a MultiEdit's `edits` leave it (each
+/// applied in order to the result of the one before). Null when the file
+/// cannot be read, is longer than the line diff takes exactly, or an edit's
+/// text is not in it -- the edit will fail and say so.
+///
+/// The bound is `repl_edit.LCS_MAX_LINES`, on both sides: past it the
+/// line diff keeps only the common first and last lines and shows the
+/// whole middle as removed and re-added, so two edits far apart in a long
+/// file would preview every unchanged line between them as changed.
+fn multiEditOutcome(allocator: std.mem.Allocator, path: []const u8, edits: []const std.json.Value) ?MultiEditOutcome {
+    const before = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1 << 20)) catch return null;
+    if (std.mem.count(u8, before, "\n") >= repl_edit.LCS_MAX_LINES) {
+        allocator.free(before);
+        return null;
+    }
+    var after = allocator.dupe(u8, before) catch {
+        allocator.free(before);
+        return null;
+    };
+    for (edits) |edit| {
+        const ok = blk: {
+            if (edit != .object) break :blk false;
+            const old_text = jsonStringField(edit.object, "old_string") orelse break :blk false;
+            const new_text = jsonStringField(edit.object, "new_string") orelse break :blk false;
+            if (old_text.len == 0) break :blk false;
+            const replace_all = if (edit.object.get("replace_all")) |v| v == .bool and v.bool else false;
+            const next = if (replace_all) all: {
+                if (std.mem.indexOf(u8, after, old_text) == null) break :blk false;
+                break :all std.mem.replaceOwned(u8, allocator, after, old_text, new_text) catch break :blk false;
+            } else one: {
+                const at = std.mem.indexOf(u8, after, old_text) orelse break :blk false;
+                break :one std.mem.concat(allocator, u8, &.{ after[0..at], new_text, after[at + old_text.len ..] }) catch break :blk false;
+            };
+            allocator.free(after);
+            after = next;
+            break :blk true;
+        };
+        if (!ok) {
+            allocator.free(before);
+            allocator.free(after);
+            return null;
+        }
+    }
+    if (std.mem.count(u8, after, "\n") >= repl_edit.LCS_MAX_LINES) {
+        allocator.free(before);
+        allocator.free(after);
+        return null;
+    }
+    return .{ .before = before, .after = after };
+}
+
+/// `path` made absolute against `cwd` when it is relative.
+fn absoluteToolPath(out: []u8, path: []const u8, cwd: []const u8) []const u8 {
+    if (path.len > 0 and path[0] != '/' and cwd.len > 0) {
+        return std.fmt.bufPrint(out, "{s}/{s}", .{ cwd, path }) catch path;
+    }
+    return path;
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// The source of the notebook cell a NotebookEdit names -- by its nbformat
+/// `id`, or by a 0-based position when the target is a number -- as it is
+/// on disk now. Null when the notebook, the cell or its source cannot be
+/// read. Caller owns the result.
+fn notebookCellSource(allocator: std.mem.Allocator, notebook_path: []const u8, target_raw: ?[]const u8) ?[]u8 {
+    const target = std.mem.trim(u8, target_raw orelse return null, " \t\r\n");
+    if (target.len == 0) return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, notebook_path, allocator, .limited(16 * 1024 * 1024)) catch return null;
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const cells = parsed.value.object.get("cells") orelse return null;
+    if (cells != .array) return null;
+    const position: ?usize = std.fmt.parseInt(usize, target, 10) catch null;
+    for (cells.array.items, 0..) |cell, index| {
+        if (cell != .object) continue;
+        const matches = if (position) |p|
+            p == index
+        else if (jsonStringField(cell.object, "id")) |id|
+            std.mem.eql(u8, id, target)
+        else
+            false;
+        if (!matches) continue;
+        const source = cell.object.get("source") orelse return null;
+        switch (source) {
+            .string => |s| return allocator.dupe(u8, s) catch null,
+            .array => |lines| {
+                var out: std.ArrayList(u8) = .empty;
+                for (lines.items) |line| {
+                    if (line != .string) continue;
+                    out.appendSlice(allocator, line.string) catch {
+                        out.deinit(allocator);
+                        return null;
+                    };
+                }
+                return out.toOwnedSlice(allocator) catch null;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// Lower-case ASCII copy of `text` (mode labels for the hint row).
+fn lowerInto(out: []u8, text: []const u8) []const u8 {
+    const n = @min(out.len, text.len);
+    for (text[0..n], 0..) |ch, i| out[i] = std.ascii.toLower(ch);
+    return out[0..n];
+}
+
+/// Take `want` rows from `left` when that many are left.
+fn takeRows(left: *usize, want: usize) bool {
+    if (left.* < want) return false;
+    left.* -= want;
+    return true;
+}
+
+/// repl-ux-03 + brand book: the approval dialog. A mint rule, the
+/// tool-specific title in bold sand ("Bash command", "Edit file"), the
+/// subject (the command's description, the file, the URL), the command or
+/// the changed lines, any advisory, the literal question "Do you want to
+/// proceed?", the numbered Yes / "don't ask again" / No list, the keys,
+/// and the mint-dim rule -- in place of the composer, with the status line
+/// left on the last row.
+///
+/// `room` is the rows the panel may take. The title, the three options and
+/// the two rules always show; the rest is fitted in by importance.
+fn buildApprovalPanel(
+    panel: *repl_panel.Panel,
+    view: *const ApprovalView,
+    selected: usize,
+    mode: ?permission_decision.Mode,
+    room: usize,
+) void {
+    // The command or the changed lines, at full length.
+    var content = repl_panel.Panel.init(panel.style, panel.cols);
+    switch (view.preview) {
+        .none => {},
+        .command => _ = content.wrapped(2, view.command, .plain, APPROVAL_CONTENT_MAX_ROWS),
+        .diff => {
+            var i: usize = 0;
+            while (i < view.diff_count) : (i += 1) appendDiffRow(&content, view.diff_rows[i]);
+        },
+    }
+    var notes = repl_panel.Panel.init(panel.style, panel.cols);
+    var n: usize = 0;
+    while (n < view.lines.note_count) : (n += 1) {
+        const note = view.lines.notes[n];
+        _ = notes.wrapped(0, note, approvalNoteTone(note), 3);
+    }
+    const more_rows: usize = if (view.preview == .diff and view.diff_more > 0) 1 else 0;
+    // The options wrap rather than lose their ends on a narrow terminal, and
+    // a "don't ask again" label that names a long rule wraps rather than
+    // losing the end of the rule.
+    const labels = [_][]const u8{ "Yes", view.dont_ask, "No, and tell zcode what to do differently" };
+    var option_rows: usize = 0;
+    for (labels, 0..) |label, i| option_rows += panel.optionRows(.{ .label = label, .number = i + 1, .wrap = true });
+    // On a terminal too short for the extra rows the labels are cut instead:
+    // the title and both rules come first.
+    const wrap = room >= 3 + option_rows;
+    if (!wrap) option_rows = labels.len;
+
+    // Title, the options and the two rules always show.
+    var left = room -| (3 + option_rows);
+    const show_question = takeRows(&left, 1);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = view.subject.len > 0 and takeRows(&left, 1);
+    const note_rows = @min(notes.rowCount(), left);
+    left -= note_rows;
+    const content_rows = @min(content.rowCount() + more_rows, left);
+    left -= content_rows;
+    const blank_after_header = (content_rows + note_rows) > 0 and takeRows(&left, 1);
+    const blank_before_question = (content_rows + note_rows) > 0 and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+
+    panel.rule(.accent);
+    panel.title(view.title, .decision);
+    if (show_subject) panel.subject(view.subject);
+    if (blank_after_header) panel.blank();
+    if (content_rows > 0) {
+        // When the rows do not all fit, the last one says how many are left.
+        const total = content.rowCount() + more_rows;
+        const cut = content_rows < total;
+        const shown = if (cut) content_rows - 1 else @min(content_rows, content.rowCount());
+        var i: usize = 0;
+        while (i < shown) : (i += 1) panel.painted(content.row(i));
+        if (cut or more_rows > 0) {
+            const hidden = (content.rowCount() - shown) + view.diff_more;
+            var more_buf: [64]u8 = undefined;
+            const more = std.fmt.bufPrint(&more_buf, "{s} +{d} more line{s}", .{ repl_panel.ELLIPSIS, hidden, if (hidden == 1) "" else "s" }) catch repl_panel.ELLIPSIS;
+            panel.line(2, more, .muted);
+        }
+    }
+    var k: usize = 0;
+    while (k < note_rows) : (k += 1) panel.painted(notes.row(k));
+    if (blank_before_question) panel.blank();
+    if (show_question) panel.text(0, "Do you want to proceed?");
+    for (labels, 0..) |label, i| {
+        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected, .wrap = wrap });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) {
+        var hint_buf: [160]u8 = undefined;
+        var mode_buf: [40]u8 = undefined;
+        const keys = "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel";
+        // The mode the answer is decided under, and how to change it; a
+        // narrow terminal drops the mode's name, then the mode key, rather
+        // than cut the row.
+        const with_mode = if (mode) |m|
+            std.fmt.bufPrint(&hint_buf, keys ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now {s})", .{lowerInto(&mode_buf, permission_mode_cycle.label(m))}) catch keys
+        else
+            keys;
+        const with_key = keys ++ repl_panel.HINT_SEP ++ "shift+tab to change mode";
+        const hint = if (wcwidth.displayWidth(with_mode) <= panel.width)
+            with_mode
+        else if (mode != null and wcwidth.displayWidth(with_key) <= panel.width)
+            with_key
+        else
+            keys;
+        panel.hint(hint);
+    }
+    panel.rule(.accent_dim);
+}
+
+/// One changed line, painted exactly as the transcript paints its edit rows:
+/// the row is painted as part of an Edit block, which is what gives its
+/// number, sign and text their colours.
+fn appendDiffRow(panel: *repl_panel.Panel, stored: []const u8) void {
+    const options = .{ .color_enabled = panel.style.color, .theme = panel.style.theme };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const rows = [_][]const u8{ figures.BLACK_CIRCLE ++ " Edit", stored };
+    const painted = repl_render.renderBrandTranscriptRow(&w, &rows, 1, panel.width, options) catch false;
+    if (painted) {
+        panel.painted(std.mem.trimEnd(u8, w.buffered(), "\n"));
+        return;
+    }
+    // No colour (or no tty): the same row, unstyled.
+    panel.text(0, stored);
+}
+
+fn renderApprovalOverlay(view: *const ApprovalView, selected: usize, surface: *repl_panel.Surface, mode: ?permission_decision.Mode) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildApprovalPanel(&panel, view, selected, mode, questionRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
+}
+
+/// How many rows the approval dialog for `message` takes. The frame under
+/// it is painted with its transcript ending above that many rows, so the
+/// newest rows stay in view while the dialog is open.
+pub fn approvalPanelRows(message: []const u8, call: ?ApprovalCall, bottom_margin_rows: usize, mode: ?permission_decision.Mode) usize {
+    var view: ApprovalView = undefined;
+    view.init(message, call);
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildApprovalPanel(&panel, &view, 2, mode, questionRoom(bottom_margin_rows));
+    return panel.rowCount();
+}
+
+/// What the transcript's call row shows for the call an approval is about:
+/// the command, the file, the URL or the query.
+pub fn approvalCallDetail(call: ApprovalCall) []const u8 {
+    const name = call.tool_name;
+    if (isToolNamed(name, &.{ "Bash", "bash", "shell" })) return std.mem.trim(u8, arg_parse.getArg(call.args, "command") orelse "", " \t\r\n");
+    if (arg_parse.primaryPathArg(call.args)) |path| return path;
+    if (arg_parse.getArg(call.args, "url")) |url| return url;
+    if (arg_parse.getArg(call.args, "query") orelse arg_parse.getArg(call.args, "pattern")) |q| return q;
+    return "";
+}
+
+/// Rows a dialog may take: everything above the status line, less two rows
+/// of transcript when the terminal is tall enough to spare them.
+fn approvalRoom(bottom_margin_rows: usize) usize {
+    const room = repl_panel.capacity(terminalRows(), bottom_margin_rows);
+    return if (room > 16) room - 2 else room;
+}
+
+/// Rows a question asked in the middle of a turn (an approval, an
+/// AskUserQuestion) may take. The transcript ends a blank row above it, and
+/// at least the last three rows of it -- what led to the question -- stay
+/// in view when the terminal can spare them.
+fn questionRoom(bottom_margin_rows: usize) usize {
+    const room = repl_panel.capacity(terminalRows(), bottom_margin_rows);
+    return if (room > 16) room - 4 else room;
+}
+
+/// Rows the help panel may take: it fills the screen up to one blank row
+/// under the first transcript row (the `/help` echo on a fresh screen).
+fn helpRoom(bottom_margin_rows: usize) usize {
+    const room = repl_panel.capacity(terminalRows(), bottom_margin_rows);
+    return if (room > 16) room - 3 else room;
 }
 
 pub fn readApprovalNavEvent(fd: std.posix.fd_t) !ApprovalNavEvent {
+    // A resize: the dialog paints itself again at the new size.
+    if (!repl_input.waitByteOrResize(fd)) return .none;
     const ch = try readOneByte(fd);
     return switch (ch) {
         '\r', '\n' => .select,
@@ -848,11 +1672,14 @@ pub fn runInlineAskUserPrompt(allocator: std.mem.Allocator, question: []const u8
     const stdout = std_io.stdoutWriter();
     const stdin = std_io.stdinReader();
 
+    var details: ask_presentation.Details = .{};
+    const multi = ask_presentation.lookup(question, &details) and details.shape.multi_select and choices.len > 0;
+
     try stdout.print("question: {s}\n", .{question});
     for (choices, 0..) |choice, idx| {
         try stdout.print("  {d}) {s}\n", .{ idx + 1, choice });
     }
-    try stdout.writeAll("Select option number [default: 1] > ");
+    try stdout.writeAll(if (multi) "Select option numbers, separated by commas [default: 1] > " else "Select option number [default: 1] > ");
 
     var buf: [64]u8 = undefined;
     var len: usize = 0;
@@ -871,9 +1698,25 @@ pub fn runInlineAskUserPrompt(allocator: std.mem.Allocator, question: []const u8
 
     const trimmed = std.mem.trim(u8, buf[0..len], " \t\r\n");
     if (trimmed.len == 0) return allocator.dupe(u8, choices[0]);
+    if (multi) {
+        if (parseOptionNumberList(trimmed, choices.len)) |marks| return joinCheckedChoices(allocator, choices, marks);
+    }
     const idx = std.fmt.parseInt(usize, trimmed, 10) catch 0;
     if (idx >= 1 and idx <= choices.len) return allocator.dupe(u8, choices[idx - 1]);
     return allocator.dupe(u8, trimmed);
+}
+
+/// "1,3" (or "1 3") as a set of 0-based options, or null when any part is
+/// not an option number.
+fn parseOptionNumberList(text: []const u8, count: usize) ?u64 {
+    var marks: u64 = 0;
+    var it = std.mem.tokenizeAny(u8, text, ", ");
+    while (it.next()) |part| {
+        const n = std.fmt.parseInt(usize, part, 10) catch return null;
+        if (n < 1 or n > count or n > 64) return null;
+        marks |= @as(u64, 1) << @intCast(n - 1);
+    }
+    return if (marks == 0) null else marks;
 }
 
 // ── Fullscreen ask-user overlay ──
@@ -893,12 +1736,30 @@ pub fn runAskUserOverlayLoopWithBindings(
 ) ![]u8 {
     const fd = std.Io.File.stdin().handle;
     var selected: usize = 0;
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+    // AskUserQuestion's header and option descriptions, when the tool
+    // stamped them for this question.
+    var details: ask_presentation.Details = .{};
+    const has_details = ask_presentation.lookup(question, &details);
+    // A multiSelect question: space marks options, enter answers with the
+    // marked ones (or the highlighted one when none is marked).
+    const multi = has_details and details.shape.multi_select and choices.len > 0;
+    var checked: u64 = 0;
 
     while (true) {
-        renderAskUserOverlay(question, choices, selected, bottom_margin_rows);
+        renderAskUserOverlay(question, choices, if (has_details) &details else null, selected, if (multi) checked else null, &surface);
         var chord_buf: [24]u8 = undefined;
-        const key = readPickerKey(fd, &chord_buf) catch return allocator.dupe(u8, "cancel");
+        const key = readPickerKey(fd, &chord_buf) catch {
+            surface.clear();
+            if (has_details) return allocator.dupe(u8, ask_presentation.DECLINED);
+            return allocator.dupe(u8, "cancel");
+        };
         const ev = resolvePickerBinding(bindings, contexts, key.chord, key.event);
+
+        if (multi and (ev == .toggle or (ev == .char and key.char == ' '))) {
+            if (selected < 64) checked ^= @as(u64, 1) << @intCast(selected);
+            continue;
+        }
 
         switch (ev) {
             .up => {
@@ -908,19 +1769,23 @@ pub fn runAskUserOverlayLoopWithBindings(
                 if (choices.len > 0) selected = (selected + 1) % choices.len;
             },
             .select, .toggle => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
                 if (choices.len == 0) return allocator.dupe(u8, "continue");
+                if (multi) return joinCheckedChoices(allocator, choices, if (checked == 0) @as(u64, 1) << @intCast(@min(selected, 63)) else checked);
                 return allocator.dupe(u8, choices[selected]);
             },
             .cancel => {
-                clearApprovalOverlay(bottom_margin_rows);
+                surface.clear();
+                // A model's question dismissed is a question not answered;
+                // it must not come back as one of its options.
+                if (has_details) return allocator.dupe(u8, ask_presentation.DECLINED);
                 if (choices.len == 0) return allocator.dupe(u8, "cancel");
                 const fallback = if (choices.len >= 2) choices[1] else choices[selected];
                 return allocator.dupe(u8, fallback);
             },
             .char => {
                 if ((key.char == 'q' or key.char == 'Q') and choices.len == 0) {
-                    clearApprovalOverlay(bottom_margin_rows);
+                    surface.clear();
                     return allocator.dupe(u8, "cancel");
                 }
             },
@@ -929,55 +1794,132 @@ pub fn runAskUserOverlayLoopWithBindings(
     }
 }
 
-fn renderAskUserOverlay(question: []const u8, choices: []const []const u8, selected: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const border_row = if (status_row > 3) status_row - 3 else 1;
-    const options_row = if (border_row > 1) border_row - 1 else 1;
-    const question_row = if (options_row > 1) options_row - 1 else 1;
-
-    var safe_q_buf: [320]u8 = undefined;
-    const safe_q = sanitizeText(std.mem.trim(u8, question, " \t\r\n"), safe_q_buf[0..]);
-
-    var question_buf: [420]u8 = undefined;
-    const question_full = std.fmt.bufPrint(&question_buf, "\xe2\x94\x82 \x1b[36mquestion:\x1b[0m {s}", .{safe_q}) catch "question";
-    const draw_cols = if (cols > 1) cols - 1 else cols;
-    const q_line = question_full[0..@min(question_full.len, draw_cols)];
-
-    var options_buf: [640]u8 = undefined;
-    const options_full = buildAskUserOptionsLine(&options_buf, choices, selected);
-    const options_line = options_full[0..@min(options_full.len, draw_cols)];
-
-    var seq: [1400]u8 = undefined;
-    const frame = std.fmt.bufPrint(
-        &seq,
-        "\x1b7\x1b[{d};1H\x1b[2K{s}\x1b[{d};1H\x1b[2K{s}\x1b8",
-        .{ question_row, q_line, options_row, options_line },
-    ) catch return;
-    _ = std.c.write(std.Io.File.stdout().handle, (frame).ptr, (frame).len);
+/// The marked options' labels in list order, joined with ", " -- the
+/// answer a multiSelect question gives.
+fn joinCheckedChoices(allocator: std.mem.Allocator, choices: []const []const u8, checked: u64) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (choices, 0..) |choice, i| {
+        if (i >= 64 or checked & (@as(u64, 1) << @intCast(i)) == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(allocator, ", ");
+        try out.appendSlice(allocator, choice);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
-pub fn buildAskUserOptionsLine(out: []u8, choices: []const []const u8, selected: usize) []const u8 {
-    var fbs = std.Io.Writer.fixed(out);
-    const w = &fbs;
-    w.writeAll("\xe2\x94\x82 ") catch {}; // box char
-    if (choices.len == 0) {
-        w.writeAll("\x1b[2m(Press Enter to continue, Esc to cancel)\x1b[0m") catch {};
-        return out[0..fbs.end];
-    }
-    for (choices, 0..) |choice, idx| {
-        if (idx > 0) w.writeAll("  ") catch {};
-        if (idx == selected) {
-            w.print("\x1b[38;5;114m\x1b[1m\xe2\x96\xb8 {s}\x1b[0m", .{choice}) catch {};
-        } else {
-            w.print("  {s}", .{choice}) catch {};
+fn renderAskUserOverlay(question: []const u8, choices: []const []const u8, details: ?*const ask_presentation.Details, selected: usize, checked: ?u64, surface: *repl_panel.Surface) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildAskUserPanel(&panel, question, choices, details, selected, checked, questionRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
+}
+
+/// How many rows the question dialog for `question` takes; see
+/// `approvalPanelRows`.
+pub fn askUserPanelRows(question: []const u8, choices: []const []const u8, bottom_margin_rows: usize) usize {
+    var details: ask_presentation.Details = .{};
+    const has_details = ask_presentation.lookup(question, &details);
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    const checked: ?u64 = if (has_details and details.shape.multi_select) 0 else null;
+    buildAskUserPanel(&panel, question, choices, if (has_details) &details else null, 0, checked, questionRoom(bottom_margin_rows));
+    return panel.rowCount();
+}
+
+/// The question dialog (AskUserQuestion, and every one-question choice
+/// the REPL asks itself). The question is the bold sand title when it fits
+/// on one row; a longer one is set as wrapped text under a "Question"
+/// title. An AskUserQuestion header is the muted subject under the title,
+/// and an option's description follows its label, muted, in a column. The
+/// choices are a vertical list -- the keys that move through them are up
+/// and down (and tab) -- and the hint names the keys that end the dialog.
+fn buildAskUserPanel(
+    panel: *repl_panel.Panel,
+    question: []const u8,
+    choices: []const []const u8,
+    details: ?*const ask_presentation.Details,
+    selected: usize,
+    /// The marked options of a multiSelect question; null for a question
+    /// that takes one answer.
+    checked: ?u64,
+    room: usize,
+) void {
+    const q = std.mem.trim(u8, question, " \t\r\n");
+    var clean_buf: [2048]u8 = undefined;
+    const q_clean = sanitizeText(q, &clean_buf);
+    const fits = std.mem.indexOfScalar(u8, q, '\n') == null and wcwidth.displayWidth(q_clean) <= panel.width;
+    var header_clean_buf: [128]u8 = undefined;
+    const header_text = if (details) |d| sanitizeText(std.mem.trim(u8, d.header(), " \t\r\n"), &header_clean_buf) else "";
+    // The header is the subject; when the call asks several questions it
+    // also says which one this is.
+    var header_buf: [192]u8 = undefined;
+    const header = blk: {
+        const d = details orelse break :blk header_text;
+        if (d.shape.total <= 1) break :blk header_text;
+        if (header_text.len == 0) break :blk std.fmt.bufPrint(&header_buf, "question {d} of {d}", .{ d.shape.index, d.shape.total }) catch header_text;
+        break :blk std.fmt.bufPrint(&header_buf, "{s}" ++ repl_panel.HINT_SEP ++ "question {d} of {d}", .{ header_text, d.shape.index, d.shape.total }) catch header_text;
+    };
+    // A multiSelect option carries its mark in front of the label.
+    const mark_cells: usize = if (checked != null) 2 else 0;
+    // Descriptions line up on one column: the widest label's.
+    var label_cells: usize = 0;
+    if (details) |d| {
+        for (choices) |choice| {
+            if (d.description(choice).len > 0) label_cells = @max(label_cells, wcwidth.displayWidth(choice) + mark_cells);
         }
     }
-    w.writeAll("  \x1b[2m(\xe2\x86\x90\xe2\x86\x92 navigate, Enter select, Esc cancel)\x1b[0m") catch {};
-    return out[0..fbs.end];
+
+    // Title and the two rules always show, and every choice, wrapped rather
+    // than cut on a narrow terminal.
+    var choices_panel = repl_panel.Panel.init(panel.style, panel.cols);
+    for (choices, 0..) |choice, i| {
+        const description = if (details) |d| d.description(choice) else "";
+        choices_panel.option(.{ .label = choice, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0, .wrap = true });
+    }
+    var left = room -| (3 + choices_panel.rowCount());
+    const show_subject = header.len > 0 and takeRows(&left, 1);
+    const show_hint = takeRows(&left, 1);
+    var body = repl_panel.Panel.init(panel.style, panel.cols);
+    if (!fits) _ = body.wrapped(0, q, .plain, 8);
+    const body_rows = @min(body.rowCount(), left);
+    left -= body_rows;
+    const blank_before_options = choices.len > 0 and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+
+    panel.rule(.accent);
+    if (fits) {
+        panel.title(q_clean, .decision);
+        if (show_subject) panel.subject(header);
+    } else {
+        panel.title("Question", .decision);
+        if (show_subject) panel.subject(header);
+        var i: usize = 0;
+        while (i < body_rows) : (i += 1) panel.painted(body.row(i));
+    }
+    if (blank_before_options) panel.blank();
+    for (choices, 0..) |choice, i| {
+        const description = if (details) |d| d.description(choice) else "";
+        var marked_buf: [512]u8 = undefined;
+        const label = if (checked) |marks| blk: {
+            const on = i < 64 and marks & (@as(u64, 1) << @intCast(i)) != 0;
+            break :blk std.fmt.bufPrint(&marked_buf, "{s} {s}", .{ if (on) MULTI_SELECT_ON else MULTI_SELECT_OFF, choice }) catch choice;
+        } else choice;
+        panel.option(.{ .label = label, .selected = i == selected, .description = description, .label_cells = if (description.len > 0) label_cells else 0, .wrap = true });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) {
+        panel.hint(if (choices.len == 0)
+            "enter to continue" ++ repl_panel.HINT_SEP ++ "esc to cancel"
+        else if (checked != null)
+            "space to mark" ++ repl_panel.HINT_SEP ++ "enter to answer" ++ repl_panel.HINT_SEP ++ "esc to cancel"
+        else
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    }
+    panel.rule(.accent_dim);
 }
+
+/// A multiSelect option's mark: filled when marked, the same squares the
+/// checklist uses.
+const MULTI_SELECT_ON = repl_edit.TODO_ACTIVE_MARK;
+const MULTI_SELECT_OFF = repl_edit.TODO_PENDING_MARK;
 
 // ── Trust-gate overlay (ui-dialogs-01) ──
 
@@ -1137,34 +2079,30 @@ pub fn runFeedbackSurveyOverlayLoop(bottom_margin_rows: usize) !?FeedbackSurveyR
     const fd = std.Io.File.stdin().handle;
 
     // ── Phase 1: rating ──
-    const rating_title = "How would you rate zcode?";
-    const rating_body = [_][]const u8{
-        "Pick 1 (poor) to 5 (great). Your rating is stored locally only.",
-    };
     const choices = [_][]const u8{ "1", "2", "3", "4", "5" };
     var selected: usize = 4; // default highlight on 5 (a happy default).
 
     const rating: u8 = while (true) {
-        renderTrustGateOverlay(rating_title, rating_body[0..], choices[0..], selected, bottom_margin_rows);
+        renderFeedbackOverlay(.{ .rating = selected }, bottom_margin_rows);
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearTrustGateOverlay(rating_body.len, bottom_margin_rows);
+            clearTrustGateOverlay(0, bottom_margin_rows);
             return null;
         };
         switch (key.event) {
             .up => selected = if (selected == 0) choices.len - 1 else selected - 1,
             .down, .next, .tab, .shift_tab => selected = (selected + 1) % choices.len,
             .select, .toggle => {
-                clearTrustGateOverlay(rating_body.len, bottom_margin_rows);
+                clearTrustGateOverlay(0, bottom_margin_rows);
                 break @as(u8, @intCast(selected + 1));
             },
             .cancel => {
-                clearTrustGateOverlay(rating_body.len, bottom_margin_rows);
+                clearTrustGateOverlay(0, bottom_margin_rows);
                 return null;
             },
             .char => {
                 if (key.char >= '1' and key.char <= '5') {
-                    clearTrustGateOverlay(rating_body.len, bottom_margin_rows);
+                    clearTrustGateOverlay(0, bottom_margin_rows);
                     break key.char - '0';
                 }
             },
@@ -1174,17 +2112,8 @@ pub fn runFeedbackSurveyOverlayLoop(bottom_margin_rows: usize) !?FeedbackSurveyR
 
     // ── Phase 2: optional note ──
     var result = FeedbackSurveyResult{ .rating = rating };
-    const note_title = "Add a note? (optional)";
     while (true) {
-        var note_view_buf: [FEEDBACK_NOTE_MAX + 1]u8 = undefined;
-        // Show the typed note with a trailing caret so the row reads as input.
-        const shown = std.fmt.bufPrint(
-            &note_view_buf,
-            "{s}_",
-            .{result.note_buf[0..result.note_len]},
-        ) catch result.note_buf[0..result.note_len];
-        const note_body = [_][]const u8{shown};
-        renderTrustGateOverlay(note_title, note_body[0..], &.{}, 0, bottom_margin_rows);
+        renderFeedbackOverlay(.{ .note = .{ .rating = rating, .text = result.note_buf[0..result.note_len] } }, bottom_margin_rows);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
@@ -1210,11 +2139,71 @@ pub fn runFeedbackSurveyOverlayLoop(bottom_margin_rows: usize) !?FeedbackSurveyR
     }
 }
 
-/// Rows the trust gate occupies: the options row, the title row, plus one row
-/// per (capped) body line. Used to compute the topmost row and to clear them.
-fn trustGateBodyRows(body_count: usize) usize {
-    return @min(body_count, TRUST_GATE_MAX_BODY_ROWS) + (if (body_count > TRUST_GATE_MAX_BODY_ROWS) @as(usize, 1) else 0);
+/// The brand block cursor, after the note typed so far.
+const FEEDBACK_CURSOR = "\xe2\x96\x8c";
+
+/// Which step of the feedback survey a panel shows.
+const FeedbackStep = union(enum) {
+    /// The rating list, with the highlighted rating's index (0 = 1).
+    rating: usize,
+    /// The optional note, as typed so far.
+    note: struct { rating: u8, text: []const u8 },
+};
+
+fn renderFeedbackOverlay(step: FeedbackStep, bottom_margin_rows: usize) void {
+    trust_gate_surface.bottom_margin_rows = bottom_margin_rows;
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildFeedbackPanel(&panel, step);
+    trust_gate_surface.paint(&panel);
 }
+
+/// /feedback in the brand dialog panel. The rating: 1 to 5 as a list, the
+/// ends labelled. The note: what is typed so far behind the prompt glyph,
+/// with the block cursor. The hints name the keys each step answers to.
+fn buildFeedbackPanel(panel: *repl_panel.Panel, step: FeedbackStep) void {
+    panel.rule(.accent);
+    switch (step) {
+        .rating => |selected| {
+            // A choice, like /model's, not a decision zcode waits on.
+            panel.title("How would you rate zcode?", .plain);
+            panel.subject("the rating stays on this machine");
+            panel.blank();
+            const labels = [_][]const u8{ "1", "2", "3", "4", "5" };
+            for (labels, 0..) |label, i| {
+                panel.option(.{
+                    .label = label,
+                    .selected = i == selected,
+                    .description = if (i == 0) "poor" else if (i == labels.len - 1) "great" else "",
+                });
+            }
+            panel.blank();
+            panel.hint("1-5 or enter to pick" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+        },
+        .note => |n| {
+            var subject_buf: [64]u8 = undefined;
+            panel.title("Add a note", .plain);
+            panel.subject(std.fmt.bufPrint(&subject_buf, "optional" ++ repl_panel.HINT_SEP ++ "rating {d} of 5", .{n.rating}) catch "optional");
+            panel.blank();
+            // The note is printable ASCII (the loop admits nothing else), so
+            // its bytes are its cells.
+            var row_buf: [FEEDBACK_NOTE_MAX + 96]u8 = undefined;
+            const room = panel.width -| 4;
+            const shown = if (n.text.len > room) n.text[n.text.len - room ..] else n.text;
+            const accent = panel.style.sgr(.brand_accent);
+            const reset = if (accent.len > 0) "\x1b[0m" else "";
+            const row = std.fmt.bufPrint(&row_buf, "{s}" ++ repl_panel.POINTER ++ "{s} {s}{s}" ++ FEEDBACK_CURSOR, .{ accent, reset, shown, accent }) catch "";
+            panel.painted(row);
+            panel.blank();
+            panel.hint("enter or esc to save");
+        },
+    }
+    panel.rule(.accent_dim);
+}
+
+// The trust gate, the return-from-idle nudge and the feedback survey are one
+// dialog at a time and share this surface, so their loops clear what the last
+// paint put up without having to carry it around.
+var trust_gate_surface: repl_panel.Surface = .{};
 
 fn renderTrustGateOverlay(
     title: []const u8,
@@ -1223,83 +2212,62 @@ fn renderTrustGateOverlay(
     selected: usize,
     bottom_margin_rows: usize,
 ) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const border_row = if (status_row > 3) status_row - 3 else 1;
-    const options_row = if (border_row > 1) border_row - 1 else 1;
-
-    const body_rows = trustGateBodyRows(body_lines.len);
-    // Title sits one row above the first body line; body lines stack upward.
-    const title_row = if (options_row > body_rows + 1) options_row - body_rows - 1 else 1;
-    const draw_cols = if (cols > 1) cols - 1 else cols;
-
-    var seq: [4096]u8 = undefined;
-    var fbs = std.Io.Writer.fixed(&seq);
-    const w = &fbs;
-    w.writeAll("\x1b7") catch {};
-
-    // Title row (warning red rail + bold title).
-    var safe_title_buf: [320]u8 = undefined;
-    const safe_title = sanitizeText(std.mem.trim(u8, title, " \t\r\n"), safe_title_buf[0..]);
-    var title_line_buf: [420]u8 = undefined;
-    const title_full = std.fmt.bufPrint(
-        &title_line_buf,
-        "\x1b[38;2;217;95;114m\xe2\x94\x83\x1b[0m \x1b[1m{s}\x1b[0m",
-        .{safe_title},
-    ) catch "trust";
-    w.print("\x1b[{d};1H\x1b[2K{s}", .{ title_row, title_full[0..@min(title_full.len, draw_cols)] }) catch {};
-
-    // Body lines, one per row beneath the title.
-    const shown = @min(body_lines.len, TRUST_GATE_MAX_BODY_ROWS);
-    var i: usize = 0;
-    while (i < shown) : (i += 1) {
-        const row = title_row + 1 + i;
-        var safe_buf: [320]u8 = undefined;
-        const safe = sanitizeText(std.mem.trim(u8, body_lines[i], " \t\r\n"), safe_buf[0..]);
-        var line_buf: [400]u8 = undefined;
-        const line_full = std.fmt.bufPrint(&line_buf, "  \x1b[2m\xe2\x80\xa2\x1b[0m {s}", .{safe}) catch "  -";
-        w.print("\x1b[{d};1H\x1b[2K{s}", .{ row, line_full[0..@min(line_full.len, draw_cols)] }) catch {};
-    }
-    if (body_lines.len > TRUST_GATE_MAX_BODY_ROWS) {
-        const row = title_row + 1 + shown;
-        var more_buf: [64]u8 = undefined;
-        const more = std.fmt.bufPrint(&more_buf, "  \x1b[2m+{d} more\x1b[0m", .{body_lines.len - TRUST_GATE_MAX_BODY_ROWS}) catch "  +more";
-        w.print("\x1b[{d};1H\x1b[2K{s}", .{ row, more }) catch {};
-    }
-
-    // Options row reuses the ask-user option line builder so the choices and
-    // the keyboard hint match the rest of the overlay family.
-    var options_buf: [640]u8 = undefined;
-    const options_full = buildAskUserOptionsLine(&options_buf, choices, selected);
-    w.print("\x1b[{d};1H\x1b[2K{s}", .{ options_row, options_full[0..@min(options_full.len, draw_cols)] }) catch {};
-
-    w.writeAll("\x1b8") catch {};
-    const frame = seq[0..fbs.end];
-    _ = std.c.write(std.Io.File.stdout().handle, frame.ptr, frame.len);
+    trust_gate_surface.bottom_margin_rows = bottom_margin_rows;
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildTrustGatePanel(&panel, title, body_lines, choices, selected, approvalRoom(bottom_margin_rows));
+    trust_gate_surface.paint(&panel);
 }
 
-fn clearTrustGateOverlay(body_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const border_row = if (status_row > 3) status_row - 3 else 1;
-    const options_row = if (border_row > 1) border_row - 1 else 1;
-    const body_rows = trustGateBodyRows(body_count);
-    const title_row = if (options_row > body_rows + 1) options_row - body_rows - 1 else 1;
+fn clearTrustGateOverlay(_: usize, bottom_margin_rows: usize) void {
+    trust_gate_surface.bottom_margin_rows = bottom_margin_rows;
+    trust_gate_surface.clear();
+}
 
-    var seq: [2048]u8 = undefined;
-    var fbs = std.Io.Writer.fixed(&seq);
-    const w = &fbs;
-    w.writeAll("\x1b7") catch {};
-    var row = title_row;
-    while (row <= options_row) : (row += 1) {
-        w.print("\x1b[{d};1H\x1b[2K", .{row}) catch {};
+/// The trust-gate family's panel: the title asks for a decision, the body
+/// lines (capped at `TRUST_GATE_MAX_BODY_ROWS`, then "+N more") are the
+/// content, the choices a vertical list.
+fn buildTrustGatePanel(
+    panel: *repl_panel.Panel,
+    title: []const u8,
+    body_lines: []const []const u8,
+    choices: []const []const u8,
+    selected: usize,
+    room: usize,
+) void {
+    const body_total = @min(body_lines.len, TRUST_GATE_MAX_BODY_ROWS) + @as(usize, if (body_lines.len > TRUST_GATE_MAX_BODY_ROWS) 1 else 0);
+    var left = room -| (3 + choices.len);
+    const show_hint = takeRows(&left, 1);
+    const body_rows = @min(body_total, left);
+    left -= body_rows;
+    const blank_after_title = body_rows > 0 and takeRows(&left, 1);
+    const blank_before_options = choices.len > 0 and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+
+    panel.rule(.accent);
+    panel.title(std.mem.trim(u8, title, " \t\r\n"), .decision);
+    if (blank_after_title) panel.blank();
+    var i: usize = 0;
+    while (i < body_rows) : (i += 1) {
+        if (i < body_lines.len and i < TRUST_GATE_MAX_BODY_ROWS) {
+            panel.text(2, std.mem.trim(u8, body_lines[i], " \t\r\n"));
+        } else {
+            var more_buf: [64]u8 = undefined;
+            const more = std.fmt.bufPrint(&more_buf, "+{d} more", .{body_lines.len - TRUST_GATE_MAX_BODY_ROWS}) catch "+more";
+            panel.line(2, more, .muted);
+        }
     }
-    w.writeAll("\x1b8") catch {};
-    const frame = seq[0..fbs.end];
-    _ = std.c.write(std.Io.File.stdout().handle, frame.ptr, frame.len);
+    if (blank_before_options) panel.blank();
+    for (choices, 0..) |choice, idx| {
+        panel.option(.{ .label = choice, .selected = idx == selected });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) {
+        panel.hint(if (choices.len == 0)
+            "enter to continue" ++ repl_panel.HINT_SEP ++ "esc to cancel"
+        else
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    }
+    panel.rule(.accent_dim);
 }
 
 // ── Inline plan review prompt (non-fullscreen) ──
@@ -1341,15 +2309,28 @@ pub fn runInlinePlanReviewPrompt(plan_path: []const u8) !PlanAction {
 pub fn runPlanReviewOverlayLoop(plan_path: []const u8, bottom_margin_rows: usize) !PlanAction {
     const fd = std.Io.File.stdin().handle;
     var selected: usize = 1; // default to continue discussion.
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+
+    // The plan file as a person reads it: relative to the workspace.
+    var shown_buf: [1024]u8 = undefined;
+    const shown_path = blk: {
+        const cwd = std.process.currentPathAlloc(rt.io, rt.gpa) catch break :blk displayPathInto(&shown_buf, plan_path, "");
+        defer rt.gpa.free(cwd);
+        // Points into `plan_path` or `shown_buf`, never into `cwd`.
+        break :blk displayPathInto(&shown_buf, plan_path, cwd);
+    };
 
     while (true) {
-        renderPlanReviewOverlay(plan_path, selected, bottom_margin_rows);
-        const nav = readApprovalNavEvent(fd) catch return .cancel;
+        renderPlanReviewOverlay(shown_path, selected, &surface);
+        const nav = readApprovalNavEvent(fd) catch {
+            surface.clear();
+            return .cancel;
+        };
         switch (nav) {
             .left => selected = if (selected == 0) 2 else selected - 1,
             .right => selected = (selected + 1) % 3,
             .select => {
-                clearPlanReviewOverlay(bottom_margin_rows);
+                surface.clear();
                 return switch (selected) {
                     0 => .approve,
                     1 => .discuss,
@@ -1357,19 +2338,19 @@ pub fn runPlanReviewOverlayLoop(plan_path: []const u8, bottom_margin_rows: usize
                 };
             },
             .approve => {
-                clearPlanReviewOverlay(bottom_margin_rows);
+                surface.clear();
                 return .approve;
             },
             .approve_always => {
-                clearPlanReviewOverlay(bottom_margin_rows);
+                surface.clear();
                 return .approve;
             },
             .deny => {
-                clearPlanReviewOverlay(bottom_margin_rows);
+                surface.clear();
                 return .discuss;
             },
             .cancel => {
-                clearPlanReviewOverlay(bottom_margin_rows);
+                surface.clear();
                 return .cancel;
             },
             // The plan-review overlay has no permission mode to cycle.
@@ -1378,206 +2359,190 @@ pub fn runPlanReviewOverlayLoop(plan_path: []const u8, bottom_margin_rows: usize
     }
 }
 
-pub fn renderPlanReviewOverlay(_: []const u8, selected: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-
-    // 7 rows: top border, spacer, approve, discuss, cancel, spacer, bottom border
-    const row7 = if (status_row > 1) status_row - 1 else 1;
-    const row6 = if (row7 > 1) row7 - 1 else 1;
-    const row5 = if (row6 > 1) row6 - 1 else 1;
-    const row4 = if (row5 > 1) row5 - 1 else 1;
-    const row3 = if (row4 > 1) row4 - 1 else 1;
-    const row2 = if (row3 > 1) row3 - 1 else 1;
-    const row1 = if (row2 > 1) row2 - 1 else 1;
-
-    // Dynamic width: min 38, max 50, clamped to terminal
-    const box_w: usize = if (cols < 38) cols else if (cols < 50) cols else 50;
-    // Inner width = box_w - 2 (for left/right border chars)
-    const inner = if (box_w > 2) box_w - 2 else 1;
-
-    // -- Build lines into a buffer --
-    var seq: [4096]u8 = undefined;
-    var pos: usize = 0;
-
-    // Helper: append bytes
-    const out = &seq;
-    _ = out;
-
-    // Save cursor
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    // Refactoring UI hierarchy for the plan review dialog:
-    // - Title "PLAN REVIEW" rendered in brand-accent mint so the eye
-    //   finds the dialog and so it stops competing with the Approve
-    //   button (previously both were green).
-    // - Approve = primary action, mint inverse-video fill when selected.
-    // - Continue Discussion = secondary, bright fg + triangle marker
-    //   when selected, dim plain when not.
-    // - Cancel = tertiary, dim even when selected (red background was
-    //   wrong -- Cancel is not destructive, it's "don't proceed now").
-    const accent_mint_fg = "\x1b[38;2;95;212;160m\x1b[1m";
-    const accent_mint_fill = "\x1b[48;2;95;212;160m\x1b[38;2;11;18;22m\x1b[1m";
-    const border_dim = "\x1b[38;5;245m";
-    const outline_fg = "\x1b[38;2;200;210;220m\x1b[1m";
-    const dim_fg = "\x1b[2m";
-    const reset_seq = "\x1b[0m";
-
-    // -- Row 1: top border with brand-accent title --
-    appendCursorTo(&seq, &pos, row1);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x95\xad\xe2\x94\x80 ");
-    appendLiteral(&seq, &pos, reset_seq);
-    appendLiteral(&seq, &pos, accent_mint_fg);
-    appendLiteral(&seq, &pos, "PLAN REVIEW");
-    appendLiteral(&seq, &pos, reset_seq);
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, " ");
-    const top_fill = if (inner > 15) inner - 15 else 0;
-    appendRepeatByte(&seq, &pos, "\xe2\x94\x80", top_fill);
-    appendLiteral(&seq, &pos, "\xe2\x95\xae");
-    appendLiteral(&seq, &pos, reset_seq);
-
-    // -- Row 2: empty spacer --
-    appendCursorTo(&seq, &pos, row2);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendRepeatByte(&seq, &pos, " ", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-
-    // -- Row 3: Approve option (primary action) --
-    // Label width is the same whether selected or not so the row
-    // always fills to `inner` columns cleanly.
-    const approve_label = "  \xe2\x9c\x93  Approve + Execute    ";
-    const approve_label_len: usize = 27;
-    appendCursorTo(&seq, &pos, row3);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-    if (selected == 0) {
-        appendLiteral(&seq, &pos, accent_mint_fill);
-        appendLiteral(&seq, &pos, approve_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > approve_label_len) inner - approve_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    } else {
-        appendLiteral(&seq, &pos, dim_fg);
-        appendLiteral(&seq, &pos, approve_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > approve_label_len) inner - approve_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    }
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-
-    // -- Row 4: Continue Discussion (secondary action) --
-    const discuss_label = "  \xe2\x97\x87  Continue Discussion  ";
-    const discuss_label_len: usize = 28;
-    appendCursorTo(&seq, &pos, row4);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-    if (selected == 1) {
-        appendLiteral(&seq, &pos, outline_fg);
-        appendLiteral(&seq, &pos, discuss_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > discuss_label_len) inner - discuss_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    } else {
-        appendLiteral(&seq, &pos, dim_fg);
-        appendLiteral(&seq, &pos, discuss_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > discuss_label_len) inner - discuss_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    }
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-
-    // -- Row 5: Cancel (tertiary action, not destructive) --
-    const cancel_label = "  \xe2\x9c\x97  Cancel                ";
-    const cancel_label_len: usize = 27;
-    appendCursorTo(&seq, &pos, row5);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-    if (selected == 2) {
-        appendLiteral(&seq, &pos, outline_fg);
-        appendLiteral(&seq, &pos, cancel_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > cancel_label_len) inner - cancel_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    } else {
-        appendLiteral(&seq, &pos, dim_fg);
-        appendLiteral(&seq, &pos, cancel_label);
-        appendRepeatByte(&seq, &pos, " ", if (inner > cancel_label_len) inner - cancel_label_len else 0);
-        appendLiteral(&seq, &pos, reset_seq);
-    }
-    appendLiteral(&seq, &pos, border_dim);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset_seq);
-
-    // -- Row 6: empty spacer --
-    appendCursorTo(&seq, &pos, row6);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, "\x1b[38;5;245m");
-    appendLiteral(&seq, &pos, "\xe2\x94\x82"); // vertical
-    appendRepeatByte(&seq, &pos, " ", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82"); // vertical
-    appendLiteral(&seq, &pos, "\x1b[0m");
-
-    // -- Row 7: bottom border with hints --
-    appendCursorTo(&seq, &pos, row7);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, "\x1b[38;5;245m");
-    appendLiteral(&seq, &pos, "\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80 "); // bottom-left
-    appendLiteral(&seq, &pos, "\x1b[2m");
-    appendLiteral(&seq, &pos, "\xe2\x86\x91\xe2\x86\x93 navigate \xc2\xb7 Enter \xc2\xb7 y/n/Esc");
-    appendLiteral(&seq, &pos, "\x1b[0m\x1b[38;5;245m");
-    appendLiteral(&seq, &pos, " ");
-    const bot_fill = if (inner > 31) inner - 31 else 0;
-    appendRepeatByte(&seq, &pos, "\xe2\x94\x80", bot_fill);
-    appendLiteral(&seq, &pos, "\xe2\x95\xaf"); // bottom-right
-    appendLiteral(&seq, &pos, "\x1b[0m");
-
-    // Restore cursor
-    appendLiteral(&seq, &pos, "\x1b8");
-
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+pub fn renderPlanReviewOverlay(plan_path: []const u8, selected: usize, surface: *repl_panel.Surface) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildPlanReviewPanel(&panel, plan_path, selected, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-pub fn clearPlanReviewOverlay(bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    // 7 rows to clear (matching renderPlanReviewOverlay)
-    const row7 = if (status_row > 1) status_row - 1 else 1;
-    const row6 = if (row7 > 1) row7 - 1 else 1;
-    const row5 = if (row6 > 1) row6 - 1 else 1;
-    const row4 = if (row5 > 1) row5 - 1 else 1;
-    const row3 = if (row4 > 1) row4 - 1 else 1;
-    const row2 = if (row3 > 1) row3 - 1 else 1;
-    const row1 = if (row2 > 1) row2 - 1 else 1;
+/// The plan-approval dialog: title, the saved plan's path, the question,
+/// then Approve / Continue discussion / Cancel in that order (the order the
+/// keys and `PlanAction` are bound to).
+fn buildPlanReviewPanel(panel: *repl_panel.Panel, plan_path: []const u8, selected: usize, room: usize) void {
+    // Title, three options and the two rules always show.
+    var left = room -| 6;
+    const show_question = takeRows(&left, 1);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = plan_path.len > 0 and takeRows(&left, 1);
+    const blank_before_question = show_question and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
 
-    var seq: [512]u8 = undefined;
-    const clear = std.fmt.bufPrint(
-        &seq,
-        "\x1b7" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b[{d};1H\x1b[2K" ++
-            "\x1b8",
-        .{ row1, row2, row3, row4, row5, row6, row7 },
-    ) catch return;
-    _ = std.c.write(std.Io.File.stdout().handle, (clear).ptr, (clear).len);
+    panel.rule(.accent);
+    panel.title("Plan review", .decision);
+    if (show_subject) panel.subject(plan_path);
+    if (blank_before_question) panel.blank();
+    if (show_question) panel.text(0, "Ready to execute this plan?");
+    const labels = [_][]const u8{ "Approve and execute", "Continue discussion", "Cancel" };
+    for (labels, 0..) |label, i| {
+        panel.option(.{ .label = label, .selected = i == selected });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
+}
+
+// ── Plan review under the `plan` permission mode ──
+
+/// The answer to the plan dialog ExitPlanMode opens while the PERMISSION
+/// mode is `plan`: leave plan mode for one of the two modes the dialog
+/// names, or stay in it. (zcode's own planning session mode keeps its
+/// approve / discuss / cancel dialog above.)
+pub const PlanExitChoice = enum {
+    /// Leave plan mode for accept-edits: file edits run without asking.
+    accept_edits,
+    /// Leave plan mode for the default mode: every edit asks first.
+    ask_each_edit,
+    /// Stay in plan mode; the plan is not approved.
+    keep_planning,
+};
+
+pub const PLAN_EXIT_LABELS = [_][]const u8{
+    "Yes, and accept edits",
+    "Yes, and ask before each edit",
+    "No, keep planning",
+};
+
+/// Which choice a key picks, given the highlighted row. Enter takes the
+/// highlighted row; `y` and `a` are the first yes, the digits pick a row,
+/// and `n` and esc keep planning. Null for a key that only moves (or does
+/// nothing).
+pub fn planExitChoiceForKey(nav: ApprovalNavEvent, selected: usize) ?PlanExitChoice {
+    return switch (nav) {
+        .select => planExitChoiceAt(selected),
+        .approve, .approve_always => .accept_edits,
+        .deny, .cancel => .keep_planning,
+        .left, .right, .cycle_mode, .none => null,
+    };
+}
+
+fn planExitChoiceAt(index: usize) PlanExitChoice {
+    return switch (index) {
+        0 => .accept_edits,
+        1 => .ask_each_edit,
+        else => .keep_planning,
+    };
+}
+
+/// The approval keys plus the digits 1-3, which pick a row directly.
+fn readPlanExitNavEvent(fd: std.posix.fd_t, selected: *usize) !ApprovalNavEvent {
+    const ch = try readOneByte(fd);
+    switch (ch) {
+        '1', '2', '3' => {
+            selected.* = ch - '1';
+            return .select;
+        },
+        '\r', '\n' => return .select,
+        '\t' => return .right,
+        0x03, 0x04 => return .cancel,
+        'y', 'Y' => return .approve,
+        'a', 'A' => return .approve_always,
+        'n', 'N' => return .deny,
+        0x1b => return parseApprovalEscape(fd),
+        else => return .none,
+    }
+}
+
+pub fn runPlanExitOverlayLoop(plan_path: []const u8, bottom_margin_rows: usize) !PlanExitChoice {
+    const fd = std.Io.File.stdin().handle;
+    var selected: usize = 0;
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+
+    var shown_buf: [1024]u8 = undefined;
+    const shown_path = blk: {
+        const cwd = std.process.currentPathAlloc(rt.io, rt.gpa) catch break :blk displayPathInto(&shown_buf, plan_path, "");
+        defer rt.gpa.free(cwd);
+        break :blk displayPathInto(&shown_buf, plan_path, cwd);
+    };
+
+    while (true) {
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildPlanExitPanel(&panel, shown_path, selected, approvalRoom(surface.bottom_margin_rows));
+        surface.paint(&panel);
+        const nav = readPlanExitNavEvent(fd, &selected) catch {
+            surface.clear();
+            return .keep_planning;
+        };
+        switch (nav) {
+            .left => selected = if (selected == 0) PLAN_EXIT_LABELS.len - 1 else selected - 1,
+            .right => selected = (selected + 1) % PLAN_EXIT_LABELS.len,
+            else => {},
+        }
+        if (planExitChoiceForKey(nav, selected)) |choice| {
+            surface.clear();
+            return choice;
+        }
+    }
+}
+
+pub fn runInlinePlanExitPrompt(plan_path: []const u8) !PlanExitChoice {
+    const stdout = std_io.stdoutWriter();
+    const stdin = std_io.stdinReader();
+
+    // The REPL has just printed "plan saved: <path>" above this prompt.
+    _ = plan_path;
+    try stdout.print("Select: 1) {s}  2) {s}  3) {s} [default: 3] > ", .{ PLAN_EXIT_LABELS[0], PLAN_EXIT_LABELS[1], PLAN_EXIT_LABELS[2] });
+
+    var buf: [24]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const b = stdin.readByte() catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (b == '\n' or b == '\r') break;
+        if (len < buf.len) {
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    try stdout.writeByte('\n');
+    return parsePlanExitLine(buf[0..len]);
+}
+
+/// The inline prompt's answer: `1`/`y`/`a` accept edits, `2` asks before
+/// each edit, anything else (an empty line included) keeps planning.
+pub fn parsePlanExitLine(line: []const u8) PlanExitChoice {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return .keep_planning;
+    return switch (trimmed[0]) {
+        '1', 'y', 'Y', 'a', 'A' => .accept_edits,
+        '2' => .ask_each_edit,
+        else => .keep_planning,
+    };
+}
+
+/// The plan dialog under the `plan` permission mode: the plan-review title
+/// and the saved plan's path, the question, then the two ways out of plan
+/// mode and the way to stay in it, numbered.
+fn buildPlanExitPanel(panel: *repl_panel.Panel, plan_path: []const u8, selected: usize, room: usize) void {
+    var left = room -| (3 + PLAN_EXIT_LABELS.len);
+    const show_question = takeRows(&left, 1);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = plan_path.len > 0 and takeRows(&left, 1);
+    const blank_before_question = show_question and takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+
+    panel.rule(.accent);
+    panel.title("Plan review", .decision);
+    if (show_subject) panel.subject(plan_path);
+    if (blank_before_question) panel.blank();
+    if (show_question) panel.text(0, "Leave plan mode and carry out this plan?");
+    for (PLAN_EXIT_LABELS, 0..) |label, i| {
+        panel.option(.{ .label = label, .number = i + 1, .selected = i == selected });
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to keep planning");
+    panel.rule(.accent_dim);
 }
 
 // ── Model picker overlay ──
@@ -1815,11 +2780,6 @@ pub fn initialModelPickerSelection(data: ModelPickerData) usize {
     return 0;
 }
 
-fn modelPickerOverlayRows(item_count: usize) usize {
-    const visible = @min(item_count, @as(usize, 8));
-    return visible + 7; // +1 for search line
-}
-
 const PickerEvent = enum { up, down, next, toggle, select, tab, shift_tab, cancel, backspace, char, none };
 
 const PickerKey = struct {
@@ -1828,7 +2788,17 @@ const PickerKey = struct {
     chord: []const u8 = "",
 };
 
+/// Whether a CSI body (after `ESC [`) is a wheel step: true for up, false
+/// for down, null for anything else.
+fn wheelDirection(seq: []const u8) ?bool {
+    if (std.mem.startsWith(u8, seq, "<64;")) return true;
+    if (std.mem.startsWith(u8, seq, "<65;")) return false;
+    return null;
+}
+
 fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
+    // A resize: the picker paints itself again at the new size.
+    if (!repl_input.waitByteOrResize(fd)) return .{ .event = .none, .chord = "" };
     const ch = try readOneByte(fd);
     switch (ch) {
         '\r', '\n' => return .{ .event = .select, .chord = "enter" },
@@ -1845,7 +2815,7 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&poll_fds, 30) catch 0;
+            const ready = if (repl_input.pendingPushBack().len > 0) 1 else std.posix.poll(&poll_fds, 30) catch 0;
             if (ready == 0) return .{ .event = .cancel, .chord = "escape" };
 
             const second = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
@@ -1857,7 +2827,25 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
                 drainStringTerminated(fd);
                 return .{ .event = .none };
             }
-            if (second != '[') return .{ .event = .cancel, .chord = "escape" };
+            // SS3 arrows (`ESC O A` / `ESC O B`), sent by terminals in
+            // application-cursor mode.
+            if (second == 'O') {
+                const final = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
+                return switch (final) {
+                    'A' => .{ .event = .up, .chord = "up" },
+                    'B' => .{ .event = .down, .chord = "down" },
+                    else => .{ .event = .none },
+                };
+            }
+            if (second != '[') {
+                // The Escape was a key of its own and the byte behind it
+                // starts the next one (a fast `esc` then `up` arrives as
+                // `ESC ESC [ A`). Hand it back so whoever reads next -- this
+                // picker or the prompt once the picker closes -- decodes it
+                // whole, instead of the prompt typing the `[A` left over.
+                repl_input.unreadByte(second);
+                return .{ .event = .cancel, .chord = "escape" };
+            }
 
             var seq: [32]u8 = undefined;
             seq[0] = readOneByte(fd) catch return .{ .event = .none };
@@ -1869,6 +2857,9 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
             }
 
             const final = seq[len - 1];
+            if (wheelDirection(seq[0..len])) |up| {
+                return if (up) .{ .event = .up, .chord = "up" } else .{ .event = .down, .chord = "down" };
+            }
             if (final == 'u') {
                 if (repl_input.parseKittyKeyPayload(seq[0 .. len - 1])) |key| {
                     const has_ctrl = (key.mods >= 5) and (((key.mods - 1) & 4) != 0);
@@ -2122,11 +3113,6 @@ fn clearTodoOverlay(total_lines: usize, bottom_margin_rows: usize) void {
 const BACKGROUND_TASK_LIST_ROWS: usize = 8;
 const BACKGROUND_TASK_PREVIEW_ROWS: usize = 7;
 
-fn backgroundTasksOverlayRows(item_count: usize) usize {
-    const visible = if (item_count == 0) @as(usize, 1) else @min(item_count, BACKGROUND_TASK_LIST_ROWS);
-    return visible + BACKGROUND_TASK_PREVIEW_ROWS + 6;
-}
-
 fn backgroundTaskIsActive(status: []const u8) bool {
     return std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "queued") or std.mem.eql(u8, status, "open");
 }
@@ -2143,10 +3129,11 @@ pub fn runBackgroundTasksOverlayLoop(
     const fd = std.Io.File.stdin().handle;
     var selected: usize = if (data.items.len == 0) 0 else @min(data.initial_selection, data.items.len - 1);
     const contexts = [_]keybindings.BindingContext{ .Confirmation, .Select };
-    defer clearBackgroundTasksOverlay(data.items.len, bottom_margin_rows);
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+    defer surface.clear();
 
     while (true) {
-        renderBackgroundTasksOverlay(data, selected, bottom_margin_rows);
+        renderBackgroundTasksOverlay(data, selected, &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch return null;
@@ -2189,146 +3176,110 @@ pub fn runBackgroundTasksOverlayLoop(
     }
 }
 
-fn renderBackgroundTasksOverlay(data: BackgroundTasksData, selected: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = backgroundTasksOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+fn renderBackgroundTasksOverlay(data: BackgroundTasksData, selected: usize, surface: *repl_panel.Surface) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildBackgroundTasksPanel(&panel, data, selected, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
+}
 
-    var box_w: usize = if (cols < 72) cols else if (cols < 116) cols else 116;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-    const visible = if (data.items.len == 0) @as(usize, 1) else @min(data.items.len, BACKGROUND_TASK_LIST_ROWS);
-
+/// /tasks and /bashes in the brand dialog panel: the title, how many tasks
+/// run, the task list (the selected one carries the mint pointer, each
+/// shows its status and progress), the selected task's status, owner,
+/// priority and pid with the first lines of its detail, and the keys.
+fn buildBackgroundTasksPanel(panel: *repl_panel.Panel, data: BackgroundTasksData, selected: usize, room: usize) void {
     var active_count: usize = 0;
     for (data.items) |item| {
         if (backgroundTaskIsActive(item.status)) active_count += 1;
     }
 
-    var start: usize = 0;
-    if (data.items.len > visible and visible > 0) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > data.items.len) start = data.items.len - visible;
+    // The two rules, the title and the hint always show.
+    var left = room -| 4;
+    const show_subject = takeRows(&left, 1);
+    const list_rows = if (data.items.len == 0) @min(@as(usize, 1), left) else @min(@min(data.items.len, BACKGROUND_TASK_LIST_ROWS), left);
+    left -= list_rows;
+    const blank_after_header = list_rows > 0 and takeRows(&left, 1);
+    const blank_before_hint = takeRows(&left, 1);
+    const blank_before_preview = data.items.len > 0 and takeRows(&left, 1);
+    const preview_rows = if (data.items.len > 0) @min(left, BACKGROUND_TASK_PREVIEW_ROWS) else 0;
+
+    panel.rule(.accent);
+    panel.title("Background tasks", .plain);
+    if (show_subject) {
+        var subject_buf: [96]u8 = undefined;
+        panel.subject(std.fmt.bufPrint(&subject_buf, "{d} running" ++ repl_panel.HINT_SEP ++ "{d} total", .{ active_count, data.items.len }) catch "");
     }
+    if (blank_after_header) panel.blank();
 
-    var seq: [16384]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    var clear_row: usize = 0;
-    while (clear_row < overlay_rows) : (clear_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + clear_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-
-    appendSimpleOverlayBorder(&seq, &pos, top_row, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = std.fmt.bufPrint(
-        &title_buf,
-        " Background tasks  •  {d} active  •  {d} total",
-        .{ active_count, data.items.len },
-    ) catch " Background tasks";
-    appendSimpleOverlayLine(&seq, &pos, top_row + 1, inner, title);
-
-    var row: usize = 0;
-    while (row < visible) : (row += 1) {
-        if (data.items.len == 0) {
-            appendSimpleOverlayLine(&seq, &pos, top_row + 2 + row, inner, " No managed background tasks found");
-            continue;
+    if (data.items.len == 0) {
+        if (list_rows > 0) panel.line(2, "ask zcode to run a command in the background and it shows up here", .muted);
+    } else {
+        // Labels line up so the statuses form a column.
+        var label_bufs: [BACKGROUND_TASK_LIST_ROWS][256]u8 = undefined;
+        var labels: [BACKGROUND_TASK_LIST_ROWS][]const u8 = undefined;
+        const start = repl_panel.windowStart(data.items.len, selected, list_rows);
+        var label_cells: usize = 0;
+        var i: usize = 0;
+        while (i < list_rows) : (i += 1) {
+            const item = data.items[start + i];
+            const label = if (std.mem.trim(u8, item.title, " \t").len > 0) item.title else item.id;
+            labels[i] = summarizePromptLine(label, &label_bufs[i]);
+            label_cells = @max(label_cells, wcwidth.displayWidth(labels[i]));
         }
-
-        const item = data.items[start + row];
-        const label = if (std.mem.trim(u8, item.title, " \t").len > 0) item.title else item.id;
-        var label_buf: [256]u8 = undefined;
-        const label_summary = summarizePromptLine(label, &label_buf);
-        const owner = std.mem.trim(u8, item.owner, " \t");
-        const priority = std.mem.trim(u8, item.priority, " \t");
-        var meta_buf: [96]u8 = undefined;
-        const meta = if (owner.len > 0 and priority.len > 0)
-            (std.fmt.bufPrint(&meta_buf, "{s}/{s}", .{ owner, priority }) catch item.status)
-        else if (owner.len > 0)
-            owner
-        else if (priority.len > 0)
-            priority
-        else
-            item.status;
-
-        var line_buf: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(
-            &line_buf,
-            " {s} [{s}] {s} ({d}%)",
-            .{
-                if (start + row == selected) ">" else " ",
-                meta,
-                label_summary,
-                item.progress,
-            },
-        ) catch label_summary;
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2 + row, inner, line);
-    }
-
-    const divider_row = top_row + 2 + visible;
-    appendSimpleOverlayDivider(&seq, &pos, divider_row, inner);
-
-    var preview_row: usize = 0;
-    while (preview_row < BACKGROUND_TASK_PREVIEW_ROWS) : (preview_row += 1) {
-        const line_text = if (data.items.len == 0)
-            if (preview_row == 0) " Start a managed background task with TaskRun or a tool that uses it." else if (preview_row == 1) " Use r to refresh while waiting for tasks to appear." else ""
-        else if (preview_row == 0) blk: {
-            const item = data.items[selected];
-            var meta_buf: [256]u8 = undefined;
-            break :blk std.fmt.bufPrint(
-                &meta_buf,
-                " status={s}  owner={s}  priority={s}  pid={d}",
-                .{
-                    item.status,
-                    if (item.owner.len > 0) item.owner else "-",
-                    if (item.priority.len > 0) item.priority else "-",
-                    item.run_pid,
-                },
-            ) catch item.status;
-        } else previewLineAt(data.items[selected].detail, preview_row);
-        appendSimpleOverlayLine(&seq, &pos, divider_row + 1 + preview_row, inner, line_text);
-    }
-
-    const footer_row = divider_row + 1 + BACKGROUND_TASK_PREVIEW_ROWS;
-    const footer = blk: {
-        if (data.items.len == 0) break :blk " R refresh  •  Esc close";
-        if (backgroundTaskCanStop(data.items[selected].status)) {
-            break :blk " Enter inspect  •  X stop  •  R refresh  •  Esc close";
+        label_cells = @min(label_cells, 48);
+        i = 0;
+        while (i < list_rows) : (i += 1) {
+            const item = data.items[start + i];
+            var desc_buf: [96]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "{s}" ++ repl_panel.HINT_SEP ++ "{d}%", .{ item.status, item.progress }) catch item.status;
+            panel.option(.{
+                .label = labels[i],
+                .selected = start + i == selected,
+                .description = desc,
+                .label_cells = label_cells,
+            });
         }
-        break :blk " Enter inspect  •  R refresh  •  Esc close";
-    };
-    appendSimpleOverlayLine(&seq, &pos, footer_row, inner, footer);
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
-}
-
-fn clearBackgroundTasksOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = backgroundTasksOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var seq: [4096]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
     }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+
+    if (preview_rows > 0) {
+        if (blank_before_preview) panel.blank();
+        const item = data.items[selected];
+        const cells = "priority".len;
+        var pid_buf: [32]u8 = undefined;
+        const values = [_][]const u8{
+            item.status,
+            if (item.owner.len > 0) item.owner else "-",
+            if (item.priority.len > 0) item.priority else "-",
+            std.fmt.bufPrint(&pid_buf, "{d}", .{item.run_pid}) catch "-",
+        };
+        const names = [_][]const u8{ "status", "owner", "priority", "pid" };
+        var shown: usize = 0;
+        for (names, values) |name, value| {
+            if (shown >= preview_rows) break;
+            panel.keyValue(name, cells, value);
+            shown += 1;
+        }
+        // The first lines of the task's detail after its header line.
+        var detail_line: usize = 1;
+        while (shown < preview_rows) : (detail_line += 1) {
+            const text = previewLineAt(item.detail, detail_line);
+            if (text.len == 0 and detail_line > 1) break;
+            if (text.len > 0) {
+                panel.line(2, text, .muted);
+                shown += 1;
+            }
+            if (detail_line > 64) break;
+        }
+    }
+
+    if (blank_before_hint) panel.blank();
+    const hint: []const u8 = if (data.items.len == 0)
+        "r to refresh" ++ repl_panel.HINT_SEP ++ "esc to close"
+    else if (backgroundTaskCanStop(data.items[selected].status))
+        "enter to inspect" ++ repl_panel.HINT_SEP ++ "x to stop" ++ repl_panel.HINT_SEP ++ "r to refresh" ++ repl_panel.HINT_SEP ++ "esc to close"
+    else
+        "enter to inspect" ++ repl_panel.HINT_SEP ++ "r to refresh" ++ repl_panel.HINT_SEP ++ "esc to close";
+    panel.hint(hint);
+    panel.rule(.accent_dim);
 }
 
 const TranscriptNavEvent = enum {
@@ -2436,38 +3387,6 @@ fn findCurrentTranscriptMatch(matches: []const usize, line_idx: usize) ?usize {
     return null;
 }
 
-fn pickTranscriptEditor() []const u8 {
-    if (@import("../core/env.zig").getenv("VISUAL")) |value| {
-        if (value.len > 0) return value;
-    }
-    if (@import("../core/env.zig").getenv("EDITOR")) |value| {
-        if (value.len > 0) return value;
-    }
-    return "vi";
-}
-
-fn appendSingleQuotedShell(out: *std_io.StringBuilder, text: []const u8) !void {
-    try out.append('\'');
-    for (text) |ch| {
-        if (ch == '\'') {
-            try out.appendSlice("'\"'\"'");
-        } else {
-            try out.append(ch);
-        }
-    }
-    try out.append('\'');
-}
-
-fn buildTranscriptEditorCommand(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-
-    try out.appendSlice(editor);
-    try out.append(' ');
-    try appendSingleQuotedShell(&out, path);
-    return try out.toOwnedSlice();
-}
-
 fn writeTranscriptToTempFile(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
 
@@ -2493,29 +3412,20 @@ fn writeTranscriptToTempFile(allocator: std.mem.Allocator, text: []const u8) ![]
     return error.PathAlreadyExists;
 }
 
+/// The viewer's `v`: write the transcript to a file and open it in the user's
+/// editor, on the terminal (`repl_external_editor.open` steps the session
+/// aside and back, repaints the frame under this overlay, and leaves the
+/// status-line notice when the editor fails). The file stays either way.
 fn openTranscriptInExternalEditor(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     const path = try writeTranscriptToTempFile(allocator, text);
     defer allocator.free(path);
 
-    const editor = pickTranscriptEditor();
-    const command = try buildTranscriptEditorCommand(allocator, editor, path);
-    defer allocator.free(command);
-
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &.{ "/bin/sh", "-lc", command },
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    return switch (result.term) {
-        .exited => |code| if (code == 0)
-            std.fmt.allocPrint(allocator, "transcript saved to {s} and opened in {s}", .{ path, editor })
-        else
-            std.fmt.allocPrint(allocator, "transcript saved to {s} (editor exited {d})", .{ path, code }),
-        else => std.fmt.allocPrint(allocator, "transcript saved to {s} (editor terminated abnormally)", .{path}),
-    };
+    const editor = external_editor.pickEditor();
+    const outcome = external_editor.open(allocator, .{ .editor = editor, .path = path });
+    return if (outcome.ok())
+        allocator.print("transcript saved to {s} and opened in {s}", .{ path, external_editor.displayName(editor) })
+    else
+        allocator.print("transcript saved to {s}", .{path});
 }
 
 fn dumpTranscriptToScrollback(text: []const u8) void {
@@ -2541,7 +3451,7 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&poll_fds, 30) catch 0;
+            const ready = if (repl_input.pendingPushBack().len > 0) 1 else std.posix.poll(&poll_fds, 30) catch 0;
             if (ready == 0) return .{ .event = .cancel, .chord = "escape" };
 
             const second = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
@@ -2551,7 +3461,12 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
                 drainStringTerminated(fd);
                 return .{ .event = .none };
             }
-            if (second != '[') return .{ .event = .cancel, .chord = "escape" };
+            if (second != '[') {
+                // See readPickerKey: the byte behind a bare Escape is the
+                // next key's, not this one's.
+                repl_input.unreadByte(second);
+                return .{ .event = .cancel, .chord = "escape" };
+            }
 
             var seq: [32]u8 = undefined;
             seq[0] = readOneByte(fd) catch return .{ .event = .none };
@@ -2563,6 +3478,9 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
             }
 
             const final = seq[len - 1];
+            if (wheelDirection(seq[0..len])) |up| {
+                return if (up) .{ .event = .up, .chord = "up" } else .{ .event = .down, .chord = "down" };
+            }
             if (final == 'u') {
                 if (repl_input.parseKittyKeyPayload(seq[0 .. len - 1])) |key| {
                     const has_ctrl = (key.mods >= 5) and (((key.mods - 1) & 4) != 0);
@@ -2917,20 +3835,20 @@ fn renderTranscriptOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "TRANSCRIPT" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "TRANSCRIPT", ovl(.reset) });
     var title_meta_buf: [160]u8 = undefined;
     const title_meta = std.fmt.bufPrint(
         &title_meta_buf,
         "{s}{s}{s}  {d} lines",
         .{
-            CLR_LABEL,
+            ovl(.overlay_label),
             if (show_all) "expanded" else "compact",
-            CLR_VALUE,
+            ovl(.overlay_value),
             lines.len,
         },
     ) catch "";
@@ -2942,41 +3860,44 @@ fn renderTranscriptOverlay(
         const meta_visible = visibleLenAnsi(clipped_meta);
         if (title_meta_inner > meta_visible) appendRepeatByte(&seq, &pos, " ", title_meta_inner - meta_visible);
     }
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: " ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: ", ovl(.reset) });
     const search_inner = if (inner > 10) inner - 9 else 0;
     if (query.len > 0 or search_open) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const clipped_query = if (query.len > search_inner) query[0..search_inner] else query;
         appendLiteral(&seq, &pos, clipped_query);
-        appendLiteral(&seq, &pos, CLR_RESET);
+        appendLiteral(&seq, &pos, ovl(.reset));
         if (search_inner > clipped_query.len) appendRepeatByte(&seq, &pos, " ", search_inner - clipped_query.len);
     } else {
-        const hint = CLR_HINT ++ "type / to search, n/N to jump matches" ++ CLR_RESET;
+        var hint_buf: [128]u8 = undefined;
+        var hint_len: usize = 0;
+        appendParts(&hint_buf, &hint_len, .{ ovl(.overlay_hint), "type / to search, n/N to jump matches", ovl(.reset) });
+        const hint = hint_buf[0..hint_len];
         const clipped_hint = clipAnsiByVisibleWidth(hint, search_inner);
         appendLiteral(&seq, &pos, clipped_hint);
         const hint_visible = visibleLenAnsi(clipped_hint);
         if (search_inner > hint_visible) appendRepeatByte(&seq, &pos, " ", search_inner - hint_visible);
     }
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var row_idx: usize = 0;
     while (row_idx < visible_rows) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 4 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
         const text_width = if (inner > 3) inner - 3 else 0;
         if (lines.len == 0) {
-            appendLiteral(&seq, &pos, CLR_HINT ++ "transcript: empty" ++ CLR_RESET);
+            appendParts(&seq, &pos, .{ ovl(.overlay_hint), "transcript: empty", ovl(.reset) });
             if (text_width > 17) appendRepeatByte(&seq, &pos, " ", text_width - 17);
-            appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+            appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
             continue;
         }
 
@@ -2986,9 +3907,9 @@ fn renderTranscriptOverlay(
         const is_match = query.len > 0 and @import("../core/parse_helpers.zig").containsIgnoreCase(line_text, query);
 
         if (is_current_match) {
-            appendLiteral(&seq, &pos, CLR_ACTIVE ++ ">" ++ CLR_RESET ++ " ");
+            appendParts(&seq, &pos, .{ ovl(.overlay_active), repl_panel.POINTER, ovl(.reset), " " });
         } else if (is_match) {
-            appendLiteral(&seq, &pos, CLR_SEARCH ++ "•" ++ CLR_RESET ++ " ");
+            appendParts(&seq, &pos, .{ ovl(.overlay_search), "•", ovl(.reset), " " });
         } else {
             appendLiteral(&seq, &pos, "  ");
         }
@@ -2997,31 +3918,33 @@ fn renderTranscriptOverlay(
         const sanitized = sanitizeText(line_text, sanitized_buf[0..]);
         const clipped = if (sanitized.len > text_width) sanitized[0..text_width] else sanitized;
 
-        if (query.len > 0 and is_match) {
+        // The match is shown in reverse video: an attribute, so not on a
+        // terminal that takes no styling at all.
+        if (query.len > 0 and is_match and repl_panel.activeStyle().styled()) {
             var highlight_buf: [2048]u8 = undefined;
             var stream = std.Io.Writer.fixed(&highlight_buf);
             format.writeHighlightedMatch(&stream, clipped, query) catch {
-                appendLiteral(&seq, &pos, CLR_VALUE);
+                appendLiteral(&seq, &pos, ovl(.overlay_value));
                 appendLiteral(&seq, &pos, clipped);
-                appendLiteral(&seq, &pos, CLR_RESET);
+                appendLiteral(&seq, &pos, ovl(.reset));
                 if (text_width > clipped.len) appendRepeatByte(&seq, &pos, " ", text_width - clipped.len);
-                appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+                appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
                 continue;
             };
-            appendLiteral(&seq, &pos, CLR_VALUE);
+            appendLiteral(&seq, &pos, ovl(.overlay_value));
             appendLiteral(&seq, &pos, stream.buffered());
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
         } else {
-            appendLiteral(&seq, &pos, CLR_VALUE);
+            appendLiteral(&seq, &pos, ovl(.overlay_value));
             appendLiteral(&seq, &pos, clipped);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
         }
         if (text_width > clipped.len) appendRepeatByte(&seq, &pos, " ", text_width - clipped.len);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + 4 + visible_rows);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var footer_text: []const u8 = "";
     if (status) |msg| {
         footer_text = msg;
@@ -3047,12 +3970,12 @@ fn renderTranscriptOverlay(
     appendLiteral(&seq, &pos, clipped_footer);
     const footer_visible = visibleLenAnsi(clipped_footer);
     if (footer_inner > footer_visible) appendRepeatByte(&seq, &pos, " ", footer_inner - footer_visible);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 5 + visible_rows);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatByte(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -3123,10 +4046,8 @@ fn styleScopeLabel(scope: output_styles.StyleScope) []const u8 {
     };
 }
 
-fn stylePickerOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 10));
-    return visible + 7;
-}
+/// Most styles the picker lists at once.
+const STYLE_PICKER_VISIBLE: usize = 10;
 
 fn initialStylePickerSelection(data: StylePickerData) usize {
     for (data.items, 0..) |item, idx| {
@@ -3147,6 +4068,7 @@ pub fn runStylePickerOverlayLoop(
     var filter_len: usize = 0;
     var selected: usize = initialStylePickerSelection(data);
     const contexts = [_]keybindings.BindingContext{.Select};
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         var filtered_indices: [64]usize = undefined;
@@ -3165,11 +4087,11 @@ pub fn runStylePickerOverlayLoop(
 
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
 
-        renderStylePickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        renderStylePickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -3178,12 +4100,12 @@ pub fn runStylePickerOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearStylePickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -3204,96 +4126,105 @@ pub fn runStylePickerOverlayLoop(
     }
 }
 
-fn renderStylePickerOverlay(data: StylePickerData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-
-    const visible = @min(filtered.len, @as(usize, 10));
-    const overlay_rows = stylePickerOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 64) cols else if (cols < 104) cols else 104;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
-
-    var seq: [12288]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    var clear_row: usize = 0;
-    while (clear_row < overlay_rows) : (clear_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + clear_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-
-    appendSimpleOverlayBorder(&seq, &pos, top_row, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = if (filter.len == 0)
-        std.fmt.bufPrint(&title_buf, " Preferred output style  •  current: {s}", .{data.current_style}) catch " Preferred output style"
-    else
-        std.fmt.bufPrint(&title_buf, " Preferred output style  •  filter: {s}", .{filter}) catch " Preferred output style";
-    appendSimpleOverlayLine(&seq, &pos, top_row + 1, inner, title);
-
-    var row: usize = 0;
-    while (row < visible) : (row += 1) {
-        const item = data.items[filtered[start + row]];
-        var line_buf: [512]u8 = undefined;
-        const current_marker = if (std.ascii.eqlIgnoreCase(item.name, data.current_style)) "*" else " ";
-        const select_marker = if (start + row == selected) ">" else " ";
-        const line = std.fmt.bufPrint(
-            &line_buf,
-            " {s}{s} {s} [{s}] - {s}",
-            .{ select_marker, current_marker, item.name, styleScopeLabel(item.scope), item.description },
-        ) catch item.name;
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2 + row, inner, line);
-    }
-
-    const empty_row = top_row + 2 + visible;
-    if (visible == 0) {
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2, inner, " No output styles matched this filter");
-    }
-
-    const footer_row = if (visible == 0) top_row + 3 else empty_row;
-    const footer_text = if (filtered.len > visible)
-        " Enter select  •  Esc cancel  •  Type to filter"
-    else
-        " Enter select  •  Esc cancel";
-    appendSimpleOverlayLine(&seq, &pos, footer_row, inner, footer_text);
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+fn renderStylePickerOverlay(data: StylePickerData, filtered: []const usize, selected: usize, filter: []const u8, surface: *repl_panel.Surface) void {
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildStylePickerPanel(&panel, data, filtered, selected, filter, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-fn clearStylePickerOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = stylePickerOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+/// The output-style picker: a mint rule, the "Output style" title, the
+/// current style (or the filter being typed) as the subject, a window of up
+/// to ten styles as an option list -- each with its scope, or "current",
+/// and the first sentence of its description -- the keys, and the mint-dim
+/// rule.
+fn buildStylePickerPanel(
+    panel: *repl_panel.Panel,
+    data: StylePickerData,
+    filtered: []const usize,
+    selected: usize,
+    filter: []const u8,
+    room: usize,
+) void {
+    const want = @max(@min(filtered.len, STYLE_PICKER_VISIBLE), 1);
+    var left = room -| 3;
+    const visible = @min(want, left);
+    left -= visible;
+    const show_hint = takeRows(&left, 1);
+    const show_subject = takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+    const blank_after_subject = show_subject and takeRows(&left, 1);
 
-    var seq: [2048]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
+    panel.rule(.accent);
+    panel.title("Output style", .plain);
+    if (show_subject) {
+        var subject_buf: [160]u8 = undefined;
+        const subject = if (filter.len == 0)
+            std.fmt.bufPrint(&subject_buf, "current: {s}", .{data.current_style}) catch "current"
+        else
+            std.fmt.bufPrint(&subject_buf, "filter: {s}", .{filter}) catch "filter";
+        panel.subject(subject);
     }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    if (blank_after_subject) panel.blank();
+
+    if (filtered.len == 0) {
+        panel.line(2, "no style matches the filter", .muted);
+    } else {
+        var start: usize = 0;
+        if (filtered.len > visible) {
+            const half = visible / 2;
+            if (selected > half) start = selected - half;
+            if (start + visible > filtered.len) start = filtered.len - visible;
+        }
+        var label_cells: usize = 0;
+        for (filtered) |idx| label_cells = @max(label_cells, wcwidth.displayWidth(data.items[idx].name));
+        var row: usize = 0;
+        while (row < visible and start + row < filtered.len) : (row += 1) {
+            const item = data.items[filtered[start + row]];
+            // Name, then the muted description: no scope or "current"
+            // tag (the subject row already names the current style).
+            var summary_buf: [256]u8 = undefined;
+            const desc = repl_answer.summary(&summary_buf, item.description, 200);
+            panel.option(.{ .label = item.name, .description = desc, .label_cells = label_cells, .selected = start + row == selected });
+        }
+    }
+
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "type to filter");
+    panel.rule(.accent_dim);
+}
+
+const repl_answer = @import("repl_answer.zig");
+
+test "style picker panel: title, current style, aligned options, keys" {
+    var items = [_]output_styles.OutputStyle{
+        .{ .name = @constCast("default"), .description = @constCast("Default style. More words."), .prompt = @constCast(""), .scope = .builtin, .source_path = @constCast("") },
+        .{ .name = @constCast("explanatory"), .description = @constCast("Explains choices."), .prompt = @constCast(""), .scope = .user, .source_path = @constCast("") },
+    };
+    const data = StylePickerData{ .allocator = std.testing.allocator, .current_style = "default", .items = items[0..] };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    const filtered = [_]usize{ 0, 1 };
+    buildStylePickerPanel(&panel, data, &filtered, 1, "", 30);
+    var buf: [4096]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try std.testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Output style\n" ++
+            "current: default\n" ++
+            "\n" ++
+            "  default      Default style.\n" ++
+            repl_panel.POINTER ++ " explanatory  Explains choices.\n" ++
+            "\n" ++
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "type to filter\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // A filter that matches nothing says so in place of the list.
+    var empty = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildStylePickerPanel(&empty, data, &.{}, 0, "zz", 30);
+    const text = panelText(&buf, &empty);
+    try std.testing.expect(std.mem.indexOf(u8, text, "filter: zz\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  no style matches the filter\n") != null);
 }
 
 // ── /help dialog (r4-help-01) ──────────────────────────────────────────────
@@ -3354,48 +4285,171 @@ fn helpOverlayLinesForTab(data: HelpOverlayData, tab: HelpOverlayTab) []const re
     };
 }
 
-/// Chrome rows consumed around the scrollable body: top border, title,
-/// tab bar, divider, footer, bottom border (6 total, none reserved as a
-/// blank margin -- the dialog fills essentially the whole terminal).
-fn helpOverlayBodyRows(rows: usize) usize {
-    return if (rows > 7) rows - 6 else 1;
+/// Rows the /help panel's frame takes around its body: the two rules, the
+/// title, the tab row, a blank row on each side of the body, and the hint.
+const HELP_PANEL_CHROME_ROWS: usize = 7;
+
+/// Body rows the /help panel shows in `room` rows: as many as the open tab
+/// needs and no more. The panel takes the composer's place and grows only
+/// as far as its content, so a short tab leaves the transcript in view
+/// instead of a column of empty rows.
+fn helpOverlayBodyRows(room: usize, data: HelpOverlayData, active: HelpOverlayTab, cols: usize) usize {
+    // Rows, not lines: on a narrow terminal the intro wraps, and counting it
+    // as one row would push the last line (the docs link) out of the panel.
+    var rows: usize = 0;
+    for (helpOverlayLinesForTab(data, active)) |line| {
+        var probe = repl_panel.Panel.init(repl_panel.Style.plain, cols);
+        rows += appendHelpLine(&probe, line, 8);
+    }
+    return @max(@min(room -| HELP_PANEL_CHROME_ROWS, rows), 1);
 }
 
-fn helpOverlayTabBarText(buf: []u8, active: HelpOverlayTab) []const u8 {
+/// The furthest the open tab can scroll: the first line from which the rest
+/// of the tab fits in `body_rows` rows. Counted in rows, since a line wraps
+/// on a narrow terminal.
+fn helpOverlayMaxScroll(data: HelpOverlayData, active: HelpOverlayTab, cols: usize, body_rows: usize) usize {
+    const lines = helpOverlayLinesForTab(data, active);
+    var rows: usize = 0;
+    var idx = lines.len;
+    while (idx > 0) {
+        var probe = repl_panel.Panel.init(repl_panel.Style.plain, cols);
+        const line_rows = appendHelpLine(&probe, lines[idx - 1], 8);
+        if (rows + line_rows > body_rows) break;
+        rows += line_rows;
+        idx -= 1;
+    }
+    return idx;
+}
+
+/// The tab row: the open tab in the accent, the others muted, no brackets.
+/// Without colour the accent cannot say which tab is open, so the open tab
+/// is behind the pointer instead, as a selected option is.
+/// The pointer column takes two cells a tab, so the gaps between tabs close
+/// up to one cell then: the row stays 38 cells, inside the panel of a
+/// 40-column terminal, the narrowest zcode lays out for.
+fn helpOverlayTabRow(out: []u8, style: repl_panel.Style, active: HelpOverlayTab) []const u8 {
     var pos: usize = 0;
     const tabs = [_]HelpOverlayTab{ .general, .commands, .custom };
+    const pointed = !style.colored();
     for (tabs, 0..) |tab, i| {
-        if (i > 0) appendLiteral(buf, &pos, "   ");
-        if (tab == active) {
-            appendLiteral(buf, &pos, "[");
-            appendLiteral(buf, &pos, tab.label());
-            appendLiteral(buf, &pos, "]");
-        } else {
-            appendLiteral(buf, &pos, tab.label());
-        }
+        if (i > 0) appendLiteral(out, &pos, if (pointed) " " else "   ");
+        if (pointed) appendLiteral(out, &pos, if (tab == active) repl_panel.POINTER ++ " " else "  ");
+        appendLiteral(out, &pos, if (tab == active) style.sgr(.brand_accent) else style.sgr(.dim));
+        appendLiteral(out, &pos, tab.label());
+        appendLiteral(out, &pos, style.sgr(.reset));
     }
-    return buf[0..pos];
+    return out[0..pos];
 }
 
-pub fn runHelpOverlayLoop(data: HelpOverlayData, bindings: ?*const keybindings.RuntimeKeybindings) !void {
+/// One body line: a section label bold, a "key  description" pair with the
+/// description muted on its column, anything else plain and wrapped.
+/// Returns the rows it took (at most `max_rows`).
+fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max_rows: usize) usize {
+    if (max_rows == 0) return 0;
+    if (line.text.len == 0) {
+        panel.blank();
+        return 1;
+    }
+    if (line.is_section) {
+        panel.title(line.text, .plain);
+        return 1;
+    }
+    const indent = line.text.len - std.mem.trimStart(u8, line.text, " ").len;
+    const rest = line.text[indent..];
+    // A link is sky, the one place the brand uses it.
+    if (std.mem.indexOf(u8, rest, "https://")) |url_at| {
+        const url_end = std.mem.indexOfScalarPos(u8, rest, url_at, ' ') orelse rest.len;
+        if (wcwidth.displayWidth(rest) <= panel.width) {
+            var row_buf: [512]u8 = undefined;
+            var pos: usize = 0;
+            appendLiteral(&row_buf, &pos, rest[0..url_at]);
+            appendLiteral(&row_buf, &pos, panel.style.sgr(.link));
+            appendLiteral(&row_buf, &pos, rest[url_at..url_end]);
+            appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
+            appendLiteral(&row_buf, &pos, rest[url_end..]);
+            panel.painted(row_buf[0..pos]);
+            return 1;
+        }
+    }
+    if (std.mem.indexOf(u8, rest, "  ")) |gap| {
+        var desc_at = gap;
+        while (desc_at < rest.len and rest[desc_at] == ' ') desc_at += 1;
+        if (desc_at < rest.len) {
+            const opt: repl_panel.Option = .{
+                .label = rest[0..gap],
+                .description = rest[desc_at..],
+                .label_cells = desc_at -| 2,
+                // The description is what the row is for: wrapped on its
+                // column on a narrow terminal, not cut with "…".
+                .wrap = true,
+            };
+            var probe = repl_panel.Panel.init(panel.style, panel.cols);
+            probe.option(opt);
+            if (probe.rowCount() <= max_rows) {
+                panel.option(opt);
+                return probe.rowCount();
+            }
+            var one_row = opt;
+            one_row.wrap = false;
+            panel.option(one_row);
+            return 1;
+        }
+    }
+    return panel.wrapped(0, rest, .plain, max_rows);
+}
+
+/// The /help panel: title, tabs, the open tab's lines from `scroll`, the
+/// keys, between the two rules.
+fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, body_rows: usize, scrollable: bool) void {
+    const lines = helpOverlayLinesForTab(data, active);
+    panel.rule(.accent);
+    // Like the banner: the name bold, the version muted.
+    var title_buf: [256]u8 = undefined;
+    var title_pos: usize = 0;
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.bold));
+    appendLiteral(&title_buf, &title_pos, data.app_name);
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.reset));
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.dim));
+    appendLiteral(&title_buf, &title_pos, " v");
+    appendLiteral(&title_buf, &title_pos, wcwidth.truncateToWidth(data.app_version, panel.width -| (data.app_name.len + 2)));
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.reset));
+    panel.painted(title_buf[0..title_pos]);
+    var tab_buf: [256]u8 = undefined;
+    panel.painted(helpOverlayTabRow(&tab_buf, panel.style, active));
+    panel.blank();
+    var used: usize = 0;
+    var idx = scroll;
+    while (used < body_rows and idx < lines.len) : (idx += 1) {
+        used += appendHelpLine(panel, lines[idx], body_rows - used);
+    }
+    while (used < body_rows) : (used += 1) panel.blank();
+    panel.blank();
+    panel.hint(if (scrollable)
+        "tab to switch" ++ repl_panel.HINT_SEP ++ "\xe2\x86\x91\xe2\x86\x93 to scroll" ++ repl_panel.HINT_SEP ++ "esc to close"
+    else
+        "tab to switch" ++ repl_panel.HINT_SEP ++ "esc to close");
+    panel.rule(.accent_dim);
+}
+
+pub fn runHelpOverlayLoop(data: HelpOverlayData, bottom_margin_rows: usize, bindings: ?*const keybindings.RuntimeKeybindings) !void {
     const fd = std.Io.File.stdin().handle;
     var active: HelpOverlayTab = .general;
     var scroll: usize = 0;
     const contexts = [_]keybindings.BindingContext{.Select};
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        const rows = terminalRows();
-        const cols = terminalCols();
-        const body_rows = helpOverlayBodyRows(rows);
-        const lines = helpOverlayLinesForTab(data, active);
-        const max_scroll = if (lines.len > body_rows) lines.len - body_rows else 0;
+        const body_rows = helpOverlayBodyRows(helpRoom(bottom_margin_rows), data, active, terminalCols());
+        const max_scroll = helpOverlayMaxScroll(data, active, terminalCols(), body_rows);
         if (scroll > max_scroll) scroll = max_scroll;
 
-        renderHelpOverlay(data, active, scroll, rows, cols);
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildHelpPanel(&panel, data, active, scroll, body_rows, max_scroll > 0);
+        surface.paint(&panel);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            _ = std.c.write(std.Io.File.stdout().handle, "\x1b[2J\x1b[H", 8);
+            surface.clear();
             return;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -3412,7 +4466,7 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bindings: ?*const keybindings.R
                 scroll = 0;
             },
             .cancel, .select => {
-                _ = std.c.write(std.Io.File.stdout().handle, "\x1b[2J\x1b[H", 8);
+                surface.clear();
                 return;
             },
             .toggle, .backspace, .char, .next, .none => {},
@@ -3420,58 +4474,13 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bindings: ?*const keybindings.R
     }
 }
 
-fn renderHelpOverlay(data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, rows: usize, cols: usize) void {
-    const body_rows = helpOverlayBodyRows(rows);
-    const lines = helpOverlayLinesForTab(data, active);
-
-    var box_w: usize = if (cols < 40) 40 else if (cols > 100) 100 else cols;
-    if (box_w > cols) box_w = cols;
-    const inner = if (box_w > 2) box_w - 2 else 1;
-
-    var seq: [32768]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b[2J\x1b[H");
-
-    appendSimpleOverlayBorder(&seq, &pos, 1, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = std.fmt.bufPrint(&title_buf, " {s} v{s}", .{ data.app_name, data.app_version }) catch data.app_name;
-    appendSimpleOverlayLine(&seq, &pos, 2, inner, title);
-
-    var tab_bar_buf: [96]u8 = undefined;
-    var tab_line_buf: [112]u8 = undefined;
-    const tab_bar = helpOverlayTabBarText(&tab_bar_buf, active);
-    const tab_line = std.fmt.bufPrint(&tab_line_buf, " {s}", .{tab_bar}) catch tab_bar;
-    appendSimpleOverlayLine(&seq, &pos, 3, inner, tab_line);
-
-    appendSimpleOverlayDivider(&seq, &pos, 4, inner);
-
-    var row: usize = 0;
-    while (row < body_rows) : (row += 1) {
-        const idx = scroll + row;
-        const text = if (idx < lines.len) lines[idx].text else "";
-        var row_buf: [512]u8 = undefined;
-        const rendered = std.fmt.bufPrint(&row_buf, " {s}", .{text}) catch text;
-        appendSimpleOverlayLine(&seq, &pos, 5 + row, inner, rendered);
-    }
-
-    const footer_row = 5 + body_rows;
-    appendSimpleOverlayLine(
-        &seq,
-        &pos,
-        footer_row,
-        inner,
-        " tab / shift+tab switch tabs  \xe2\x80\xa2  \xe2\x86\x91/\xe2\x86\x93 scroll  \xe2\x80\xa2  esc to cancel",
-    );
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
-}
-
 // ── Command palette --------------------------------------------------------
 
 fn commandPaletteOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
+    // `usize`, not inferred: @min with a comptime-known bound narrows its
+    // result to the smallest type that holds the bound (u4 for 8), and
+    // `visible * 2` then overflowed it -- the palette panicked on open.
+    const visible: usize = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
     return 7 + (visible * 2);
 }
 
@@ -3660,7 +4669,8 @@ fn clearCommandPaletteOverlay(item_count: usize, bottom_margin_rows: usize) void
 }
 
 fn runtimePanelOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 6));
+    // `usize` for the reason given in `commandPaletteOverlayRows` (u3 here).
+    const visible: usize = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 6));
     return 7 + (visible * 2);
 }
 
@@ -3845,11 +4855,6 @@ fn clearRuntimePanelOverlay(item_count: usize, bottom_margin_rows: usize) void {
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
 }
 
-fn sessionSwitcherOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
-    return 7 + (visible * 2);
-}
-
 pub fn runSessionSwitcherOverlayLoop(
     data: SessionSwitcherData,
     bottom_margin_rows: usize,
@@ -3862,6 +4867,7 @@ pub fn runSessionSwitcherOverlayLoop(
     var filter_len: usize = 0;
     var selected = @min(data.initial_selection, data.items.len - 1);
     const contexts = [_]keybindings.BindingContext{.Select};
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         var filtered_indices: [96]usize = undefined;
@@ -3906,11 +4912,11 @@ pub fn runSessionSwitcherOverlayLoop(
         }
 
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
-        renderSessionSwitcherOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        renderSessionSwitcherOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearSessionSwitcherOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -3919,12 +4925,12 @@ pub fn runSessionSwitcherOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearSessionSwitcherOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearSessionSwitcherOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -3945,21 +4951,19 @@ pub fn runSessionSwitcherOverlayLoop(
     }
 }
 
-/// sessions-storage-05: the picker's second line -- id, age, branch (when
-/// known), and message count -- mirroring the reference's always-present
-/// "age \xc2\xb7 branch \xc2\xb7 N messages" triple (edualc format.ts:203-231
+/// sessions-storage-05: the picker's second line -- age, branch (when
+/// known), message count and the id -- mirroring the reference's
+/// always-present "age \xc2\xb7 branch \xc2\xb7 N messages" triple (edualc format.ts:203-231
 /// formatLogMetadata: `[age, ...gitBranch?[gitBranch]:[], sizeOrCount,
-/// ...].join(' \xc2\xb7 ')`). Branch is omitted for a session that predates
-/// that sidecar file; message count is always shown (0 for an empty
-/// session is itself meaningful, not "unknown").
+/// ...].join(' \xc2\xb7 ')`), with the id last so `/resume <id>` can be typed
+/// from it. Branch is omitted for a session that predates that sidecar
+/// file; message count is always shown (0 for an empty session is itself
+/// meaningful, not "unknown").
 fn buildSessionSwitcherLineTwo(buf: []u8, item: SessionSwitcherItem) []const u8 {
     var pos: usize = 0;
-    appendLiteral(buf, &pos, "   ");
-    appendLiteral(buf, &pos, item.id);
-    appendLiteral(buf, &pos, "  \xe2\x80\xa2  ");
     appendLiteral(buf, &pos, item.updated_summary);
     if (item.branch.len > 0) {
-        appendLiteral(buf, &pos, "  \xe2\x80\xa2  ");
+        appendLiteral(buf, &pos, repl_panel.HINT_SEP);
         appendLiteral(buf, &pos, item.branch);
     }
     var count_buf: [32]u8 = undefined;
@@ -3967,109 +4971,78 @@ fn buildSessionSwitcherLineTwo(buf: []u8, item: SessionSwitcherItem) []const u8 
         item.message_count,
         if (item.message_count == 1) @as([]const u8, "") else "s",
     }) catch "";
-    appendLiteral(buf, &pos, "  \xe2\x80\xa2  ");
+    appendLiteral(buf, &pos, repl_panel.HINT_SEP);
     appendLiteral(buf, &pos, count_text);
+    appendLiteral(buf, &pos, repl_panel.HINT_SEP);
+    appendLiteral(buf, &pos, item.id);
     return buf[0..pos];
 }
+
+const SESSION_SWITCHER_MAX_ITEMS: usize = 8;
 
 fn renderSessionSwitcherOverlay(
     data: SessionSwitcherData,
     filtered: []const usize,
     selected: usize,
     filter: []const u8,
-    bottom_margin_rows: usize,
+    surface: *repl_panel.Surface,
 ) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildSessionSwitcherPanel(&panel, data, filtered, selected, filter, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
+}
 
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = sessionSwitcherOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+/// /resume's picker in the brand dialog panel: the title, how many sessions
+/// there are (or the filter typed so far), each session as an option with
+/// a muted line under it (age, branch, messages, id), and the keys.
+fn buildSessionSwitcherPanel(
+    panel: *repl_panel.Panel,
+    data: SessionSwitcherData,
+    filtered: []const usize,
+    selected: usize,
+    filter: []const u8,
+    room: usize,
+) void {
+    // The two rules, the title, the subject and the hint always show.
+    var left = room -| 5;
+    const blank_after_header = takeRows(&left, 1);
+    const blank_before_hint = takeRows(&left, 1);
+    // Two rows per session; one always shows.
+    const visible = if (filtered.len == 0) 0 else @min(@min(filtered.len, SESSION_SWITCHER_MAX_ITEMS), @max(left / 2, 1));
 
-    var box_w: usize = if (cols < 72) cols else if (cols < 110) cols else 110;
-    if (box_w < 8) box_w = 8;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
-
-    var seq: [24576]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    var clear_row: usize = 0;
-    while (clear_row < overlay_rows) : (clear_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + clear_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-
-    appendSimpleOverlayBorder(&seq, &pos, top_row, inner);
-
-    var title_buf: [192]u8 = undefined;
-    const title = if (filter.len == 0)
-        std.fmt.bufPrint(&title_buf, " {s}", .{data.title}) catch data.title
+    panel.rule(.accent);
+    panel.title("Resume a session", .plain);
+    var subject_buf: [160]u8 = undefined;
+    const subject = if (filter.len == 0)
+        std.fmt.bufPrint(&subject_buf, "{d} saved session{s}" ++ repl_panel.HINT_SEP ++ "type to filter", .{ data.items.len, if (data.items.len == 1) "" else "s" }) catch ""
     else
-        std.fmt.bufPrint(&title_buf, " {s}  •  filter: {s}", .{ data.title, filter }) catch data.title;
-    appendSimpleOverlayLine(&seq, &pos, top_row + 1, inner, title);
-    appendSimpleOverlayLine(&seq, &pos, top_row + 2, inner, " Enter resume  •  Esc cancel  •  Type to filter by label or id");
-    appendSimpleOverlayDivider(&seq, &pos, top_row + 3, inner);
+        std.fmt.bufPrint(&subject_buf, "filter: {s}" ++ repl_panel.HINT_SEP ++ "{d} of {d}", .{ filter, filtered.len, data.items.len }) catch "";
+    panel.subject(subject);
+    if (blank_after_header) panel.blank();
 
     if (visible == 0) {
-        appendSimpleOverlayLine(&seq, &pos, top_row + 4, inner, " No saved sessions matched this filter");
+        panel.line(2, "no saved session matches the filter", .muted);
     } else {
+        const start = repl_panel.windowStart(filtered.len, selected, visible);
         var row: usize = 0;
         while (row < visible) : (row += 1) {
             const item = data.items[filtered[start + row]];
-            const row_selected = start + row == selected;
             const title_text = if (item.label.len > 0) item.label else item.id;
-
-            var line_one_buf: [512]u8 = undefined;
-            const line_one = if (item.is_current)
-                std.fmt.bufPrint(&line_one_buf, " {s} {s}  •  current", .{ if (row_selected) ">" else " ", title_text }) catch title_text
-            else
-                std.fmt.bufPrint(&line_one_buf, " {s} {s}", .{ if (row_selected) ">" else " ", title_text }) catch title_text;
-            appendSimpleOverlayLine(&seq, &pos, top_row + 4 + (row * 2), inner, line_one);
-
+            var label_buf: [256]u8 = undefined;
+            panel.option(.{
+                .label = summarizePromptLine(title_text, &label_buf),
+                .selected = start + row == selected,
+                .description = if (item.is_current) "current" else "",
+            });
             var line_two_buf: [512]u8 = undefined;
-            const line_two = buildSessionSwitcherLineTwo(&line_two_buf, item);
-            appendSimpleOverlayLine(&seq, &pos, top_row + 5 + (row * 2), inner, line_two);
+            panel.line(4, buildSessionSwitcherLineTwo(&line_two_buf, item), .muted);
         }
     }
 
-    const footer_row = top_row + overlay_rows - 3;
-    appendSimpleOverlayDivider(&seq, &pos, footer_row, inner);
-    appendSimpleOverlayLine(&seq, &pos, footer_row + 1, inner, " Session switcher  •  Enter resume  •  Esc close");
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 2, inner);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
-}
-
-fn clearSessionSwitcherOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = sessionSwitcherOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var seq: [4096]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    if (blank_before_hint) panel.blank();
+    // "type to filter" is already the subject line's.
+    panel.hint("enter to resume" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
 }
 
 const ThemePickerEntry = struct {
@@ -4079,13 +5052,13 @@ const ThemePickerEntry = struct {
 };
 
 const theme_picker_entries = [_]ThemePickerEntry{
-    .{ .setting = .auto, .label = "Auto", .desc = "Follow terminal" },
-    .{ .setting = .dark, .label = "Dark", .desc = "Default" },
-    .{ .setting = .light, .label = "Light", .desc = "Bright" },
-    .{ .setting = .dark_daltonized, .label = "Dark Daltonized", .desc = "Colorblind-friendly" },
-    .{ .setting = .light_daltonized, .label = "Light Daltonized", .desc = "Colorblind-friendly" },
-    .{ .setting = .dark_ansi, .label = "Dark ANSI", .desc = "16-color" },
-    .{ .setting = .light_ansi, .label = "Light ANSI", .desc = "16-color" },
+    .{ .setting = .auto, .label = "Auto", .desc = "follow the terminal" },
+    .{ .setting = .dark, .label = "Dark", .desc = "default" },
+    .{ .setting = .light, .label = "Light", .desc = "bright" },
+    .{ .setting = .dark_daltonized, .label = "Dark Daltonized", .desc = "colorblind-friendly" },
+    .{ .setting = .light_daltonized, .label = "Light Daltonized", .desc = "colorblind-friendly" },
+    .{ .setting = .dark_ansi, .label = "Dark ANSI", .desc = "16 colors" },
+    .{ .setting = .light_ansi, .label = "Light ANSI", .desc = "16 colors" },
 };
 
 fn initialThemePickerSelection(data: ThemePickerData) usize {
@@ -4093,10 +5066,6 @@ fn initialThemePickerSelection(data: ThemePickerData) usize {
         if (entry.setting == data.current_setting) return idx;
     }
     return 1;
-}
-
-fn themePickerOverlayRows() usize {
-    return 20;
 }
 
 pub fn runThemePickerOverlayLoop(
@@ -4108,13 +5077,14 @@ pub fn runThemePickerOverlayLoop(
     var selected = initialThemePickerSelection(data);
     var syntax_highlighting = data.syntax_highlighting;
     const contexts = [_]keybindings.BindingContext{ .ThemePicker, .Select };
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        renderThemePickerOverlay(data, selected, syntax_highlighting, bottom_margin_rows);
+        renderThemePickerOverlay(data, selected, syntax_highlighting, &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearThemePickerOverlay(bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4124,14 +5094,14 @@ pub fn runThemePickerOverlayLoop(
             .down, .next => selected = (selected + 1) % theme_picker_entries.len,
             .toggle => syntax_highlighting = !syntax_highlighting,
             .select => {
-                clearThemePickerOverlay(bottom_margin_rows);
+                surface.clear();
                 return .{
                     .setting = theme_picker_entries[selected].setting,
                     .syntax_highlighting = syntax_highlighting,
                 };
             },
             .cancel => {
-                clearThemePickerOverlay(bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .tab, .shift_tab, .backspace, .char, .none => {},
@@ -4139,276 +5109,157 @@ pub fn runThemePickerOverlayLoop(
     }
 }
 
-fn renderThemePickerOverlay(data: ThemePickerData, selected: usize, syntax_highlighting: bool, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = themePickerOverlayRows();
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 60) cols else if (cols < 96) cols else 96;
-    if (box_w < 8) box_w = 8;
-    const inner = box_w - 2;
-
+fn renderThemePickerOverlay(data: ThemePickerData, selected: usize, syntax_highlighting: bool, surface: *repl_panel.Surface) void {
+    // The whole panel is painted in the theme under the pointer, so moving
+    // through the list previews each one.
     const preview_theme = ui_theme.resolveSetting(theme_picker_entries[selected].setting);
-    const current_resolved = ui_theme.resolveSetting(data.current_setting);
-
-    const border = ui_theme.ansi(preview_theme, .overlay_border);
-    const header = ui_theme.ansi(preview_theme, .overlay_header);
-    const label = ui_theme.ansi(preview_theme, .overlay_label);
-    const value = ui_theme.ansi(preview_theme, .overlay_value);
-    const active = ui_theme.ansi(preview_theme, .overlay_active);
-    const sel_bg = ui_theme.ansi(preview_theme, .overlay_selection_bg);
-    const sel_fg = ui_theme.ansi(preview_theme, .overlay_selection_fg);
-    const hint = ui_theme.ansi(preview_theme, .overlay_hint);
-    const search = ui_theme.ansi(preview_theme, .overlay_search);
-    const reset = ui_theme.ansi(preview_theme, .reset);
-
-    var seq: [32768]u8 = undefined;
-    var pos: usize = 0;
-
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x8c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, header);
-    appendLiteral(&seq, &pos, "THEME PICKER");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 12, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "current: ");
-    appendLiteral(&seq, &pos, value);
-    appendLiteral(&seq, &pos, ui_theme.formatThemeSetting(data.current_setting));
-    if (data.current_setting == .auto) {
-        appendLiteral(&seq, &pos, hint);
-        appendLiteral(&seq, &pos, " -> ");
-        appendLiteral(&seq, &pos, value);
-        appendLiteral(&seq, &pos, ui_theme.formatThemeName(current_resolved));
-    }
-    appendLiteral(&seq, &pos, reset);
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, "  |  ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "syntax: ");
-    appendLiteral(&seq, &pos, if (syntax_highlighting) active else hint);
-    appendLiteral(&seq, &pos, if (syntax_highlighting) "on" else "off");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 48, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    for (theme_picker_entries, 0..) |entry, row_idx| {
-        appendCursorTo(&seq, &pos, top_row + 4 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-
-        const is_selected = row_idx == selected;
-        if (is_selected) {
-            appendLiteral(&seq, &pos, sel_bg);
-            appendLiteral(&seq, &pos, sel_fg);
-            appendLiteral(&seq, &pos, " \xe2\x96\xb6 ");
-        } else {
-            appendLiteral(&seq, &pos, reset);
-            appendLiteral(&seq, &pos, "   ");
-        }
-
-        appendLiteral(&seq, &pos, if (is_selected) sel_fg else value);
-        appendLiteral(&seq, &pos, entry.label);
-        appendLiteral(&seq, &pos, reset);
-        appendLiteral(&seq, &pos, hint);
-        appendLiteral(&seq, &pos, "  ");
-        appendLiteral(&seq, &pos, entry.desc);
-        if (entry.setting == data.current_setting) {
-            appendLiteral(&seq, &pos, active);
-            appendLiteral(&seq, &pos, "  \xe2\x9c\x93 current");
-        }
-        appendLiteral(&seq, &pos, reset);
-        padToWidth(&seq, &pos, 44, inner);
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82");
-        appendLiteral(&seq, &pos, reset);
-    }
-
-    appendCursorTo(&seq, &pos, top_row + 11);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    var preview_row: usize = 0;
-    while (preview_row < 5) : (preview_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + 12 + preview_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-        appendThemePreviewLine(&seq, &pos, preview_theme, syntax_highlighting, preview_row, theme_picker_entries[selected].setting);
-        appendLiteral(&seq, &pos, reset);
-        padToWidth(&seq, &pos, 42, inner);
-        appendLiteral(&seq, &pos, border);
-        appendLiteral(&seq, &pos, "\xe2\x94\x82");
-        appendLiteral(&seq, &pos, reset);
-    }
-
-    appendCursorTo(&seq, &pos, top_row + 17);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 18);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82 ");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, "Enter select  ");
-    appendLiteral(&seq, &pos, label);
-    appendLiteral(&seq, &pos, "Esc");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, " cancel  ");
-    appendLiteral(&seq, &pos, search);
-    appendLiteral(&seq, &pos, "Ctrl+T");
-    appendLiteral(&seq, &pos, hint);
-    appendLiteral(&seq, &pos, " syntax preview");
-    appendLiteral(&seq, &pos, reset);
-    padToWidth(&seq, &pos, 43, inner);
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x82");
-    appendLiteral(&seq, &pos, reset);
-
-    appendCursorTo(&seq, &pos, top_row + 19);
-    appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, border);
-    appendLiteral(&seq, &pos, "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98");
-    appendLiteral(&seq, &pos, reset);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    var style = repl_panel.activeStyle();
+    style.theme = preview_theme;
+    var panel = repl_panel.Panel.init(style, terminalCols());
+    buildThemePickerPanel(&panel, data, selected, syntax_highlighting, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-fn appendThemePreviewLine(
-    seq: []u8,
-    pos: *usize,
-    theme: ui_theme.ThemeName,
+const figures = @import("../core/figures.zig");
+
+/// Most rows the theme preview takes.
+const THEME_PREVIEW_ROWS: usize = 5;
+
+/// The theme picker: a mint rule, the "Theme" title, the current setting as
+/// the subject, the seven themes as an option list (the one in use says
+/// so), a few transcript rows painted in the theme under the pointer, the
+/// keys, and the mint-dim rule. The title, the options and the rules always
+/// show; the rest is fitted into `room`.
+fn buildThemePickerPanel(
+    panel: *repl_panel.Panel,
+    data: ThemePickerData,
+    selected: usize,
     syntax_highlighting: bool,
-    row_idx: usize,
-    selected_setting: ui_theme.ThemeSetting,
+    room: usize,
 ) void {
-    const reset = ui_theme.ansi(theme, .reset);
-    switch (row_idx) {
-        0 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_label));
-            appendLiteral(seq, pos, "preview: ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_value));
-            appendLiteral(seq, pos, ui_theme.formatThemeSetting(selected_setting));
-            if (selected_setting == .auto) {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_hint));
-                appendLiteral(seq, pos, " -> ");
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_value));
-                appendLiteral(seq, pos, ui_theme.formatThemeName(theme));
-            }
-        },
-        1 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .prompt));
-            appendLiteral(seq, pos, ">");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, " /theme ");
-            appendLiteral(seq, pos, ui_theme.formatThemeSetting(selected_setting));
-        },
-        2 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .heading1));
-            appendLiteral(seq, pos, "Heading");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .heading2));
-            appendLiteral(seq, pos, "Section");
-        },
-        3 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .link));
-            appendLiteral(seq, pos, "https://example.com");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .path));
-            appendLiteral(seq, pos, "src/main.zig");
-        },
-        4 => {
-            appendLiteral(seq, pos, ui_theme.ansi(theme, .status_bg));
-            appendLiteral(seq, pos, " theme ");
-            appendLiteral(seq, pos, ui_theme.formatThemeName(theme));
-            appendLiteral(seq, pos, " ");
-            appendLiteral(seq, pos, reset);
-            appendLiteral(seq, pos, "  ");
-            if (syntax_highlighting) {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .code_keyword));
-                appendLiteral(seq, pos, "fn");
-                appendLiteral(seq, pos, reset);
-                appendLiteral(seq, pos, " greet() { return ");
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .code_number));
-                appendLiteral(seq, pos, "42");
-                appendLiteral(seq, pos, reset);
-                appendLiteral(seq, pos, "; }");
-            } else {
-                appendLiteral(seq, pos, ui_theme.ansi(theme, .overlay_hint));
-                appendLiteral(seq, pos, "syntax highlighting disabled");
-            }
-        },
-        else => {},
+    var left = room -| (3 + theme_picker_entries.len);
+    const show_hint = takeRows(&left, 1);
+    const show_subject = takeRows(&left, 1);
+    const blank_before_hint = show_hint and takeRows(&left, 1);
+    const blank_after_subject = show_subject and takeRows(&left, 1);
+    // The preview rows are a fixed sample, at most 40 cells wide.
+    const show_preview = panel.width >= 40 and takeRows(&left, THEME_PREVIEW_ROWS + 1);
+
+    panel.rule(.accent);
+    panel.title("Theme", .plain);
+    if (show_subject) {
+        var subject_buf: [128]u8 = undefined;
+        const current_name = ui_theme.formatThemeSetting(data.current_setting);
+        const subject = if (data.current_setting == .auto)
+            std.fmt.bufPrint(&subject_buf, "current: auto ({s})" ++ repl_panel.HINT_SEP ++ "syntax highlighting {s}", .{
+                ui_theme.formatThemeName(ui_theme.resolveSetting(data.current_setting)),
+                if (syntax_highlighting) "on" else "off",
+            }) catch current_name
+        else
+            std.fmt.bufPrint(&subject_buf, "current: {s}" ++ repl_panel.HINT_SEP ++ "syntax highlighting {s}", .{
+                current_name,
+                if (syntax_highlighting) "on" else "off",
+            }) catch current_name;
+        panel.subject(subject);
     }
+    if (blank_after_subject) panel.blank();
+
+    var label_cells: usize = 0;
+    for (theme_picker_entries) |entry| label_cells = @max(label_cells, entry.label.len);
+    // Name, then the muted description, no "current" tag: the subject row
+    // above already names the current theme.
+    for (theme_picker_entries, 0..) |entry, i| {
+        panel.option(.{ .label = entry.label, .description = entry.desc, .label_cells = label_cells, .selected = i == selected });
+    }
+
+    if (show_preview) {
+        panel.blank();
+        appendThemePreview(panel, theme_picker_entries[selected].setting, syntax_highlighting);
+    }
+    if (blank_before_hint) panel.blank();
+    if (show_hint) panel.hint("enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "ctrl+t syntax highlighting");
+    panel.rule(.accent_dim);
 }
 
-fn clearThemePickerOverlay(bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = themePickerOverlayRows();
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+test "theme picker panel: title, current theme, seven options in order, preview, keys" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildThemePickerPanel(&panel, .{ .current_setting = .dark, .syntax_highlighting = true }, 2, true, 38);
+    var buf: [4096]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try std.testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Theme\n" ++
+            "current: dark" ++ repl_panel.HINT_SEP ++ "syntax highlighting on\n" ++
+            "\n" ++
+            "  Auto              follow the terminal\n" ++
+            "  Dark              default\n" ++
+            repl_panel.POINTER ++ " Light             bright\n" ++
+            "  Dark Daltonized   colorblind-friendly\n" ++
+            "  Light Daltonized  colorblind-friendly\n" ++
+            "  Dark ANSI         16 colors\n" ++
+            "  Light ANSI        16 colors\n" ++
+            "\n" ++
+            "  " ++ repl_panel.POINTER ++ " /theme light\n" ++
+            "  " ++ figures.BLACK_CIRCLE ++ " Edit(src/main.zig)\n" ++
+            "    " ++ figures.CONNECTOR ++ "  +1 \xe2\x88\x921\n" ++
+            "       12 - return 41;\n" ++
+            "       12 + return 42;\n" ++
+            "\n" ++
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "ctrl+t syntax highlighting\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
 
-    var seq: [1024]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    // A short terminal keeps the title, the options and the rules.
+    var short = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildThemePickerPanel(&short, .{ .current_setting = .dark, .syntax_highlighting = true }, 1, true, 10);
+    try std.testing.expectEqual(@as(usize, 10), short.rowCount());
+}
+
+/// `THEME_PREVIEW_ROWS` rows of transcript in the panel's theme: the
+/// prompt, a tool call, an edit's counts and changed lines, and a line of
+/// code (keywords and numbers coloured only with syntax highlighting on).
+fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, syntax_highlighting: bool) void {
+    const st = panel.style;
+    const reset = st.sgr(.reset);
+    var buf: [512]u8 = undefined;
+
+    // The user's message as the transcript paints it: the raised bar with a
+    // muted prompt glyph, out to the panel's edge.
+    const prompt_text = std.fmt.bufPrint(buf[256..], " /theme {s}", .{ui_theme.formatThemeSetting(setting)}) catch "";
+    const bar_cells = 1 + prompt_text.len;
+    const pad = (panel.width -| 2) -| bar_cells;
+    var pad_buf: [256]u8 = @splat(' ');
+    const prompt = std.fmt.bufPrint(buf[0..256], "  {s}{s}" ++ repl_panel.POINTER ++ "{s}{s}{s}{s}", .{
+        st.sgr(.status_bg), st.sgr(.dim), if (st.styled()) "\x1b[22m" else "", prompt_text, if (st.colored()) pad_buf[0..@min(pad, pad_buf.len)] else "", reset,
+    }) catch "";
+    panel.painted(prompt);
+
+    const call = std.fmt.bufPrint(&buf, "  {s}" ++ figures.BLACK_CIRCLE ++ "{s} {s}Edit{s}{s}(src/main.zig){s}", .{
+        st.sgr(.brand_accent), reset, st.sgr(.bold), reset, st.sgr(.dim), reset,
+    }) catch "";
+    panel.painted(call);
+
+    const counts = std.fmt.bufPrint(&buf, "  {s}  " ++ figures.CONNECTOR ++ "  {s}{s}+1{s} {s}\xe2\x88\x921{s}", .{
+        st.sgr(.dim), reset, st.sgr(.added), reset, st.sgr(.removed), reset,
+    }) catch "";
+    panel.painted(counts);
+
+    const removed = std.fmt.bufPrint(&buf, "  {s}     12{s} {s}- return 41;{s}", .{ st.sgr(.dim), reset, st.sgr(.removed), reset }) catch "";
+    panel.painted(removed);
+
+    // Only the keyword takes a syntax colour, as in the transcript: a number
+    // in sand would borrow the colour that means a decision is needed.
+    const code = if (syntax_highlighting)
+        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ {s}{s}return{s}{s} 42;{s}", .{
+            st.sgr(.dim),          reset,
+            st.sgr(.added),        reset,
+            st.sgr(.code_keyword), reset,
+            st.sgr(.added),        reset,
+        }) catch ""
+    else
+        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ return 42;{s}", .{ st.sgr(.dim), reset, st.sgr(.added), reset }) catch "";
+    panel.painted(code);
 }
 
 pub fn runModelPickerOverlayLoop(
@@ -4423,6 +5274,7 @@ pub fn runModelPickerOverlayLoop(
     var filter_len: usize = 0;
     var selected: usize = initialModelPickerSelection(data);
     const contexts = [_]keybindings.BindingContext{ .ModelPicker, .Select };
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         // Build filtered index list
@@ -4440,11 +5292,13 @@ pub fn runModelPickerOverlayLoop(
         // Clamp selection
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
 
-        renderModelPickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildModelPickerPanel(&panel, data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len]);
+        surface.paint(&panel);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4453,12 +5307,12 @@ pub fn runModelPickerOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected]; // Return original index
             },
             .cancel => {
-                clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -4521,7 +5375,8 @@ fn containsFilter(haystack: []const u8, filter: []const u8) bool {
 /// existing append* helpers because repl_overlay.zig writes into a
 /// fixed-size byte buffer rather than a std writer.
 fn writeHighlightedMatchToBuf(buf: []u8, pos: *usize, text: []const u8, query: []const u8) void {
-    if (query.len == 0 or query.len > text.len) {
+    // Reverse video is an attribute: none on a terminal that takes no styling.
+    if (query.len == 0 or query.len > text.len or !repl_panel.activeStyle().styled()) {
         appendLiteral(buf, pos, text);
         return;
     }
@@ -4545,189 +5400,106 @@ fn writeHighlightedMatchToBuf(buf: []u8, pos: *usize, text: []const u8, query: [
     }
 }
 
-// ANSI color constants for model picker
-const CLR_RESET = "\x1b[0m";
-const CLR_BOLD = "\x1b[1m";
-const CLR_DIM = "\x1b[2m";
-const CLR_BORDER = "\x1b[38;5;240m"; // dark gray
-const CLR_HEADER = "\x1b[38;5;75m\x1b[1m"; // bright blue bold
-const CLR_LABEL = "\x1b[38;5;245m"; // gray
-const CLR_VALUE = "\x1b[38;5;252m"; // bright white
-const CLR_ACTIVE = "\x1b[38;5;220m"; // yellow
-const CLR_CTX = "\x1b[38;5;245m"; // dim gray
-const CLR_SEL_BG = "\x1b[48;5;24m"; // dark blue bg
-const CLR_SEL_FG = "\x1b[38;5;15m\x1b[1m"; // white bold
-const CLR_SEARCH = "\x1b[38;5;114m"; // green
-const CLR_HINT = "\x1b[38;5;240m\x1b[3m"; // dim italic
+/// An escape for an overlay painted straight to the terminal (the
+/// transcript viewer, quick open, global search, message actions): a theme
+/// role in the session's active style, so the theme, NO_COLOR (attributes
+/// only) and a dumb terminal (nothing) all apply.
+fn ovl(comptime role: ui_theme.Role) []const u8 {
+    return repl_panel.activeStyle().sgr(role);
+}
 
-fn renderModelPickerOverlay(data: ModelPickerData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
+/// Append every string of the tuple `parts`, in order.
+fn appendParts(buf: []u8, pos: *usize, parts: anytype) void {
+    inline for (parts) |part| appendLiteral(buf, pos, part);
+}
 
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = modelPickerOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+/// Whether model `id` is `provider`'s: an id with no "provider/" prefix is
+/// the active provider's own; "<provider>/name" is the named provider's.
+fn modelBelongsTo(id: []const u8, provider: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, id, '/') orelse return true;
+    return std.mem.eql(u8, id[0..slash], provider);
+}
 
-    var box_w: usize = if (cols < 48) cols else if (cols < 88) cols else 88;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
+/// Models the picker lists at once; the list scrolls past it.
+const MODEL_PICKER_VISIBLE: usize = 8;
 
+/// The model picker panel: a title, the provider and the filter, one row
+/// per model (the selected one behind the accent pointer, each with its
+/// context window and the current model marked), the keys. The list keeps
+/// its height while the filter narrows it, so the panel never jumps.
+fn buildModelPickerPanel(panel: *repl_panel.Panel, data: ModelPickerData, filtered: []const usize, selected: usize, filter: []const u8) void {
+    const list_rows = @max(@min(data.items.len, MODEL_PICKER_VISIBLE), 1);
     var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
+    if (filtered.len > list_rows) {
+        const half = list_rows / 2;
         if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
+        if (start + list_rows > filtered.len) start = filtered.len - list_rows;
     }
 
-    var seq: [16384]u8 = undefined;
-    var pos: usize = 0;
-
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    // Top border
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c"); // top-left corner
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner); // horizontal line
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET); // top-right corner
-
-    // Header: MODEL PICKER
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "MODEL PICKER");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 14, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Provider line
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "provider: " ++ CLR_VALUE);
-    appendLiteral(&seq, &pos, data.active_provider);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 10 + data.active_provider.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Search line
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
-    if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
-        // `inner` is derived from the terminal width (cols - 2). When the
-        // user shrinks the terminal to < 14 cols the prior `inner - 12`
-        // subtraction underflows usize to a huge value and, if the filter
-        // string is long enough, slices out-of-bounds. Guard with a
-        // saturating subtraction so we simply render nothing when there
-        // is no room for even a single character.
-        const available = if (inner > 12) inner - 12 else 0;
-        const clipped_filter = if (filter.len > available) filter[0..available] else filter;
-        appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e"); // cursor block
+    panel.rule(.accent);
+    panel.title("Select model", .plain);
+    if (filter.len == 0) {
+        // The provider names the list only when every model in it is that
+        // provider's: a "local/..." entry is another provider's model.
+        var own: usize = 0;
+        for (data.items) |item| {
+            if (modelBelongsTo(item.id, data.active_provider)) own += 1;
+        }
+        var subject_buf: [160]u8 = undefined;
+        const models = if (data.items.len == 1) "model" else "models";
+        const subject = if (own == data.items.len and data.active_provider.len > 0)
+            std.fmt.bufPrint(&subject_buf, "{s}" ++ repl_panel.HINT_SEP ++ "{d} {s}" ++ repl_panel.HINT_SEP ++ "type to filter", .{ data.active_provider, data.items.len, models })
+        else
+            std.fmt.bufPrint(&subject_buf, "{d} {s}" ++ repl_panel.HINT_SEP ++ "type to filter", .{ data.items.len, models });
+        panel.subject(subject catch data.active_provider);
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to filter...");
+        // What the person typed, plain, after a muted label, with the cursor.
+        var clean_buf: [128]u8 = undefined;
+        const clean = sanitizeText(filter, &clean_buf);
+        var row_buf: [512]u8 = undefined;
+        var pos: usize = 0;
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
+        appendLiteral(&row_buf, &pos, "filter ");
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
+        appendLiteral(&row_buf, &pos, wcwidth.truncateToWidth(clean, panel.width -| 12));
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.brand_accent));
+        appendLiteral(&row_buf, &pos, "\xe2\x96\x8c");
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
+        var count_buf: [48]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, "  {d} of {d}", .{ filtered.len, data.items.len }) catch "";
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
+        appendLiteral(&row_buf, &pos, count);
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.reset));
+        panel.painted(row_buf[0..pos]);
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
-    const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 17;
-    padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    panel.blank();
 
-    // Separator
-    appendCursorTo(&seq, &pos, top_row + 4);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c"); // left T
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET); // right T
+    var label_cells: usize = 0;
+    for (filtered) |item_idx| label_cells = @max(label_cells, wcwidth.displayWidth(data.items[item_idx].id));
+    label_cells = @min(label_cells, panel.width / 2);
 
-    // Model items
-    var row_idx: usize = 0;
-    while (row_idx < @min(visible, @as(usize, 8))) : (row_idx += 1) {
-        const filt_idx = start + row_idx;
-        if (filt_idx >= filtered.len) break;
-        const item_idx = filtered[filt_idx];
-        const item = data.items[item_idx];
-        const is_selected = filt_idx == selected;
+    var row: usize = 0;
+    while (row < list_rows) : (row += 1) {
+        const filt_idx = start + row;
+        if (filt_idx >= filtered.len) {
+            if (row == 0) panel.line(2, "no model matches the filter", .muted) else panel.blank();
+            continue;
+        }
+        const item = data.items[filtered[filt_idx]];
+        var desc_buf: [64]u8 = undefined;
         const is_active = std.mem.eql(u8, item.id, data.active_model);
-
-        appendCursorTo(&seq, &pos, top_row + 5 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 ");
-
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 "); // selected arrow
-        } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "   ");
-        }
-
-        // Model name
-        if (is_active and !is_selected) {
-            appendLiteral(&seq, &pos, CLR_ACTIVE);
-        } else if (!is_selected) {
-            appendLiteral(&seq, &pos, CLR_VALUE);
-        }
-        const name_max = if (inner > 30) inner - 22 else 10;
-        const clipped_name = if (item.id.len > name_max) item.id[0..name_max] else item.id;
-        // Inverse-highlight the matched filter substring so users
-        // see where their query hit. Only applied to non-selected
-        // rows -- the selected row already has its own inverse-bg
-        // styling and a second inverse would cancel it out visually.
-        if (filter.len > 0 and !is_selected) {
-            writeHighlightedMatchToBuf(&seq, &pos, clipped_name, filter);
-        } else {
-            appendLiteral(&seq, &pos, clipped_name);
-        }
-
-        // Context window
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_RESET ++ CLR_SEL_BG ++ "  ");
-        } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "  " ++ CLR_CTX);
-        }
-        var ctx_buf: [32]u8 = undefined;
-        const ctx_str = std.fmt.bufPrint(&ctx_buf, "{d}k", .{item.ctx / 1000}) catch "?";
-        appendLiteral(&seq, &pos, ctx_str);
-
-        // Active badge
-        if (is_active) {
-            if (is_selected) {
-                appendLiteral(&seq, &pos, " \xe2\x9c\x93"); // checkmark
-            } else {
-                appendLiteral(&seq, &pos, CLR_ACTIVE ++ " \xe2\x9c\x93" ++ CLR_RESET);
-            }
-        }
-
-        appendLiteral(&seq, &pos, CLR_RESET);
-        // Pad remaining space
-        const content_used = 3 + clipped_name.len + 2 + ctx_str.len + if (is_active) @as(usize, 2) else 0;
-        padToWidth(&seq, &pos, content_used, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        const desc = std.fmt.bufPrint(&desc_buf, "{d}k context{s}", .{ item.ctx / 1000, if (is_active) repl_panel.HINT_SEP ++ "current" else "" }) catch "";
+        panel.option(.{
+            .label = item.id,
+            .selected = filt_idx == selected,
+            .description = desc,
+            .label_cells = label_cells,
+        });
     }
 
-    // Empty state if no matches
-    if (visible == 0) {
-        appendCursorTo(&seq, &pos, top_row + 5);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT ++ "  no matching models");
-        appendLiteral(&seq, &pos, CLR_RESET);
-        padToWidth(&seq, &pos, 20, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-    }
-
-    // Footer hint
-    const footer_row = top_row + 5 + @max(visible, 1);
-    appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
-    var count_buf: [64]u8 = undefined;
-    const count_str = std.fmt.bufPrint(&count_buf, "{d}/{d} models  \xe2\x86\x91\xe2\x86\x93 navigate  \xe2\x86\xb5 select  esc cancel", .{ filtered.len, data.items.len }) catch "navigate + enter";
-    appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Bottom border
-    appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    panel.blank();
+    panel.hint("\xe2\x86\x91\xe2\x86\x93 to choose" ++ repl_panel.HINT_SEP ++ "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
 }
 
 fn padToWidth(buf: []u8, pos: *usize, content_len: usize, inner: usize) void {
@@ -4745,32 +5517,13 @@ fn appendRepeatStr(buf: []u8, pos: *usize, s: []const u8, count: usize) void {
     }
 }
 
-fn clearModelPickerOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-
-    const overlay_rows = modelPickerOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var seq: [2048]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var i: usize = 0;
-    while (i < overlay_rows) : (i += 1) {
-        appendCursorTo(&seq, &pos, top_row + i);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
-}
-
 // ── History search overlay ──
 
-fn historySearchOverlayRows(item_count: usize) usize {
-    const visible = @min(item_count, @as(usize, 8));
-    return visible + 7;
+/// Rows the search paints, counted up from the status line: the status
+/// line itself, the composer's two rules and its one search row, plus the
+/// extra input rows a multi-line draft had (blanked while searching).
+fn historySearchOverlayRows(composer_rows: usize) usize {
+    return 3 + @max(composer_rows, 1) + HISTORY_MENU_MAX_ROWS;
 }
 
 pub fn runHistorySearchOverlayLoop(
@@ -4804,7 +5557,7 @@ pub fn runHistorySearchOverlayLoop(
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+            clearHistorySearchOverlay(data, bottom_margin_rows);
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4813,17 +5566,17 @@ pub fn runHistorySearchOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                clearHistorySearchOverlay(data, bottom_margin_rows);
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                clearHistorySearchOverlay(data, bottom_margin_rows);
                 return null;
             },
             .backspace => {
                 if (filter_len == 0) {
-                    clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                    clearHistorySearchOverlay(data, bottom_margin_rows);
                     return null;
                 }
                 filter_len -= 1;
@@ -4842,163 +5595,267 @@ pub fn runHistorySearchOverlayLoop(
     }
 }
 
+/// Brand history search: a menu, like the slash and @ menus. The matching
+/// prompts are rows above the composer -- `❯ prompt` in mint for the
+/// selected one, `  prompt` for the rest, with what was typed in bold --
+/// and the composer keeps its mint `❯`, showing what is typed. The status
+/// line under it counts the matches and names the keys.
 fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
     const rows = terminalRows();
     const cols = terminalCols();
+    if (cols < 4 or rows < 4) return;
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
+    if (status_row < 4) return;
+    const bottom_rule_row = status_row - 1;
+    const search_row = status_row - 2;
+    const top_rule_row = status_row - 3;
 
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = historySearchOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 56) cols else if (cols < 96) cols else 96;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
+    const theme = data.theme;
+    const reset = ui_theme.ansi(theme, .reset);
+    const muted = ui_theme.ansi(theme, .dim);
+    const bold = ui_theme.ansi(theme, .bold);
+    const mint = ui_theme.ansi(theme, .brand_accent);
+    const mint_bold = ui_theme.ansi(theme, .brand_accent_bold);
+    const mint_dim = ui_theme.ansi(theme, .brand_accent_dim);
 
     var seq: [16384]u8 = undefined;
     var pos: usize = 0;
 
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "HISTORY SEARCH");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 14, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
-    if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
-        const available = if (inner > 12) inner - 12 else 0;
-        const clipped_filter = if (filter.len > available) filter[0..available] else filter;
-        appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
-    } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to filter previous prompts...");
+    // A multi-line draft's extra rows sit above the search row; blank them
+    // so the composer reads as one rule, one row, one rule.
+    var extra: usize = 1;
+    while (extra < @max(data.composer_rows, 1)) : (extra += 1) {
+        if (top_rule_row <= extra) break;
+        appendCursorTo(&seq, &pos, top_rule_row - extra);
+        appendLiteral(&seq, &pos, "\x1b[2K");
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
-    const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 33;
-    padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
 
-    appendCursorTo(&seq, &pos, top_row + 4);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET);
-
-    var row_idx: usize = 0;
-    while (row_idx < @min(visible, @as(usize, 8))) : (row_idx += 1) {
-        const filt_idx = start + row_idx;
-        if (filt_idx >= filtered.len) break;
-        const item_idx = filtered[filt_idx];
-        const item = data.items[item_idx];
-        const is_selected = filt_idx == selected;
-
-        appendCursorTo(&seq, &pos, top_row + 5 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 ");
-
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
+    // The menu. Its height is fixed for the whole search (the most rows it
+    // can need), so a shorter list never leaves stale rows behind.
+    const menu_rows = historySearchMenuRows(data.items.len, top_rule_row);
+    const menu_top = top_rule_row - menu_rows;
+    const shown = @min(filtered.len, menu_rows);
+    const sel = if (filtered.len == 0) 0 else @min(selected, filtered.len - 1);
+    var first: usize = 0;
+    if (sel + 1 > shown) first = sel + 1 - shown;
+    var r: usize = 0;
+    while (r < menu_rows) : (r += 1) {
+        appendCursorTo(&seq, &pos, menu_top + r);
+        appendLiteral(&seq, &pos, "\x1b[2K");
+        // Rows fill from the bottom up, next to the composer.
+        const blank_rows = menu_rows - shown;
+        if (r < blank_rows) continue;
+        const idx = first + (r - blank_rows);
+        if (idx >= filtered.len) continue;
+        var preview_buf: [512]u8 = undefined;
+        const preview = historySearchPreview(preview_buf[0..], data.items[filtered[idx]].prompt);
+        const room = cols -| 2;
+        if (idx == sel) {
+            appendLiteral(&seq, &pos, mint);
+            appendLiteral(&seq, &pos, "\xe2\x9d\xaf ");
+            _ = writeHistorySearchMatch(&seq, &pos, preview, "", room, "", "");
+            appendLiteral(&seq, &pos, reset);
         } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "   ");
+            appendLiteral(&seq, &pos, "  ");
+            _ = writeHistorySearchMatch(&seq, &pos, preview, filter, room, bold, reset);
         }
-
-        var preview_buf: [256]u8 = undefined;
-        const preview = historySearchPreview(preview_buf[0..], item.prompt);
-        var age_buf: [24]u8 = undefined;
-        const age = if (item.timestamp > 0)
-            format.formatRelativeTimeShort(&age_buf, item.timestamp, clock.nowSeconds())
-        else
-            "";
-        const age_len = if (age.len > 0) age.len + 2 else 0;
-        const preview_max = if (inner > 10 + age_len) inner - 10 - age_len else 8;
-        const clipped_preview = if (preview.len > preview_max) preview[0..preview_max] else preview;
-
-        if (!is_selected) appendLiteral(&seq, &pos, CLR_VALUE);
-        if (filter.len > 0 and !is_selected) {
-            writeHighlightedMatchToBuf(&seq, &pos, clipped_preview, filter);
-        } else {
-            appendLiteral(&seq, &pos, clipped_preview);
-        }
-
-        if (age.len > 0) {
-            if (is_selected) {
-                appendLiteral(&seq, &pos, CLR_RESET ++ CLR_SEL_BG ++ "  ");
-            } else {
-                appendLiteral(&seq, &pos, CLR_RESET ++ "  " ++ CLR_CTX);
-            }
-            appendLiteral(&seq, &pos, age);
-        }
-
-        appendLiteral(&seq, &pos, CLR_RESET);
-        const content_used = 3 + clipped_preview.len + age_len;
-        padToWidth(&seq, &pos, content_used, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
     }
 
-    if (visible == 0) {
-        appendCursorTo(&seq, &pos, top_row + 5);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT ++ "  no matching prompts");
-        appendLiteral(&seq, &pos, CLR_RESET);
-        padToWidth(&seq, &pos, 21, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendCursorTo(&seq, &pos, top_rule_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, mint);
+    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", cols);
+    appendLiteral(&seq, &pos, reset);
+
+    // The composer row: the mint prompt and what has been typed.
+    appendCursorTo(&seq, &pos, search_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, mint_bold);
+    appendLiteral(&seq, &pos, "\xe2\x9d\xaf");
+    appendLiteral(&seq, &pos, reset);
+    appendLiteral(&seq, &pos, " ");
+    const typed = historySearchClip(filter, cols -| 3);
+    appendLiteral(&seq, &pos, typed);
+    const cursor_col: usize = 3 + historySearchCells(typed);
+    if (filter.len == 0) {
+        const placeholder = "search earlier prompts";
+        appendLiteral(&seq, &pos, muted);
+        appendLiteral(&seq, &pos, historySearchClip(placeholder, cols -| 3));
+        appendLiteral(&seq, &pos, reset);
     }
 
-    const footer_row = top_row + 5 + @max(visible, 1);
-    appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
-    var count_buf: [96]u8 = undefined;
-    const count_str = std.fmt.bufPrint(&count_buf, "{d}/{d} prompts  ctrl+r next  \xe2\x86\x91\xe2\x86\x93 move  \xe2\x86\xb5 insert  esc cancel", .{ filtered.len, data.items.len }) catch "history search";
-    appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendCursorTo(&seq, &pos, bottom_rule_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, mint_dim);
+    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", cols);
+    appendLiteral(&seq, &pos, reset);
 
-    appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    // The status line: where in the matches the search is, and the keys.
+    appendCursorTo(&seq, &pos, status_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    var count_buf: [48]u8 = undefined;
+    const count = if (filtered.len == 0)
+        "no match"
+    else
+        std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ sel + 1, filtered.len }) catch "";
+    const keys = if (filtered.len == 0)
+        [_][]const u8{ "backspace to edit", "esc to cancel", "" }
+    else
+        [_][]const u8{ "ctrl+r older", "enter to use", "esc to cancel" };
+    appendLiteral(&seq, &pos, muted);
+    const count_shown = historySearchClip(count, cols);
+    appendLiteral(&seq, &pos, count_shown);
+    var used = historySearchCells(count_shown);
+    // Each key hint goes on whole or not at all.
+    for (keys) |piece| {
+        if (piece.len == 0) continue;
+        const sep = "  \xc2\xb7  ";
+        if (used + 5 + historySearchCells(piece) > cols) break;
+        appendLiteral(&seq, &pos, sep);
+        appendLiteral(&seq, &pos, piece);
+        used += 5 + historySearchCells(piece);
+    }
+    appendLiteral(&seq, &pos, reset);
 
-    appendLiteral(&seq, &pos, "\x1b8");
+    appendCursorTo(&seq, &pos, search_row);
+    var col_buf: [16]u8 = undefined;
+    appendLiteral(&seq, &pos, std.fmt.bufPrint(&col_buf, "\x1b[{d}G", .{@min(cursor_col, cols)}) catch "");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
 }
 
-fn clearHistorySearchOverlay(item_count: usize, bottom_margin_rows: usize) void {
+/// The history menu's height: one row per earlier prompt, at most
+/// `HISTORY_MENU_MAX_ROWS`, and never past the top of the screen.
+const HISTORY_MENU_MAX_ROWS: usize = 5;
+fn historySearchMenuRows(item_count: usize, top_rule_row: usize) usize {
+    return @min(@min(item_count, HISTORY_MENU_MAX_ROWS), top_rule_row -| 1);
+}
+
+test "a picker's Escape hands back the key typed right after it" {
+    // `esc` then `up`, fast: ESC ESC [ A in one burst. The first read is the
+    // Escape; the up key is read whole after it, nothing typed into the draft.
+    repl_input.clearPushBack();
+    defer repl_input.clearPushBack();
+    repl_input.pushBackBytes("\x1b\x1b[A");
+    var chord_buf: [24]u8 = undefined;
+    const first = try readPickerKey(-1, &chord_buf);
+    try std.testing.expectEqual(PickerEvent.cancel, first.event);
+    const second = try readPickerKey(-1, &chord_buf);
+    try std.testing.expectEqual(PickerEvent.up, second.event);
+    try std.testing.expectEqual(@as(usize, 0), repl_input.pendingPushBack().len);
+}
+
+test "history search menu: one row per prompt, at most five, never off screen" {
+    try std.testing.expectEqual(@as(usize, 2), historySearchMenuRows(2, 30));
+    try std.testing.expectEqual(@as(usize, 5), historySearchMenuRows(40, 30));
+    try std.testing.expectEqual(@as(usize, 2), historySearchMenuRows(40, 3));
+}
+
+/// Cells `text` takes, one per codepoint (prompt previews are flattened to
+/// one line, and the history search does not need wide-glyph accuracy to
+/// stay inside the row: a cut always lands on a codepoint boundary).
+fn historySearchCells(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
+
+/// The longest prefix of `text` that fits in `max_cells`, cut on a
+/// codepoint boundary.
+fn historySearchClip(text: []const u8, max_cells: usize) []const u8 {
+    var cells: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and cells < max_cells) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (i + len > text.len) break;
+        i += len;
+        cells += 1;
+    }
+    return text[0..i];
+}
+
+/// Write the selected prompt into `max_cells`, the first case-insensitive
+/// occurrence of `filter` in `accent`. A long prompt is windowed so the
+/// match stays on screen, with an ellipsis where text was cut. Returns the
+/// cells up to the end of the match (where the cursor goes), or all of
+/// them when there is no filter.
+fn writeHistorySearchMatch(seq: []u8, pos: *usize, preview: []const u8, filter: []const u8, max_cells: usize, accent: []const u8, reset: []const u8) usize {
+    if (max_cells == 0) return 0;
+    const ellipsis = "\xe2\x80\xa6";
+
+    var match_start: ?usize = null;
+    if (filter.len > 0 and filter.len <= preview.len) {
+        var i: usize = 0;
+        while (i + filter.len <= preview.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(preview[i .. i + filter.len], filter)) {
+                match_start = i;
+                break;
+            }
+        }
+    }
+
+    // Window start: keep a few cells of context before a match that would
+    // otherwise fall past the right edge.
+    var window_start: usize = 0;
+    var cells_before = max_cells;
+    if (match_start) |m| {
+        const through_match = historySearchCells(preview[0 .. m + filter.len]);
+        if (through_match + 1 > max_cells) {
+            const context: usize = @min(8, max_cells / 4);
+            var start = m;
+            var back: usize = 0;
+            while (start > 0 and back < context) {
+                start -= 1;
+                while (start > 0 and (preview[start] & 0xC0) == 0x80) start -= 1;
+                back += 1;
+            }
+            window_start = start;
+        }
+    }
+    if (window_start > 0) {
+        appendLiteral(seq, pos, ellipsis);
+        cells_before -|= 1;
+    }
+    const lead_cells: usize = if (window_start > 0) 1 else 0;
+
+    const visible_all = preview[window_start..];
+    const needs_tail_cut = historySearchCells(visible_all) > cells_before;
+    const visible = if (needs_tail_cut) historySearchClip(visible_all, cells_before -| 1) else visible_all;
+
+    var cursor_cells: usize = lead_cells + historySearchCells(visible);
+    if (match_start) |m| {
+        const rel = m - window_start;
+        if (rel < visible.len) {
+            const match_end = @min(rel + filter.len, visible.len);
+            appendLiteral(seq, pos, visible[0..rel]);
+            appendLiteral(seq, pos, accent);
+            appendLiteral(seq, pos, visible[rel..match_end]);
+            appendLiteral(seq, pos, reset);
+            appendLiteral(seq, pos, visible[match_end..]);
+            cursor_cells = lead_cells + historySearchCells(visible[0..match_end]);
+        } else {
+            appendLiteral(seq, pos, visible);
+        }
+    } else {
+        appendLiteral(seq, pos, visible);
+        if (filter.len == 0) cursor_cells = lead_cells;
+    }
+    if (needs_tail_cut) appendLiteral(seq, pos, ellipsis);
+    return cursor_cells;
+}
+
+fn clearHistorySearchOverlay(data: HistorySearchData, bottom_margin_rows: usize) void {
     const rows = terminalRows();
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
 
-    const overlay_rows = historySearchOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+    const overlay_rows = historySearchOverlayRows(data.composer_rows);
+    const top_row = if (status_row >= overlay_rows) status_row - overlay_rows + 1 else 1;
 
     var seq: [2048]u8 = undefined;
     var pos: usize = 0;
     appendLiteral(&seq, &pos, "\x1b7");
-    var i: usize = 0;
-    while (i < overlay_rows) : (i += 1) {
-        appendCursorTo(&seq, &pos, top_row + i);
+    var row = top_row;
+    while (row <= status_row) : (row += 1) {
+        appendCursorTo(&seq, &pos, row);
         appendLiteral(&seq, &pos, "\x1b[2K");
     }
     appendLiteral(&seq, &pos, "\x1b8");
@@ -5057,11 +5914,6 @@ fn primaryActionLabel(kind: MessageActionsItemKind) []const u8 {
     };
 }
 
-fn messageSelectorOverlayRows(item_count: usize) usize {
-    const visible = @min(if (item_count == 0) @as(usize, 1) else item_count, @as(usize, 8));
-    return visible + 5;
-}
-
 fn summarizePromptLine(prompt: []const u8, out: []u8) []const u8 {
     var pos: usize = 0;
     var saw_content = false;
@@ -5110,6 +5962,7 @@ pub fn runMessageSelectorOverlayLoop(
     var filter_len: usize = 0;
     var selected = @min(data.initial_selection, data.items.len - 1);
     const contexts = [_]keybindings.BindingContext{ .MessageSelector, .Select };
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         var filtered_indices: [256]usize = undefined;
@@ -5125,11 +5978,11 @@ pub fn runMessageSelectorOverlayLoop(
 
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
 
-        renderMessageSelectorOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        renderMessageSelectorOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], &surface);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearMessageSelectorOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
 
@@ -5159,12 +6012,12 @@ pub fn runMessageSelectorOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearMessageSelectorOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearMessageSelectorOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -5190,96 +6043,62 @@ fn renderMessageSelectorOverlay(
     filtered: []const usize,
     selected: usize,
     filter: []const u8,
-    bottom_margin_rows: usize,
+    surface: *repl_panel.Surface,
 ) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = messageSelectorOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 72) cols else if (cols < 112) cols else 112;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
-
-    var seq: [12288]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    var clear_row: usize = 0;
-    while (clear_row < overlay_rows) : (clear_row += 1) {
-        appendCursorTo(&seq, &pos, top_row + clear_row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-
-    appendSimpleOverlayBorder(&seq, &pos, top_row, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = if (filter.len == 0)
-        std.fmt.bufPrint(&title_buf, " Rewind conversation  •  {d} prior prompts", .{data.items.len}) catch " Rewind conversation"
-    else
-        std.fmt.bufPrint(&title_buf, " Rewind conversation  •  filter: {s}", .{filter}) catch " Rewind conversation";
-    appendSimpleOverlayLine(&seq, &pos, top_row + 1, inner, title);
-
-    var row: usize = 0;
-    while (row < visible) : (row += 1) {
-        const item_idx = filtered[start + row];
-        const item = data.items[item_idx];
-        var summary_buf: [320]u8 = undefined;
-        const summary = summarizePromptLine(item.prompt, &summary_buf);
-        var line_buf: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(
-            &line_buf,
-            " {s} [{d}] {s}",
-            .{
-                if (start + row == selected) ">" else " ",
-                item_idx + 1,
-                summary,
-            },
-        ) catch summary;
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2 + row, inner, line);
-    }
-
-    if (visible == 0) {
-        appendSimpleOverlayLine(&seq, &pos, top_row + 2, inner, " No previous prompts matched this filter");
-    }
-
-    const footer_row = if (visible == 0) top_row + 3 else top_row + 2 + visible;
-    appendSimpleOverlayLine(&seq, &pos, footer_row, inner, " Enter rewind  •  Esc cancel  •  Type to filter");
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildMessageSelectorPanel(&panel, data, filtered, selected, filter, approvalRoom(surface.bottom_margin_rows));
+    surface.paint(&panel);
 }
 
-fn clearMessageSelectorOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-    const overlay_rows = messageSelectorOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+const MESSAGE_SELECTOR_MAX_ITEMS: usize = 8;
 
-    var seq: [2048]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var row: usize = 0;
-    while (row < overlay_rows) : (row += 1) {
-        appendCursorTo(&seq, &pos, top_row + row);
-        appendLiteral(&seq, &pos, "\x1b[2K");
+/// /rewind's prompt picker in the brand dialog panel: the title, how many
+/// earlier prompts there are (or the filter typed so far), the prompts as a
+/// numbered list (the selected one carries the mint pointer), and the keys.
+fn buildMessageSelectorPanel(
+    panel: *repl_panel.Panel,
+    data: MessageSelectorData,
+    filtered: []const usize,
+    selected: usize,
+    filter: []const u8,
+    room: usize,
+) void {
+    // The two rules, the title, the subject and the hint always show.
+    var left = room -| 5;
+    const blank_after_header = takeRows(&left, 1);
+    const blank_before_hint = takeRows(&left, 1);
+    const visible = if (filtered.len == 0) 0 else @min(@min(filtered.len, MESSAGE_SELECTOR_MAX_ITEMS), @max(left, 1));
+
+    panel.rule(.accent);
+    panel.title("Rewind the conversation", .plain);
+    var subject_buf: [160]u8 = undefined;
+    const subject = if (filter.len == 0)
+        std.fmt.bufPrint(&subject_buf, "{d} earlier prompt{s}" ++ repl_panel.HINT_SEP ++ "type to filter", .{ data.items.len, if (data.items.len == 1) "" else "s" }) catch ""
+    else
+        std.fmt.bufPrint(&subject_buf, "filter: {s}" ++ repl_panel.HINT_SEP ++ "{d} of {d}", .{ filter, filtered.len, data.items.len }) catch "";
+    panel.subject(subject);
+    if (blank_after_header) panel.blank();
+
+    if (visible == 0) {
+        panel.line(2, "no earlier prompt matches the filter", .muted);
+    } else {
+        const start = repl_panel.windowStart(filtered.len, selected, visible);
+        var row: usize = 0;
+        while (row < visible) : (row += 1) {
+            const item_idx = filtered[start + row];
+            var summary_buf: [320]u8 = undefined;
+            panel.option(.{
+                .label = summarizePromptLine(data.items[item_idx].prompt, &summary_buf),
+                .number = item_idx + 1,
+                .selected = start + row == selected,
+            });
+        }
     }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+
+    if (blank_before_hint) panel.blank();
+    // "type to filter" is already the subject line's.
+    panel.hint("enter to rewind" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
 }
 
 fn messageActionsOverlayRows(item_count: usize) usize {
@@ -5387,16 +6206,34 @@ pub fn runMessageActionsOverlayLoop(
 /// Esc, n/N, Ctrl+C and EOF all mean "conversation only".
 ///
 /// Raw mode is already active (this is reached from the fullscreen
-/// rewind selector), so we read a single key with readOneByte.
-pub fn runRewindCodeRestoreConfirm() !bool {
-    const stdout = std_io.stdoutWriter();
-    try stdout.writeAll(
-        "\r\n\x1b[2mAlso restore CODE (revert working tree to the last checkpoint)? [y/N] \x1b[0m",
-    );
+/// rewind selector), so we read a single key with readOneByte. The question
+/// is a brand dialog panel in place of the composer; it is a single-key
+/// answer, so it lists the two keys rather than an option list the arrows
+/// would seem to move through.
+pub fn runRewindCodeRestoreConfirm(bottom_margin_rows: usize) !bool {
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
+    var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+    buildRewindCodeRestorePanel(&panel);
+    surface.paint(&panel);
+    defer surface.clear();
 
     const fd = std.Io.File.stdin().handle;
     const b = readOneByte(fd) catch return false;
     return b == 'y' or b == 'Y';
+}
+
+fn buildRewindCodeRestorePanel(panel: *repl_panel.Panel) void {
+    const key_cells = "y".len;
+    panel.rule(.accent);
+    panel.title("Restore the code too?", .decision);
+    panel.subject("the conversation goes back to before the prompt you picked");
+    panel.blank();
+    panel.keyValue("y", key_cells, "also revert the working tree to the last checkpoint");
+    // What enter does is the selected row: keeping the code.
+    panel.option(.{ .label = "n  keep the code as it is now", .selected = true });
+    panel.blank();
+    panel.hint("y to restore the code" ++ repl_panel.HINT_SEP ++ "n, enter or esc to keep it");
+    panel.rule(.accent_dim);
 }
 
 fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom_margin_rows: usize) void {
@@ -5416,18 +6253,18 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x95\xad");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x95\xad" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x95\xae" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x95\xae", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "Message Actions" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "Message Actions", ovl(.reset) });
     padToWidth(&seq, &pos, "Message Actions".len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const selected_item = data.items[selected];
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var action_buf: [160]u8 = undefined;
     const action_line = std.fmt.bufPrint(
         &action_buf,
@@ -5435,9 +6272,9 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
         .{primaryActionLabel(selected_item.kind)},
     ) catch "message actions";
     appendLiteral(&seq, &pos, action_line);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, action_line.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     var start: usize = 0;
     if (visible > 0) {
@@ -5449,40 +6286,46 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
     var row_idx: usize = 0;
     while (row_idx < MESSAGE_ACTIONS_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 3 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
         if (row_idx < visible) {
             const item_idx = start + row_idx;
             const item = data.items[item_idx];
             const is_selected = item_idx == selected;
-            const marker = if (is_selected) "> " else "  ";
-            appendLiteral(&seq, &pos, if (is_selected) CLR_SEL_BG ++ CLR_SEL_FG else CLR_RESET);
+            // The pointer marks the selected row with or without colour.
+            const marker = if (is_selected) repl_panel.POINTER ++ " " else "  ";
+            const marker_cells: usize = 2;
+            if (is_selected) {
+                appendParts(&seq, &pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg) });
+            } else {
+                appendLiteral(&seq, &pos, ovl(.reset));
+            }
             appendLiteral(&seq, &pos, marker);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
 
-            appendLiteral(&seq, &pos, CLR_LABEL);
+            appendLiteral(&seq, &pos, ovl(.overlay_label));
             appendLiteral(&seq, &pos, messageActionKindLabel(item.kind));
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
             appendLiteral(&seq, &pos, "  ");
 
             const preview = previewLineAt(item.content, 0);
             const preview_budget = if (inner > 18) inner - 18 else 0;
             const clipped_preview = if (preview.len > preview_budget) preview[0..preview_budget] else preview;
-            appendLiteral(&seq, &pos, if (is_selected) CLR_SEL_FG else CLR_VALUE);
+            appendLiteral(&seq, &pos, if (is_selected) ovl(.overlay_selection_fg) else ovl(.overlay_value));
             appendLiteral(&seq, &pos, clipped_preview);
-            appendLiteral(&seq, &pos, CLR_RESET);
+            appendLiteral(&seq, &pos, ovl(.reset));
 
-            const content_used = marker.len + messageActionKindLabel(item.kind).len + 2 + clipped_preview.len;
+            const content_used = marker_cells + messageActionKindLabel(item.kind).len + 2 + clipped_preview.len;
             padToWidth(&seq, &pos, content_used, inner);
         } else {
             padToWidth(&seq, &pos, 0, inner);
         }
 
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + 3 + MESSAGE_ACTIONS_LIST_ROWS);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header) });
     var preview_header_buf: [160]u8 = undefined;
     const preview_header = std.fmt.bufPrint(
         &preview_header_buf,
@@ -5490,36 +6333,36 @@ fn renderMessageActionsOverlay(data: MessageActionsData, selected: usize, bottom
         .{selected_item.label},
     ) catch "Preview";
     appendLiteral(&seq, &pos, preview_header);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, preview_header.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     row_idx = 0;
     while (row_idx < preview_rows) : (row_idx += 1) {
         appendCursorTo(&seq, &pos, top_row + 4 + MESSAGE_ACTIONS_LIST_ROWS + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_VALUE);
+        appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_value) });
         const line = previewLineAt(selected_item.content, row_idx);
         const preview_budget = if (inner > 2) inner - 2 else 0;
         const clipped = if (line.len > preview_budget) line[0..preview_budget] else line;
         appendLiteral(&seq, &pos, clipped);
-        appendLiteral(&seq, &pos, CLR_RESET);
+        appendLiteral(&seq, &pos, ovl(.reset));
         padToWidth(&seq, &pos, clipped.len, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(&seq, &pos, top_row + overlay_rows - 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var footer_buf: [128]u8 = undefined;
     const footer = std.fmt.bufPrint(&footer_buf, "{d}/{d} messages", .{ selected + 1, data.items.len }) catch "messages";
     appendLiteral(&seq, &pos, footer);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, footer.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + overlay_rows - 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x95\xb0");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x95\xb0" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x95\xaf" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x95\xaf", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -5916,37 +6759,37 @@ fn renderQuickOpenOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "QUICK OPEN");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "QUICK OPEN" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 11, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_label), "scope: ", ovl(.overlay_value), "current workspace" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: " });
     if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const available = if (inner > 12) inner - 12 else 0;
         const clipped_filter = if (filter.len > available) filter[0..available] else filter;
         appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
+        appendParts(&seq, &pos, .{ ovl(.dim), "\xe2\x96\x8e" });
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to search files...");
+        appendParts(&seq, &pos, .{ ovl(.overlay_hint), "type to search files..." });
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 23;
     padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     if (wide) {
         renderQuickOpenWideBody(&seq, &pos, top_row, inner, data, filtered, selected, filter, preview_text);
@@ -5956,7 +6799,7 @@ fn renderQuickOpenOverlay(
 
     const footer_row = if (wide) top_row + 13 else top_row + 16;
     appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var count_buf: [128]u8 = undefined;
     const count_str = std.fmt.bufPrint(
         &count_buf,
@@ -5964,14 +6807,14 @@ fn renderQuickOpenOverlay(
         .{ filtered_total, data.items.len },
     ) catch "quick open";
     appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -5989,9 +6832,9 @@ fn renderQuickOpenWideBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var left_w: usize = if (inner > 72) 36 else inner / 2;
     if (left_w < 24) left_w = 24;
@@ -6008,16 +6851,16 @@ fn renderQuickOpenWideBody(
     var row_idx: usize = 0;
     while (row_idx < QUICK_OPEN_WIDE_BODY_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
 
         const match_idx = start + row_idx;
         const left_used = appendQuickOpenListCell(seq, pos, left_w, data, filtered, selected, match_idx, filter);
         padCellToWidth(seq, pos, left_used, left_w);
 
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
         const right_used = appendQuickOpenPreviewWideCell(seq, pos, right_w, data, filtered, selected, row_idx, filter, preview_text);
         padCellToWidth(seq, pos, right_used, right_w);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6033,9 +6876,9 @@ fn renderQuickOpenNarrowBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var start: usize = 0;
     if (filtered.len > QUICK_OPEN_NARROW_LIST_ROWS) {
@@ -6047,23 +6890,23 @@ fn renderQuickOpenNarrowBody(
     var row_idx: usize = 0;
     while (row_idx < QUICK_OPEN_NARROW_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const match_idx = start + row_idx;
         const used = appendQuickOpenListCell(seq, pos, inner, data, filtered, selected, match_idx, filter);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(seq, pos, top_row + 10);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     appendCursorTo(seq, pos, top_row + 11);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
     const header_used = appendQuickOpenPreviewHeader(seq, pos, inner, data, filtered, selected);
     padCellToWidth(seq, pos, header_used, inner);
-    appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const narrow_lang = if (selected < filtered.len)
         langFromPath(data.items[filtered[selected]].path)
@@ -6072,10 +6915,10 @@ fn renderQuickOpenNarrowBody(
     row_idx = 0;
     while (row_idx < QUICK_OPEN_NARROW_PREVIEW_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 12 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const used = appendQuickOpenPreviewLineCell(seq, pos, inner, preview_text, row_idx, filter, narrow_lang);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6095,13 +6938,13 @@ fn appendQuickOpenListCell(
     if (left_pad > 0) appendLiteral(seq, pos, " ");
 
     if (filter.len == 0 and row_idx == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "start typing to search" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "start typing to search", ovl(.reset) });
         return left_pad + 22;
     }
 
     if (row_idx >= filtered.len) {
         if (filtered.len == 0 and row_idx == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "no matching files" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "no matching files", ovl(.reset) });
             return left_pad + 17;
         }
         return left_pad;
@@ -6111,21 +6954,21 @@ fn appendQuickOpenListCell(
     const is_selected = row_idx == selected;
 
     if (is_selected) {
-        appendLiteral(seq, pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
+        appendParts(seq, pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg), " \xe2\x96\xb6 " });
     } else {
-        appendLiteral(seq, pos, CLR_RESET ++ "   ");
+        appendParts(seq, pos, .{ ovl(.reset), "   " });
     }
 
     var path_buf: [256]u8 = undefined;
     const name_budget = if (width > 6) width - 6 else 0;
     const clipped = format.truncatePathMiddle(&path_buf, item.path, name_budget);
-    if (!is_selected) appendLiteral(seq, pos, CLR_VALUE);
+    if (!is_selected) appendLiteral(seq, pos, ovl(.overlay_value));
     if (filter.len > 0 and !is_selected) {
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendLiteral(seq, pos, clipped);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return left_pad + 3 + clipped.len;
 }
 
@@ -6165,16 +7008,16 @@ fn appendQuickOpenPreviewHeader(
     appendLiteral(seq, pos, " ");
 
     if (filtered.len == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "preview" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "preview", ovl(.reset) });
         return 8;
     }
 
     var path_buf: [256]u8 = undefined;
     const path = data.items[filtered[selected]].path;
     const clipped = format.truncatePathMiddle(&path_buf, path, if (width > 1) width - 1 else 0);
-    appendLiteral(seq, pos, CLR_LABEL);
+    appendLiteral(seq, pos, ovl(.overlay_label));
     appendLiteral(seq, pos, clipped);
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6194,7 +7037,7 @@ fn appendQuickOpenPreviewLineCell(
     const line = previewLineAt(text, line_idx);
     if (line.len == 0) {
         if (line_idx == 0 and text.len == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "type to search files..." ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "type to search files...", ovl(.reset) });
             return 24;
         }
         return 1;
@@ -6203,12 +7046,12 @@ fn appendQuickOpenPreviewLineCell(
     const budget = if (width > 1) width - 1 else 0;
     const clipped = if (line.len > budget) line[0..budget] else line;
     if (filter.len > 0) {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendHighlightedPreviewLine(seq, pos, clipped, lang);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6420,37 +7263,37 @@ fn renderGlobalSearchOverlay(
     appendLiteral(&seq, &pos, "\x1b7");
 
     appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x90", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "GLOBAL SEARCH");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_header), "GLOBAL SEARCH" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 13, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_label), "scope: ", ovl(.overlay_value), "current workspace" });
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_search), "search: " });
     if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
+        appendLiteral(&seq, &pos, ovl(.overlay_value));
         const available = if (inner > 12) inner - 12 else 0;
         const clipped_filter = if (filter.len > available) filter[0..available] else filter;
         appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
+        appendParts(&seq, &pos, .{ ovl(.dim), "\xe2\x96\x8e" });
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to search the workspace...");
+        appendParts(&seq, &pos, .{ ovl(.overlay_hint), "type to search the workspace..." });
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 29;
     padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     if (wide) {
         renderGlobalSearchWideBody(&seq, &pos, top_row, inner, results, selected, filter, search_error, preview_text);
@@ -6460,7 +7303,7 @@ fn renderGlobalSearchOverlay(
 
     const footer_row = if (wide) top_row + 13 else top_row + 16;
     appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.overlay_hint) });
     var count_buf: [160]u8 = undefined;
     const plus = if (results.truncated) "+" else "";
     const count_str = std.fmt.bufPrint(
@@ -6469,14 +7312,14 @@ fn renderGlobalSearchOverlay(
         .{ results.items.len, plus },
     ) catch "global search";
     appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
+    appendLiteral(&seq, &pos, ovl(.reset));
     padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(&seq, &pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(&seq, &pos, .{ "\xe2\x94\x98", ovl(.reset) });
 
     appendLiteral(&seq, &pos, "\x1b8");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
@@ -6494,9 +7337,9 @@ fn renderGlobalSearchWideBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var left_w: usize = if (inner > 72) 44 else inner / 2;
     if (left_w < 28) left_w = 28;
@@ -6513,16 +7356,16 @@ fn renderGlobalSearchWideBody(
     var row_idx: usize = 0;
     while (row_idx < GLOBAL_SEARCH_WIDE_BODY_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
 
         const match_idx = start + row_idx;
         const left_used = appendGlobalSearchListCell(seq, pos, left_w, results, selected, match_idx, filter, search_error);
         padCellToWidth(seq, pos, left_used, left_w);
 
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
         const right_used = appendGlobalSearchPreviewWideCell(seq, pos, right_w, results, selected, row_idx, filter, preview_text);
         padCellToWidth(seq, pos, right_used, right_w);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6538,9 +7381,9 @@ fn renderGlobalSearchNarrowBody(
     preview_text: ?[]const u8,
 ) void {
     appendCursorTo(seq, pos, top_row + 4);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     var start: usize = 0;
     if (results.items.len > GLOBAL_SEARCH_NARROW_LIST_ROWS) {
@@ -6552,23 +7395,23 @@ fn renderGlobalSearchNarrowBody(
     var row_idx: usize = 0;
     while (row_idx < GLOBAL_SEARCH_NARROW_LIST_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 5 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const match_idx = start + row_idx;
         const used = appendGlobalSearchListCell(seq, pos, inner, results, selected, match_idx, filter, search_error);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 
     appendCursorTo(seq, pos, top_row + 10);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(seq, pos, "\xe2\x94\x80", inner);
-    appendLiteral(seq, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(seq, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 
     appendCursorTo(seq, pos, top_row + 11);
-    appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+    appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
     const header_used = appendGlobalSearchPreviewHeader(seq, pos, inner, results, selected);
     padCellToWidth(seq, pos, header_used, inner);
-    appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 
     const narrow_lang = if (selected < results.items.len)
         langFromPath(results.items[selected].path)
@@ -6577,10 +7420,10 @@ fn renderGlobalSearchNarrowBody(
     row_idx = 0;
     while (row_idx < GLOBAL_SEARCH_NARROW_PREVIEW_ROWS) : (row_idx += 1) {
         appendCursorTo(seq, pos, top_row + 12 + row_idx);
-        appendLiteral(seq, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82");
+        appendParts(seq, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82" });
         const used = appendGlobalSearchPreviewLineCell(seq, pos, inner, preview_text, row_idx, filter, narrow_lang);
         padCellToWidth(seq, pos, used, inner);
-        appendLiteral(seq, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
     }
 }
 
@@ -6600,21 +7443,21 @@ fn appendGlobalSearchListCell(
     appendLiteral(seq, pos, " ");
 
     if (filter.len == 0 and row_idx == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "type to search the workspace" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "type to search the workspace", ovl(.reset) });
         return left_pad + 28;
     }
 
     if (row_idx >= results.items.len) {
         if (results.items.len == 0 and row_idx == 0) {
             if (search_error) |msg| {
-                appendLiteral(seq, pos, CLR_ACTIVE);
+                appendLiteral(seq, pos, ovl(.overlay_active));
                 const budget = if (width > left_pad) width - left_pad else 0;
                 const clipped = if (msg.len > budget) msg[0..budget] else msg;
                 appendLiteral(seq, pos, clipped);
-                appendLiteral(seq, pos, CLR_RESET);
+                appendLiteral(seq, pos, ovl(.reset));
                 return left_pad + clipped.len;
             }
-            appendLiteral(seq, pos, CLR_HINT ++ "no matches" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "no matches", ovl(.reset) });
             return left_pad + 10;
         }
         return left_pad;
@@ -6624,9 +7467,9 @@ fn appendGlobalSearchListCell(
     const is_selected = row_idx == selected;
 
     if (is_selected) {
-        appendLiteral(seq, pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
+        appendParts(seq, pos, .{ ovl(.overlay_selection_bg), ovl(.overlay_selection_fg), " \xe2\x96\xb6 " });
     } else {
-        appendLiteral(seq, pos, CLR_RESET ++ "   ");
+        appendParts(seq, pos, .{ ovl(.reset), "   " });
     }
 
     var location_buf: [320]u8 = undefined;
@@ -6644,14 +7487,14 @@ fn appendGlobalSearchListCell(
             appendLiteral(seq, pos, clipped_text);
         }
     } else {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         if (filter.len > 0) {
             writeHighlightedMatchToBuf(seq, pos, clipped_location, filter);
         } else {
             appendLiteral(seq, pos, clipped_location);
         }
         if (clipped_text.len > 0) {
-            appendLiteral(seq, pos, CLR_RESET ++ "  " ++ CLR_CTX);
+            appendParts(seq, pos, .{ ovl(.reset), "  ", ovl(.overlay_context) });
             if (filter.len > 0) {
                 writeHighlightedMatchToBuf(seq, pos, clipped_text, filter);
             } else {
@@ -6660,7 +7503,7 @@ fn appendGlobalSearchListCell(
         }
     }
 
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return left_pad + 3 + clipped_location.len + if (clipped_text.len > 0) @as(usize, 2 + clipped_text.len) else 0;
 }
 
@@ -6694,7 +7537,7 @@ fn appendGlobalSearchPreviewHeader(
     appendLiteral(seq, pos, " ");
 
     if (results.items.len == 0) {
-        appendLiteral(seq, pos, CLR_HINT ++ "preview" ++ CLR_RESET);
+        appendParts(seq, pos, .{ ovl(.overlay_hint), "preview", ovl(.reset) });
         return 8;
     }
 
@@ -6703,9 +7546,9 @@ fn appendGlobalSearchPreviewHeader(
     const location = std.fmt.bufPrint(&location_buf, "{s}:{d}", .{ item.path, item.line }) catch item.path;
     var path_buf: [256]u8 = undefined;
     const clipped = format.truncatePathMiddle(&path_buf, location, if (width > 1) width - 1 else 0);
-    appendLiteral(seq, pos, CLR_LABEL);
+    appendLiteral(seq, pos, ovl(.overlay_label));
     appendLiteral(seq, pos, clipped);
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6725,7 +7568,7 @@ fn appendGlobalSearchPreviewLineCell(
     const line = previewLineAt(text, line_idx);
     if (line.len == 0) {
         if (line_idx == 0 and text.len == 0) {
-            appendLiteral(seq, pos, CLR_HINT ++ "select a match to preview" ++ CLR_RESET);
+            appendParts(seq, pos, .{ ovl(.overlay_hint), "select a match to preview", ovl(.reset) });
             return 27;
         }
         return 1;
@@ -6734,12 +7577,12 @@ fn appendGlobalSearchPreviewLineCell(
     const budget = if (width > 1) width - 1 else 0;
     const clipped = if (line.len > budget) line[0..budget] else line;
     if (filter.len > 0) {
-        appendLiteral(seq, pos, CLR_VALUE);
+        appendLiteral(seq, pos, ovl(.overlay_value));
         writeHighlightedMatchToBuf(seq, pos, clipped, filter);
     } else {
         appendHighlightedPreviewLine(seq, pos, clipped, lang);
     }
-    appendLiteral(seq, pos, CLR_RESET);
+    appendLiteral(seq, pos, ovl(.reset));
     return 1 + clipped.len;
 }
 
@@ -6806,37 +7649,37 @@ fn clearQuickOpenOverlay(bottom_margin_rows: usize) void {
 }
 fn appendSimpleOverlayBorder(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x8c" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\x90", ovl(.reset) });
 }
 
 fn appendSimpleOverlayDivider(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x9c" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\xa4" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\xa4", ovl(.reset) });
 }
 
 fn appendSimpleOverlayBottomBorder(buf: []u8, pos: *usize, row: usize, inner: usize) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x94" });
     appendRepeatStr(buf, pos, "\xe2\x94\x80", inner);
-    appendLiteral(buf, pos, "\xe2\x94\x98" ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\xe2\x94\x98", ovl(.reset) });
 }
 
 fn appendSimpleOverlayLine(buf: []u8, pos: *usize, row: usize, inner: usize, content: []const u8) void {
     appendCursorTo(buf, pos, row);
-    appendLiteral(buf, pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_RESET);
+    appendParts(buf, pos, .{ "\x1b[2K", ovl(.overlay_border), "\xe2\x94\x82 ", ovl(.reset) });
 
     const inner_content = if (inner > 2) inner - 2 else 0;
     const clipped = if (content.len > inner_content) content[0..inner_content] else content;
-    appendLiteral(buf, pos, CLR_VALUE);
+    appendLiteral(buf, pos, ovl(.overlay_value));
     appendLiteral(buf, pos, clipped);
-    appendLiteral(buf, pos, CLR_RESET);
+    appendLiteral(buf, pos, ovl(.reset));
     if (inner_content > clipped.len) appendRepeatByte(buf, pos, " ", inner_content - clipped.len);
 
-    appendLiteral(buf, pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendParts(buf, pos, .{ ovl(.overlay_border), "\xe2\x94\x82", ovl(.reset) });
 }
 
 // ── Plan action helpers ──
@@ -6852,6 +7695,7 @@ pub fn parsePlanAction(text: []const u8) ?PlanAction {
 // ── Tests ──
 
 const testing = std.testing;
+const test_helpers = @import("../core/test_helpers.zig");
 
 // ── r4-help-01: /help overlay tab model ──
 
@@ -6875,18 +7719,98 @@ test "HelpOverlayTab.label matches the reference's tab names" {
     try testing.expectEqualStrings("custom-commands", HelpOverlayTab.custom.label());
 }
 
-test "helpOverlayBodyRows leaves room for the 6 chrome rows" {
-    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(36));
-    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4));
+test "helpOverlayBodyRows fits the open tab in the room left by the frame" {
+    var many: [50]repl_help.HelpOverlayLine = @splat(.{ .text = "x" });
+    const few = [_]repl_help.HelpOverlayLine{ .{ .text = "a" }, .{ .text = "b" } };
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &many, .custom_lines = &few };
+    // The open tab's lines, up to the room left by the frame: a short tab
+    // gives a short panel, not a tall one padded with blank rows.
+    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(37, data, .commands, 80));
+    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, data, .general, 80));
+    const small = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &few, .custom_lines = &few };
+    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, small, .commands, 80));
+    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4, data, .commands, 80));
+    // A line that wraps counts every row it takes.
+    const long = [_]repl_help.HelpOverlayLine{ .{ .text = "one two three four five six seven eight nine ten" }, .{ .text = "b" } };
+    const wrapping = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &long, .command_lines = &few, .custom_lines = &few };
+    try testing.expectEqual(@as(usize, 3), helpOverlayBodyRows(37, wrapping, .general, 30));
 }
 
-test "helpOverlayTabBarText brackets only the active tab" {
-    var buf: [96]u8 = undefined;
-    const text = helpOverlayTabBarText(&buf, .commands);
-    try testing.expect(std.mem.indexOf(u8, text, "[commands]") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "general") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "[general]") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "custom-commands") != null);
+test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
+    const general = [_]repl_help.HelpOverlayLine{
+        .{ .text = "Keyboard basics", .is_section = true },
+        .{ .text = "  ctrl+r               search history" },
+    };
+    const commands = [_]repl_help.HelpOverlayLine{.{ .text = "/help                 Show this screen" }};
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1.2.3", .general_lines = &general, .command_lines = &commands, .custom_lines = &commands };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildHelpPanel(&panel, data, .commands, 0, 2, false);
+    var buf: [2048]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 60);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "zcode v1.2.3\n" ++
+            // Without colour the open tab is the one behind the pointer.
+            "  general " ++ repl_panel.POINTER ++ " commands   custom-commands\n" ++
+            "\n" ++
+            "  /help                 Show this screen\n" ++
+            "\n" ++
+            "\n" ++
+            "tab to switch" ++ repl_panel.HINT_SEP ++ "esc to close\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // With colour: the open tab in the accent, the others and the
+    // descriptions muted, no brackets anywhere.
+    var styled = repl_panel.Panel.init(.{}, 60);
+    buildHelpPanel(&styled, data, .general, 0, 2, false);
+    const tabs = styled.row(2);
+    try testing.expect(std.mem.indexOf(u8, tabs, comptime ui_theme.ansi(.dark, .brand_accent) ++ "general") != null);
+    try testing.expect(std.mem.indexOf(u8, tabs, "\x1b[2mcommands") != null);
+    var plain_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("general   commands   custom-commands", repl_markdown.stripAnsiInto(&plain_buf, tabs));
+    try testing.expect(std.mem.indexOf(u8, styled.row(5), "\x1b[2msearch history") != null);
+    try testing.expect(std.mem.indexOf(u8, styled.row(4), "\x1b[1mKeyboard basics") != null);
+}
+
+test "help tab row fits a 40-column terminal with and without colour" {
+    // The panel of a 40-column terminal is 39 cells wide; a wider row wraps
+    // onto the next one and loses its tail.
+    const narrow = repl_panel.Panel.init(.{}, 40).width;
+    for ([_]repl_panel.Style{ .{}, .{ .color = false }, repl_panel.Style.plain }) |style| {
+        for ([_]HelpOverlayTab{ .general, .commands, .custom }) |active| {
+            var row_buf: [256]u8 = undefined;
+            var plain_buf: [256]u8 = undefined;
+            const plain = repl_markdown.stripAnsiInto(&plain_buf, helpOverlayTabRow(&row_buf, style, active));
+            try testing.expect(wcwidth.displayWidth(plain) <= narrow);
+        }
+    }
+    var row_buf: [256]u8 = undefined;
+    var plain_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        repl_panel.POINTER ++ " general   commands   custom-commands",
+        repl_markdown.stripAnsiInto(&plain_buf, helpOverlayTabRow(&row_buf, .{ .color = false }, .general)),
+    );
+}
+
+test "help panel: on a narrow terminal a description wraps on its column instead of being cut" {
+    const commands = [_]repl_help.HelpOverlayLine{
+        .{ .text = "/compact     Clear conversation history but keep a summary in context" },
+        .{ .text = "/help        Show this screen" },
+    };
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &commands, .command_lines = &commands, .custom_lines = &commands };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 50);
+    const body = helpOverlayBodyRows(37, data, .commands, 50);
+    try testing.expectEqual(@as(usize, 3), body);
+    buildHelpPanel(&panel, data, .commands, 0, body, false);
+    try testing.expectEqualStrings("  /compact     Clear conversation history but", panel.row(4));
+    try testing.expectEqualStrings("               keep a summary in context", panel.row(5));
+    var i: usize = 0;
+    while (i < panel.rowCount()) : (i += 1) try testing.expect(std.mem.indexOf(u8, panel.row(i), repl_panel.ELLIPSIS) == null);
+    // Scrolling counts rows: two lines that take three rows do not fit two.
+    try testing.expectEqual(@as(usize, 1), helpOverlayMaxScroll(data, .commands, 50, 2));
+    try testing.expectEqual(@as(usize, 0), helpOverlayMaxScroll(data, .commands, 50, 3));
 }
 
 test "applyModeCycles equals getNext applied N times" {
@@ -6913,16 +7837,244 @@ test "applyModeCycles equals getNext applied N times" {
     try testing.expectEqual(expected, applyModeCycles(.acceptEdits, 7, false));
 }
 
-test "buildApprovalOptionLine numbers each row and bolds only the selected one" {
-    var out: [128]u8 = undefined;
-    const selected_line = buildApprovalOptionLine(&out, 1, 1, "Yes, and don't ask again for Bash this session");
-    try testing.expect(std.mem.indexOf(u8, selected_line, "2. Yes, and don't ask again for Bash this session") != null);
-    try testing.expect(std.mem.indexOf(u8, selected_line, "\x1b[1m") != null);
+/// Every row of `panel`, escapes removed, one per line.
+fn panelText(out: []u8, panel: *const repl_panel.Panel) []const u8 {
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < panel.rowCount()) : (i += 1) {
+        var row_buf: [1024]u8 = undefined;
+        const row = repl_markdown.stripAnsiInto(&row_buf, panel.row(i));
+        if (pos + row.len + 1 > out.len) break;
+        @memcpy(out[pos..][0..row.len], row);
+        pos += row.len;
+        out[pos] = '\n';
+        pos += 1;
+    }
+    return out[0..pos];
+}
 
-    var out2: [128]u8 = undefined;
-    const unselected_line = buildApprovalOptionLine(&out2, 0, 1, "Yes");
-    try testing.expect(std.mem.indexOf(u8, unselected_line, "1. Yes") != null);
-    try testing.expect(std.mem.indexOf(u8, unselected_line, "\x1b[2m") != null);
+test "segment note names the commands no rule allows, never shell grammar" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("No rule allows mkdir or touch yet", segmentNote(&buf, "Bash(mkdir) Bash(touch)"));
+    try testing.expectEqualStrings("No rule allows a, b or c yet", segmentNote(&buf, "Bash(a) Bash(b) Bash(c)"));
+    try testing.expectEqualStrings("No rule allows every part of this command yet", segmentNote(&buf, "Bash(for) Bash(do) Bash(done)"));
+    try testing.expectEqualStrings("No rule allows every part of this command yet", segmentNote(&buf, ""));
+}
+
+test "approval panel: rules, sand title, subject, command, numbered options, hint" {
+    var view: ApprovalView = undefined;
+    view.init(
+        "one or more command segments require approval\nBash [MEDIUM]: Create a marker file -- mkdir -p out\nSuggested allow-rules: Bash(mkdir -p out)",
+        .{ .tool_name = "Bash", .args = "command=mkdir -p out;description=Create a marker file" },
+    );
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildApprovalPanel(&panel, &view, 2, .default, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Bash command\n" ++
+            "Create a marker file\n" ++
+            "\n" ++
+            "  mkdir -p out\n" ++
+            "No rule allows mkdir -p out yet\n" ++
+            "\n" ++
+            "Do you want to proceed?\n" ++
+            "  1. Yes\n" ++
+            "  2. Yes, and don't ask again for mkdir -p out commands in this project\n" ++
+            repl_panel.POINTER ++ " 3. No, and tell zcode what to do differently\n" ++
+            "\n" ++
+            "enter to confirm" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "shift+tab to change mode (now default)\n" ++
+            rule ++ "\n",
+        text,
+    );
+}
+
+test "approval panel in colour: sand title, mint pointer and rules, no rail or bracket tag" {
+    var view: ApprovalView = undefined;
+    view.init("Bash [MEDIUM]: ls", null);
+    var panel = repl_panel.Panel.init(.{}, 80);
+    buildApprovalPanel(&panel, &view, 0, .default, 30);
+    const first = panel.row(0);
+    const last = panel.row(panel.rowCount() - 1);
+    try testing.expect(std.mem.startsWith(u8, first, ui_theme.ansi(.dark, .brand_accent)));
+    try testing.expect(std.mem.startsWith(u8, last, ui_theme.ansi(.dark, .brand_accent_dim)));
+    try testing.expect(std.mem.indexOf(u8, panel.row(1), ui_theme.ansi(.dark, .warning)) != null);
+    var i: usize = 0;
+    var saw_pointer = false;
+    while (i < panel.rowCount()) : (i += 1) {
+        const row = panel.row(i);
+        try testing.expect(std.mem.indexOf(u8, row, "\xe2\x94\x83") == null);
+        try testing.expect(std.mem.indexOf(u8, row, "[Default]") == null);
+        if (std.mem.indexOf(u8, row, comptime ui_theme.ansi(.dark, .brand_accent) ++ repl_panel.POINTER) != null) saw_pointer = true;
+    }
+    try testing.expect(saw_pointer);
+}
+
+test "approval panel keeps the title, all three options and both rules when room is tight" {
+    var view: ApprovalView = undefined;
+    view.init("Bash [MEDIUM]: Create a marker file -- mkdir -p out", null);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildApprovalPanel(&panel, &view, 2, null, 6);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expectEqual(@as(usize, 6), panel.rowCount());
+    try testing.expect(std.mem.indexOf(u8, text, "Bash command") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "1. Yes") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "3. No") != null);
+}
+
+test "approval view falls back to the message when no call was stamped" {
+    var view: ApprovalView = undefined;
+    view.init("Bash [MEDIUM]: Remove the build directory -- rm -rf build\nNote: recursive force-remove permanently deletes files", null);
+    try testing.expectEqualStrings("Remove the build directory", view.subject);
+    try testing.expectEqualStrings("rm -rf build", view.command);
+    try testing.expectEqual(ApprovalPreviewKind.command, view.preview);
+    try testing.expectEqual(@as(usize, 1), view.lines.note_count);
+    try testing.expectEqual(repl_panel.TextTone.warning, approvalNoteTone(view.lines.notes[0]));
+}
+
+test "approval view ignores a stamp for a different tool" {
+    var view: ApprovalView = undefined;
+    view.init("Bash [MEDIUM]: ls -la", .{ .tool_name = "Edit", .args = "file_path=/x;old_string=a;new_string=b" });
+    try testing.expectEqualStrings("ls -la", view.command);
+    try testing.expectEqualStrings("", view.subject);
+}
+
+test "approval view previews a Write as the numbered added lines the transcript will show, path relative to the workspace" {
+    var view: ApprovalView = undefined;
+    view.init("Write [MEDIUM]: write file", .{
+        .tool_name = "Write",
+        .args = "file_path=/work/notes.txt;content#29=line one\nline two\nline three\n;",
+        .cwd = "/work",
+    });
+    try testing.expectEqualStrings("Create file", view.title);
+    try testing.expectEqualStrings("notes.txt", view.subject);
+    try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+    try testing.expectEqual(@as(usize, 3), view.diff_count);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "1 + line one", view.diff_rows[0]);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "3 + line three", view.diff_rows[2]);
+}
+
+test "approval view previews an Edit exactly as its transcript block will show it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "calc.py", .data = "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n" });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    var args_buf: [512]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "file_path={s}/calc.py;old_string#14=def sub(a, b):;new_string#19=def subtract(a, b):;", .{dir});
+    var view: ApprovalView = undefined;
+    view.init("Edit [MEDIUM]: edit file", .{ .tool_name = "Edit", .args = args, .cwd = dir });
+    try testing.expectEqualStrings("calc.py", view.subject);
+    // One number column, the context around the change read from the file
+    // as it is before the edit, the removed line then the added one.
+    try testing.expectEqual(@as(usize, 5), view.diff_count);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "2       return a + b", view.diff_rows[0]);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "4 - def sub(a, b):", view.diff_rows[2]);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "4 + def subtract(a, b):", view.diff_rows[3]);
+    try testing.expectEqualStrings(repl_edit.RESULT_NEXT_PREFIX ++ "5       return a - b", view.diff_rows[4]);
+}
+
+test "approval view previews every hunk of a MultiEdit, not only its path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "calc.py", .data = "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n" });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    const edits =
+        \\[{"old_string":"def add(a, b):","new_string":"def plus(a, b):"},{"old_string":"def sub(a, b):","new_string":"def minus(a, b):"}]
+    ;
+    var args_buf: [1024]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "file_path={s}/calc.py;edits#{d}={s};", .{ dir, edits.len, edits });
+    var view: ApprovalView = undefined;
+    view.init("MultiEdit [MEDIUM]: edit file", .{ .tool_name = "MultiEdit", .args = args, .cwd = dir });
+    try testing.expectEqualStrings("Edit file", view.title);
+    try testing.expectEqualStrings("calc.py", view.subject);
+    try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+    var saw_first = false;
+    var saw_second = false;
+    for (view.diff_rows[0..view.diff_count]) |row| {
+        if (std.mem.endsWith(u8, row, "1 + def plus(a, b):")) saw_first = true;
+        if (std.mem.endsWith(u8, row, "4 + def minus(a, b):")) saw_second = true;
+    }
+    try testing.expect(saw_first);
+    try testing.expect(saw_second);
+}
+
+test "approval view previews a MultiEdit far apart in a long file without showing unchanged lines as changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file_buf: [4096]u8 = undefined;
+    var fw = std.Io.Writer.fixed(&file_buf);
+    for (1..151) |i| try fw.print("line {d}\n", .{i});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "long.txt", .data = fw.buffered() });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    const edits =
+        \\[{"old_string":"line 5\n","new_string":"LINE 5\n"},{"old_string":"line 140\n","new_string":"LINE 140\n"}]
+    ;
+    var args_buf: [1024]u8 = undefined;
+    const args = try std.fmt.bufPrint(&args_buf, "file_path={s}/long.txt;edits#{d}={s};", .{ dir, edits.len, edits });
+    var view: ApprovalView = undefined;
+    view.init("MultiEdit [MEDIUM]: edit file", .{ .tool_name = "MultiEdit", .args = args, .cwd = dir });
+    try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+    var saw_first = false;
+    var saw_second = false;
+    for (view.diff_rows[0..view.diff_count]) |row| {
+        // Lines 6 to 139 are unchanged: none may read as removed or added.
+        try testing.expect(std.mem.indexOf(u8, row, "- line 6") == null);
+        try testing.expect(std.mem.indexOf(u8, row, "+ line 6") == null);
+        if (std.mem.endsWith(u8, row, "5 + LINE 5")) saw_first = true;
+        if (std.mem.endsWith(u8, row, "140 + LINE 140")) saw_second = true;
+    }
+    try testing.expect(saw_first);
+    try testing.expect(saw_second);
+}
+
+test "approval view previews a NotebookEdit's cell change" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data =
+        \\{"cells":[{"id":"aaa111","cell_type":"code","source":["x = 1\n","print(x)\n"]},{"id":"bbb222","cell_type":"code","source":"y = 2\n"}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+    var args_buf: [1024]u8 = undefined;
+    {
+        const args = try std.fmt.bufPrint(&args_buf, "notebook_path={s}/nb.ipynb;cell_id=aaa111;new_source#14=x = 2\nprint(x);", .{dir});
+        var view: ApprovalView = undefined;
+        view.init("NotebookEdit [MEDIUM]: edit notebook", .{ .tool_name = "NotebookEdit", .args = args, .cwd = dir });
+        try testing.expectEqualStrings("nb.ipynb", view.subject);
+        try testing.expectEqual(ApprovalPreviewKind.diff, view.preview);
+        var removed = false;
+        var added = false;
+        for (view.diff_rows[0..view.diff_count]) |row| {
+            if (std.mem.endsWith(u8, row, "1 - x = 1")) removed = true;
+            if (std.mem.endsWith(u8, row, "1 + x = 2")) added = true;
+        }
+        try testing.expect(removed);
+        try testing.expect(added);
+    }
+    {
+        // An inserted cell has no lines yet: everything is added.
+        const args = try std.fmt.bufPrint(&args_buf, "notebook_path={s}/nb.ipynb;cell_id=bbb222;edit_mode=insert;cell_type=code;new_source#5=z = 3;", .{dir});
+        var view: ApprovalView = undefined;
+        view.init("NotebookEdit [MEDIUM]: edit notebook", .{ .tool_name = "NotebookEdit", .args = args, .cwd = dir });
+        try testing.expectEqual(@as(usize, 1), view.diff_count);
+        try testing.expect(std.mem.endsWith(u8, view.diff_rows[0], "1 + z = 3"));
+    }
+}
+
+test "splitApprovalMessage separates the summary, the notes and the allow rule" {
+    const lines = splitApprovalMessage("permission rule asks: r\nBash [HIGH]: rm -rf /tmp/x\nNote: careful\nSuggested allow-rules: Bash(rm:*)");
+    try testing.expectEqualStrings("Bash", lines.tool_name);
+    try testing.expectEqualStrings("rm -rf /tmp/x", lines.summary);
+    try testing.expectEqual(@as(usize, 2), lines.note_count);
+    try testing.expectEqualStrings("permission rule asks: r", lines.notes[0]);
+    try testing.expectEqualStrings("Note: careful", lines.notes[1]);
+    try testing.expectEqualStrings("Bash(rm:*)", lines.allow_rule);
 }
 
 test "dialogTitleForTool maps common tools to reference-style titles" {
@@ -6972,12 +8124,12 @@ test "parseApprovalMessage does not re-truncate a long body back down to ~256 by
 }
 
 // repl-ux-03: when a concrete allow-rule was derived upstream, the "don't
-// ask again" label names it directly ("for: <rule>") instead of the
-// generic tool-scoped wording.
+// ask again" label names it directly instead of the generic tool-scoped
+// wording.
 test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped label" {
     var buf: [200]u8 = undefined;
     try testing.expectEqualStrings(
-        "Yes, and don't ask again for: Bash(npm run)",
+        "Yes, and don't ask again for npm run commands in this project",
         dontAskAgainLabel(&buf, "Bash", "Bash(npm run)"),
     );
 
@@ -6988,9 +8140,123 @@ test "dontAskAgainLabel prefers a concrete rule over the generic tool-scoped lab
     );
 }
 
-test "plan review overlay functions exist" {
-    try testing.expect(@TypeOf(clearPlanReviewOverlay) == @TypeOf(clearPlanReviewOverlay));
-    try testing.expect(@TypeOf(renderPlanReviewOverlay) == @TypeOf(renderPlanReviewOverlay));
+// A glob-free `Bash(x)` rule admits every command starting with `x`
+// (`permission_rules.hasWordPrefix`), so the row never says "this command":
+// `Bash(rm -rf build)` also lets `rm -rf build /` run unasked.
+test "dontAskAgainLabel names every saved shell rule as the prefix grant it is" {
+    var buf: [300]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for sh ./benchtui-grant.sh commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(sh ./benchtui-grant.sh)"),
+    );
+    // A compound command saves a rule per segment, and the row names them
+    // together instead of repeating the whole command.
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for mkdir -p out and touch out/marker.txt commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)"),
+    );
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for git status, npm run and make commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(git status) Bash(npm run) Bash(make)"),
+    );
+    // The documented `x:*` spelling is the same grant.
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for rm commands in this project",
+        dontAskAgainLabel(&buf, "Bash", "Bash(rm:*)"),
+    );
+    // Names that do not fit still say where the grant is saved, never
+    // "this session" for a rule that outlives it.
+    var small: [40]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Yes, and don't ask again for these commands in this project",
+        dontAskAgainLabel(&small, "Bash", "Bash(mkdir -p out) Bash(touch out/marker.txt)"),
+    );
+}
+
+test "approval view names the rules a persisting answer saves, not the segment checker's suggestions" {
+    {
+        // No rule can be saved for this command (a `)` cannot sit inside a
+        // `Bash(...)` rule), so the answer is the session-wide grant -- the
+        // segment checker's "Suggested allow-rules:" line names rules
+        // nothing writes.
+        const args = "command=printf ')' > f && mkdir x";
+        try testing.expect((try permission_grant_store.rulesFor(testing.allocator, "Bash", args)) == null);
+        var view: ApprovalView = undefined;
+        view.init(
+            bash_segment_permission.REASON_PER_SEGMENT_ASK ++ "\nBash [MEDIUM]: printf ')' > f && mkdir x\nSuggested allow-rules: Bash(printf) Bash(mkdir)",
+            .{ .tool_name = "Bash", .args = args },
+        );
+        try testing.expectEqualStrings("Yes, and don't ask again for Bash this session", view.dont_ask);
+    }
+    {
+        // The rules `permission_grant_store.record` writes, named.
+        const args = "command=mkdir -p out && touch out/marker.txt";
+        const rules = (try permission_grant_store.rulesFor(testing.allocator, "Bash", args)).?;
+        defer permission_grant_store.freeRules(testing.allocator, rules);
+        try testing.expectEqual(@as(usize, 2), rules.len);
+        var view: ApprovalView = undefined;
+        view.init(
+            bash_segment_permission.REASON_PER_SEGMENT_ASK ++ "\nBash [MEDIUM]: mkdir -p out && touch out/marker.txt\nSuggested allow-rules: Bash(mkdir) Bash(touch)",
+            .{ .tool_name = "Bash", .args = args },
+        );
+        try testing.expectEqualStrings("Yes, and don't ask again for mkdir -p out and touch out/marker.txt commands in this project", view.dont_ask);
+    }
+}
+
+test "approval panel wraps a long don't-ask-again label onto a second row" {
+    var view: ApprovalView = undefined;
+    view.init(
+        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
+        .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
+    );
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 100);
+    buildApprovalPanel(&panel, &view, 0, null, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    // Nothing of the rule is cut: its end is on the row under the option.
+    try testing.expect(std.mem.indexOf(u8, text, "  2. Yes, and don't ask again for mkdir -p some/rather/long/output/directory and touch\n" ++
+        "     some/rather/long/output/directory/marker.txt commands in this project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.ELLIPSIS) == null);
+
+    // A 50-column terminal takes a third row for two rules' names.
+    var narrow_view: ApprovalView = undefined;
+    narrow_view.init("Bash [MEDIUM]: mkdir -p out && touch out/marker.txt", .{ .tool_name = "Bash", .args = "command=mkdir -p out && touch out/marker.txt" });
+    var narrow = repl_panel.Panel.init(repl_panel.Style.plain, 50);
+    buildApprovalPanel(&narrow, &narrow_view, 2, null, 30);
+    var narrow_buf: [4096]u8 = undefined;
+    const narrow_text = panelText(&narrow_buf, &narrow);
+    try testing.expect(std.mem.indexOf(u8, narrow_text, "  2. Yes, and don't ask again for mkdir -p out\n" ++
+        "     and touch out/marker.txt commands in this\n" ++
+        "     project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, narrow_text, repl_panel.ELLIPSIS) == null);
+}
+
+test "approval panel cuts the label rather than wrap it when the room has no row to spare" {
+    var view: ApprovalView = undefined;
+    view.init(
+        "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
+        .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
+    );
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 100);
+    buildApprovalPanel(&panel, &view, 0, null, 6);
+    // The rows the dialog has, all of them: the top rule and the title are
+    // not pushed off by the label's second row.
+    try testing.expectEqual(@as(usize, 6), panel.rowCount());
+    try testing.expectEqualStrings("Bash command", panel.row(1));
+    try testing.expect(std.mem.endsWith(u8, panel.row(3), repl_panel.ELLIPSIS));
+}
+
+test "plan review panel lists approve, discuss and cancel in that order" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildPlanReviewPanel(&panel, "/plans/p.md", 1, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    const approve = std.mem.indexOf(u8, text, "  Approve and execute").?;
+    const discuss = std.mem.indexOf(u8, text, repl_panel.POINTER ++ " Continue discussion").?;
+    const cancel = std.mem.indexOf(u8, text, "  Cancel").?;
+    try testing.expect(approve < discuss and discuss < cancel);
+    try testing.expect(std.mem.indexOf(u8, text, "Plan review\n/plans/p.md\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "esc to cancel") != null);
 }
 
 test "parseModelPickerData parses active model and items" {
@@ -7023,6 +8289,55 @@ test "initialModelPickerSelection returns active index when present" {
     defer parsed.deinit();
 
     try testing.expectEqual(@as(usize, 1), initialModelPickerSelection(parsed));
+}
+
+test "model picker subject names the provider only when every model is its" {
+    var items = [_]ModelPickerItem{
+        .{ .id = "claude-sonnet-4-5", .ctx = 200_000 },
+        .{ .id = "local/qwen2.5-coder", .ctx = 32_000 },
+    };
+    const data = ModelPickerData{ .allocator = testing.allocator, .active_provider = "anthropic", .active_model = "claude-sonnet-4-5", .items = &items };
+    const all = [_]usize{ 0, 1 };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildModelPickerPanel(&panel, data, &all, 0, "");
+    var buf: [2048]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, panelText(&buf, &panel), "\n2 models" ++ repl_panel.HINT_SEP ++ "type to filter\n") != null);
+}
+
+test "model picker panel: title, provider, pointer on the selection, current marked, keys" {
+    var items = [_]ModelPickerItem{
+        .{ .id = "gpt-4.1", .ctx = 128_000 },
+        .{ .id = "gpt-4.1-mini", .ctx = 128_000 },
+    };
+    const data = ModelPickerData{ .allocator = testing.allocator, .active_provider = "openai", .active_model = "gpt-4.1-mini", .items = &items };
+    const all = [_]usize{ 0, 1 };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildModelPickerPanel(&panel, data, &all, 1, "");
+    var buf: [2048]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 60);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Select model\n" ++
+            "openai" ++ repl_panel.HINT_SEP ++ "2 models" ++ repl_panel.HINT_SEP ++ "type to filter\n" ++
+            "\n" ++
+            "  gpt-4.1       128k context\n" ++
+            repl_panel.POINTER ++ " gpt-4.1-mini  128k context" ++ repl_panel.HINT_SEP ++ "current\n" ++
+            "\n" ++
+            "\xe2\x86\x91\xe2\x86\x93 to choose" ++ repl_panel.HINT_SEP ++ "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // Filtering keeps the list's height and says what matched.
+    const one = [_]usize{0};
+    var filtered = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildModelPickerPanel(&filtered, data, &one, 0, "4.1");
+    try testing.expectEqual(panel.rowCount(), filtered.rowCount());
+    try testing.expectEqualStrings("filter 4.1\xe2\x96\x8c  1 of 2", filtered.row(2));
+    var none = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildModelPickerPanel(&none, data, &.{}, 0, "zz");
+    try testing.expectEqual(panel.rowCount(), none.rowCount());
+    try testing.expectEqualStrings("  no model matches the filter", none.row(4));
 }
 
 test "parseBackgroundTasksData parses task overlay payload" {
@@ -7162,8 +8477,8 @@ test "buildSessionSwitcherLineTwo omits the branch segment when a session predat
     const line_two = buildSessionSwitcherLineTwo(&buf, item);
     try testing.expect(std.mem.indexOf(u8, line_two, "1 message") != null);
     try testing.expect(std.mem.indexOf(u8, line_two, "1 messages") == null);
-    // No branch known: no extra bare "•  •" double-separator artifact.
-    try testing.expect(std.mem.indexOf(u8, line_two, "\xe2\x80\xa2  \xe2\x80\xa2") == null);
+    // No branch known: no extra bare " ·  · " double-separator artifact.
+    try testing.expect(std.mem.indexOf(u8, line_two, repl_panel.HINT_SEP ++ repl_panel.HINT_SEP) == null);
 }
 
 test "bestSessionFuzzyScore ranks parser sessions ahead of unrelated ones" {
@@ -7259,12 +8574,75 @@ test "readPickerKey reports y and n as char events for one-key answers" {
     try testing.expectEqual(@as(u8, 'n'), n.char);
 }
 
-test "buildAskUserOptionsLine highlights selected choice" {
-    var out: [512]u8 = undefined;
-    const choices = [_][]const u8{ "Approve", "Discuss", "Cancel" };
-    const line = buildAskUserOptionsLine(out[0..], choices[0..], 1);
-    try testing.expect(std.mem.indexOf(u8, line, "Discuss") != null);
-    try testing.expect(std.mem.indexOf(u8, line, "navigate") != null);
+test "ask panel: a short question is the title and the choices a vertical list" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    const choices = [_][]const u8{ "Alpha", "Beta" };
+    buildAskUserPanel(&panel, "Which library should we use?", &choices, null, 1, null, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Which library should we use?\n" ++
+            "\n" ++
+            "  Alpha\n" ++
+            repl_panel.POINTER ++ " Beta\n" ++
+            "\n" ++
+            "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel\n" ++
+            rule ++ "\n",
+        text,
+    );
+}
+
+test "trust gate panel: decision title, body lines, vertical choices, +N more past the cap" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    var body: [TRUST_GATE_MAX_BODY_ROWS + 2][]const u8 = undefined;
+    for (&body) |*line| line.* = "hooks: .claude/settings.json";
+    const choices = [_][]const u8{ "No, exit", "Yes, I trust this folder" };
+    buildTrustGatePanel(&panel, "Do you trust the files in this folder?", &body, &choices, 0, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expectEqualStrings("Do you trust the files in this folder?", panel.row(1));
+    try testing.expect(std.mem.indexOf(u8, text, "  +2 more\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.POINTER ++ " No, exit\n  Yes, I trust this folder\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "enter to select") != null);
+}
+
+test "ask panel: header as subject with the question's place, muted descriptions, multiSelect marks" {
+    ask_presentation.stamp("Which features?", "Features", &.{ "Auth", "Billing", "Search" }, &.{ "Sign in", "", "Full text" }, .{ .multi_select = true, .index = 2, .total = 3 });
+    defer ask_presentation.clear();
+    var details: ask_presentation.Details = .{};
+    try testing.expect(ask_presentation.lookup("Which features?", &details));
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    const choices = [_][]const u8{ "Auth", "Billing", "Search" };
+    buildAskUserPanel(&panel, "Which features?", &choices, &details, 0, 0b101, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expectEqualStrings("Which features?", panel.row(1));
+    try testing.expectEqualStrings("Features" ++ repl_panel.HINT_SEP ++ "question 2 of 3", panel.row(2));
+    // Marked options are filled; the descriptions share one column.
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.POINTER ++ " " ++ MULTI_SELECT_ON ++ " Auth    Sign in\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  " ++ MULTI_SELECT_OFF ++ " Billing\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  " ++ MULTI_SELECT_ON ++ " Search  Full text\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "space to mark") != null);
+}
+
+test "a multiSelect answer is the marked labels in list order" {
+    const choices = [_][]const u8{ "Auth", "Billing", "Search" };
+    const answer = try joinCheckedChoices(testing.allocator, &choices, 0b101);
+    defer testing.allocator.free(answer);
+    try testing.expectEqualStrings("Auth, Search", answer);
+    // The inline prompt's "3,1" picks the same set.
+    try testing.expectEqual(@as(?u64, 0b101), parseOptionNumberList("3,1", 3));
+    try testing.expectEqual(@as(?u64, null), parseOptionNumberList("1,4", 3));
+}
+
+test "ask panel wraps a long question under a Question title" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 40);
+    const choices = [_][]const u8{ "Yes", "No" };
+    buildAskUserPanel(&panel, "This question is a good deal longer than the forty columns this terminal has.", &choices, null, 0, null, 30);
+    try testing.expectEqualStrings("Question", panel.row(1));
+    try testing.expect(std.mem.startsWith(u8, panel.row(2), "This question"));
 }
 
 test "previewSideThreshold matches the per-picker reference values" {
@@ -7317,10 +8695,184 @@ test "appendHighlightedPreviewLine preserves content and passes plain through ve
     try testing.expectEqualStrings("pub fn main() void {}", buf[0..pos_plain]);
 
     // A highlighted language never drops the source identifiers. (Whether
-    // SGR escapes are emitted depends on shouldUseColor / isatty, which is
+    // SGR escapes are emitted depends on shouldStyle / isatty, which is
     // false under the headless test runner, so the actual colouring is a
     // manual check; here we only assert content preservation.)
     var pos_zig: usize = 0;
     appendHighlightedPreviewLine(&buf, &pos_zig, "pub fn greet() void {}", .zig);
     try testing.expect(std.mem.indexOf(u8, buf[0..pos_zig], "greet") != null);
+}
+
+test "history search row: the match is in the accent, a long prompt keeps it on screen" {
+    var seq: [512]u8 = undefined;
+    var pos: usize = 0;
+    const cursor = writeHistorySearchMatch(&seq, &pos, "alpha prompt", "ALP", 40, "<a>", "</a>");
+    try std.testing.expectEqualStrings("<a>alp</a>ha prompt", seq[0..pos]);
+    // The cursor sits right after the match.
+    try std.testing.expectEqual(@as(usize, 3), cursor);
+
+    pos = 0;
+    const long = "a very long prompt about many unrelated things before the needle appears";
+    _ = writeHistorySearchMatch(&seq, &pos, long, "needle", 30, "<a>", "</a>");
+    const out = seq[0..pos];
+    try std.testing.expect(std.mem.startsWith(u8, out, "\xe2\x80\xa6"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "<a>needle</a>") != null);
+    const plain_cells = historySearchCells(out) - historySearchCells("<a></a>");
+    try std.testing.expect(plain_cells <= 30);
+
+    // No filter yet: the prompt is plain and the cursor stays at its start.
+    pos = 0;
+    try std.testing.expectEqual(@as(usize, 0), writeHistorySearchMatch(&seq, &pos, "beta prompt", "", 40, "<a>", "</a>"));
+    try std.testing.expectEqualStrings("beta prompt", seq[0..pos]);
+}
+
+test "tasks panel: empty list says how to start one and names the keys" {
+    const data = BackgroundTasksData{ .allocator = testing.allocator, .items = &.{} };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildBackgroundTasksPanel(&panel, data, 0, 30);
+    var buf: [4096]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 80);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Background tasks\n" ++
+            "0 running" ++ repl_panel.HINT_SEP ++ "0 total\n" ++
+            "\n" ++
+            "  ask zcode to run a command in the background and it shows up here\n" ++
+            "\n" ++
+            "r to refresh" ++ repl_panel.HINT_SEP ++ "esc to close\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+}
+
+test "tasks panel: the selected task carries the pointer and its details show as rows" {
+    var items = [_]BackgroundTaskItem{
+        .{ .id = @constCast("t1"), .title = @constCast("build assets"), .status = @constCast("running"), .summary = @constCast(""), .command = @constCast(""), .owner = @constCast(""), .priority = @constCast("high"), .detail = @constCast("header\nstep one done"), .progress = 45, .run_pid = 4242, .updated_ts = 0 },
+        .{ .id = @constCast("t2"), .title = @constCast("lint"), .status = @constCast("done"), .summary = @constCast(""), .command = @constCast(""), .owner = @constCast(""), .priority = @constCast(""), .detail = @constCast(""), .progress = 100, .run_pid = 0, .updated_ts = 0 },
+    };
+    const data = BackgroundTasksData{ .allocator = testing.allocator, .items = &items };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildBackgroundTasksPanel(&panel, data, 0, 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expect(std.mem.indexOf(u8, text, "1 running" ++ repl_panel.HINT_SEP ++ "2 total\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, repl_panel.POINTER ++ " build assets  running" ++ repl_panel.HINT_SEP ++ "45%\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  lint          done" ++ repl_panel.HINT_SEP ++ "100%\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  priority  high\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  pid       4242\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  step one done\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "enter to inspect" ++ repl_panel.HINT_SEP ++ "x to stop") != null);
+    // No box, no bracket tags.
+    try testing.expect(std.mem.indexOf(u8, text, "\xe2\x94\x82") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "[") == null);
+}
+
+test "resume panel: sessions are options with a muted line of age, messages and id" {
+    var items = [_]SessionSwitcherItem{
+        .{ .id = @constCast("session-a"), .label = @constCast("fix parser"), .updated_summary = @constCast("1h ago"), .is_current = true, .branch = @constCast("main"), .message_count = 4 },
+        .{ .id = @constCast("session-b"), .label = @constCast(""), .updated_summary = @constCast("2d ago"), .is_current = false, .message_count = 1 },
+    };
+    const data = SessionSwitcherData{ .allocator = testing.allocator, .items = &items };
+    const filtered = [_]usize{ 0, 1 };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildSessionSwitcherPanel(&panel, data, &filtered, 1, "", 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expect(std.mem.indexOf(u8, text, "Resume a session\n2 saved sessions" ++ repl_panel.HINT_SEP ++ "type to filter\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  fix parser  current\n    1h ago" ++ repl_panel.HINT_SEP ++ "main" ++ repl_panel.HINT_SEP ++ "4 messages" ++ repl_panel.HINT_SEP ++ "session-a\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n" ++ repl_panel.POINTER ++ " session-b\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "enter to resume" ++ repl_panel.HINT_SEP ++ "esc to cancel\n") != null);
+}
+
+test "rewind panels: numbered prompts, then a sand question answered with y or n" {
+    var items = [_]MessageSelectorItem{
+        .{ .history_index = 0, .prompt = @constCast("first prompt") },
+        .{ .history_index = 2, .prompt = @constCast("second\nprompt") },
+    };
+    const data = MessageSelectorData{ .allocator = testing.allocator, .items = &items };
+    const filtered = [_]usize{ 0, 1 };
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
+    buildMessageSelectorPanel(&panel, data, &filtered, 1, "", 30);
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expect(std.mem.indexOf(u8, text, "Rewind the conversation\n2 earlier prompts") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  1. first prompt\n" ++ repl_panel.POINTER ++ " 2. second prompt\n") != null);
+
+    var confirm = repl_panel.Panel.init(.{}, 80);
+    buildRewindCodeRestorePanel(&confirm);
+    try testing.expect(std.mem.indexOf(u8, confirm.row(1), ui_theme.ansi(.dark, .decision)) != null);
+    var plain_buf: [4096]u8 = undefined;
+    const confirm_text = panelText(&plain_buf, &confirm);
+    try testing.expect(std.mem.indexOf(u8, confirm_text, "\n  y  also revert the working tree") != null);
+    try testing.expect(std.mem.indexOf(u8, confirm_text, "\n" ++ repl_panel.POINTER ++ " n  keep the code as it is now\n") != null);
+}
+
+test "feedback panel: the rating list labels its ends, the note reads as input" {
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildFeedbackPanel(&panel, .{ .rating = 4 });
+    var buf: [4096]u8 = undefined;
+    const text = panelText(&buf, &panel);
+    try testing.expect(std.mem.indexOf(u8, text, "How would you rate zcode?\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  1  poor\n  2\n  3\n  4\n" ++ repl_panel.POINTER ++ " 5  great\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "1-5 or enter to pick" ++ repl_panel.HINT_SEP ++ "esc to cancel") != null);
+
+    var note = repl_panel.Panel.init(repl_panel.Style.plain, 60);
+    buildFeedbackPanel(&note, .{ .note = .{ .rating = 4, .text = "fast" } });
+    const note_text = panelText(&buf, &note);
+    try testing.expect(std.mem.indexOf(u8, note_text, "Add a note\noptional" ++ repl_panel.HINT_SEP ++ "rating 4 of 5\n") != null);
+    try testing.expect(std.mem.indexOf(u8, note_text, "\n" ++ repl_panel.POINTER ++ " fast" ++ FEEDBACK_CURSOR ++ "\n") != null);
+    try testing.expect(std.mem.indexOf(u8, note_text, "enter or esc to save") != null);
+    try testing.expect(std.mem.indexOf(u8, note_text, "!") == null);
+
+    // Neither step is a decision zcode waits on: no sand title.
+    var coloured = repl_panel.Panel.init(.{}, 60);
+    buildFeedbackPanel(&coloured, .{ .rating = 4 });
+    try testing.expect(std.mem.indexOf(u8, coloured.row(1), ui_theme.ansi(.dark, .decision)) == null);
+}
+
+test "the transcript viewer's v hands the saved transcript to the editor, and says so only when it opened" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+    try env.setOverride("TMPDIR", dir);
+
+    // An "editor" that copies what it is handed next to it, as proof it got
+    // the file.
+    const copy_cmd = try allocator.print("sh -c 'cp \"$0\" \"{s}/seen.txt\"'", .{dir});
+    defer allocator.free(copy_cmd);
+    try env.setOverride("VISUAL", copy_cmd);
+    const opened = try openTranscriptInExternalEditor(allocator, "line one\nline two\n");
+    defer allocator.free(opened);
+    try testing.expect(std.mem.startsWith(u8, opened, "transcript saved to "));
+    try testing.expect(std.mem.find(u8, opened, " and opened in sh -c") != null);
+    const seen_path = try std.fs.path.join(allocator, &.{ dir, "seen.txt" });
+    defer allocator.free(seen_path);
+    const seen = try std.Io.Dir.cwd().readFileAlloc(rt.io, seen_path, allocator, .limited(4096));
+    defer allocator.free(seen);
+    try testing.expectEqualStrings("line one\nline two\n", seen);
+
+    // An editor that fails: the file is still there, and the viewer does not
+    // claim it was opened (the status line carries the failure).
+    try env.setOverride("VISUAL", "false");
+    const failed = try openTranscriptInExternalEditor(allocator, "x");
+    defer allocator.free(failed);
+    try testing.expect(std.mem.startsWith(u8, failed, "transcript saved to "));
+    try testing.expect(std.mem.find(u8, failed, "opened") == null);
+}
+
+test "the command palette and runtime panel size themselves without overflowing" {
+    // Both used to panic ("integer overflow") the moment they opened with a
+    // full list: @min had narrowed the visible-row count to a u4/u3.
+    try testing.expectEqual(@as(usize, 9), commandPaletteOverlayRows(0));
+    try testing.expectEqual(@as(usize, 23), commandPaletteOverlayRows(8));
+    try testing.expectEqual(@as(usize, 23), commandPaletteOverlayRows(40));
+    try testing.expectEqual(@as(usize, 9), runtimePanelOverlayRows(0));
+    try testing.expectEqual(@as(usize, 19), runtimePanelOverlayRows(6));
+    try testing.expectEqual(@as(usize, 19), runtimePanelOverlayRows(40));
 }

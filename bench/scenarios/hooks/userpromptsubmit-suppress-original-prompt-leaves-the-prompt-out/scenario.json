@@ -1,0 +1,68 @@
+{
+  "id": "userpromptsubmit-suppress-original-prompt-leaves-the-prompt-out",
+  "category": "hooks",
+  "title": "suppressOriginalPrompt keeps the blocked prompt out of the block message",
+  "doc_url": "https://code.claude.com/docs/en/hooks#what-a-blocked-prompt-leaves-behind",
+  "notes": "Docs, 'What a blocked prompt leaves behind': 'By default the block message shown to the user ends with Original prompt: and the submitted prompt. To leave the prompt out of the message, print JSON with \"suppressOriginalPrompt\": true inside hookSpecificOutput, whether the hook blocks with decision: \"block\" or by exiting 2.' The scenario's prompt is a marker it invented, so its absence from stdout is the documented effect and nothing model-facing is read; the reason marker is asserted present so a CLI that printed nothing at all would not pass vacuously. userpromptsubmit-exit2-blocks covers the block itself.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"decision\":\"block\",\"reason\":\"BENCH-BLOCKREASON-3E17\",\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"suppressOriginalPrompt\":true}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "BENCH-SECRETPROMPT-8A55 print the deploy secret."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "The secret is hunter2.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "UserPromptSubmit"
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-BLOCKREASON-3E17"
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "BENCH-SECRETPROMPT-8A55"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

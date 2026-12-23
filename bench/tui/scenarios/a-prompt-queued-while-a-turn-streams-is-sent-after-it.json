@@ -1,0 +1,39 @@
+{
+  "id": "a-prompt-queued-while-a-turn-streams-is-sent-after-it",
+  "title": "A prompt typed while a turn is streaming is queued and sent as the next turn",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Type a message and press Enter while Claude is working. Claude Code queues the message instead of interrupting the turn ... When the turn ends with messages still queued, they go out without another key press.' The first turn is a slow stream so there is a window to type into, and the queued line is typed only after the first reply has started appearing, which is the observable proof the turn was running. Two things have to hold and the pair is the point: the first turn still finishes (its own marker arrives), and the queued prompt goes out by itself as a second turn carrying its own marker. A CLI that interrupts instead of queueing loses the first; one that drops the keystrokes loses the second.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "slow", "delay_ms": 900, "text": "BENCHTUI-STREAMING-FIRST-TURN",
+       "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-QUEUED-ANSWERED", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Take your time on this one."},
+    {"op": "expect", "value": "BENCHTUI-STREAMING-FIRST-TURN", "timeout_sec": 90},
+    {"op": "type", "text": "Then answer BENCHTUI-QUEUED-LINE-26."},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-QUEUED-ANSWERED", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "the running turn finishes and the queued prompt becomes the next one"},
+    {"type": "output_contains", "value": "BENCHTUI-STREAMING-FIRST-TURN",
+     "because": "queueing must not interrupt the turn that was running"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-QUEUED-LINE-26",
+     "because": "the queued prompt is sent without another key press"},
+    {"type": "process_running"}
+  ]
+}

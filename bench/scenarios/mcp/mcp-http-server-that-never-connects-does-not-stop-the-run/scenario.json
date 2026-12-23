@@ -1,0 +1,40 @@
+{
+  "id": "mcp-http-server-that-never-connects-does-not-stop-the-run",
+  "category": "mcp",
+  "title": "An http MCP server that never connects leaves the print run working",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "Docs, 'Connect to MCP servers': in 'claude -p runs and Agent SDK sessions' Claude Code makes five connection attempts with no /mcp panel, and 'If all five fail, the run continues without the server's tools'. The url here is a live loopback port that is not an MCP endpoint, so the transport handshake fails deterministically rather than depending on a DNS or connect timeout. mcp-broken-command-no-hang pins the same contract for a stdio server; this is the http transport's arm, and it also pins that the server is reported in the init event rather than silently dropped.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "remote": {
+        "type": "http",
+        "url": "http://127.0.0.1:{PORT}/not-an-mcp-server"
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].name", "equals": "remote", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].status", "not_equals": "connected", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 80}
+  ]
+}

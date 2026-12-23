@@ -1,0 +1,113 @@
+{
+  "id": "mcp-error-result-keeps-head-and-tail",
+  "category": "mcp",
+  "title": "A very long MCP error result keeps its head and tail and drops the middle",
+  "doc_url": "https://code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings",
+  "notes": "Docs, 'MCP output limits and warnings': 'when a tool returns a result marked isError: true, Claude receives the result's text as the tool's error message. Error text longer than about 11,000 characters keeps only its first 5,000 and last 5,000 characters, with a marker between them that says how many characters were removed.' The fixture builds a 20,000-character error whose first, middle and last characters are three markers the scenario planted, so the window is proven on both edges and in the hole -- the head-and-tail shape bash-failed-output-keeps-head-and-tail pins for Bash, on the path that reports an MCP failure.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__fail"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the fail tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__fail"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_errbig_1",
+            "name": "mcp__bench__fail",
+            "input": {
+              "chars": 20000,
+              "head": "BENCH-ERRHEAD-1D7A",
+              "mid": "BENCH-ERRMID-4F09",
+              "tail": "BENCH-ERRTAIL-6B3C"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It failed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_errbig_1",
+      "is_error": true,
+      "content_contains": "BENCH-ERRHEAD-1D7A"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_errbig_1",
+      "content_contains": "BENCH-ERRTAIL-6B3C"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_errbig_1",
+      "content_not_contains": "BENCH-ERRMID-4F09"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

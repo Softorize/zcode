@@ -1,0 +1,58 @@
+{
+ "id": "slash-feedback-saved",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/feedback"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "type",
+   "text": "4"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "note",
+   "quiet": 1.5
+  },
+  {
+   "op": "type",
+   "text": "fast"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "saved",
+   "quiet": 1.5
+  }
+ ]
+}

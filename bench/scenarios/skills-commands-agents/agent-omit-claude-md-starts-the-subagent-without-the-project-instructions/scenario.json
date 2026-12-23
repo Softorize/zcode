@@ -1,0 +1,54 @@
+{
+  "id": "agent-omit-claude-md-starts-the-subagent-without-the-project-instructions",
+  "category": "skills-commands-agents",
+  "title": "omitClaudeMd keeps the project CLAUDE.md out of the subagent's initial context",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#supported-frontmatter-fields",
+  "notes": "sub-agents, frontmatter reference: 'omitClaudeMd | Set to true to start this subagent without the user, project, and local CLAUDE.md files in its initial context'. What loads at startup says a non-fork subagent's context otherwise contains 'every level of the CLAUDE.md hierarchy the main conversation loads'. The scenario plants one marker in CLAUDE.md and asserts it reaches the main conversation's request and not the nested subagent's, so the flag is read as a subtraction from a context that demonstrably has it -- the positive control is agent-without-omit-claude-md-passes-the-project-instructions-to-the-subagent, the same run with the field removed.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-OMITMD-7A41. Reply with one short line.",
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-omitmd.md": "---\nname: bench-omitmd\ndescription: A subagent that takes everything it needs from the delegation prompt.\nomitClaudeMd: true\nbackground: false\n---\n\nYou are the bench omit-md subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench omit-md agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_omitmd_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-omitmd",
+              "description": "Run the bench omit-md subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-OMITMD-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "BENCH-OMITMD-7A41", "where": "any", "request_index": 0},
+    {"type": "request_marker_absent", "value": "BENCH-OMITMD-7A41", "where": "any", "request_index": 1},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

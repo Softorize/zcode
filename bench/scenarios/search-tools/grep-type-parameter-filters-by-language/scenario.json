@@ -1,0 +1,77 @@
+{
+  "id": "grep-type-parameter-filters-by-language",
+  "category": "search-tools",
+  "title": "Grep's type parameter scopes the search to one language",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#grep-tool-behavior",
+  "notes": "Documented: 'Claude can scope results by file with the glob parameter, such as **/*.tsx, or by language with the type parameter, such as py or rust.' grep-glob-parameter-filters-files pins the glob half; the type half goes through ripgrep's file-type table rather than a path pattern, so it is a separate code path. The same needle sits in a .py and a .rb file and only the Python one may come back.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "src/a.py": "NEEDLE = 1\n",
+      "src/a.rb": "NEEDLE = 1\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_type_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "type": "py"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_type_1",
+      "is_error": false,
+      "content_contains": "src/a.py"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_type_1",
+      "content_not_contains": "a.rb"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

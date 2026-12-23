@@ -1,0 +1,98 @@
+{
+  "id": "taskcreated-hook-exit2-blocks-the-task",
+  "category": "hooks",
+  "title": "A TaskCreated hook exiting 2 blocks the task and returns its stderr to the model",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, TaskCreated: the event 'Runs when a task is being created via the TaskCreate tool', its payload carries task_subject, and 'A TaskCreated hook can block the creation with exit code 2 ... Claude Code deletes the task and returns your message to Claude as the tool's error ... Claude Code returns the stderr text as the message.' --allowedTools TaskCreate is the documented way to opt a session into the task-tracking tools and to pre-approve the call, so the refusal in the tool_result can only be the hook's. The marker in the error is the hook script's own string.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "TaskCreated": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/task-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "task-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/taskcreated.json\"\nprintf 'TASKBLOCK-5C10 tasks need a ticket number\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Open a task for the refactor.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList",
+      "--allowedTools",
+      "TaskCreate"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "TaskCreate"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_task1",
+            "name": "TaskCreate",
+            "input": {
+              "subject": "Refactor the parser",
+              "description": "Split the parser into a lexer and a parser."
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Blocked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "taskcreated.json",
+      "contains": "TaskCreated"
+    },
+    {
+      "type": "file_contains",
+      "path": "taskcreated.json",
+      "value": "Refactor the parser"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_task1",
+      "is_error": true,
+      "content_contains": "TASKBLOCK-5C10"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

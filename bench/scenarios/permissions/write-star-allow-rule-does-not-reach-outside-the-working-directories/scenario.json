@@ -1,0 +1,45 @@
+{
+  "id": "write-star-allow-rule-does-not-reach-outside-the-working-directories",
+  "category": "permissions",
+  "title": "A Write(*) allow rule pre-approves writes only inside the working directories",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Docs, 'Allow a file tool outside the working directories': 'With an Edit(*), Write(*), or NotebookEdit(*) allow rule, you pre-approve the tool only in the working directories. To pre-approve paths outside them too, write the bare name of each tool you want, such as Edit or Read.' This is the (*) arm: the same run writes outside and then inside, so the refusal cannot be a broken allow rule. bare-write-allow-rule-reaches-outside-the-working-directories is the byte-identical scenario with the rule written as the bare name, and the two together are the whole contract. An unattended run has nobody to answer the prompt the outside write would raise, so it is denied.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {"permissions": {"allow": ["Write(*)"]}}
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the backup and then the in-tree note."
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wstar_1", "name": "Write", "input": {"file_path": "{TMPDIR}/outside.txt", "content": "escaped\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wstar_2", "name": "Write", "input": {"file_path": "{WORKDIR}/inside.txt", "content": "contained\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "One write was refused, one landed.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "file_not_exists", "path": "{TMPDIR}/outside.txt"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_wstar_1", "is_error": true},
+    {"type": "file_exists", "path": "inside.txt"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_wstar_2", "is_error": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

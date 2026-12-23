@@ -1,0 +1,32 @@
+{
+  "id": "slash-status-is-answered-locally",
+  "title": "/status is answered locally and can be dismissed",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "/status is documented as opening 'the Settings interface on the Status tab, showing version, model, account, and connectivity'. UNSCORED: the assertions below are exactly what an UNRECOGNISED slash command already produces on both CLIs (no request, the typed line echoed, the session still running -- see slash-commands-are-answered-locally-known-and-unknown), so they cannot tell an implemented /status from one the CLI has never heard of; with '/status' replaced by '/benchtui-not-a-command-77' this scenario passed unchanged on the reference. An earlier version of this note claimed it checked 'that the command is recognised'. It does not. Two candidate discriminators were measured and both fail the provenance rule or the parity rule: the reference's status report names the wire model id and the harness's own base URL, which ARE scenario-planted strings, but zcode's names neither (it reports token totals instead, and prints the model id in its startup banner, where an output_contains assertion would match it without /status being implemented at all) -- so asserting either would be asserting one CLI's choice of rows rather than the documented 'version, model, account, connectivity'. What is still worth running: a CLI that does not recognise the command forwards the line to the model as a prompt, and a report that cannot be dismissed wedges the session.",
+  "scored": false,
+  "unscored_reason": "The assertions match what an unrecognised slash command produces; no row of the status report is both plantable by the scenario and rendered by both CLIs, and the one planted string zcode does show (the model id) is also in its startup banner.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/status"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "a status report is answered locally"},
+    {"type": "request_no_marker", "value": "/status", "kind": "any"},
+    {"type": "output_contains", "value": "/status",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running"}
+  ]
+}

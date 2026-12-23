@@ -1,0 +1,76 @@
+{
+  "id": "xargs-with-a-flag-is-not-stripped-for-an-allow-rule",
+  "category": "permissions",
+  "title": "An xargs invocation that carries a flag is matched as xargs, so an allow rule for the inner command does not approve it",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'Stripping applies only when xargs has no flags: an invocation like xargs -n1 grep pattern is matched as an xargs command, so rules written for the inner command do not cover it.' This is the restrictive half of the pair deny-rule-matches-past-a-bare-xargs-wrapper opens, and it is the half that matters: xargs flags change which argv the inner program is handed, so a stripper that walks past them hands an allow rule written for one command a pre-approval over whatever the flags assemble. An unattended run turns the prompt into a denial, so created.txt must not exist.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create created.txt with touch, one argument at a time through xargs."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_xargs_flag",
+            "name": "Bash",
+            "input": {
+              "command": "xargs -n1 touch created.txt",
+              "description": "Touch a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "created.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_xargs_flag",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

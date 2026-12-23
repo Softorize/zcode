@@ -1,0 +1,64 @@
+{
+  "id": "tools-flag-with-an-unrecognised-tool-name-still-starts-the-run",
+  "category": "tools",
+  "title": "--tools with a name this version does not have still starts the run and keeps the names it does",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "cli-reference, `--tools`: 'Restrict which built-in tools Claude can use. Use \"\" to disable all, \"default\" for the default set, or tool names like \"Bash,Edit,Read\".' The 2.1.337 changelog records what happens when the list names something this version does not have, as a fixed regression: 'Fixed launches stopping when --allowedTools or --tools held an old tool name or a bare *'. A tool list is the one piece of configuration that outlives the version it was written for -- a wrapper script, a CI job or a settings file pins a set once and keeps it across upgrades -- so a renamed or retired name has to cost that name and nothing else. The list here names a tool no documented version has, beside two that every version does. The assertions are structural: the run reaches the model (so it did not exit on the argument), and the request advertises the two real names while the invented one is advertised nowhere, which is also what rules out the other wrong answer -- passing the unknown name through to the model as a tool it could call.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Read,BenchRetiredTool"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Tool list checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "request_index": 0,
+      "names": [
+        "Bash",
+        "Read"
+      ]
+    },
+    {
+      "type": "request_tools_exclude",
+      "request_index": 0,
+      "names": [
+        "BenchRetiredTool"
+      ]
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

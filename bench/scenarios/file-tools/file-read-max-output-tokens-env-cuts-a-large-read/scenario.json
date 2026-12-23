@@ -1,0 +1,47 @@
+{
+  "id": "file-read-max-output-tokens-env-cuts-a-large-read",
+  "category": "file-tools",
+  "title": "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS bounds how much of a file one Read returns",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS | Override the default token limit for file reads, which is 25,000 tokens. Useful when you need to read larger files in full.' The file here is well inside Read's 2,000-line and 256 KB limits and inside the 25,000-token default, so the only thing that can cut it is the variable; with the budget set to 40 tokens the head must arrive and the tail must not. Both markers are strings this scenario wrote. read-refuses-a-file-over-256-kb and read-allow-large-reads-a-file-over-256-kb cover the byte limits; the token budget an operator shrinks to protect a small context window had no coverage.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "big.txt": {"copy": "big.txt"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read big.txt.",
+    "env": {
+      "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "40"
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_readcap_1", "name": "Read",
+           "input": {"file_path": "{WORKDIR}/big.txt"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Read bounded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_readcap_1",
+     "is_error": false, "content_contains": "BENCH-READCAP-HEAD-4A71",
+     "content_not_contains": "BENCH-READCAP-TAIL-9D02"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

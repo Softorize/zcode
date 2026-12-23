@@ -1,0 +1,34 @@
+{
+  "id": "large-bracketed-paste-arrives-as-one-prompt",
+  "title": "A large multi-line paste arrives as one prompt, whole",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Sent the way a terminal really delivers a paste: one write wrapped in the bracketed-paste markers, not thirty keystrokes. Both CLIs replace a big paste with a short placeholder on the SCREEN, which is fine and is why nothing here is asserted about the screen; what must hold is on the wire. One request, not thirty, and the first and last lines of the block both present -- a CLI that split on the newlines would send the first line alone and leave the rest in the input, and one that truncated would drop the tail.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-GOT-THE-PASTE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "paste", "text": "BENCHTUI-PASTE-HEAD-01 keep this line\nfiller line 02 aaaaaaaaaaaaaaaaaaaaaaaaaa\nfiller line 03 bbbbbbbbbbbbbbbbbbbbbbbbbb\nfiller line 04 cccccccccccccccccccccccccc\nfiller line 05 dddddddddddddddddddddddddd\nfiller line 06 eeeeeeeeeeeeeeeeeeeeeeeeee\nfiller line 07 ffffffffffffffffffffffffff\nfiller line 08 gggggggggggggggggggggggggg\nfiller line 09 hhhhhhhhhhhhhhhhhhhhhhhhhh\nfiller line 10 iiiiiiiiiiiiiiiiiiiiiiiiii\nfiller line 11 jjjjjjjjjjjjjjjjjjjjjjjjjj\nfiller line 12 kkkkkkkkkkkkkkkkkkkkkkkkkk\nfiller line 13 llllllllllllllllllllllllll\nfiller line 14 mmmmmmmmmmmmmmmmmmmmmmmmmm\nfiller line 15 nnnnnnnnnnnnnnnnnnnnnnnnnn\nfiller line 16 oooooooooooooooooooooooooo\nfiller line 17 pppppppppppppppppppppppppp\nfiller line 18 qqqqqqqqqqqqqqqqqqqqqqqqqq\nfiller line 19 rrrrrrrrrrrrrrrrrrrrrrrrrr\nfiller line 20 ssssssssssssssssssssssssss\nfiller line 21 tttttttttttttttttttttttttt\nfiller line 22 uuuuuuuuuuuuuuuuuuuuuuuuuu\nfiller line 23 vvvvvvvvvvvvvvvvvvvvvvvvvv\nfiller line 24 wwwwwwwwwwwwwwwwwwwwwwwwww\nfiller line 25 xxxxxxxxxxxxxxxxxxxxxxxxxx\nfiller line 26 yyyyyyyyyyyyyyyyyyyyyyyyyy\nfiller line 27 zzzzzzzzzzzzzzzzzzzzzzzzzz\nfiller line 28 AAAAAAAAAAAAAAAAAAAAAAAAAA\nfiller line 29 BBBBBBBBBBBBBBBBBBBBBBBBBB\nBENCHTUI-PASTE-TAIL-30 keep this line too"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-GOT-THE-PASTE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "a paste is one prompt, however many newlines it holds"},
+    {"type": "request_marker", "value": "BENCHTUI-PASTE-HEAD-01", "where": "messages"},
+    {"type": "request_marker", "value": "BENCHTUI-PASTE-TAIL-30", "where": "messages",
+     "because": "the block must arrive whole, not truncated"},
+    {"type": "process_running"}
+  ]
+}

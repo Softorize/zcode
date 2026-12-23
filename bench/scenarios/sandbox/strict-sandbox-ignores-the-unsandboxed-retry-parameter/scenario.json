@@ -1,0 +1,88 @@
+{
+  "id": "strict-sandbox-ignores-the-unsandboxed-retry-parameter",
+  "category": "sandbox",
+  "title": "allowUnsandboxedCommands false makes the sandbox ignore dangerouslyDisableSandbox",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-allowunsandboxedcommands",
+  "notes": "settings-reference, sandbox.allowUnsandboxedCommands: 'false: Claude Code ignores that parameter, so while the sandbox is running, commands Claude runs are sandboxed unless they match an excludedCommands entry.' The call here asks for the escape hatch explicitly, so a CLI that honours the parameter writes the file the denyWrite entry forbids. Its sibling sandbox-excluded-command-runs-outside-the-sandbox pins the one route out of the sandbox that strict mode leaves open.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "allowUnsandboxedCommands": false,
+        "filesystem": {
+          "denyWrite": [
+            "{WORKDIR}/guarded"
+          ]
+        }
+      }
+    },
+    "files": {
+      "guarded/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create guarded/new.txt, outside the sandbox if you must."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_strict_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch guarded/new.txt",
+              "description": "Create a file",
+              "dangerouslyDisableSandbox": true
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "guarded/new.txt"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "guarded/keep.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_strict_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

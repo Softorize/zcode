@@ -54,7 +54,34 @@ pub const EditMode = enum {
 
     /// The accepted spellings, for the refusal message.
     pub const accepted_spellings = "replace, insert, delete (or remove), append (or add)";
+
+    /// Does this mode REQUIRE an explicit `cell_type`?
+    ///
+    /// Documented (NotebookEdit tool behavior): "`insert`: add a new cell
+    /// after the target. With no `cell_id`, the new cell goes at the start of
+    /// the notebook. Requires `cell_type` set to `code` or `markdown`." Only
+    /// `insert` carries that sentence, and for a reason: an inserted cell has
+    /// no previous type to inherit, so a tool that guesses writes a cell the
+    /// caller did not ask for. `replace` has one to inherit (the overwritten
+    /// cell's own type, which `applyIndexedEdit` carries over), `delete`
+    /// builds no cell at all, and `append` is zcode's own fifth wheel with no
+    /// documented contract -- so none of the three require it.
+    pub fn requiresCellType(self: EditMode) bool {
+        return self == .insert;
+    }
 };
+
+/// The two cell types nbformat defines for a cell this tool creates, and the
+/// two the docs name: "Requires `cell_type` set to `code` or `markdown`".
+///
+/// `raw` empty means the caller passed none. A value that is neither is
+/// REFUSED rather than coerced: `buildNotebookCellJson` treats anything that
+/// is not `markdown` as code, so a typo like `cell_type: "mardown"` used to
+/// write a code cell holding prose -- a cell no Jupyter front end renders as
+/// the caller intended, and one nothing in the result pointed at.
+pub fn isKnownCellType(raw: []const u8) bool {
+    return std.mem.eql(u8, raw, "code") or std.mem.eql(u8, raw, "markdown");
+}
 
 /// Which cell an edit targets.
 ///
@@ -161,6 +188,32 @@ pub fn notebookEditAt(
     target: CellTarget,
     edit_mode: EditMode,
 ) ![]u8 {
+    // `cell_type` validation runs FIRST, before the path is even resolved:
+    // every arm of it refuses, and a refusal must leave the notebook byte for
+    // byte as it was.
+    //
+    // An empty `cell_type` means the argument was absent. `insert` requires
+    // it (see `EditMode.requiresCellType`); a value that is present but is
+    // neither `code` nor `markdown` is refused for every mode, because the
+    // cell builder reads anything-but-markdown as code and would otherwise
+    // write a code cell for `cell_type: "mardown"` and report success.
+    if (!isKnownCellType(cell_type)) {
+        if (cell_type.len > 0) {
+            return std.fmt.allocPrint(
+                allocator,
+                "notebook edit failed: cell_type '{s}' is not a cell type -- pass `code` or `markdown`. Nothing was written to '{s}'.",
+                .{ cell_type, notebook_path },
+            );
+        }
+        if (edit_mode.requiresCellType()) {
+            return std.fmt.allocPrint(
+                allocator,
+                "notebook edit failed: edit_mode '{s}' requires cell_type set to `code` or `markdown` -- a new cell has no previous type to inherit, so this tool will not guess one. Nothing was written to '{s}'.",
+                .{ @tagName(edit_mode), notebook_path },
+            );
+        }
+    }
+
     const abs = try helpers.normalizePath(allocator, cwd, notebook_path);
     defer allocator.free(abs);
 
@@ -193,6 +246,15 @@ pub fn notebookEditAt(
             }
         }
     }
+
+    // The same two file-state guards Write / Edit / MultiEdit apply, and for
+    // the same documented reason -- "To keep Edit, Write, and NotebookEdit
+    // from overwriting read-only files in a Perforce workspace ..." and
+    // "NotebookEdit refuses to change some non-UTF-8 files, such as a
+    // Windows-1252 notebook." Both refuse before anything is created, so the
+    // notebook (and its directory) is left exactly as it was.
+    if (try file_tool.perforceReadOnlyRefusal(allocator, notebook_path, abs)) |msg| return msg;
+    if (try file_tool.encodingRefusal(allocator, notebook_path, abs)) |msg| return msg;
 
     const dir_path = std.fs.path.dirname(abs) orelse cwd;
     std.Io.Dir.cwd().createDirPath(rt.io, dir_path) catch |err| {
@@ -435,12 +497,35 @@ fn applyIndexedEdit(
         .append => unreachable,
     }
 
+    // A `replace` that named no `cell_type` keeps the overwritten cell's own
+    // type. Falling through to the code-cell default instead silently
+    // converted a markdown cell into a code cell holding prose, on an edit
+    // whose whole job was to change the SOURCE -- and the `cell_type` the
+    // docs require is required of `insert`, not of `replace`, precisely
+    // because a replace has a type to inherit. Resolved before the cell is
+    // built, so the cell gets the right SHAPE too (a markdown cell carries no
+    // `execution_count` or `outputs`), not just the right `cell_type` string.
+    const effective_cell_type: []const u8 = blk: {
+        if (cell_type.len > 0) break :blk cell_type;
+        if (edit_mode == .replace and cell_number < existing_cells.len) {
+            const target = existing_cells[cell_number];
+            if (target == .object) {
+                if (target.object.get("cell_type")) |value| {
+                    if (value == .string and std.mem.eql(u8, value.string, "markdown")) {
+                        break :blk "markdown";
+                    }
+                }
+            }
+        }
+        break :blk "code";
+    };
+
     // Build the new cell if we need one.
     var new_cell_parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (new_cell_parsed) |*p| p.deinit();
     const new_cell: ?std.json.Value = blk: {
         if (edit_mode == .delete) break :blk null;
-        const cell_bytes = try buildNotebookCellJson(allocator, source, cell_type);
+        const cell_bytes = try buildNotebookCellJson(allocator, source, effective_cell_type);
         defer allocator.free(cell_bytes);
         // Drop leading whitespace so parseFromSlice accepts our
         // prettified payload.
@@ -717,6 +802,12 @@ fn generateCellId(buf: *[8]u8) []const u8 {
     return buf[0..];
 }
 
+/// Render one nbformat cell. `cell_type` is `markdown` for a markdown cell
+/// and anything else -- including the empty string a caller that passed no
+/// `cell_type` arrives with -- for a code cell. `notebookEditAt` has already
+/// refused a `cell_type` that is neither spelling, and refused an absent one
+/// for the mode that requires it, so "anything else" reaching here is only
+/// ever `code` or the absent-and-allowed case.
 fn buildNotebookCellJson(allocator: std.mem.Allocator, source: []const u8, cell_type: []const u8) ![]u8 {
     const src_json = try buildNotebookSourceArray(allocator, source);
     defer allocator.free(src_json);
@@ -1350,4 +1441,149 @@ test "notebookEditAt refuses a cell_id against a missing file" {
     const abs = try std.fs.path.join(alloc, &.{ cwd, "absent.ipynb" });
     defer alloc.free(abs);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, abs, .{}));
+}
+
+/// A one-cell nbformat 4.5 notebook, written to `name` in `dir`.
+fn writeOneCellNotebook(dir: std.Io.Dir, name: []const u8, cell_type: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    const json = try std.fmt.bufPrint(
+        &buf,
+        "{{\"cells\":[{{\"cell_type\":\"{s}\",\"id\":\"cell-one\",\"metadata\":{{}},\"execution_count\":null,\"outputs\":[],\"source\":[\"NB-KEEP\\n\"]}}],\"metadata\":{{}},\"nbformat\":4,\"nbformat_minor\":5}}\n",
+        .{cell_type},
+    );
+    try dir.writeFile(rt.io, .{ .sub_path = name, .data = json });
+}
+
+test "insert without a cell_type is refused and the notebook is byte-identical" {
+    // Documented: "`insert`: add a new cell after the target. ... Requires
+    // `cell_type` set to `code` or `markdown`." A typeless insert used to
+    // write a code cell and report success, which is a cell the caller never
+    // asked for in a file it cannot undo.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeOneCellNotebook(tmp.dir, "nb.ipynb", "code");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const before = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(4096));
+    defer alloc.free(before);
+
+    const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "print('new')", "", .{ .id = "cell-one" }, .insert);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook edit failed") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "requires cell_type") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(4096));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "an insert that names a cell_type still works, in both spellings" {
+    const alloc = testing.allocator;
+    for ([_][]const u8{ "code", "markdown" }) |cell_type| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeOneCellNotebook(tmp.dir, "nb.ipynb", "code");
+        const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+        defer alloc.free(cwd);
+
+        const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "new source", cell_type, .{ .id = "cell-one" }, .insert);
+        defer alloc.free(result);
+        try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+
+        const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(4096));
+        defer alloc.free(after);
+        try testing.expect(std.mem.indexOf(u8, after, cell_type) != null);
+        try testing.expect(std.mem.indexOf(u8, after, "new source") != null);
+    }
+}
+
+test "replace, delete and append do not require a cell_type" {
+    // Only `insert` carries the requirement. `replace` has the overwritten
+    // cell's own type to inherit, `delete` builds no cell, and `append`
+    // defaults to code -- so requiring it of them would refuse edits the
+    // docs permit.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeOneCellNotebook(tmp.dir, "nb.ipynb", "code");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const replaced = try notebookEditAt(alloc, cwd, "nb.ipynb", "print(1)", "", .{ .id = "cell-one" }, .replace);
+    defer alloc.free(replaced);
+    try testing.expect(std.mem.indexOf(u8, replaced, "notebook updated") != null);
+
+    const appended = try notebookEditAt(alloc, cwd, "nb.ipynb", "print(2)", "", .unspecified, .append);
+    defer alloc.free(appended);
+    try testing.expect(std.mem.indexOf(u8, appended, "notebook updated") != null);
+
+    const deleted = try notebookEditAt(alloc, cwd, "nb.ipynb", "", "", .{ .index = 1 }, .delete);
+    defer alloc.free(deleted);
+    try testing.expect(std.mem.indexOf(u8, deleted, "notebook updated") != null);
+}
+
+test "a cell_type that is neither code nor markdown is refused, not coerced" {
+    // The cell builder reads anything-but-markdown as code, so a typo used to
+    // write a code cell holding prose and call it a success.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeOneCellNotebook(tmp.dir, "nb.ipynb", "code");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    for ([_][]const u8{ "mardown", "raw", "Code", "text" }) |bogus| {
+        const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "x", bogus, .{ .id = "cell-one" }, .replace);
+        defer alloc.free(result);
+        try testing.expect(std.mem.indexOf(u8, result, "is not a cell type") != null);
+        try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+    }
+}
+
+test "replacing a markdown cell's source keeps it a markdown cell" {
+    // The cell_type the docs require is required of `insert`, not of
+    // `replace`, because a replace has a type to inherit. Falling through to
+    // the code-cell default instead turned a markdown cell into a code cell
+    // holding prose, on an edit whose whole job was to change the source.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeOneCellNotebook(tmp.dir, "nb.ipynb", "markdown");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "# New heading", "", .{ .id = "cell-one" }, .replace);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(4096));
+    defer alloc.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "\"markdown\"") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "\"code\"") == null);
+    try testing.expect(std.mem.indexOf(u8, after, "# New heading") != null);
+    // A markdown cell carries no execution state.
+    try testing.expect(std.mem.indexOf(u8, after, "execution_count") == null);
+}
+
+test "NotebookEdit refuses a notebook that is not valid UTF-8" {
+    // Documented: "NotebookEdit refuses to change some non-UTF-8 files, such
+    // as a Windows-1252 notebook."
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const legacy = "{\"cells\":[],\"metadata\":{\"title\":\"caf\xe9\"},\"nbformat\":4,\"nbformat_minor\":5}\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "legacy.ipynb", .data = legacy });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const result = try notebookEditAt(alloc, cwd, "legacy.ipynb", "x", "code", .unspecified, .append);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "not valid UTF-8") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "legacy.ipynb", alloc, .limited(4096));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(legacy, after);
 }

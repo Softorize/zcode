@@ -1,0 +1,119 @@
+{
+  "id": "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately",
+  "category": "hooks",
+  "title": "The same hook handler in a settings file and in a plugin runs twice, not once",
+  "doc_url": "https://code.claude.com/docs/en/hooks#hook-handler-fields",
+  "notes": "hooks.md, 'Hook handler fields': 'If you define the same handler in more than one settings file, it runs once. A plugin's or skill's copy of the same handler stays separate.' The settings-file half is pinned by same-hook-handler-in-two-settings-files-runs-once; this is the other half, and the two have to hold together, because the de-duplication key cannot be the command string alone. One handler, declared once in user settings and once in the plugin's hooks/hooks.json, appends one byte per run, so the file length is the count.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/count.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "count.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'x' >> \"{WORKDIR}/count.txt\"\nexit 0\n"
+      },
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchtwice",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Write",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "{WORKDIR}/count.sh"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_twice_1",
+            "name": "Write",
+            "input": {
+              "file_path": "notes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "count.txt",
+      "value": "xx",
+      "strip": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

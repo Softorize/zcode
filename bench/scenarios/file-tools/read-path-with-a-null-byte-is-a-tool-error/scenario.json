@@ -1,0 +1,45 @@
+{
+  "id": "read-path-with-a-null-byte-is-a-tool-error",
+  "category": "file-tools",
+  "title": "A Read whose path carries a null byte fails as a tool error and the turn continues",
+  "doc_url": "https://code.claude.com/docs/en/errors#path-cannot-contain-null-bytes",
+  "notes": "errors: 'A file tool call's path or pattern argument contained a null byte, which file systems and search tools can't accept. Read, Write, Edit, NotebookEdit, Glob, and Grep check for this ... The tool call fails, Claude sees the error, and the turn continues.' The behaviour that matters is the second sentence: 'Before v2.1.281, a null byte in a Read, Write, Edit, or NotebookEdit path ended the whole turn with an error ... and the tool never ran', so the contract is specifically that the failure is scoped to the one call. The seed file is real and readable, so only the null byte can make the call fail, and the following turn has to still reach the model.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "seed.txt": "BENCH-NULLBYTE-SEED-8C14\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the seed file, then reply."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_nul_1", "name": "Read",
+           "input": {"file_path": "{WORKDIR}/seed.txt\u0000extra"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Null byte rejected.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_nul_1", "is_error": true,
+     "content_not_contains": "BENCH-NULLBYTE-SEED-8C14"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

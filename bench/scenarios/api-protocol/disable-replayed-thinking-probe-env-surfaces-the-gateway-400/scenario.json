@@ -1,0 +1,85 @@
+{
+  "id": "disable-replayed-thinking-probe-env-surfaces-the-gateway-400",
+  "category": "api-protocol",
+  "title": "CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1 surfaces an unrecognised gateway 400 instead of replaying the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE: 'Except on a direct connection to the Claude API, Claude Code can retry a request twice after a 400 or 422 that it doesn't recognize. The first retry is unchanged, and the second omits the thinking blocks from earlier turns. Set to 1 to turn off both retries. Requires Claude Code v2.1.334 or later.' llm-gateway-protocol adds the operator's reason for setting it -- 'for example because your gateway rejects requests itself under a content policy' -- and the consequence: 'With the retries disabled, a conversation that the second retry would have recovered keeps failing.' This is the opt-out arm of unrecognised-gateway-400-is-retried-then-sent-without-earlier-thinking: the first turn plants a thinking block beside its tool_use, and from the second main-loop request on the gateway answers nothing but an unrecognisable 400. What the assertions pin is the probe's one documented signature -- the retry that 'omits the thinking blocks from earlier turns' -- and not a request count, because llm-gateway-protocol says other retries of the same body may still follow an unrecognised 400 ('Another retry of the same request can follow, such as the retry without tool search'), and those are a different mechanism that this variable says nothing about. So the discriminator is the LAST request the gateway sees: with the probe armed it is the stripped one, and with the probe off every replay still carries the blocks, however many a CLI chooses to send. The repeated fault means the turn cannot recover either way, so the exit code is the same for both arms and cannot stand in for the real difference. The count is still bounded, loosely, so that turning the probe off cannot turn into an unbounded replay.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Think about it, then echo the marker.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "thinking": "Deciding which command to run.",
+        "text": "Echoing now.",
+        "tool_use": [
+          {
+            "id": "toolu_probe_off_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-PROBE-OFF",
+              "description": "echo a marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "http_error",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "message": "bench gateway refused this request",
+        "repeat": 8
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 1
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 9
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "assistant",
+      "block_type": "thinking",
+      "min": 1
+    },
+    {
+      "type": "request_block",
+      "request_index": -1,
+      "role": "assistant",
+      "block_type": "thinking",
+      "min": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

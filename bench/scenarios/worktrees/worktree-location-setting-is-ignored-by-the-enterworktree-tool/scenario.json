@@ -1,0 +1,111 @@
+{
+  "id": "worktree-location-setting-is-ignored-by-the-enterworktree-tool",
+  "category": "worktrees",
+  "title": "worktree.location does not move a worktree the EnterWorktree tool creates",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#worktree-location",
+  "notes": "settings-reference, worktree.location: 'Choose the folder on a remote machine where Desktop SSH sessions create their worktrees, instead of <project-root>/.claude/worktrees/. Only the desktop app reads this key: --worktree, the EnterWorktree tool, isolated subagents, and background sessions ignore it.' A key that silently moved every worktree would break the two documented permission rules written against .claude/worktrees/ -- tools-reference says a path outside it prompts for approval, and from inside a worktree the target 'must be under .claude/worktrees/ of the session's repository' -- so the scope of this key is a security boundary, not a convenience. The assertion pair is the point: the worktree appears in the documented place and nothing appears under the configured folder.",
+  "timeout_sec": 150,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "EnterWorktree",
+          "Read",
+          "Write"
+        ]
+      },
+      "worktree": {
+        "location": "{TMPDIR}/elsewhere"
+      }
+    },
+    "files": {
+      "tracked.txt": "BENCH-WTLOC-TRACKED-8F62\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Commit the checkout, then work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash",
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtloc_1",
+            "name": "Bash",
+            "input": {
+              "command": "git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m init",
+              "description": "Prepare the repository"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtloc_2",
+            "name": "EnterWorktree",
+            "input": {
+              "name": "benchwt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Working in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtloc_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtloc_2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/tracked.txt",
+      "value": "BENCH-WTLOC-TRACKED-8F62"
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{TMPDIR}/elsewhere/**/tracked.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

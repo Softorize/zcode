@@ -288,7 +288,44 @@ pub fn createForSessionImpl(
         return null;
     }
 
+    // The snapshot was written by the user's shell, but every command is
+    // run by /bin/sh, which sources it first. A zsh function whose name is
+    // not a POSIX identifier (`add-zle-hook-widget`, anything with a hyphen)
+    // is a FATAL error there: the shell exits 2 before the command runs, so
+    // every Bash call in the session fails with no output. A snapshot that
+    // /bin/sh cannot take is worse than none.
+    if (!sourceableByCommandShell(allocator, snapshot_path)) {
+        cleanup(allocator, snapshot_path);
+        allocator.free(snapshot_path);
+        return null;
+    }
+
     return snapshot_path;
+}
+
+/// The shell every tool command runs under.
+pub const COMMAND_SHELL: []const u8 = "/bin/sh";
+
+/// True when `COMMAND_SHELL` can source `snapshot_path` and carry on. Run
+/// once per session, right after the capture. Anything but a clean exit --
+/// a fatal error in the sourced file, a timeout, a path that cannot be
+/// quoted -- counts as "no".
+pub fn sourceableByCommandShell(allocator: std.mem.Allocator, snapshot_path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, snapshot_path, '\'') != null) return false;
+    const probe = std.fmt.allocPrint(allocator, ". '{s}' >/dev/null 2>&1; exit 0", .{snapshot_path}) catch return false;
+    defer allocator.free(probe);
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &[_][]const u8{ COMMAND_SHELL, "-c", probe },
+        .stdout_limit = .limited(CAPTURE_BUFFER_LIMIT),
+        .stderr_limit = .limited(CAPTURE_BUFFER_LIMIT),
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = SNAPSHOT_CREATION_TIMEOUT_NS }, .clock = .awake } },
+    }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    return switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
 }
 
 /// Delete the snapshot file (best-effort). Safe to call with a path that no
@@ -470,4 +507,22 @@ fn commandExists(name: []const u8) bool {
         .exited => |code| code == 0,
         else => false,
     };
+}
+
+test "a snapshot /bin/sh cannot source is rejected, one it can is kept" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // A function name with a hyphen is legal zsh and fatal in POSIX sh.
+    const bad = try std.fs.path.join(testing.allocator, &.{ dir, "bad.sh" });
+    defer testing.allocator.free(bad);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "bad.sh", .data = "add-zle-hook-widget () {\n  :\n}\n" });
+    try testing.expect(!sourceableByCommandShell(testing.allocator, bad));
+
+    const good = try std.fs.path.join(testing.allocator, &.{ dir, "good.sh" });
+    defer testing.allocator.free(good);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "good.sh", .data = "greet () {\n  echo hi\n}\nalias ll='ls -l'\n" });
+    try testing.expect(sourceableByCommandShell(testing.allocator, good));
 }

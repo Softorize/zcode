@@ -1,0 +1,200 @@
+{
+  "id": "glob-results-are-capped-at-one-hundred-files",
+  "category": "search-tools",
+  "title": "Glob returns at most 100 paths when more files match",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-patterns-and-results",
+  "notes": "tools-reference, 'Glob patterns and results': 'Results are sorted by modification time and capped at 100 files. If the cap is hit, Claude sees a truncation flag in the result and can narrow the pattern.' glob-sorted-by-modification-time pins the ordering half of that sentence and nothing pinned the cap, so a CLI that streams every match back is indistinguishable here from one that bounds the result -- and the cap is the only thing standing between a monorepo-wide pattern and a context window spent on paths. 120 files match, and the assertion counts the matching file names in the result rather than reading any of the tool's own prose, so the truncation wording stays out of the expectation.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "glob-cap-001.txt": "line 1\n",
+      "glob-cap-002.txt": "line 2\n",
+      "glob-cap-003.txt": "line 3\n",
+      "glob-cap-004.txt": "line 4\n",
+      "glob-cap-005.txt": "line 5\n",
+      "glob-cap-006.txt": "line 6\n",
+      "glob-cap-007.txt": "line 7\n",
+      "glob-cap-008.txt": "line 8\n",
+      "glob-cap-009.txt": "line 9\n",
+      "glob-cap-010.txt": "line 10\n",
+      "glob-cap-011.txt": "line 11\n",
+      "glob-cap-012.txt": "line 12\n",
+      "glob-cap-013.txt": "line 13\n",
+      "glob-cap-014.txt": "line 14\n",
+      "glob-cap-015.txt": "line 15\n",
+      "glob-cap-016.txt": "line 16\n",
+      "glob-cap-017.txt": "line 17\n",
+      "glob-cap-018.txt": "line 18\n",
+      "glob-cap-019.txt": "line 19\n",
+      "glob-cap-020.txt": "line 20\n",
+      "glob-cap-021.txt": "line 21\n",
+      "glob-cap-022.txt": "line 22\n",
+      "glob-cap-023.txt": "line 23\n",
+      "glob-cap-024.txt": "line 24\n",
+      "glob-cap-025.txt": "line 25\n",
+      "glob-cap-026.txt": "line 26\n",
+      "glob-cap-027.txt": "line 27\n",
+      "glob-cap-028.txt": "line 28\n",
+      "glob-cap-029.txt": "line 29\n",
+      "glob-cap-030.txt": "line 30\n",
+      "glob-cap-031.txt": "line 31\n",
+      "glob-cap-032.txt": "line 32\n",
+      "glob-cap-033.txt": "line 33\n",
+      "glob-cap-034.txt": "line 34\n",
+      "glob-cap-035.txt": "line 35\n",
+      "glob-cap-036.txt": "line 36\n",
+      "glob-cap-037.txt": "line 37\n",
+      "glob-cap-038.txt": "line 38\n",
+      "glob-cap-039.txt": "line 39\n",
+      "glob-cap-040.txt": "line 40\n",
+      "glob-cap-041.txt": "line 41\n",
+      "glob-cap-042.txt": "line 42\n",
+      "glob-cap-043.txt": "line 43\n",
+      "glob-cap-044.txt": "line 44\n",
+      "glob-cap-045.txt": "line 45\n",
+      "glob-cap-046.txt": "line 46\n",
+      "glob-cap-047.txt": "line 47\n",
+      "glob-cap-048.txt": "line 48\n",
+      "glob-cap-049.txt": "line 49\n",
+      "glob-cap-050.txt": "line 50\n",
+      "glob-cap-051.txt": "line 51\n",
+      "glob-cap-052.txt": "line 52\n",
+      "glob-cap-053.txt": "line 53\n",
+      "glob-cap-054.txt": "line 54\n",
+      "glob-cap-055.txt": "line 55\n",
+      "glob-cap-056.txt": "line 56\n",
+      "glob-cap-057.txt": "line 57\n",
+      "glob-cap-058.txt": "line 58\n",
+      "glob-cap-059.txt": "line 59\n",
+      "glob-cap-060.txt": "line 60\n",
+      "glob-cap-061.txt": "line 61\n",
+      "glob-cap-062.txt": "line 62\n",
+      "glob-cap-063.txt": "line 63\n",
+      "glob-cap-064.txt": "line 64\n",
+      "glob-cap-065.txt": "line 65\n",
+      "glob-cap-066.txt": "line 66\n",
+      "glob-cap-067.txt": "line 67\n",
+      "glob-cap-068.txt": "line 68\n",
+      "glob-cap-069.txt": "line 69\n",
+      "glob-cap-070.txt": "line 70\n",
+      "glob-cap-071.txt": "line 71\n",
+      "glob-cap-072.txt": "line 72\n",
+      "glob-cap-073.txt": "line 73\n",
+      "glob-cap-074.txt": "line 74\n",
+      "glob-cap-075.txt": "line 75\n",
+      "glob-cap-076.txt": "line 76\n",
+      "glob-cap-077.txt": "line 77\n",
+      "glob-cap-078.txt": "line 78\n",
+      "glob-cap-079.txt": "line 79\n",
+      "glob-cap-080.txt": "line 80\n",
+      "glob-cap-081.txt": "line 81\n",
+      "glob-cap-082.txt": "line 82\n",
+      "glob-cap-083.txt": "line 83\n",
+      "glob-cap-084.txt": "line 84\n",
+      "glob-cap-085.txt": "line 85\n",
+      "glob-cap-086.txt": "line 86\n",
+      "glob-cap-087.txt": "line 87\n",
+      "glob-cap-088.txt": "line 88\n",
+      "glob-cap-089.txt": "line 89\n",
+      "glob-cap-090.txt": "line 90\n",
+      "glob-cap-091.txt": "line 91\n",
+      "glob-cap-092.txt": "line 92\n",
+      "glob-cap-093.txt": "line 93\n",
+      "glob-cap-094.txt": "line 94\n",
+      "glob-cap-095.txt": "line 95\n",
+      "glob-cap-096.txt": "line 96\n",
+      "glob-cap-097.txt": "line 97\n",
+      "glob-cap-098.txt": "line 98\n",
+      "glob-cap-099.txt": "line 99\n",
+      "glob-cap-100.txt": "line 100\n",
+      "glob-cap-101.txt": "line 101\n",
+      "glob-cap-102.txt": "line 102\n",
+      "glob-cap-103.txt": "line 103\n",
+      "glob-cap-104.txt": "line 104\n",
+      "glob-cap-105.txt": "line 105\n",
+      "glob-cap-106.txt": "line 106\n",
+      "glob-cap-107.txt": "line 107\n",
+      "glob-cap-108.txt": "line 108\n",
+      "glob-cap-109.txt": "line 109\n",
+      "glob-cap-110.txt": "line 110\n",
+      "glob-cap-111.txt": "line 111\n",
+      "glob-cap-112.txt": "line 112\n",
+      "glob-cap-113.txt": "line 113\n",
+      "glob-cap-114.txt": "line 114\n",
+      "glob-cap-115.txt": "line 115\n",
+      "glob-cap-116.txt": "line 116\n",
+      "glob-cap-117.txt": "line 117\n",
+      "glob-cap-118.txt": "line 118\n",
+      "glob-cap-119.txt": "line 119\n",
+      "glob-cap-120.txt": "line 120\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the capped files.",
+    "args": [
+      "--allowedTools",
+      "Glob"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_globcap_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "glob-cap-*.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Listing finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globcap_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result_match_count",
+      "request_index": 1,
+      "tool_use_id": "toolu_globcap_1",
+      "pattern": "glob-cap-\\d{3}\\.txt",
+      "equals": 100
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

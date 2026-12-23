@@ -1,0 +1,32 @@
+{
+  "id": "slash-terminal-setup-is-answered-locally",
+  "title": "/terminal-setup is handled locally and leaves the session usable",
+  "doc_url": "https://code.claude.com/docs/en/terminal-config",
+  "notes": "/terminal-setup installs a terminal keybinding, which is documented but whose effect lands in editor or terminal configuration this isolated run does not have, so in a throwaway HOME both outcomes -- installed, or nothing to do here -- are correct and neither is assertable. UNSCORED: the assertions below are exactly what an UNRECOGNISED slash command already produces on both CLIs (no request, the typed line echoed, the session still running -- see slash-commands-are-answered-locally-known-and-unknown), so they cannot tell an implemented /terminal-setup from one the CLI has never heard of; with '/terminal-setup' replaced by '/benchtui-not-a-command-77' this scenario passed unchanged on the reference. An earlier version of this note claimed it checked that 'the command is recognised and answered locally'. It checks only the second half. What is still worth running: a CLI that does not recognise the command forwards the line to the model as a prompt, and the session has to be back at a working input prompt afterwards.",
+  "scored": false,
+  "unscored_reason": "The assertions match what an unrecognised slash command produces, and the command's documented effect lands in terminal configuration this isolated run does not have, so there is nothing observable to discriminate on.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/terminal-setup"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "terminal setup is local work, not a prompt"},
+    {"type": "request_no_marker", "value": "/terminal-setup", "kind": "any"},
+    {"type": "output_contains", "value": "/terminal-setup",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running"}
+  ]
+}

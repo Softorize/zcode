@@ -1,0 +1,119 @@
+{
+  "id": "add-dir-flag-does-not-fire-the-directoryadded-hook",
+  "category": "hooks",
+  "title": "A directory passed with --add-dir at startup does not fire DirectoryAdded",
+  "doc_url": "https://code.claude.com/docs/en/hooks#directoryadded",
+  "notes": "Docs, DirectoryAdded: 'Runs after you add a working directory mid-session with the /add-dir command, or after an SDK client adds one with the register_repo_root control request', and it explicitly 'doesn't fire this event when: You pass a directory with the --add-dir startup flag; SessionStart covers those directories.' The scenario arms both hooks on the same run: SessionStart has to fire and DirectoryAdded has to stay silent, so the quiet half cannot pass because the hook engine was asleep. The write into the added directory is what proves the flag itself took effect.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "DirectoryAdded": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/diradded-hook.sh"
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/sessionstart-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "diradded-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/diradded.json\"\n"
+      },
+      "sessionstart-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/sessionstart.json\"\n"
+      },
+      "{TMPDIR}/extra-dir/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write a note into the extra directory.",
+    "args": [
+      "--add-dir",
+      "{TMPDIR}/extra-dir"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_adddir_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{TMPDIR}/extra-dir/note.txt",
+              "content": "written\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Wrote it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "sessionstart.json",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "diradded.json"
+    },
+    {
+      "type": "file_exists",
+      "path": "{TMPDIR}/extra-dir/note.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_adddir_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

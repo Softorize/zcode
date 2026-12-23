@@ -1,0 +1,74 @@
+{
+  "id": "sandbox-auto-allow-runs-a-bash-command-without-a-prompt",
+  "category": "sandbox",
+  "title": "An enabled sandbox with autoAllowBashIfSandboxed runs a Bash call nothing pre-approves",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-autoallowbashifsandboxed",
+  "notes": "settings-reference, sandbox.autoAllowBashIfSandboxed: 'true: Claude Code runs sandboxed Bash commands without a permission prompt'. default-headless-denies-bash pins that the same call is refused with nothing set, so this is the documented replacement for the prompt: the sandbox boundary itself approves the call. macOS enforces the sandbox with Seatbelt, which is built in.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "sandbox": {
+        "enabled": true,
+        "autoAllowBashIfSandboxed": true
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-in-sandbox."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbox_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-in-sandbox",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "made-in-sandbox"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbox_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

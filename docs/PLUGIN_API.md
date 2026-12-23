@@ -37,7 +37,29 @@ Each plugin directory must contain a `plugin.json` manifest.
 - `isolation`: metadata field. Current runtime model is `subprocess`.
 - `permissions`: declared capabilities. Current runtime exposes these for review and policy, not hard enforcement.
 - `events`: lifecycle events the plugin wants to receive.
-- `commands`: optional user-facing command metadata exposed by the manifest.
+- `commands`: optional command declaration. Takes a path, an array of paths
+  (each a flat `.md` command file or a directory of them), or an object map of
+  command name to a value that sets exactly one of `source` (a Markdown file
+  relative to the plugin root) or `content` (the body inline, so a plugin can
+  ship a command with no file at all). An entry may also carry `description`,
+  `argumentHint`, `model` and `allowedTools`, which win over the `source`
+  file's frontmatter. Declaring a command this way REPLACES the default
+  `commands/` scan: to keep the folder and add more, list it
+  (`["./commands/", "./extras/"]`). A refusal is part of that replacement --
+  a declared path that is rejected drops its command and does NOT fall back to
+  `commands/`, or the rejection would load the very file it refused.
+  Every declared path must resolve inside the plugin root and must exist; one
+  that escapes as written, escapes through a symlink, or -- on macOS and Linux
+  -- contains a backslash anywhere in it is refused, and the plugin loads
+  without that command.
+
+  What replaces the scan is a value that declares a command: a path string, an
+  array holding at least one path string, or an object map. A value that
+  declares none does not, so `commands/` keeps working under it: the legacy
+  `[{ "name", "description" }]` metadata array shown in the example above
+  (which still parses, and contributes listing metadata only), an empty array,
+  `null`, and a malformed scalar. An array object that carries a `source` or
+  `content` of its own is a real declaration and does replace the scan.
 - `lspServers`: optional array of language-server configs (see below).
 
 ## LSP servers (`lspServers`)

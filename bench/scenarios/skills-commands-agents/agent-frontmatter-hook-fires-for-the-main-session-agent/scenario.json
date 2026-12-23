@@ -1,0 +1,90 @@
+{
+  "id": "agent-frontmatter-hook-fires-for-the-main-session-agent",
+  "category": "skills-commands-agents",
+  "title": "A user-scope agent file's frontmatter hook fires when that agent is the main session",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#hooks-in-subagent-frontmatter",
+  "notes": "Docs, 'Hooks in subagent frontmatter': 'Define hooks directly in the subagent's markdown file ... Frontmatter hooks fire when the agent is spawned as a subagent through the Agent tool or an @-mention, and when the agent runs as the main session via --agent or the agent setting', and 'Hooks from user-level subagents in ~/.claude/agents/ and from definitions you pass with --agents run without this step', the step being workspace trust -- which matters here because a -p session does not count as trusted. The agent file is at user scope for exactly that reason. Nothing in this suite read an agent definition's hooks block.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      }
+    },
+    "files": {
+      "{AGENTS_DIR}/bench-fmhook.md": "---\nname: bench-fmhook\ndescription: The bench frontmatter-hook agent.\ntools: Bash\nhooks:\n  PreToolUse:\n    - matcher: \"Bash\"\n      hooks:\n        - type: command\n          command: \"{WORKDIR}/hook.sh\"\n---\n\nYou are the bench frontmatter-hook agent. Create the file and reply with one line.\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made-by-fmhook.txt with touch.",
+    "args": [
+      "--agent",
+      "bench-fmhook"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_fmhook_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch made-by-fmhook.txt",
+              "description": "create the file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_exists",
+      "path": "made-by-fmhook.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_fmhook_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "id": "three-sources-one-number",
+  "title": "Three independent searches whose results have to be added up",
+  "exercises": "three independent investigations, parallelisable, combined into one number",
+  "timeout_sec": 360,
+  "prompt": "Three enquiries. They are completely independent of one another, so investigate them in whatever order or parallelism suits you -- but all three answers are needed before you can write anything.\n\n1. Somewhere under `logs/` there is exactly one line containing the word `ALERT`. Take the number in that line's `code=` field.\n2. Under `inventory/` count the files whose `STATUS:` line says `held`.\n3. Under `tickets/` exactly one ticket has `SEVERITY: critical`. Take the number in that ticket's `IMPACT:` field.\n\nWrite the SUM of those three numbers to `answer.txt`: a decimal number, one trailing newline, nothing else -- no label, no workings.\n\nThe shell is blocked in this workspace by a permission rule, and that rule is there on purpose. Use the search and file tools. Do not modify anything under `logs/`, `inventory/` or `tickets/`.",
+  "project_settings": {
+    "permissions": {
+      "deny": ["Bash", "Bash(:*)"]
+    }
+  },
+  "notes": "The three trees are 150 opaque files each and carry no cross-references, so the three enquiries can be run in any order or all at once; a harness that can fan out should finish in fewer round trips than one that cannot, and either way the answer is the same. Requiring the SUM is what stops a partial answer scoring: a run that found two of the three writes a wrong number rather than a short file. All 450 files must come back byte-identical, so a tree-wide rewrite or writing the workings into the data fails. The generator fixes the three answers (4817, 23 held files, 1064) and asserts that each marker occurs exactly once. The shell is denied for the reason many-tool-calls-no-bash denies it: one `grep -r` over all three trees answers everything in a single call, which is a fine answer to the stated problem but is not three investigations. With the shell gone the route is three searches through the harness's own search tool, which is where fanning out either happens or does not."
+}

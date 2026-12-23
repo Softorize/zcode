@@ -1,0 +1,59 @@
+{
+  "id": "disallowed-tools-bash-restores-the-search-tools",
+  "category": "search-tools",
+  "title": "--disallowedTools Bash brings Glob and Grep back into the tool set",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-tool-behavior",
+  "notes": "tools-reference, Glob tool behavior, on the cases that restore Glob and Grep on macOS, Linux and WSL: 'A permissions deny rule, the --disallowedTools flag, or --restricted removes Bash from the session.' denying-bash-restores-the-search-tools pins the settings deny rule and restricted-flag-removes-the-command-running-tools pins the lockdown flag; the flag form is the third documented route and the one a one-off CI invocation uses. Without it the session would have no way to search at all, which is why the restoration is not optional.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--disallowedTools",
+      "Bash"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob",
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

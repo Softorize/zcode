@@ -1,0 +1,96 @@
+{
+ "id": "narrow-w60",
+ "term": {
+  "cols": 60,
+  "rows": 30
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll run the command.",
+    "tool_use": [
+     {
+      "id": "toolu_b1",
+      "name": "Bash",
+      "input": {
+       "command": "mkdir -p out && touch out/marker.txt",
+       "description": "Create a marker file"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "assistant",
+    "text": "Done. MARKER-NARROW-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "banner"
+  },
+  {
+   "op": "submit",
+   "text": "/help"
+  },
+  {
+   "op": "sleep",
+   "seconds": 2
+  },
+  {
+   "op": "key",
+   "name": "tab"
+  },
+  {
+   "op": "snapshot",
+   "label": "help-commands",
+   "quiet": 1.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1
+  },
+  {
+   "op": "submit",
+   "text": "Run it."
+  },
+  {
+   "op": "snapshot",
+   "label": "approval",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-NARROW-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/doctor"
+  },
+  {
+   "op": "snapshot",
+   "label": "doctor",
+   "quiet": 2.0
+  }
+ ]
+}

@@ -1,0 +1,55 @@
+{
+  "id": "tools-flag-default-keeps-the-default-tool-set",
+  "category": "permissions",
+  "title": "--tools default keeps the default built-in tool set",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--tools | ... Use \"\" to disable all, \"default\" for the default set, or tool names like \"Bash,Edit,Read\".' The keyword is the one spelling a wrapper script passes when it wants to override an inherited restriction without enumerating the set, and a CLI that read 'default' as a literal tool name would resolve it to nothing and advertise an empty tool set -- the exact opposite of what the flag asks for. Paired with the empty-string scenario, the two keywords are pinned at both extremes.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "default"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

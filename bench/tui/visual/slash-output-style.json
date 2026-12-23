@@ -1,0 +1,51 @@
+{
+ "id": "slash-output-style",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "/output-style"
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.0
+  },
+  {
+   "op": "quiet",
+   "seconds": 3.0,
+   "timeout_sec": 60
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "closed",
+   "quiet": 1.0
+  }
+ ]
+}

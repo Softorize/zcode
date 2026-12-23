@@ -1,0 +1,68 @@
+{
+  "id": "skill-named-arguments-from-frontmatter-expand-by-position",
+  "category": "skills-commands-agents",
+  "title": "A skill's arguments frontmatter maps $name placeholders to positional arguments",
+  "doc_url": "https://code.claude.com/docs/en/skills#available-string-substitutions",
+  "notes": "skills.md, 'Available string substitutions': '$name | Named argument declared in the arguments frontmatter list. Names map to positions in order, so with arguments: [issue, branch] the placeholder $issue expands to the first argument and $branch to the second.' command-positional-arguments pins $1/$2 for a custom command; the named-argument form is declared in a skill's frontmatter and resolved against the declaration order, which is a separate mechanism and had no scenario. The indexed spellings the same table documents ($ARGUMENTS[0] and $0) are checked in the same body, so one request shows all three.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-args/SKILL.md": "---\nname: bench-args\ndescription: SKILL-NAMEDARGS-DESC-7E52 -- stamp the arguments.\narguments:\n  - issue\n  - branch\n---\n\nNAMED-ISSUE=$issue NAMED-BRANCH=$branch INDEXED-ZERO=$ARGUMENTS[0] SHORT-ONE=$1 END\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-args BENCHISSUE-4521 BENCHBRANCH-8830"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Stamped the arguments.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "NAMED-ISSUE=BENCHISSUE-4521",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "NAMED-BRANCH=BENCHBRANCH-8830",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "INDEXED-ZERO=BENCHISSUE-4521",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "SHORT-ONE=BENCHBRANCH-8830",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "id": "allow-managed-hooks-only-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "allowManagedHooksOnly in user settings does not switch off the user's own hooks",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#allowmanagedhooksonly",
+  "notes": "settings-reference lists allowManagedHooksOnly with Scope 'Managed': 'Run only the hooks your organization deploys'. The hook engine reads settings files directly rather than through the composed settings object, which is the seam where a scope rule is easiest to lose -- restricted-mode-does-not-run-a-user-hook pins the other half of that same seam. Here the key and the hook are in the same user file, so honouring the key would silence a hook its own file registered, with nothing on stderr to say why.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowManagedHooksOnly": true,
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      },
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/pre-tool.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the out directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_amho",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir out",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "pre-tool.json",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_exists",
+      "path": "out"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

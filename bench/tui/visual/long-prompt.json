@@ -1,0 +1,45 @@
+{
+ "id": "long-prompt",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "wrapped"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "expect",
+   "value": "Done.",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "sent"
+  }
+ ]
+}

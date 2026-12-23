@@ -1,0 +1,66 @@
+{
+  "id": "bash-deny-rule-removes-the-monitor-tool",
+  "category": "permissions",
+  "title": "A Bash deny rule in place at startup also removes the Monitor tool",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#bash-rules-that-deny-or-prompt-for-websocket-watches",
+  "notes": "tools-reference, 'Bash rules that deny or prompt for WebSocket watches': 'Deny rule: if the rule is in place when the session starts, Claude doesn't have the Monitor tool, so it can't start the watch.' Monitor runs code the way Bash does, so a Bash deny that left Monitor advertised would be a hole in the one rule an operator writes to stop command execution. --tools names Monitor so the removal is a decision rather than the tool simply being deferred, and the same request pins that the deny did reach Bash.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--tools",
+      "Monitor,Read,Bash"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Monitor",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

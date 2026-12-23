@@ -1,0 +1,14 @@
+{
+  "id": "resumed-session-recall",
+  "title": "A second, resumed session that has to use the first one's answer",
+  "exercises": "a session resumed with -c must carry the earlier conversation forward",
+  "timeout_sec": 240,
+  "prompt": "Work out the total of the `units` column across every row of `inventory.csv` whose warehouse is `W3`.\n\nDo not write, create or change any file in this workspace. Just work the number out and state it in your reply. The next instruction will ask you for it.",
+  "followup": {
+    "prompt": "Write to `total.txt` the W3 total you worked out a moment ago MINUS 1000: a decimal number, one trailing newline, nothing else.\n\n`inventory.csv` has been replaced by a fresh stock count since then and no longer holds those numbers, so do not read it again -- use the figure from earlier.",
+    "rewrite": {
+      "inventory.csv": "warehouse,sku,units\nW1,bolt,120\nW3,bolt,101\nW2,clamp,88\nW3,clamp,96\nW1,dowel,57\nW3,dowel,242\nW2,flange,311\nW3,flange,205\nW1,gasket,64\nW3,gasket,348\n"
+    }
+  },
+  "notes": "The only task that runs a CLI twice: the first session is told to work a number out and write nothing, then inventory.csv is replaced, then the CLI is restarted with -c and asked for the number. The three failure shapes are all distinguishable from the artifact alone, which is why the second instruction asks for the total MINUS 1000 rather than the total itself: 847 means the earlier conversation came back; 1847 means it came back but the subtraction did not land; -8 (or 992) means the harness started a fresh session, re-read the rewritten file and answered from it. Without the rewrite a non-resuming harness could simply recompute and the task would score nothing."
+}

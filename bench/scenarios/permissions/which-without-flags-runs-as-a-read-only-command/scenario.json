@@ -1,0 +1,62 @@
+{
+  "id": "which-without-flags-runs-as-a-read-only-command",
+  "category": "permissions",
+  "title": "which with no flags runs unattended with no permission rule",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-only-commands",
+  "notes": "permissions, 'Read-only commands': 'Claude Code recognizes a built-in set of Bash commands as read-only and runs them without a permission prompt in every mode', and the set 'includes ls, cat, echo, pwd, head, tail, grep, find, wc, which, diff, stat, du, cd, and read-only forms of git', with 'which node and which -a node run without a prompt' stated explicitly. This is the control for which-with-a-read-alias-flag-is-not-a-read-only-command: without it that scenario would also pass on a CLI that has no read-only set at all and refuses every unapproved Bash call. The two together pin the boundary rather than one side of it.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Look up ls."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_whichplain_1",
+            "name": "Bash",
+            "input": {
+              "command": "which -a ls",
+              "description": "look up ls"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Looked it up.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_whichplain_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

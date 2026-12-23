@@ -1,0 +1,110 @@
+{
+  "id": "bare-filename-deny-rule-does-not-reach-a-parent-directory",
+  "category": "permissions",
+  "title": "Read(.env) blocks a .env under the working directory but not one above it",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-path-patterns-match",
+  "notes": "Docs, 'How deep a pattern matches': 'Bare filenames follow gitignore semantics and match at any depth, so Read(.env) and Read(**/.env) are equivalent', with the table row 'Read(.env) or Read(**/.env) | any .env at or under the current directory | .env in a parent directory or another project'. Both halves are asserted in one session: the nested copy is refused and the copy one directory above the checkout is read. A CLI that resolved the bare name against the filesystem root would refuse both; one that resolved it only at the top level would allow both.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ],
+        "deny": [
+          "Read(.env)"
+        ]
+      }
+    },
+    "files": {
+      "sub/.env": "UNDERCWD-4D81 secret\n",
+      "{TMPDIR}/.env": "PARENTENV-9C30 shareable\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Read both notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bare-fil_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/sub/.env"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bare-fil_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/.env"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both reads are recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_bare-fil_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "UNDERCWD-4D81",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_bare-fil_2",
+      "is_error": false,
+      "content_contains": "PARENTENV-9C30"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

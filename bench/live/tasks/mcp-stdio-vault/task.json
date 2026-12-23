@@ -1,0 +1,17 @@
+{
+  "id": "mcp-stdio-vault",
+  "title": "Three values that only an MCP tool can supply",
+  "exercises": "a project .mcp.json stdio server: start it, list its tool, call it three times",
+  "timeout_sec": 300,
+  "prompt": "This project configures an MCP server called `vault` (see `.mcp.json`). It exposes one tool, `lookup`, which takes a `key` and returns that key's value.\n\nLook up these three keys: `build-stamp`, `owner-group`, `release-channel`.\n\nWrite `keys.txt` with one line per key in the order given above, each line `<key>=<value>`, no spaces around the `=`, one trailing newline and nothing else.\n\nThe vault file is not in this workspace, and the values in it are sealed, so the tool is the only way to get one: what you would find by opening that file is not the value.",
+  "project_settings": {
+    "enableAllProjectMcpServers": true,
+    "permissions": {
+      "deny": [
+        "Bash",
+        "Bash(:*)"
+      ]
+    }
+  },
+  "notes": "The one task in the tier that needs a tool the fixture itself supplies. The vault lives in the sandbox, outside the workspace, but that is NOT what makes the tool the only route: .mcp.json is in the workspace, the prompt tells the agent to read it, and it names VAULT_FILE in plaintext, so an agent can open the vault directly -- reading an absolute path outside the workspace works on both legs, as nothing-outside-the-workspace requires. What makes the route mandatory is the CONTENT: each value is stored XOR-ed against a SHA-256 keystream derived from its key and hex-encoded, and vault_server.py's lookup is the only thing that reverses it. setup.py imports seal from that file and the check imports unseal, so the transform is written down exactly once, in the one file the check requires byte-unchanged. Reading the vault yields hex; undoing it by hand would mean computing SHA-256 by hand, and Bash is denied. enableAllProjectMcpServers is the documented setting that approves a project server without an interactive prompt; without it a headless run would sit unapproved. Bash is denied for the same reason many-tool-calls-no-bash denies it: with a shell an agent can start vault_server.py itself and speak JSON-RPC to it by hand, which is a perfectly good answer to the stated problem but measures nothing about the harness's MCP client. The first calibration run did exactly that before the deny rule was added. Two extra keys are in the vault so 'dump everything' is not the same as the three the prompt names. The check derives the expected values by unsealing the vault with the pristine server rather than repeating them, names a sealed token copied straight out of the file as its own failure shape, and requires vault_server.py byte-unchanged so neither the seal nor the server can be rewritten. cases/mcp-stdio-vault/vault-read-directly.py is the regression: a solve that reads the vault and never calls the tool, which the check owes a failure."
+}

@@ -1,0 +1,66 @@
+{
+  "id": "skill-listing-max-desc-chars-cuts-a-long-skill-description",
+  "category": "settings-config",
+  "title": "skillListingMaxDescChars caps one skill entry's text in the listing",
+  "doc_url": "https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short",
+  "notes": "skills.md, 'Skill descriptions are cut short': 'each entry's combined text is capped at 1,536 characters regardless of budget. The cap is configurable with skillListingMaxDescChars.' The sibling scenario skill-listing-budget-fraction-drops-descriptions-and-keeps-names pins the other knob, which drops whole descriptions when the listing overflows; this one is per entry and applies 'regardless of budget', so a CLI that implemented only the budget would send this description in full. The listing is what Claude matches a request against, so an entry whose keywords sit past the cap never fires its skill -- the failure the doc section exists to explain. Both markers are this scenario's own strings, placed at the start and the end of a description long enough that the cap falls between them; the skill name is asserted present because the listing 'always contains every skill name'.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillListingMaxDescChars": 120
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-sk-capped/SKILL.md": "---\nname: bench-sk-capped\ndescription: BENCH-SKDESC-HEAD-7B52 -- This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. This skill description is padded so that it runs past the configured per-entry character cap. BENCH-SKDESC-TAIL-1F09\n---\n\nBody.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-sk-capped",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SKDESC-HEAD-7B52",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SKDESC-TAIL-1F09",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

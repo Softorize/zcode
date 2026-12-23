@@ -1,0 +1,79 @@
+{
+  "id": "matcher-on-an-event-without-matcher-support-is-ignored",
+  "category": "hooks",
+  "title": "A matcher on an event with no matcher support is ignored rather than filtering the hook out",
+  "doc_url": "https://code.claude.com/docs/en/hooks#matcher-patterns",
+  "notes": "hooks.md, 'Matcher patterns': the table lists 'UserPromptSubmit, PostToolBatch, Stop, TeammateIdle, TaskCreated, TaskCompleted, WorktreeCreate, WorktreeRemove, MessageDisplay' under 'no matcher support ... always fires on every occurrence', and 'If you add a matcher field to an event without matcher support, it is silently ignored.' A Stop hook written with a tool-name matcher -- the mistake a user makes after copying a PreToolUse block -- must still fire, and the sibling with no matcher proves the event fired at all.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Stop": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/matched.sh"
+              }
+            ]
+          },
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/plain.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "matched.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/matcher-hook.json\"\nexit 0\n"
+      },
+      "plain.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/plain-hook.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "plain-hook.json",
+      "contains": "Stop"
+    },
+    {
+      "type": "hook_fired",
+      "path": "matcher-hook.json",
+      "contains": "Stop"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

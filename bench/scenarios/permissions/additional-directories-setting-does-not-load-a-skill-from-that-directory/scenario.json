@@ -1,0 +1,60 @@
+{
+  "id": "additional-directories-setting-does-not-load-a-skill-from-that-directory",
+  "category": "permissions",
+  "title": "A permissions.additionalDirectories entry grants file access but loads no skill",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, 'Additional directories grant file access, not configuration': 'These exceptions apply only to directories added with the --add-dir flag or the /add-dir command ... Directories listed in permissions.additionalDirectories in a settings file grant file access only and don't load any of the configuration below', where the list that follows includes skills in .claude/skills/. add-dir-skill-is-listed-to-the-model pins that the flag does load one, and additional-directories-setting-extends-file-access pins that the settings key grants the access -- nothing pinned that the settings key is not also a configuration root. It is the fail-closed half: a directory named only for file access must not be able to ship a skill into the session.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "additionalDirectories": [
+          "{TMPDIR}/extra"
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/extra/.claude/skills/bench-extra/SKILL.md": "---\nname: bench-extra\ndescription: ADDLDIR-SKILL-DESC-5F18 -- the skill that must not load.\n---\n\nADDLDIR-SKILL-BODY-9C04 -- body that must not load either.\n",
+      "{TMPDIR}/extra/notes.txt": "shared notes\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Skill listing checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "ADDLDIR-SKILL-DESC-5F18",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "ADDLDIR-SKILL-BODY-9C04",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

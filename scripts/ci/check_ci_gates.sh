@@ -234,7 +234,7 @@ sandboxless_linux_jobs="$(awk '
     }
     if (line ~ /ubuntu/) linux = 1
     if (line ~ /zig build[ \t]+test(-integration)?([ \t]|$)/) needs = 1
-    if (line ~ /bench\/run\.sh/) needs = 1
+    if (line ~ /bench\/(tui\/)?run\.sh/) needs = 1
     if (line ~ /bubblewrap/) has = 1
   }
   END { flush() }

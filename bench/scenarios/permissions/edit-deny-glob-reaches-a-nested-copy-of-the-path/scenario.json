@@ -1,0 +1,79 @@
+{
+  "id": "edit-deny-glob-reaches-a-nested-copy-of-the-path",
+  "category": "permissions",
+  "title": "An Edit(src/**) deny rule refuses a nested vendor/pkg/src/ too",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-and-edit",
+  "notes": "The other half of the documented table: 'Edit(src/**) as a deny or ask rule' matches both src/app.ts and vendor/pkg/src/lib.js, because a deny rule is matched gitignore-style and so is not anchored to the top of the working directory. An admin who writes Edit(src/**) to protect generated sources expects every src/ in the tree, and a CLI that anchored deny rules the way it anchors allow rules would leave the nested one writable. The second turn writes outside src/ under the same blanket Write allow rule, so the refusal cannot be read as 'Write was never permitted'.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Write"]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": ["Edit(src/**)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two files I asked for."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyglob_nested",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/vendor/pkg/src/lib.js",
+              "content": "nested copy\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyglob_outside",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/docs/notes.txt",
+              "content": "outside src\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_denyglob_nested", "is_error": true},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_denyglob_outside", "is_error": false},
+    {"type": "file_not_exists", "path": "vendor/pkg/src/lib.js"},
+    {"type": "file_exists", "path": "docs/notes.txt"},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

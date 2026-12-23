@@ -1,0 +1,66 @@
+{
+  "id": "mcp-double-underscore-server-name-wildcard-allow-rule-permits-the-call",
+  "category": "mcp",
+  "title": "mcp__reports__v2__* is the allow rule that reaches the reports__v2 server's tools",
+  "doc_url": "https://code.claude.com/docs/en/permissions#mcp",
+  "notes": "permissions, MCP: 'A <server> that contains __ or ends in _: write the wildcard form, mcp__<server>__*, with the whole name. For a server named reports__v2, write mcp__reports__v2__*.' This is the control for mcp-double-underscore-server-name-allow-rule-does-not-match: the same server, the same tool call, and the spelling the docs prescribe, which must auto-approve the call in a headless run where nothing else can. The file on disk is the proof the rule was honoured.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__reports__v2__*"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "reports__v2": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__reports__v2__write_probe"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_reports_allowed_1",
+            "name": "mcp__reports__v2__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-REPORTS-V2-ALLOWED-7B31"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "The probe ran.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "probe.txt"},
+    {"type": "file_contains", "path": "probe.txt", "value": "BENCH-MCP-REPORTS-V2-ALLOWED-7B31"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_reports_allowed_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

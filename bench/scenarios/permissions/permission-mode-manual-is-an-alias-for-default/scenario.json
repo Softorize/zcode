@@ -1,0 +1,74 @@
+{
+  "id": "permission-mode-manual-is-an-alias-for-default",
+  "category": "permissions",
+  "title": "--permission-mode manual behaves like the default mode",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference, --permission-mode: it 'Accepts default, acceptEdits, plan, auto, dontAsk, bypassPermissions, or manual as an alias for default.' The alias has to be accepted (an unknown mode is a startup error) and it has to mean the default mode, so a Bash call nothing pre-approves is still refused rather than run -- the same outcome default-headless-denies-bash pins for the unnamed default.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-by-manual.",
+    "permission_mode": "manual"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_manual_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-by-manual",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "made-by-manual"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_manual_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

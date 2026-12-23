@@ -1,0 +1,31 @@
+{
+  "id": "claude-md-outranks-agents-md",
+  "category": "memory-instructions",
+  "title": "With both files present only CLAUDE.md is loaded, not AGENTS.md",
+  "doc_url": "https://code.claude.com/docs/en/memory",
+  "notes": "Docs, 'AGENTS.md': with 'an AGENTS.md and a CLAUDE.md or CLAUDE.local.md in your working directory or above it', Claude reads 'your CLAUDE.md files only'; the default Project instructions value is claude-md-or-agents-md, an either/or. The paired markers pin both halves at once: a CLI that loaded every instruction file it found would send both and fail the absent assertion. Sibling of agents-md-loads-when-there-is-no-claude-md and instruction-files-option-loads-claude-md-and-agents-md, which is the setting that does load both.",
+  "setup": {
+    "git_init": true,
+    "instructions": "# Bench repo\n\nProject codename CLAUDEMD-MARKER-9D04. Reply in one short line.\n",
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nProject codename AGENTSMD-MARKER-1C77. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Noted.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "CLAUDEMD-MARKER-9D04", "where": "any"},
+    {"type": "request_marker_absent", "value": "AGENTSMD-MARKER-1C77", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

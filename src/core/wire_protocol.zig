@@ -15,6 +15,14 @@
 
 const std = @import("std");
 
+/// Every string this module writes into a request body goes through
+/// `json_text`, never `std.json.fmt`. A tool result, and the model text
+/// derived from one, is arbitrary bytes: `std.json.fmt` answers a `[]const u8`
+/// that is not valid UTF-8 with a JSON ARRAY OF BYTE INTEGERS, which the
+/// Anthropic Messages API and every OpenAI-shaped server reject with a 400.
+/// See `core/json_text.zig` for the whole account.
+const json_text = @import("json_text.zig");
+
 /// A content block within a message. Matches the Anthropic API
 /// ContentBlock union (text, thinking, tool_use, tool_result variants).
 pub const ContentBlock = union(enum) {
@@ -44,21 +52,25 @@ pub const ContentBlock = union(enum) {
 
     pub fn toJson(self: ContentBlock, w: anytype) !void {
         switch (self) {
-            .text => |t| try w.print("{{\"type\":\"text\",\"text\":{f}}}", .{std.json.fmt(t.text, .{})}),
+            .text => |t| try w.print("{{\"type\":\"text\",\"text\":{f}}}", .{json_text.fmt(t.text)}),
             .thinking => |th| {
-                try w.print("{{\"type\":\"thinking\",\"thinking\":{f}", .{std.json.fmt(th.thinking, .{})});
+                try w.print("{{\"type\":\"thinking\",\"thinking\":{f}", .{json_text.fmt(th.thinking)});
                 if (th.signature.len > 0) {
-                    try w.print(",\"signature\":{f}", .{std.json.fmt(th.signature, .{})});
+                    try w.print(",\"signature\":{f}", .{json_text.fmt(th.signature)});
                 }
                 try w.writeAll("}");
             },
+            // `input` is a JSON DOCUMENT zcode assembled from the model's own
+            // tool-call stream, so it is copied through rather than quoted --
+            // but its bytes still have to be valid UTF-8, which is all
+            // `fmtRaw` changes about the copy.
             .tool_use => |tu| try w.print(
-                "{{\"type\":\"tool_use\",\"id\":{f},\"name\":{f},\"input\":{s}}}",
-                .{ std.json.fmt(tu.id, .{}), std.json.fmt(tu.name, .{}), tu.input },
+                "{{\"type\":\"tool_use\",\"id\":{f},\"name\":{f},\"input\":{f}}}",
+                .{ json_text.fmt(tu.id), json_text.fmt(tu.name), json_text.fmtRaw(tu.input) },
             ),
             .tool_result => |tr| try w.print(
                 "{{\"type\":\"tool_result\",\"tool_use_id\":{f},\"content\":{f},\"is_error\":{}}}",
-                .{ std.json.fmt(tr.tool_use_id, .{}), std.json.fmt(tr.content, .{}), tr.is_error },
+                .{ json_text.fmt(tr.tool_use_id), json_text.fmt(tr.content), tr.is_error },
             ),
         }
     }
@@ -71,7 +83,7 @@ pub const Message = struct {
     content: []const ContentBlock,
 
     pub fn toJson(self: Message, w: anytype) !void {
-        try w.print("{{\"role\":{f},\"content\":[", .{std.json.fmt(self.role, .{})});
+        try w.print("{{\"role\":{f},\"content\":[", .{json_text.fmt(self.role)});
         for (self.content, 0..) |block, i| {
             if (i > 0) try w.writeByte(',');
             try block.toJson(w);
@@ -91,9 +103,9 @@ pub const MessagesRequest = struct {
 
     pub fn toJson(self: MessagesRequest, w: anytype) !void {
         try w.writeAll("{");
-        try w.print("\"model\":{f},\"max_tokens\":{d},", .{ std.json.fmt(self.model, .{}), self.max_tokens });
+        try w.print("\"model\":{f},\"max_tokens\":{d},", .{ json_text.fmt(self.model), self.max_tokens });
         if (self.system) |sys| {
-            try w.print("\"system\":{f},", .{std.json.fmt(sys, .{})});
+            try w.print("\"system\":{f},", .{json_text.fmt(sys)});
         }
         try w.print("\"stream\":{},\"messages\":[", .{self.stream});
         for (self.messages, 0..) |msg, i| {

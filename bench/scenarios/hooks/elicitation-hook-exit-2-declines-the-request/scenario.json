@@ -1,0 +1,124 @@
+{
+  "id": "elicitation-hook-exit-2-declines-the-request",
+  "category": "hooks",
+  "title": "An Elicitation hook that exits 2 declines the server's request",
+  "doc_url": "https://code.claude.com/docs/en/hooks#other-ways-to-decline-an-elicitation",
+  "notes": "Hooks reference, 'Other ways to decline an elicitation': a hook that 'Exits with code 2' declines, and 'The server receives the same decline as for \"action\": \"decline\"'; the same paragraph adds that Claude Code then 'ignores a hookSpecificOutput printed by the same hook'. The scenario's hook prints an accept and exits 2, so only the documented precedence produces a decline -- a CLI that read the output and ignored the exit code would send accept instead. The fixture reports the action it received in the tool result, so the server's view is what the assertion reads.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__ask"
+        ]
+      },
+      "hooks": {
+        "Elicitation": [
+          {
+            "matcher": "bench",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/elicit-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "elicit-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/elicit.json\"\nprintf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"BENCH-ELICIT-IGNORED-4C60\"}}}'\nexit 2\n"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "ask"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the ask tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__ask"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_elicit2_1",
+            "name": "mcp__bench__ask",
+            "input": {}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Declined.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "elicit.json",
+      "contains": "Elicitation"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_elicit2_1",
+      "content_contains": "action=decline"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_elicit2_1",
+      "content_not_contains": "BENCH-ELICIT-IGNORED-4C60"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

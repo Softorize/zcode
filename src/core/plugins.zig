@@ -19,6 +19,63 @@ pub const PluginScope = enum {
     workspace,
 };
 
+/// Where a plugin came from -- the part after `@` in its documented
+/// `<name>@<origin>` id, which is the key an `enabledPlugins` settings entry
+/// has to use.
+///
+/// This is NOT the same axis as `PluginScope`. Scope says which settings tier
+/// a plugin sits in (and whether workspace trust is a ceiling on enabling it);
+/// origin says how the session found it. A `--plugin-dir` plugin is user-scope
+/// -- the operator named it on the command line, outside the checkout -- and
+/// `inline`-origin.
+///
+/// The origin names the public docs reserve are `inline`, `skills-dir` and
+/// `synced`, so no marketplace may be called one of those. zcode implements
+/// the two it can reach today:
+///
+///   - `local`  -- discovered by walking an installed-plugins root. zcode's
+///                 local installs ARE the catalog, so bare dependency ids
+///                 declared by such a plugin qualify to `@local` (see
+///                 `plugin_deps.qualifyDependency`).
+///   - `inline` -- sideloaded for this session only, via `--plugin-dir` or
+///                 `CLAUDE_CODE_PLUGIN_DIRS`. Documented as "On for the
+///                 session unless [...] a settings file sets
+///                 `\"<name>@inline\": false`" -- which is the whole point of
+///                 the reserved name: an administrator can switch off one
+///                 sideloaded plugin by origin without touching a
+///                 same-named marketplace copy.
+pub const PluginOrigin = enum {
+    local,
+    inline_dir,
+
+    /// The `@<origin>` suffix this origin contributes to a plugin id.
+    pub fn marketplace(self: PluginOrigin) []const u8 {
+        return switch (self) {
+            .local => "local",
+            .inline_dir => "inline",
+        };
+    }
+
+    /// The `@<origin>` suffix a PREVIOUS zcode gave this same plugin, or null
+    /// when the id never changed.
+    ///
+    /// Every directory-discovered plugin used to be `pluginId(.., null)` ->
+    /// `@local`, sideloaded ones included, so `@local` is the spelling in the
+    /// `enabledPlugins` and `policy_plugins.json` entries already on disk that
+    /// switch a `--plugin-dir` plugin off. Both the settings lookup
+    /// (`plugin_settings.effectiveEnabledWithLegacyId`) and the policy lookup
+    /// (`plugin_policy.isAnyBlockedByPolicy`) consult this second id so that
+    /// renaming the id cannot fail OPEN on upgrade, silently re-arming
+    /// everything `enabled` gates. See `parseManifestFile`.
+    pub fn legacyMarketplace(self: PluginOrigin) ?[]const u8 {
+        return switch (self) {
+            // Always has been `@local`.
+            .local => null,
+            .inline_dir => "local",
+        };
+    }
+};
+
 /// Why a plugin could not be loaded. The wire name is the `type` field of a
 /// `system:init` `plugin_errors` entry; the reference does not publish a
 /// closed enum for these the way it does for `mcp_server_errors`, and a host
@@ -86,13 +143,49 @@ pub const PluginEvent = enum {
     post_compact,
 };
 
+/// Where one declared command's body comes from. `plugins/manifest-reference`,
+/// `commands`: "Each value sets exactly one of `source` or `content`, and an
+/// entry that sets both or neither fails validation."
+pub const PluginCommandBody = union(enum) {
+    /// "Path to the command's Markdown file, relative to the plugin root."
+    source: []u8,
+    /// "Inline Markdown for the command body, instead of `source`." A plugin
+    /// can ship a command with no `.md` file anywhere on disk.
+    content: []u8,
+
+    fn deinit(self: *PluginCommandBody, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .source => |s| allocator.free(s),
+            .content => |c| allocator.free(c),
+        }
+    }
+};
+
+/// One entry of the manifest `commands` object map: "each key becomes the
+/// command name after the plugin prefix. For example, `"about"` in plugin
+/// `deploy-tools` runs as `/deploy-tools:about`."
 pub const PluginCommand = struct {
     name: []u8,
     description: []u8,
+    /// The declared body. `null` only for an entry that declares metadata and
+    /// nothing to run (the legacy `[{name, description}]` array shape zcode
+    /// accepted before the documented forms were read); such an entry is
+    /// listed but contributes no command.
+    body: ?PluginCommandBody = null,
+    /// `argumentHint`: "Argument hint shown after the command name". Empty when absent.
+    argument_hint: []u8 = &.{},
+    /// `model`: "Default model for the command". Empty when absent.
+    model: []u8 = &.{},
+    /// `allowedTools`: "Tools the command may use without prompting".
+    allowed_tools: []const []const u8 = &.{},
 
     pub fn deinit(self: *PluginCommand, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.description);
+        if (self.body) |*b| b.deinit(allocator);
+        allocator.free(self.argument_hint);
+        allocator.free(self.model);
+        freeStringList(allocator, self.allowed_tools);
     }
 };
 
@@ -129,15 +222,34 @@ pub const PluginSpec = struct {
     source_path: []u8,
     root_path: []u8,
     scope: PluginScope,
-    /// Canonical `name@marketplace` identity used as the key in the
+    /// Where the session found this plugin. Decides the `@<origin>` half of
+    /// `plugin_id`; see `PluginOrigin`.
+    origin: PluginOrigin,
+    /// Canonical `name@origin` identity used as the key in the
     /// `enabledPlugins` settings map, dependency resolution, and policy
     /// (plugins-01/05/07). Locally-installed plugins with no remote source use
-    /// the `@local` sentinel.
+    /// the `@local` sentinel; a `--plugin-dir` plugin uses `@inline`.
     plugin_id: []u8,
     enabled: bool,
     permissions: []const []const u8,
     events: []PluginEvent,
+    /// Entries of the manifest `commands` OBJECT MAP form, each naming one
+    /// command and its `source` or `content`.
     commands: []PluginCommand,
+    /// Scan roots from the manifest `commands` PATH forms -- "a path, an array
+    /// of paths" naming "flat `.md` command files, directories of them". Each
+    /// is kept as declared, relative to the plugin root; the loader
+    /// (`core/commands.zig`) is what resolves and refuses them.
+    command_paths: []const []const u8,
+    /// Whether the manifest carried a `commands` key at all. `commands`
+    /// "Replaces the default `commands/` scan", and manifest-reference says it
+    /// plainly: "If a plugin has a default folder such as `commands/` and also
+    /// sets the manifest key that replaces it, Claude Code loads the manifest
+    /// paths and not the folder." So this flag, not the entry count, is what
+    /// suppresses the convention -- a `commands` key whose every entry was
+    /// refused still suppresses it, which is the only reading under which a
+    /// rejected component path cannot be smuggled back in through the walk.
+    commands_declared: bool,
     /// MCP servers declared in the plugin manifest's `mcpServers` block
     /// (mcp-11). Each is namespaced `plugin:<plugin-name>:<server>` and stamped
     /// with `plugin_source = <plugin-name>` so the merge layer can dedup them
@@ -175,6 +287,7 @@ pub const PluginSpec = struct {
         allocator.free(self.events);
         for (self.commands) |*command| command.deinit(allocator);
         allocator.free(self.commands);
+        freeStringList(allocator, self.command_paths);
         mcp_config.freeServerConfigs(allocator, self.mcp_servers);
         for (self.hook_matchers) |*m| m.deinit(allocator);
         allocator.free(self.hook_matchers);
@@ -224,6 +337,31 @@ pub fn scopeName(scope: PluginScope) []const u8 {
         .user => "user",
         .workspace => "workspace",
     };
+}
+
+/// The legacy id a plugin whose canonical id is `plugin_id` also answers to,
+/// or null when there is none.
+///
+/// `PluginOrigin.legacyMarketplace` for callers that hold a resolved id string
+/// rather than an origin -- the `plugins enable` chokepoint, which gets its id
+/// from `session_cmds.resolvePluginId`. An unrecognised origin suffix is a real
+/// marketplace name, whose ids have never been renamed, so it has no legacy
+/// form. Caller owns the returned slice.
+pub fn legacyPluginIdAlloc(allocator: std.mem.Allocator, plugin_id: []const u8) !?[]u8 {
+    const at = std.mem.lastIndexOfScalar(u8, plugin_id, '@') orelse return null;
+    const name = plugin_id[0..at];
+    if (name.len == 0) return null;
+    const origin_name = plugin_id[at + 1 ..];
+
+    const origin: PluginOrigin = if (std.mem.eql(u8, origin_name, PluginOrigin.inline_dir.marketplace()))
+        .inline_dir
+    else if (std.mem.eql(u8, origin_name, PluginOrigin.local.marketplace()))
+        .local
+    else
+        return null;
+
+    const legacy_mkt = origin.legacyMarketplace() orelse return null;
+    return try plugin_settings.pluginId(allocator, name, legacy_mkt);
 }
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]PluginSpec {
@@ -287,12 +425,12 @@ pub fn listWithErrors(
     if (!bare_mode.skipsDiscovery() and !restricted_mode.skipsWorkspaceExtensions()) {
         if (userPluginsRoot(allocator)) |root| {
             defer allocator.free(root);
-            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
+            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true, errors);
         } else |_| {}
 
         const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
         defer allocator.free(workspace_root);
-        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
+        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted, errors);
 
         // config-layout-07: also read `~/.claude/plugins`, so plugins already
         // installed for Claude Code (each a directory carrying its own
@@ -301,7 +439,7 @@ pub fn listWithErrors(
         // out of this list keep favoring a zcode-native install on conflict.
         if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
             defer allocator.free(claude_root);
-            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
+            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true, errors);
         } else |_| {}
     }
 
@@ -347,7 +485,22 @@ fn demoteUnsatisfied(allocator: std.mem.Allocator, specs: []PluginSpec) !void {
 }
 
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const plugins = try list(allocator, cwd);
+    return renderListWithErrors(allocator, cwd, null);
+}
+
+/// `renderList`, plus the load failures the walk skipped over.
+///
+/// `zcode plugins list` is the command an operator (or a CI job) runs to find
+/// out whether their plugins loaded, so it hands a list through and then
+/// FAILS on a refused manifest -- the signal `scripts/ci/cli_smoke.sh`
+/// Pass-40 pins. The renderers that are not a command exit code (the REPL's
+/// `/plugins`, the local API server) pass null and keep rendering what loaded.
+pub fn renderListWithErrors(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    errors: ?*LoadErrorList,
+) ![]u8 {
+    const plugins = try listWithErrors(allocator, cwd, errors);
     defer freeList(allocator, plugins);
 
     var out = std_io.StringBuilder.init(allocator);
@@ -388,6 +541,11 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, name: []const
         errdefer out.deinit();
 
         try out.writer().print("name: {s}\n", .{plugin.name});
+        // The `<name>@<origin>` id, because that -- not the bare name -- is
+        // the key an `enabledPlugins` entry has to use, and the origin half is
+        // not guessable from the name (`@local` for an installed plugin,
+        // `@inline` for one passed with `--plugin-dir`).
+        try out.writer().print("id: {s}\n", .{plugin.plugin_id});
         try out.writer().print("version: {s}\n", .{plugin.version});
         try out.writer().print("scope: {s}\n", .{scopeName(plugin.scope)});
         try out.writer().print("enabled: {}\n", .{plugin.enabled});
@@ -483,14 +641,22 @@ pub fn freeList(allocator: std.mem.Allocator, plugins: []PluginSpec) void {
 /// newline.
 pub const ENV_CLI_PLUGIN_DIRS = "ZCODE_CLI_PLUGIN_DIRS";
 
-/// Load each `--plugin-dir` directory as one plugin.
+/// Load each `--plugin-dir` value: normally one plugin, or -- when the value
+/// turns out to be a folder of plugins -- each qualifying subfolder.
 ///
-/// The flag names a plugin's OWN folder, not a folder of plugins, so this does
-/// not iterate: the path itself is the plugin root and its manifest decides the
-/// plugin's name (which is why the directory may be called anything at all).
+/// The flag usually names a plugin's OWN folder, in which case the path itself
+/// is the plugin root and its manifest decides the plugin's name (which is why
+/// the directory may be called anything at all).
 /// The flag is an explicit operator action on the command line, so such a
 /// plugin is trusted and enabled for the session, like the `--settings` scope
 /// and unlike a plugin that merely happens to sit in the workspace.
+///
+/// Its origin is `.inline_dir`, so its id is `<name>@inline` -- "On for the
+/// session unless [...] a settings file sets `"<name>@inline": false`". Keying
+/// it `@local` instead (which is what a directory-walk-discovered install
+/// gets) made the documented settings key unmatchable, so the only way to
+/// switch one of these off was to stop passing the flag -- which a launcher
+/// that passes it for you does not give you.
 ///
 /// An entry with no readable manifest is skipped rather than fatal: the rest of
 /// the session's plugins must still load. Skipping is not the same as silence,
@@ -516,6 +682,23 @@ fn appendCliPluginDirs(
             continue;
         };
         const manifest_path = found orelse {
+            // "Load a folder of plugins": "If the folder has no
+            // `.claude-plugin/` directory and no plugin components at its top
+            // level, Claude Code treats it as a folder of plugins. Each
+            // immediate subfolder that has a `.claude-plugin/plugin.json`
+            // manifest and no leading `.` in its name then loads as a separate
+            // plugin. Everything else in the folder is skipped without an
+            // error."
+            //
+            // Tried BEFORE the error below, because "no manifest here" is
+            // exactly the state that makes a value a folder of plugins -- and
+            // the docs' `.claude-plugin/` half is already settled by
+            // `manifestPathAlloc` having missed: a folder that keeps a
+            // `.claude-plugin/marketplace.json` beside its plugin folders
+            // still loads them, "as long as that `.claude-plugin/` directory
+            // holds no `plugin.json`".
+            if (try appendPluginFolder(allocator, out, root_path, cwd, errors)) continue;
+
             // Tell the two apart, because they are different operator
             // mistakes: a typo'd path versus a real directory that is not a
             // plugin.
@@ -527,12 +710,115 @@ fn appendCliPluginDirs(
             continue;
         };
         defer allocator.free(manifest_path);
-        const plugin = parseManifestFile(allocator, manifest_path, root_path, .user, cwd, true) catch |err| {
+        const plugin = parseManifestFile(allocator, manifest_path, root_path, .user, .inline_dir, cwd, true) catch |err| {
             recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
             continue;
         };
         try out.append(plugin);
     }
+}
+
+/// Every component's default location at a plugin root, from the "Standard
+/// layout" table in plugins/manifest-reference. Their presence at the top level
+/// of a `--plugin-dir` value is what makes it a (manifest-less) plugin root
+/// rather than a folder of plugins.
+///
+/// `SKILL.md` is on the list because the same table says "A plugin with
+/// `SKILL.md` at its root, no `skills/`, and no `skills` key loads as a single
+/// skill". `scripts/` is NOT: the table's own example carries one "plus a
+/// `scripts/` folder that its hooks call", so it is ordinary baggage, and
+/// counting it would stop a folder of plugins that keeps shared scripts beside
+/// them from loading any of them.
+const top_level_components = [_][]const u8{
+    "skills",    "commands", "agents",
+    "hooks",     "SKILL.md", ".mcp.json",
+    ".lsp.json", "bin",      "output-styles",
+    "workflows", "themes",   "monitors",
+};
+
+/// Whether `root_path` holds any plugin component at its top level.
+fn hasTopLevelComponents(allocator: std.mem.Allocator, root_path: []const u8) bool {
+    for (top_level_components) |name| {
+        const p = std.fs.path.join(allocator, &.{ root_path, name }) catch continue;
+        defer allocator.free(p);
+        if (dirExists(p) or fileExists(p)) return true;
+    }
+    return false;
+}
+
+/// "Load a folder of plugins": treat `root_path` as a folder whose immediate
+/// subfolders are plugins, and append each one that qualifies.
+///
+/// Returns `false` when `root_path` is not a folder of plugins at all (it does
+/// not exist, is not a directory, or carries plugin components at its top
+/// level, which makes it a plugin root with a missing manifest instead) or when
+/// no subfolder qualified -- so the caller can fall back to recording the load
+/// error it would otherwise have recorded.
+///
+/// Returning `false` on "none qualified" is a deliberate narrowing of
+/// "everything else in the folder is skipped without an error": a folder that
+/// yields no plugin at all is indistinguishable from the typo'd or
+/// wrong-level path the error message is there to diagnose, and the docs' own
+/// advice for that case ("If a plugin doesn't load, check its subfolder's name
+/// and manifest") needs the operator to know the flag loaded nothing. The
+/// per-subfolder skips the docs describe stay silent, which is what the rule
+/// is about.
+///
+/// A subfolder whose manifest is REFUSED is not one of those silent skips: it
+/// qualified as a plugin and then failed to load, so it is recorded in
+/// `errors` like any other refusal. It also counts as the folder having been
+/// handled, so the caller does not go on to blame the folder for having no
+/// manifest when the real reason is one directory down.
+fn appendPluginFolder(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(PluginSpec),
+    root_path: []const u8,
+    cwd: []const u8,
+    errors: ?*LoadErrorList,
+) !bool {
+    if (hasTopLevelComponents(allocator, root_path)) return false;
+
+    var dir = std.Io.Dir.cwd().openDir(rt.io, root_path, .{ .iterate = true }) catch return false;
+    defer dir.close(rt.io);
+
+    var loaded: usize = 0;
+    var refused: usize = 0;
+    var it = dir.iterate();
+    // `catch null` ends the walk rather than failing the whole plugin load:
+    // discovery here is best-effort, like `appendPluginsFromRoot`'s own scan.
+    while (it.next(rt.io) catch null) |entry| {
+        // "Each immediate subfolder that has a `.claude-plugin/plugin.json`
+        // manifest and no leading `.` in its name". A symlinked directory
+        // reports as `.sym_link`, not `.directory`, so it is skipped with
+        // everything else that is not a folder.
+        if (entry.kind != .directory) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+
+        const sub_path = try std.fs.path.join(allocator, &.{ root_path, entry.name });
+        defer allocator.free(sub_path);
+
+        // Only the `.claude-plugin/plugin.json` spelling qualifies a subfolder,
+        // which is what the rule names -- `manifestPathAlloc`'s bare
+        // `plugin.json` fallback is the older flat layout for a root the
+        // operator pointed the flag AT, and accepting it here would turn any
+        // folder holding unrelated `plugin.json` files into a plugin fleet.
+        const manifest_path = try std.fs.path.join(allocator, &.{ sub_path, ".claude-plugin", "plugin.json" });
+        defer allocator.free(manifest_path);
+        if (!fileExists(manifest_path)) continue;
+
+        // Same scope, origin and trust as a directly-named `--plugin-dir`
+        // plugin: the operator named the folder that holds it on the command
+        // line, so each one is "on for the session unless a settings file sets
+        // `\"<name>@inline\": false`".
+        const plugin = parseManifestFile(allocator, manifest_path, sub_path, .user, .inline_dir, cwd, true) catch |err| {
+            recordLoadError(allocator, errors, cwd, sub_path, .invalid_manifest, @errorName(err));
+            refused += 1;
+            continue;
+        };
+        try out.append(plugin);
+        loaded += 1;
+    }
+    return loaded > 0 or refused > 0;
 }
 
 /// Append one `LoadError` describing `root_path`, if the caller asked for
@@ -610,6 +896,15 @@ fn manifestPathAlloc(allocator: std.mem.Allocator, root_path: []const u8) !?[]u8
     return null;
 }
 
+/// Walk one installed-plugin root and append every plugin it holds.
+///
+/// `errors` carries the same contract as `appendCliPluginDirs`: a refused
+/// manifest is skipped rather than fatal, and the skip is RECORDED so it can
+/// reach `system:init`'s `plugin_errors`. The two paths have to agree on that,
+/// because the surface a host feature-detects against makes no distinction
+/// between an installed plugin and a sideloaded one -- and an installed
+/// plugin's refusal is the one the user is LESS likely to have caused in this
+/// session, so it needs the report more, not less.
 fn appendPluginsFromRoot(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(PluginSpec),
@@ -617,6 +912,7 @@ fn appendPluginsFromRoot(
     scope: PluginScope,
     cwd: []const u8,
     trust_default: bool,
+    errors: ?*LoadErrorList,
 ) !void {
     var dir = std.Io.Dir.cwd().openDir(rt.io, root, .{ .iterate = true }) catch return;
     defer dir.close(rt.io);
@@ -630,7 +926,23 @@ fn appendPluginsFromRoot(
         const manifest_path = (try manifestPathAlloc(allocator, root_path)) orelse continue;
         defer allocator.free(manifest_path);
 
-        const plugin = try parseManifestFile(allocator, manifest_path, root_path, scope, cwd, trust_default);
+        // A manifest zcode refuses means "the plugin doesn't load" -- not "no
+        // plugin loads". One broken or unvalidatable manifest in an installed
+        // root used to abort the whole walk, which failed every OTHER
+        // installed plugin (and, through `main.zig`, exited `plugins list`
+        // non-zero) over a file the user may not even know is there.
+        //
+        // Dropping that exit code is only safe because the refusal still has
+        // somewhere to go: `parseManifestFile` names the file on stderr for
+        // every refusal arm, and the `recordLoadError` below puts it in
+        // `plugin_errors` for a host that is not reading a terminal.
+        const plugin = parseManifestFile(allocator, manifest_path, root_path, scope, .local, cwd, trust_default) catch |err| switch (err) {
+            error.InvalidPluginManifest => {
+                recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
+                continue;
+            },
+            else => return err,
+        };
         try out.append(plugin);
     }
 }
@@ -640,6 +952,7 @@ fn parseManifestFile(
     manifest_path: []const u8,
     root_path: []const u8,
     scope: PluginScope,
+    origin: PluginOrigin,
     cwd: []const u8,
     trust_default: bool,
 ) !PluginSpec {
@@ -664,30 +977,90 @@ fn parseManifestFile(
         else => return err,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidPluginManifest;
+
+    // Every refusal arm from here down names the file on stderr, same as the
+    // invalid-JSON arm above. A silent arm is worse than no check at all: the
+    // plugin's skills, commands and hooks are all simply absent, and the user
+    // gets no clue which file to look at (the directory walk that calls this
+    // deliberately does not fail, so there is no exit code to notice either).
+    if (parsed.value != .object) {
+        std_io.stderrWriter().print(
+            "error: plugins: plugin manifest is not a JSON object: {s}\n  - Rewrite the file as a single `{{ \"name\": ... }}` object, or `zcode plugins uninstall <name>` to remove the broken plugin.\n",
+            .{manifest_path},
+        ) catch {};
+        return error.InvalidPluginManifest;
+    }
     const obj = parsed.value.object;
 
-    const name = getString(obj, "name") orelse return error.InvalidPluginManifest;
+    // The manifest's strict sub-objects are validated BEFORE anything is read
+    // out of it, so a manifest that fails contributes nothing at all -- not a
+    // hook matcher, not an MCP server, not a command preamble. See
+    // `validateStrictObjects`.
+    try validateStrictObjects(obj, manifest_path);
+
+    // `name` is the plugin's identity, not a nicety: the `name@marketplace` id
+    // every settings key, policy entry and command prefix is built from comes
+    // out of it, so there is nothing to load without it.
+    const name = getString(obj, "name") orelse {
+        std_io.stderrWriter().print(
+            "error: plugins: plugin manifest has no \"name\" string: {s}\n  - Add a top-level `\"name\"` naming the plugin; it is the id settings keys and command prefixes use.\n",
+            .{manifest_path},
+        ) catch {};
+        return error.InvalidPluginManifest;
+    };
     const description = getString(obj, "description") orelse "";
     const entrypoint = getString(obj, "entrypoint") orelse "plugin.sh";
     const compatibility = getString(obj, "compatibility") orelse "zcode-plugin-api/v1";
     const isolation = getString(obj, "isolation") orelse "subprocess";
 
-    // Canonical `name@marketplace` id. Locally-installed plugins (the only kind
-    // discovered by directory walk) carry no remote source, so the `@local`
-    // sentinel is used. The persisted enabledPlugins map (plugins-01) keys on
-    // this id; an absent entry falls back to `trust_default`.
-    const id = try plugin_settings.pluginId(allocator, name, null);
+    // Canonical `name@origin` id. A plugin discovered by directory walk carries
+    // no remote source, so it is `@local`; one sideloaded with `--plugin-dir`
+    // is `@inline`, the origin name the docs reserve for a session-only plugin.
+    // The persisted enabledPlugins map (plugins-01) keys on this id; an absent
+    // entry falls back to `trust_default`.
+    const id = try plugin_settings.pluginId(allocator, name, origin.marketplace());
     errdefer allocator.free(id);
+
+    // The id a PREVIOUS zcode gave this same plugin, when that differs
+    // (`<name>@local` for a sideloaded plugin, which only became
+    // `<name>@inline` in bench-r14). Every on-disk entry that switches such a
+    // plugin off -- a user's `zcode plugins disable`/`disable-all`, or an
+    // administrator's `policy_plugins.json` -- spells it the old way, so both
+    // lookups below have to read it or the rename fails OPEN and turns those
+    // plugins silently back on. See `PluginOrigin.legacyMarketplace`.
+    const legacy_id: ?[]u8 = if (origin.legacyMarketplace()) |legacy_mkt|
+        try plugin_settings.pluginId(allocator, name, legacy_mkt)
+    else
+        null;
+    defer if (legacy_id) |lid| allocator.free(lid);
+
+    // Built in a named local rather than as `&.{ id, lid }` inside an `if`
+    // arm: the lifetime of a pointer to a literal is its enclosing BLOCK, so
+    // an address taken in a branch and used after it would dangle.
+    var policy_id_buf: [2][]const u8 = .{ id, id };
+    var policy_id_count: usize = 1;
+    if (legacy_id) |lid| {
+        policy_id_buf[1] = lid;
+        policy_id_count = 2;
+    }
+    const policy_ids: []const []const u8 = policy_id_buf[0..policy_id_count];
+
     // Org policy (plugins-07) is the strongest authority: a force-disabled
     // plugin (`policySettings.enabledPlugins[id] === false`) is `enabled == false`
     // regardless of the user/workspace `enabledPlugins` map or trust. A policy
     // read failure degrades to "no policy" so a broken admin file cannot brick
     // `plugins list`.
-    const effective_enabled = if (plugin_policy.isBlockedByPolicy(allocator, id) catch false)
+    //
+    // `enabled` is the ONLY gate on everything a plugin contributes that
+    // executes -- its manifest `hooks` matchers, its `hooks/hooks.json`, its
+    // `commands/` shell preambles, its MCP servers -- so for a `.workspace`
+    // plugin (one that ships inside the checkout) `trust_default` is a CEILING
+    // inside `effectiveEnabled`, not a default: a committed `enabledPlugins`
+    // entry may only disable it. See `plugin_settings.workspaceTrustIsACeiling`.
+    const effective_enabled = if (plugin_policy.isAnyBlockedByPolicy(allocator, policy_ids) catch false)
         false
     else
-        try plugin_settings.effectiveEnabled(allocator, cwd, id, scope, trust_default);
+        try plugin_settings.effectiveEnabledWithLegacyId(allocator, cwd, id, legacy_id, scope, trust_default);
 
     // Version derivation (plugins-12): a manifest `version` wins; absent, fall
     // back to the install dir's git short SHA (so cache keys differ across
@@ -699,6 +1072,8 @@ fn parseManifestFile(
     });
     errdefer allocator.free(version);
 
+    const parsed_commands = try parseCommands(allocator, obj.get("commands"));
+
     return .{
         .name = try allocator.dupe(u8, name),
         .version = version,
@@ -709,16 +1084,241 @@ fn parseManifestFile(
         .source_path = try allocator.dupe(u8, manifest_path),
         .root_path = try allocator.dupe(u8, root_path),
         .scope = scope,
+        .origin = origin,
         .plugin_id = id,
         .enabled = effective_enabled,
         .permissions = try parseStringArray(allocator, obj.get("permissions")),
         .events = try parseEventArray(allocator, obj.get("events")),
-        .commands = try parseCommands(allocator, obj.get("commands")),
+        .commands = parsed_commands.entries,
+        .command_paths = parsed_commands.paths,
+        .commands_declared = parsed_commands.declared,
         .mcp_servers = try parsePluginMcpServers(allocator, obj.get("mcpServers"), name),
         .hook_matchers = try parseHookMatchers(allocator, obj.get("hooks")),
         .dependencies = try parseStringArray(allocator, obj.get("dependencies")),
         .lsp_servers = try lsp_config.LspServerConfig.parseManifestArray(allocator, obj.get("lspServers")),
     };
+}
+
+// --- strict sub-objects (plugins/manifest-reference, "Unrecognized fields") --
+//
+// "An unrecognized top-level key is stripped, and an unrecognized key inside a
+// `userConfig` option, `channels` entry, `lspServers` config, or `monitors`
+// entry is rejected:
+//
+//   - Top-level fields: the field is stripped and the plugin loads [...]
+//   - Strict objects: `userConfig` options, `channels` entries, `lspServers`
+//     configs, and `monitors` entries are strict. An unknown key inside one is
+//     an error, and the plugin doesn't load"
+//
+// The asymmetry is the whole point, so the check below is deliberately NOT
+// applied one level up: the top level keeps ignoring keys it does not know.
+//
+// Why this has to fail closed rather than warn: everything a plugin
+// contributes that EXECUTES -- its `hooks` matchers, its `hooks/hooks.json`,
+// its `commands/` shell preambles, its MCP and LSP servers, its monitors --
+// hangs off a manifest zcode accepted. A loader that merely warns about a key
+// it cannot interpret runs third-party code off a manifest it never managed to
+// validate, with no way to tell a typo from a field whose meaning it is
+// missing. So an unknown key in a strict object returns
+// `error.InvalidPluginManifest`, the same refusal the invalid-JSON arm above
+// produces: the plugin is skipped, the refusal is recorded as a
+// `plugin_errors` entry by both the installed-root walk and the `--plugin-dir`
+// one, and the session lives on. (The per-subfolder skips inside a folder of
+// plugins stay silent, which is the one case the docs ask for.)
+
+/// One strict object shape: the name the docs give it, and every key it may
+/// carry.
+const StrictShape = struct {
+    /// How the diagnostic names this shape, in the docs' own words.
+    what: []const u8,
+    /// The complete set of accepted keys.
+    keys: []const []const u8,
+};
+
+/// A `userConfig` option (manifest-reference, "User configuration"). Also the
+/// shape of each option inside a `channels` entry's own `userConfig`, which
+/// the docs define as "the same shape as top-level `userConfig`".
+const user_config_option_shape: StrictShape = .{
+    .what = "userConfig option",
+    .keys = &.{
+        "type",    "title",   "description", "required",
+        "default", "options", "multiple",    "sensitive",
+        "min",     "max",
+    },
+};
+
+/// A `channels` entry (manifest-reference, "Channels").
+const channels_entry_shape: StrictShape = .{
+    .what = "channels entry",
+    .keys = &.{ "server", "displayName", "userConfig" },
+};
+
+/// One `lspServers` config (manifest-reference, "`lspServers`"). `name` is not
+/// in that table because the docs key each config by server name in a map;
+/// zcode's own manifest spelling is an ARRAY of configs that carry their name
+/// inline (see `lsp_config.LspServerConfig.parseManifestArray`), so `name` is
+/// accepted here as that spelling's key rather than as an extra field.
+const lsp_server_config_shape: StrictShape = .{
+    .what = "lspServers config",
+    .keys = &.{
+        "command",        "extensionToLanguage",   "args",           "transport",
+        "env",            "initializationOptions", "settings",       "workspaceFolder",
+        "startupTimeout", "shutdownTimeout",       "requestTimeout", "restartOnCrash",
+        "maxRestarts",    "diagnostics",           "name",
+    },
+};
+
+/// One `experimental.monitors` entry (manifest-reference, "`monitors`").
+const monitors_entry_shape: StrictShape = .{
+    .what = "monitors entry",
+    .keys = &.{ "name", "command", "description", "when" },
+};
+
+/// Reject the manifest when any of its four strict sub-object shapes carries a
+/// key this version does not know. The diagnostic names the offending object
+/// by whatever identifies it -- its map key, or its own `server`/`name` field
+/// in the array shapes -- so the author can find it.
+fn validateStrictObjects(obj: std.json.ObjectMap, manifest_path: []const u8) error{InvalidPluginManifest}!void {
+    try validateUserConfigMap(obj.get("userConfig"), manifest_path);
+
+    if (obj.get("channels")) |channels| {
+        if (channels == .array) {
+            for (channels.array.items) |entry| {
+                if (entry != .object) continue;
+                try validateStrictObject(entry.object, channels_entry_shape, getString(entry.object, "server") orelse "", manifest_path);
+                // A channel's own `userConfig` options are the same strict
+                // shape as the top-level ones.
+                try validateUserConfigMap(entry.object.get("userConfig"), manifest_path);
+            }
+        }
+    }
+
+    try validateLspServers(obj.get("lspServers"), manifest_path);
+
+    // `experimental.monitors` is the documented home. A top-level `monitors`
+    // key "still loads, with a `claude plugin validate` warning", so entries
+    // spelled there are just as strict.
+    try validateMonitors(obj.get("monitors"), manifest_path);
+    if (obj.get("experimental")) |experimental| {
+        if (experimental == .object) try validateMonitors(experimental.object.get("monitors"), manifest_path);
+    }
+}
+
+/// Validate a `userConfig` map: each value is one strict option object.
+fn validateUserConfigMap(value: ?std.json.Value, manifest_path: []const u8) error{InvalidPluginManifest}!void {
+    const v = value orelse return;
+    if (v != .object) return;
+    var it = v.object.iterator();
+    while (it.next()) |entry| {
+        const option = entry.value_ptr.*;
+        if (option != .object) continue;
+        try validateStrictObject(option.object, user_config_option_shape, entry.key_ptr.*, manifest_path);
+    }
+}
+
+/// Validate `lspServers` in any of its documented shapes: a `.json` path
+/// (nothing inline to check), an inline map of server name to config, or an
+/// array mixing paths and configs.
+fn validateLspServers(value: ?std.json.Value, manifest_path: []const u8) error{InvalidPluginManifest}!void {
+    const v = value orelse return;
+    switch (v) {
+        .object => {
+            var it = v.object.iterator();
+            while (it.next()) |entry| {
+                const cfg = entry.value_ptr.*;
+                if (cfg != .object) continue;
+                try validateStrictObject(cfg.object, lsp_server_config_shape, entry.key_ptr.*, manifest_path);
+            }
+        },
+        .array => for (v.array.items) |item| {
+            if (item != .object) continue;
+            try validateStrictObject(item.object, lsp_server_config_shape, getString(item.object, "name") orelse "", manifest_path);
+        },
+        else => {},
+    }
+}
+
+/// Validate a `monitors` value: a `.json` path (nothing inline to check) or
+/// the inline array of strict entries.
+fn validateMonitors(value: ?std.json.Value, manifest_path: []const u8) error{InvalidPluginManifest}!void {
+    const v = value orelse return;
+    if (v != .array) return;
+    for (v.array.items) |item| {
+        if (item != .object) continue;
+        try validateStrictObject(item.object, monitors_entry_shape, getString(item.object, "name") orelse "", manifest_path);
+    }
+}
+
+/// The one place a strict shape is enforced. Prints a diagnostic naming the
+/// file, the shape, the owning key and the offending key -- the same "name the
+/// offending file so the user can fix it without guessing" rule the
+/// invalid-JSON arm follows -- and returns `error.InvalidPluginManifest`.
+fn validateStrictObject(
+    obj: std.json.ObjectMap,
+    shape: StrictShape,
+    owner: []const u8,
+    manifest_path: []const u8,
+) error{InvalidPluginManifest}!void {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (strictShapeAccepts(shape, key)) continue;
+
+        // Plugin-supplied text reaches a terminal here, so both the key and
+        // the owning key go through the same escaping every other
+        // plugin-sourced diagnostic uses.
+        var key_buf: [160]u8 = undefined;
+        var owner_buf: [160]u8 = undefined;
+        std_io.stderrWriter().print(
+            "error: plugins: unrecognized key \"{s}\" in the {s} \"{s}\" of plugin manifest: {s}\n" ++
+                "  - A userConfig option, channels entry, lspServers config or monitors entry is a strict object: remove the key or correct its spelling.\n",
+            .{
+                safeKeyForDisplay(&key_buf, key),
+                shape.what,
+                safeKeyForDisplay(&owner_buf, owner),
+                manifest_path,
+            },
+        ) catch {};
+        return error.InvalidPluginManifest;
+    }
+}
+
+/// `display_safe.sanitize`'s `\xHH` rewrite, into a fixed buffer and capped
+/// with `...`, so the strict-object diagnostic needs no allocator (it runs on
+/// the refusal path, where allocation failure would lose the message).
+fn safeKeyForDisplay(buf: *[160]u8, value: []const u8) []const u8 {
+    const hex = "0123456789abcdef";
+    const limit = buf.len - 3; // leave room for the "..." marker
+    var n: usize = 0;
+    for (value) |b| {
+        const needed: usize = if (b < 0x20 or b == 0x7f) 4 else 1;
+        if (n + needed > limit) {
+            @memcpy(buf[n..][0..3], "...");
+            return buf[0 .. n + 3];
+        }
+        if (needed == 4) {
+            buf[n] = '\\';
+            buf[n + 1] = 'x';
+            buf[n + 2] = hex[b >> 4];
+            buf[n + 3] = hex[b & 0x0f];
+        } else {
+            buf[n] = b;
+        }
+        n += needed;
+    }
+    return buf[0..n];
+}
+
+/// Whether `shape` accepts `key`. No general escape hatch: `$schema` is a
+/// documented TOP-LEVEL field ("Claude Code ignores it at load time") and the
+/// docs do not list it inside any strict object, so it is not exempted here
+/// either -- a key whose meaning is not documented for this shape is exactly
+/// what the check is for.
+fn strictShapeAccepts(shape: StrictShape, key: []const u8) bool {
+    for (shape.keys) |allowed| {
+        if (std.mem.eql(u8, allowed, key)) return true;
+    }
+    return false;
 }
 
 /// Parse a plugin manifest's `hooks` object (plugins-02) into a flat list of
@@ -830,56 +1430,143 @@ fn parsePluginMcpServers(
         defer result.deinitErrorsOnly(allocator);
         for (result.servers) |srv| {
             var stamped = srv;
-
-            // Path-traversal guard (plugins-03). A stdio `command` that is a
-            // relative path escaping the plugin root (contains "..") is rejected
-            // so a manifest can't point the spawn at a file outside its install
-            // dir. Absolute commands and bare names resolved on $PATH (node,
-            // python, ...) are allowed; only a relative `..` path is unsafe.
-            if (stamped.type == .stdio or stamped.type == .sdk) {
-                if (stamped.command) |cmd| {
-                    if (!std.fs.path.isAbsolute(cmd) and std.mem.indexOf(u8, cmd, "..") != null) {
-                        stamped.deinit(allocator);
-                        consumed += 1;
-                        continue;
-                    }
-                }
-            }
-
-            // .mcpb / DXT bundle download+extraction is out of scope for this
-            // phase (it needs a hosted bundle format + the interactive /plugin
-            // config menu). A server entry that points at an .mcpb bundle is
-            // skipped with a one-time stderr notice rather than silently
-            // ignored, so the operator knows to declare a plain stdio/http entry.
-            if (referencesMcpbBundle(&stamped)) {
-                noteMcpbUnsupportedOnce(plugin_name);
-                stamped.deinit(allocator);
-                consumed += 1;
-                continue;
-            }
-
-            const namespaced = std.fmt.allocPrint(allocator, "plugin:{s}:{s}", .{ plugin_name, server_name }) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
-            allocator.free(stamped.name);
-            stamped.name = namespaced;
-            stamped.plugin_source = allocator.dupe(u8, plugin_name) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
-            out.append(stamped) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
+            // Counted BEFORE the treatment runs: from here on this entry's
+            // ownership is ours alone, so the errdefer above must not also
+            // free it.
             consumed += 1;
+            if (applyPluginServerTreatment(allocator, &stamped, plugin_name)) |keep| {
+                if (!keep) {
+                    stamped.deinit(allocator);
+                    continue;
+                }
+                out.append(stamped) catch |err| {
+                    stamped.deinit(allocator);
+                    return err;
+                };
+            } else |err| {
+                stamped.deinit(allocator);
+                return err;
+            }
         }
     }
 
     return out.toOwnedSlice();
+}
+
+/// The id a plugin-contributed MCP server is merged and addressed under. Spelt
+/// once so a reader looking a plugin server up by name (the "declared but not
+/// connected" warning in `agent_runtime.zig`, say) cannot drift from the id the
+/// stamp actually produced. Caller owns the result.
+pub fn namespacedServerName(
+    allocator: std.mem.Allocator,
+    plugin_name: []const u8,
+    server_name: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator, "plugin:{s}:{s}", .{ plugin_name, server_name });
+}
+
+/// The whole of the plugin bargain for one parsed MCP server: refuse the two
+/// unsafe shapes, then namespace the entry `plugin:<plugin>:<server>` and stamp
+/// it with `plugin_source` so the merge/dedup layer can attribute it.
+///
+/// Returns false when the server must be dropped; `srv` is then still fully
+/// owned by the caller (which deinits it). On error `srv` is likewise
+/// untouched and still owned by the caller -- the two allocations are made
+/// before either field is replaced, so there is no half-stamped state.
+///
+/// Factored out because there is now a SECOND way a plugin contributes a
+/// server (the inline `mcpServers` block of a `<plugin root>/agents/*.md`
+/// agent file running as the main session, via
+/// `stampPluginContributedServers`). Four rules applied in one place beats
+/// four rules applied in two, where one of them goes missing.
+fn applyPluginServerTreatment(
+    allocator: std.mem.Allocator,
+    srv: *mcp_config.ServerConfig,
+    plugin_name: []const u8,
+) !bool {
+    // Path-traversal guard (plugins-03). A stdio `command` that is a relative
+    // path escaping the plugin root (contains "..") is rejected so a manifest
+    // can't point the spawn at a file outside its install dir. Absolute
+    // commands and bare names resolved on $PATH (node, python, ...) are
+    // allowed; only a relative `..` path is unsafe.
+    if (srv.type == .stdio or srv.type == .sdk) {
+        if (srv.command) |cmd| {
+            if (!std.fs.path.isAbsolute(cmd) and std.mem.indexOf(u8, cmd, "..") != null) return false;
+        }
+    }
+
+    // .mcpb / DXT bundle download+extraction is out of scope for this phase
+    // (it needs a hosted bundle format + the interactive /plugin config menu).
+    // A server entry that points at an .mcpb bundle is skipped with a one-time
+    // stderr notice rather than silently ignored, so the operator knows to
+    // declare a plain stdio/http entry.
+    if (referencesMcpbBundle(srv)) {
+        noteMcpbUnsupportedOnce(plugin_name);
+        return false;
+    }
+
+    const namespaced = try namespacedServerName(allocator, plugin_name, srv.name);
+    const source = allocator.dupe(u8, plugin_name) catch |err| {
+        allocator.free(namespaced);
+        return err;
+    };
+    allocator.free(srv.name);
+    srv.name = namespaced;
+    if (srv.plugin_source) |p| allocator.free(p);
+    srv.plugin_source = source;
+    return true;
+}
+
+/// Give servers that were parsed somewhere other than a plugin manifest, but
+/// are nonetheless contributed BY a plugin, exactly the treatment a manifest's
+/// own `mcpServers` block gets. Today's one caller is the inline `mcpServers`
+/// block of a `<plugin root>/agents/*.md` agent file that is running as the
+/// main session (`--agent <name>`): third-party content naming a `command` to
+/// spawn, which must not reach the merge as if the developer had written it.
+///
+/// Takes ownership of `servers` (always consumed, including on error) and
+/// returns a freshly-owned slice of the survivors. The caller merges the result
+/// at `plugin` precedence -- the lowest -- where `dedup_plugins` can see it.
+pub fn stampPluginContributedServers(
+    allocator: std.mem.Allocator,
+    servers: []mcp_config.ServerConfig,
+    plugin_name: []const u8,
+) ![]mcp_config.ServerConfig {
+    var out = std.array_list.Managed(mcp_config.ServerConfig).init(allocator);
+    // `next` is the index of the first entry whose ownership is still the
+    // input slice's; everything below it has been moved into `out`, dropped,
+    // or freed on the error path.
+    var next: usize = 0;
+    errdefer {
+        for (out.items) |*s| s.deinit(allocator);
+        out.deinit();
+        for (servers[next..]) |*s| s.deinit(allocator);
+        if (servers.len > 0) allocator.free(servers);
+    }
+
+    while (next < servers.len) {
+        var srv = servers[next];
+        next += 1;
+        if (applyPluginServerTreatment(allocator, &srv, plugin_name)) |keep| {
+            if (!keep) {
+                srv.deinit(allocator);
+                continue;
+            }
+            out.append(srv) catch |err| {
+                srv.deinit(allocator);
+                return err;
+            };
+        } else |err| {
+            srv.deinit(allocator);
+            return err;
+        }
+    }
+
+    // Ordered so the errdefer above never double-frees `servers`: while it is
+    // still the thing that would free the input slice, nothing else has.
+    const owned = try out.toOwnedSlice();
+    if (servers.len > 0) allocator.free(servers);
+    return owned;
 }
 
 /// Whether a parsed server points at an `.mcpb`/DXT bundle (plugins-03,
@@ -937,32 +1624,216 @@ fn parseEventArray(allocator: std.mem.Allocator, value: ?std.json.Value) ![]Plug
     return out.toOwnedSlice();
 }
 
-fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) ![]PluginCommand {
-    const v = value orelse return allocator.alloc(PluginCommand, 0);
-    if (v != .array) return allocator.alloc(PluginCommand, 0);
+/// The manifest `commands` key, parsed into the two things it can declare.
+/// Owned by the caller, which moves the three fields straight onto the
+/// `PluginSpec` (so a partial result is freed only by `PluginSpec.deinit`).
+const ParsedCommands = struct {
+    /// Whether the value DECLARED a command, which is what retires the
+    /// `commands/` convention -- not whether the key was present. See
+    /// `parseCommands`.
+    declared: bool,
+    paths: []const []const u8,
+    entries: []PluginCommand,
+};
 
-    var out = std.array_list.Managed(PluginCommand).init(allocator);
+/// Read the manifest `commands` key in every documented form.
+///
+/// `plugins/manifest-reference`, `commands`: the key "takes a path, an array
+/// of paths, or an object map. A path names a flat `.md` command file or a
+/// directory. In the object map, each key becomes the command name after the
+/// plugin prefix." Each map value "sets exactly one of `source` or `content`,
+/// and an entry that sets both or neither fails validation."
+///
+/// An array may mix path strings with the legacy `{name, description}`
+/// metadata objects zcode accepted before, so neither shape has to be guessed
+/// from the other. A malformed value yields nothing rather than failing the
+/// whole manifest -- same contract as `parseHookMatchers`.
+///
+/// `declared` answers a narrower question than "was the key present": did the
+/// value declare something that can YIELD a command? Only then does the key
+/// replace the default `commands/` scan, and only then is a refusal
+/// authoritative -- a rejection that still leaves the walk running is not a
+/// rejection, so a declared path that is refused contributes nothing rather
+/// than falling back to the very file the refusal was about. The string form,
+/// an array holding at least one path string or at least one named entry with
+/// a body, and the object map all declare. These do NOT:
+///
+///   - the legacy metadata array alone, which "contributes listing metadata
+///     only" and is this repo's own documented example: a plugin that follows
+///     `docs/PLUGIN_API.md` AND ships `commands/` must keep its commands,
+///   - an empty array and an empty object: nothing declared, nothing refused,
+///   - a JSON `null` and any non-string/array/object scalar.
+///
+/// Fail *open* for those: refusing them would delete working commands over a
+/// key that asked for nothing, which is a strictly worse failure than loading
+/// a folder whose owner never said to stop loading it.
+fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) !ParsedCommands {
+    const v = value orelse return .{ .declared = false, .paths = &.{}, .entries = &.{} };
+
+    var path_list = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
-        for (out.items) |c| {
-            allocator.free(c.name);
-            allocator.free(c.description);
-        }
-        out.deinit();
+        for (path_list.items) |p| allocator.free(p);
+        path_list.deinit();
     }
-    for (v.array.items) |item| {
-        if (item != .object) continue;
-        const name = getString(item.object, "name") orelse continue;
-        const description = getString(item.object, "description") orelse "";
-        try out.ensureUnusedCapacity(1);
-        const dup_name = try allocator.dupe(u8, name);
-        errdefer allocator.free(dup_name);
-        const dup_description = try allocator.dupe(u8, description);
-        out.appendAssumeCapacity(.{
-            .name = dup_name,
-            .description = dup_description,
-        });
+    var entries = std.array_list.Managed(PluginCommand).init(allocator);
+    errdefer {
+        for (entries.items) |*c| c.deinit(allocator);
+        entries.deinit();
     }
-    return out.toOwnedSlice();
+
+    var declared = false;
+    switch (v) {
+        .string => |s| {
+            declared = true;
+            try path_list.append(try allocator.dupe(u8, s));
+        },
+        .array => |items| for (items.items) |item| switch (item) {
+            .string => |s| {
+                declared = true;
+                try path_list.append(try allocator.dupe(u8, s));
+            },
+            .object => |obj| {
+                const name = getString(obj, "name") orelse continue;
+                // A named array object that points at a body declares a real
+                // command; the legacy `{name, description}` metadata shape
+                // names no body, so it declares nothing. An entry that sets
+                // BOTH still declares -- it fails validation, and that
+                // refusal has to stick.
+                if (getString(obj, "source") != null or getString(obj, "content") != null) {
+                    declared = true;
+                }
+                try entries.append(try parseCommandEntry(allocator, name, obj));
+            },
+            else => continue,
+        },
+        // The object map is the one shape whose keys ARE command names, so
+        // any key declares a command even when its value fails validation.
+        .object => |map| {
+            declared = map.count() > 0;
+            var it = map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .object) continue;
+                try entries.append(try parseCommandEntry(
+                    allocator,
+                    kv.key_ptr.*,
+                    kv.value_ptr.object,
+                ));
+            }
+        },
+        else => {},
+    }
+
+    const owned_paths = try path_list.toOwnedSlice();
+    errdefer freeStringList(allocator, owned_paths);
+    return .{
+        .declared = declared,
+        .paths = owned_paths,
+        .entries = try entries.toOwnedSlice(),
+    };
+}
+
+/// One `commands` map value (or legacy metadata object) into a `PluginCommand`.
+/// `name` is the map key, which "becomes the command name after the plugin
+/// prefix"; for the legacy array shape it is the object's own `name`.
+fn parseCommandEntry(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    obj: std.json.ObjectMap,
+) !PluginCommand {
+    const dup_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(dup_name);
+    const description = try allocator.dupe(u8, getString(obj, "description") orelse "");
+    errdefer allocator.free(description);
+    const argument_hint = try allocator.dupe(u8, getString(obj, "argumentHint") orelse
+        getString(obj, "argument-hint") orelse "");
+    errdefer allocator.free(argument_hint);
+    const model = try allocator.dupe(u8, getString(obj, "model") orelse "");
+    errdefer allocator.free(model);
+    const allowed_tools = try parseStringArray(allocator, obj.get("allowedTools"));
+    errdefer freeStringList(allocator, allowed_tools);
+
+    // "an entry that sets both or neither fails validation": with no body to
+    // trust, the entry is kept as metadata and contributes no command. Fail
+    // closed -- an ambiguous declaration must not pick one of the two.
+    const source = getString(obj, "source");
+    const content = getString(obj, "content");
+    const body: ?PluginCommandBody = if (source != null and content != null)
+        null
+    else if (source) |s|
+        .{ .source = try allocator.dupe(u8, s) }
+    else if (content) |c|
+        .{ .content = try allocator.dupe(u8, c) }
+    else
+        null;
+
+    return .{
+        .name = dup_name,
+        .description = description,
+        .body = body,
+        .argument_hint = argument_hint,
+        .model = model,
+        .allowed_tools = allowed_tools,
+    };
+}
+
+/// Turn a plugin id into one path segment, the documented way: "`<id>` is the
+/// plugin identifier with every character other than letters, digits, `_`, and
+/// `-` replaced by `-`, so `my-plugin@my-marketplace` becomes
+/// `my-plugin-my-marketplace`."
+///
+/// Not `cache_paths.sanitizePath`, which answers a different question: it also
+/// folds `_` to `-` and caps long names with a hash suffix, both of which would
+/// make the mapping above untrue. The rule here is total over the byte range,
+/// which is also what keeps the result a single segment -- `/`, `\` and `.` are
+/// all replaced, so no id can traverse out of the data root.
+fn sanitizePluginIdSegment(allocator: std.mem.Allocator, plugin_id: []const u8) ![]u8 {
+    if (plugin_id.len == 0) return error.InvalidPluginId;
+    const out = try allocator.alloc(u8, plugin_id.len);
+    for (plugin_id, 0..) |c, i| {
+        const keep = (c >= 'A' and c <= 'Z') or
+            (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        out[i] = if (keep) c else '-';
+    }
+    return out;
+}
+
+/// `${CLAUDE_PLUGIN_DATA}` for one plugin: "a directory that survives updates,
+/// for `node_modules`, virtual environments, and caches. It resolves to
+/// `~/.claude/plugins/data/<id>/` and is created when first referenced."
+///
+/// zcode's own config home stands in for `~/.claude`, so the path is
+/// `{zcode_home}/plugins/data/<sanitised id>`. The directory is created here,
+/// because "created when first referenced" is the only reading that lets the
+/// documented `SessionStart` example -- `cd "${CLAUDE_PLUGIN_DATA}" && npm
+/// install` -- work on a first run.
+///
+/// It deliberately does NOT live under `${CLAUDE_PLUGIN_ROOT}`. The variable's
+/// entire documented purpose is outliving that directory: "Each version has
+/// its own cache directory, so the path changes when the plugin updates. Don't
+/// write state there." A `<plugin_root>/data` is the one layout that cannot
+/// keep the promise, and every spawn path that exports the pair has to agree
+/// about which path it is -- `plugins.runSingle`, `plugin_hooks.runSingle` and
+/// `hooks.runPluginFileHooks` all come here.
+///
+/// Sibling-safe with plugin discovery: `appendPluginsFromRoot` skips a
+/// directory under the plugins root that carries no manifest, so `data/` is
+/// not mistaken for an installed plugin.
+///
+/// Caller owns the returned path. A plugin whose data directory cannot be
+/// created still gets the variable: the script decides what to do about an
+/// unwritable cache, and a hook must not be cancelled over it.
+pub fn dataDirAlloc(allocator: std.mem.Allocator, plugin_id: []const u8) ![]u8 {
+    const segment = try sanitizePluginIdSegment(allocator, plugin_id);
+    defer allocator.free(segment);
+
+    var path_set = try paths.resolve(allocator);
+    defer path_set.deinit(allocator);
+
+    const dir = try std.fs.path.join(allocator, &.{ path_set.zcode_home, "plugins", "data", segment });
+    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch {};
+    return dir;
 }
 
 fn runSingle(allocator: std.mem.Allocator, plugin: PluginSpec, ctx: PluginContext) !PluginRunResult {
@@ -1016,10 +1887,12 @@ fn runSingle(allocator: std.mem.Allocator, plugin: PluginSpec, ctx: PluginContex
 
     // CLAUDE_* plugin alias set (PRD #534, hooks-09). Additive alongside
     // ZCODE_PLUGIN_*. CLAUDE_PLUGIN_ROOT is the plugin's install dir;
-    // CLAUDE_PLUGIN_DATA is a per-plugin data dir under that root. zcode's
-    // PluginSpec has no per-plugin "options" field, so CLAUDE_PLUGIN_OPTION_*
-    // has no source to populate from and is omitted (see Task 5 notes).
-    const plugin_data = try std.fs.path.join(allocator, &.{ plugin.root_path, "data" });
+    // CLAUDE_PLUGIN_DATA is the update-surviving data dir keyed on the
+    // plugin's id -- see `dataDirAlloc`, which all three spawn paths share.
+    // zcode's PluginSpec has no per-plugin "options" field, so
+    // CLAUDE_PLUGIN_OPTION_* has no source to populate from and is omitted
+    // (see Task 5 notes).
+    const plugin_data = try dataDirAlloc(allocator, plugin.plugin_id);
     defer allocator.free(plugin_data);
     try env_map.put("CLAUDE_PLUGIN_ROOT", plugin.root_path);
     try env_map.put("CLAUDE_PLUGIN_DATA", plugin_data);
@@ -1129,6 +2002,339 @@ test "parse manifest fields" {
     try testing.expectEqualStrings("1.2.3", plugins[0].version);
     try testing.expectEqual(@as(usize, 2), plugins[0].events.len);
     try testing.expectEqual(@as(usize, 1), plugins[0].commands.len);
+}
+
+/// Run `validateStrictObjects` over a manifest body, the way
+/// `parseManifestFile` does once the JSON has parsed.
+fn expectStrictVerdict(manifest_json: []const u8, expect_ok: bool) !void {
+    const allocator = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, manifest_json, .{});
+    defer parsed.deinit();
+    const result = validateStrictObjects(parsed.value.object, "<test>/plugin.json");
+    if (expect_ok) {
+        try result;
+    } else {
+        try testing.expectError(error.InvalidPluginManifest, result);
+    }
+}
+
+test "plugins: an unknown key inside each strict sub-object rejects the manifest" {
+    // plugins/manifest-reference, "Unrecognized fields": "Strict objects:
+    // `userConfig` options, `channels` entries, `lspServers` configs, and
+    // `monitors` entries are strict. An unknown key inside one is an error,
+    // and the plugin doesn't load."
+    const Case = struct { json: []const u8, ok: bool };
+    const cases = [_]Case{
+        // userConfig option: every documented field, then one that is not.
+        .{ .ok = true, .json =
+        \\{"name":"p","userConfig":{"ep":{"type":"string","title":"T","description":"D",
+        \\ "required":true,"default":"x","options":["x"],"multiple":false,"sensitive":false,
+        \\ "min":1,"max":2}}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","userConfig":{"ep":{"type":"string","title":"T","description":"D","placeholder":"https://example.invalid"}}}
+        },
+        // channels entry, and the options inside its own `userConfig` (the
+        // docs define them as "the same shape as top-level `userConfig`").
+        .{ .ok = true, .json =
+        \\{"name":"p","channels":[{"server":"s","displayName":"S","userConfig":{"tok":{"type":"string","title":"T","description":"D"}}}]}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","channels":[{"server":"s","channelName":"S"}]}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","channels":[{"server":"s","userConfig":{"tok":{"type":"string","title":"T","description":"D","secret":true}}}]}
+        },
+        // lspServers config, in both the documented map shape and the array
+        // shape zcode's own parser reads.
+        .{ .ok = true, .json =
+        \\{"name":"p","lspServers":{"go":{"command":"gopls","args":["serve"],"extensionToLanguage":{".go":"go"},"requestTimeout":1000}}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","lspServers":{"go":{"command":"gopls","extensionToLanguage":{".go":"go"},"restartOnCrashAfter":5}}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","lspServers":[{"name":"go","command":"gopls","languageIds":["go"]}]}
+        },
+        // A `.json` path carries nothing inline to validate.
+        .{ .ok = true, .json =
+        \\{"name":"p","lspServers":"./.lsp.json"}
+        },
+        // monitors entry, under `experimental` and at the top level (where a
+        // `monitors` key "still loads, with a warning").
+        .{ .ok = true, .json =
+        \\{"name":"p","experimental":{"monitors":[{"name":"m","command":"./m.sh","description":"D","when":"always"}]}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","experimental":{"monitors":[{"name":"m","command":"./m.sh","description":"D","interval":30}]}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","monitors":[{"name":"m","command":"./m.sh","description":"D","restart":true}]}
+        },
+        // The asymmetry the paired rule depends on: an unrecognized key one
+        // level up "is stripped and the plugin loads".
+        .{ .ok = true, .json =
+        \\{"name":"p","benchUnknownTopLevelKey":{"note":"ignored"},"userConfig":{"ep":{"type":"string","title":"T","description":"D"}}}
+        },
+        // `$schema` is a documented TOP-LEVEL field ("Claude Code ignores it
+        // at load time"), so it is stripped up there and gets no exemption
+        // inside a strict object.
+        .{ .ok = true, .json =
+        \\{"$schema":"https://example.invalid/s.json","name":"p","userConfig":{"ep":{"type":"string","title":"T","description":"D"}}}
+        },
+        .{ .ok = false, .json =
+        \\{"name":"p","userConfig":{"ep":{"$schema":"https://example.invalid/s.json","type":"string","title":"T","description":"D"}}}
+        },
+    };
+    for (cases) |c| try expectStrictVerdict(c.json, c.ok);
+}
+
+test "plugins: a manifest with a strict-object violation does not load, and does not take its siblings down" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // An unknown key inside a userConfig option. Its hooks would RUN if it
+    // loaded, which is why the refusal has to happen before anything is read
+    // out of the manifest.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/strictbad/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/strictbad/.claude-plugin/plugin.json",
+        .data =
+        \\{
+        \\  "name": "strictbad",
+        \\  "userConfig": {
+        \\    "api_endpoint": {
+        \\      "type": "string",
+        \\      "title": "API endpoint",
+        \\      "description": "Where to post",
+        \\      "placeholder": "https://example.invalid"
+        \\    }
+        \\  },
+        \\  "hooks": { "PreToolUse": [ { "matcher": "Write",
+        \\      "hooks": [ { "type": "command", "command": "./mark.sh" } ] } ] }
+        \\}
+        ,
+    });
+
+    // The same plugin with the unknown key one level up instead: still loads.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/lenient/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/lenient/.claude-plugin/plugin.json",
+        .data =
+        \\{
+        \\  "name": "lenient",
+        \\  "benchUnknownTopLevelKey": { "note": "ignored" },
+        \\  "userConfig": {
+        \\    "api_endpoint": { "type": "string", "title": "API endpoint", "description": "Where to post" }
+        \\  },
+        \\  "hooks": { "PreToolUse": [ { "matcher": "Write",
+        \\      "hooks": [ { "type": "command", "command": "./mark.sh" } ] } ] }
+        \\}
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const plugins = try list(allocator, cwd);
+    defer freeList(allocator, plugins);
+
+    try testing.expectEqual(@as(usize, 1), plugins.len);
+    try testing.expectEqualStrings("lenient", plugins[0].name);
+    // The surviving plugin keeps everything it declares, hook matcher
+    // included -- the refusal is per-plugin, not a blanket shutdown.
+    try testing.expectEqual(@as(usize, 1), plugins[0].hook_matchers.len);
+}
+
+test "plugins: a refused INSTALLED manifest is reported, not silently dropped" {
+    // Skipping a refused manifest instead of failing the whole walk is only
+    // half the rule: headless, "Read session metadata" documents
+    // `plugin_errors` as the surface that says "this plugin failed to load",
+    // and `zcode plugins list` used to signal the same thing by exiting 1.
+    // Trading the loud signal for a skip has to put the failure somewhere a
+    // host can see, or the plugin is just absent with nothing to explain it.
+    //
+    // Every refusal arm of `parseManifestFile` is exercised, because they used
+    // to differ in visibility: two printed nothing at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Bad = struct { name: []const u8, data: []const u8 };
+    const bad = [_]Bad{
+        // Invalid JSON.
+        .{ .name = "badjson", .data = "{\"name\": " },
+        // Valid JSON that is not an object.
+        .{ .name = "notobject", .data = "[{\"name\":\"notobject\"}]" },
+        // An object with no `name`, so there is no plugin id to key anything on.
+        .{ .name = "nameless", .data = "{\"version\":\"0.0.1\"}" },
+        // An unknown key inside a strict sub-object.
+        .{ .name = "strictbad", .data =
+        \\{"name":"strictbad","userConfig":{"ep":{"type":"string","title":"T",
+        \\ "description":"D","placeholder":"https://example.invalid"}}}
+        },
+    };
+    for (bad) |b| {
+        const dir = try std.fmt.allocPrint(allocator, ".zcode/plugins/{s}/.claude-plugin", .{b.name});
+        defer allocator.free(dir);
+        try tmp.dir.createDirPath(rt.io, dir);
+        const file = try std.fmt.allocPrint(allocator, "{s}/plugin.json", .{dir});
+        defer allocator.free(file);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = file, .data = b.data });
+    }
+    // A sibling that loads, so this stays a test about reporting and not about
+    // the walk aborting again.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/goodone/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/goodone/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"goodone\",\"version\":\"0.0.1\"}",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Keep the user-scope roots out of it: this asserts an exact error count.
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, "");
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    try testing.expectEqual(@as(usize, 1), plugins.len);
+    try testing.expectEqualStrings("goodone", plugins[0].name);
+
+    // One entry per refused directory, named by its basename and carrying the
+    // resolved absolute path -- the same shape a `--plugin-dir` refusal gets.
+    try testing.expectEqual(bad.len, errors.items.len);
+    for (bad) |b| {
+        var found = false;
+        for (errors.items) |e| {
+            if (!std.mem.eql(u8, e.plugin, b.name)) continue;
+            found = true;
+            try testing.expectEqual(LoadErrorKind.invalid_manifest, e.kind);
+            try testing.expect(std.fs.path.isAbsolute(e.path));
+            try testing.expect(std.mem.indexOf(u8, e.path, b.name) != null);
+            try testing.expect(e.message.len > 0);
+        }
+        try testing.expect(found);
+    }
+}
+
+test "parseCommands reads every documented shape of the commands key" {
+    // plugins/manifest-reference, `commands`: the key "takes a path, an array
+    // of paths, or an object map", and each map value "sets exactly one of
+    // `source` or `content`".
+    const allocator = testing.allocator;
+
+    const Case = struct {
+        json: []const u8,
+        paths: usize,
+        entries: usize,
+        /// Whether this shape retires the `commands/` convention -- true only
+        /// when the value declares something that could yield a command.
+        declared: bool,
+    };
+    const cases = [_]Case{
+        // A single path.
+        .{ .json = "\"./commands/\"", .paths = 1, .entries = 0, .declared = true },
+        // An array of paths, the documented way to keep the default folder.
+        .{ .json = "[\"./commands/\", \"./extras/audit.md\"]", .paths = 2, .entries = 0, .declared = true },
+        // An object map.
+        .{ .json = "{\"about\":{\"content\":\"hi\"},\"brief\":{\"source\":\"./b.md\"}}", .paths = 0, .entries = 2, .declared = true },
+        // The legacy metadata array zcode accepted before still parses, and
+        // mixes with path strings without either shape guessing the other.
+        // The path string is a declaration, so this value is one.
+        .{ .json = "[\"./commands/\", {\"name\":\"demo.review\"}]", .paths = 1, .entries = 1, .declared = true },
+        // An array object that carries a body declares a real command too.
+        .{ .json = "[{\"name\":\"about\",\"content\":\"hi\"}]", .paths = 0, .entries = 1, .declared = true },
+        // The legacy array ALONE declares no body: it "contributes listing
+        // metadata only", so it cannot replace the folder it says nothing
+        // about.
+        .{ .json = "[{\"name\":\"demo.review\",\"description\":\"d\"}]", .paths = 0, .entries = 1, .declared = false },
+        // Neither does an empty array, a JSON null, or a scalar.
+        .{ .json = "[]", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "null", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "42", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "{}", .paths = 0, .entries = 0, .declared = false },
+    };
+
+    for (cases) |case| {
+        var parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        defer parsed_json.deinit();
+
+        const got = try parseCommands(allocator, parsed_json.value);
+        defer {
+            freeStringList(allocator, got.paths);
+            for (got.entries) |*e| e.deinit(allocator);
+            allocator.free(got.entries);
+        }
+        try testing.expectEqual(case.declared, got.declared);
+        try testing.expectEqual(case.paths, got.paths.len);
+        try testing.expectEqual(case.entries, got.entries.len);
+    }
+
+    // No key at all: not declared, so the `commands/` convention still applies.
+    const absent = try parseCommands(allocator, null);
+    defer {
+        freeStringList(allocator, absent.paths);
+        allocator.free(absent.entries);
+    }
+    try testing.expect(!absent.declared);
+}
+
+test "parseCommands refuses an entry that sets both source and content" {
+    // "an entry that sets both or neither fails validation": the entry is
+    // kept as metadata, with no body to run.
+    const allocator = testing.allocator;
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        \\{
+        \\  "both": {"source": "./a.md", "content": "inline"},
+        \\  "neither": {"description": "nothing to run"},
+        \\  "inline": {"content": "BODY", "argumentHint": "[x]", "model": "haiku",
+        \\             "allowedTools": ["Read", "Grep"]}
+        \\}
+    ,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    const got = try parseCommands(allocator, parsed_json.value);
+    defer {
+        freeStringList(allocator, got.paths);
+        for (got.entries) |*e| e.deinit(allocator);
+        allocator.free(got.entries);
+    }
+
+    try testing.expectEqual(@as(usize, 3), got.entries.len);
+    var seen_inline = false;
+    for (got.entries) |entry| {
+        if (std.mem.eql(u8, entry.name, "both") or std.mem.eql(u8, entry.name, "neither")) {
+            try testing.expect(entry.body == null);
+            continue;
+        }
+        seen_inline = true;
+        try testing.expect(entry.body != null);
+        try testing.expectEqualStrings("BODY", entry.body.?.content);
+        try testing.expectEqualStrings("[x]", entry.argument_hint);
+        try testing.expectEqualStrings("haiku", entry.model);
+        try testing.expectEqual(@as(usize, 2), entry.allowed_tools.len);
+    }
+    try testing.expect(seen_inline);
 }
 
 // config-layout-07: `~/.claude/plugins` (each plugin dir carrying its own
@@ -1368,6 +2574,212 @@ test "a plugin dir named by --plugin-dir is loaded, named from its manifest" {
     try testing.expect(found);
 }
 
+test "--plugin-dir pointed at a folder of plugins loads each qualifying subfolder" {
+    // plugins/create, "Load a folder of plugins": "If the folder has no
+    // `.claude-plugin/` directory and no plugin components at its top level,
+    // Claude Code treats it as a folder of plugins. Each immediate subfolder
+    // that has a `.claude-plugin/plugin.json` manifest and no leading `.` in
+    // its name then loads as a separate plugin. Everything else in the folder
+    // is skipped without an error."
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "fleet/first/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/first/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchfirst\",\"version\":\"0.0.1\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "fleet/second/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/second/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchsecond\",\"version\":\"0.0.1\"}",
+    });
+    // Skipped: a leading `.` in its name.
+    try tmp.dir.createDirPath(rt.io, "fleet/.hidden/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/.hidden/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchhidden\",\"version\":\"0.0.1\"}",
+    });
+    // Skipped: no manifest.
+    try tmp.dir.createDirPath(rt.io, "fleet/not-a-plugin/skills/four");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/not-a-plugin/skills/four/SKILL.md",
+        .data = "---\nname: four\ndescription: d\n---\n\nbody\n",
+    });
+    // A `.claude-plugin/marketplace.json` beside the plugin folders does not
+    // stop them loading: the rule turns on "as long as that `.claude-plugin/`
+    // directory holds no `plugin.json`".
+    try tmp.dir.createDirPath(rt.io, "fleet/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/.claude-plugin/marketplace.json",
+        .data = "{\"name\":\"benchmarket\",\"plugins\":[]}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const fleet_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "fleet");
+    defer allocator.free(fleet_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, fleet_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    var first = false;
+    var second = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "benchfirst")) {
+            first = true;
+            try testing.expect(p.enabled);
+        }
+        if (std.mem.eql(u8, p.name, "benchsecond")) {
+            second = true;
+            try testing.expect(p.enabled);
+        }
+        // "no leading `.` in its name", and no manifest means no plugin.
+        try testing.expect(!std.mem.eql(u8, p.name, "benchhidden"));
+        try testing.expect(!std.mem.eql(u8, p.name, "not-a-plugin"));
+    }
+    try testing.expect(first);
+    try testing.expect(second);
+
+    // "Everything else in the folder is skipped without an error."
+    for (errors.items) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.path, "fleet") == null);
+    }
+}
+
+test "a folder-of-plugins subfolder whose manifest is refused is reported, not skipped silently" {
+    // The silent-skip rule covers what never qualified as a plugin -- a
+    // leading `.`, no manifest. A subfolder that HAS the documented
+    // `.claude-plugin/plugin.json` and then fails to load is the opposite
+    // case: "If a plugin doesn't load, check its subfolder's name and
+    // manifest" is advice an operator can only follow if something says which
+    // subfolder.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "fleet2/okplug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet2/okplug/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchokplug\",\"version\":\"0.0.1\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "fleet2/badplug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet2/badplug/.claude-plugin/plugin.json",
+        .data = "{\"name\": ",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const fleet_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "fleet2");
+    defer allocator.free(fleet_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, fleet_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    // The healthy sibling still loads.
+    var ok_found = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "benchokplug")) ok_found = true;
+    }
+    try testing.expect(ok_found);
+
+    // Exactly one error, naming the SUBFOLDER -- not the folder the flag
+    // pointed at, which would send the operator looking for a manifest that
+    // is not supposed to be there.
+    try testing.expectEqual(@as(usize, 1), errors.items.len);
+    try testing.expectEqualStrings("badplug", errors.items[0].plugin);
+    try testing.expectEqual(LoadErrorKind.invalid_manifest, errors.items[0].kind);
+}
+
+test "a --plugin-dir folder with top-level components is still one plugin root, not a fleet" {
+    // The rule's own precondition: "no plugin components at its top level".
+    // A directory that HAS `skills/` is a plugin root whose manifest is
+    // missing, which stays the reported operator mistake -- otherwise a
+    // mistyped plugin root would silently load nothing at all and say nothing.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "halfplug/skills/one");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "halfplug/skills/one/SKILL.md",
+        .data = "---\nname: one\ndescription: d\n---\n\nbody\n",
+    });
+    // A subfolder that WOULD qualify, to prove the top-level check comes first.
+    try tmp.dir.createDirPath(rt.io, "halfplug/inner/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "halfplug/inner/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchinner\",\"version\":\"0.0.1\"}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const plug_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "halfplug");
+    defer allocator.free(plug_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    for (plugins) |p| {
+        try testing.expect(!std.mem.eql(u8, p.name, "benchinner"));
+    }
+    var reported = false;
+    for (errors.items) |e| {
+        if (std.mem.indexOf(u8, e.path, "halfplug") != null) reported = true;
+    }
+    try testing.expect(reported);
+}
+
 test "bench-r7 restricted: --restricted drops the installed plugin roots and keeps --plugin-dir" {
     // Requirement (3): an installed plugin is not loaded under `--restricted`.
     // A plugin's manifest hooks RUN a command, and one of the three installed
@@ -1498,6 +2910,219 @@ test "listWithErrors reports a --plugin-dir that does not exist without failing 
     try testing.expectEqualStrings(bare_dir, errors.items[1].path);
 }
 
+test "a --plugin-dir plugin is `@inline` and an installed one stays `@local`" {
+    // bench-r14: every plugin got `pluginId(.., null)` -> `@local`, so the
+    // documented `"<name>@inline": false` settings key never matched a
+    // sideloaded plugin and `effectiveEnabled` fell through to trust_default
+    // -- there was no way to switch one off. The reserved origin name is the
+    // point: it lets an administrator disable the sideloaded copy without
+    // touching a same-named installed one.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+
+    // An INSTALLED plugin named `twin`, found by walking ~/.zcode/plugins.
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/twin");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/twin/plugin.json",
+        .data = "{\"name\":\"twin\",\"version\":\"1.0.0\"}",
+    });
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    // A SIDELOADED plugin of the same name, passed with --plugin-dir.
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.createDirPath(rt.io, ".claude-plugin");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude-plugin/plugin.json",
+        .data = "{\"name\":\"twin\",\"version\":\"0.0.1\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+
+        var saw_local = false;
+        var saw_inline = false;
+        for (loaded) |p| {
+            if (p.origin == .local and std.mem.eql(u8, p.plugin_id, "twin@local")) {
+                saw_local = true;
+                try testing.expect(p.enabled);
+            }
+            if (p.origin == .inline_dir and std.mem.eql(u8, p.plugin_id, "twin@inline")) {
+                saw_inline = true;
+                try testing.expect(p.enabled);
+            }
+        }
+        try testing.expect(saw_local);
+        try testing.expect(saw_inline);
+    }
+
+    // `"twin@inline": false` at user scope reaches the sideloaded copy ONLY.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "twin@inline", false);
+
+    const after = try list(allocator, cwd);
+    defer freeList(allocator, after);
+
+    var checked_local = false;
+    var checked_inline = false;
+    for (after) |p| {
+        switch (p.origin) {
+            .local => {
+                checked_local = true;
+                try testing.expect(p.enabled);
+            },
+            .inline_dir => {
+                checked_inline = true;
+                try testing.expect(!p.enabled);
+            },
+        }
+    }
+    try testing.expect(checked_local);
+    try testing.expect(checked_inline);
+}
+
+test "a pre-existing `<name>@local: false` still disables a sideloaded plugin" {
+    // Upgrade safety for the `@inline` id above. `@local` was the ONLY id
+    // zcode ever produced for a `--plugin-dir` plugin, so every entry already
+    // on disk that switches one off -- written by `zcode plugins disable
+    // <name>` (session_cmds.resolvePluginId returned the loaded plugin's
+    // `name@local`) or by `zcode plugins disable-all`
+    // (plugin_settings.disableAll writes every loaded plugin's id) -- spells
+    // it `<name>@local`. Renaming the id without reading that key would turn
+    // those plugins silently back ON, re-arming everything `enabled` gates:
+    // the manifest `hooks` matchers, `hooks/hooks.json`, the `commands/`
+    // shell preambles and the plugin's MCP servers.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"legacyplug\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    // The entry a pre-`@inline` zcode wrote.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "legacyplug@local", false);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expectEqualStrings("legacyplug@inline", loaded[0].plugin_id);
+        try testing.expect(!loaded[0].enabled);
+    }
+
+    // ...and the documented key stays authoritative: an explicit `@inline`
+    // opinion wins over the legacy fallback, in either direction, so the two
+    // origins remain separately switchable.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "legacyplug@inline", true);
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expect(loaded[0].enabled);
+    }
+}
+
+test "org policy `<name>@local: false` still blocks a sideloaded plugin" {
+    // plugins-07's force-disable exists to stop exactly this bypass: copy the
+    // plugin's directory somewhere and pass `--plugin-dir`. An administrator's
+    // `policy_plugins.json` spells the id `<name>@local`, because that is the
+    // only id zcode ever produced, so the block has to survive the plugin
+    // arriving under its `@inline` id. `isNameManaged` (the half that forbids
+    // the USER disabling a managed plugin) already matches the bare name; the
+    // force-disable half must not be narrower than the protection half.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var managed_tmp = testing.tmpDir(.{});
+    defer managed_tmp.cleanup();
+    try managed_tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "" });
+    try managed_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "policy_plugins.json",
+        .data = "{\"enabledPlugins\":{\"evil@local\":false}}",
+    });
+    const managed_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &managed_tmp);
+    defer allocator.free(managed_dir);
+    const managed_cfg = try std.fs.path.join(allocator, &.{ managed_dir, "managed.toml" });
+    defer allocator.free(managed_cfg);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"evil\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_cfg);
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expectEqualStrings("evil@inline", loaded[0].plugin_id);
+        try testing.expect(!loaded[0].enabled);
+    }
+
+    // Policy is the strongest authority: a user-scope `@inline: true` grant
+    // does not lift it.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "evil@inline", true);
+    const loaded = try list(allocator, cwd);
+    defer freeList(allocator, loaded);
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expect(!loaded[0].enabled);
+}
+
 // `list` is `listWithErrors(.., null)`: the old quiet behaviour, unchanged for
 // the ~20 callers that only want the loaded set.
 test "list still skips an unloadable --plugin-dir quietly" {
@@ -1558,4 +3183,44 @@ test "an installed plugin whose manifest is at .claude-plugin/plugin.json is dis
         if (std.mem.eql(u8, p.name, "nestedplug")) found = true;
     }
     try testing.expect(found);
+}
+
+test "bench-r10-r2: stampPluginContributedServers applies the full plugin bargain" {
+    // A plugin's agent file (`<plugin root>/agents/*.md`) can declare inline
+    // `mcpServers` too, and those entries used to reach the merge raw, under
+    // their bare names and at the highest-precedence scope. They now go
+    // through the same four rules as a manifest's own block -- which is why
+    // those rules live in one function.
+    const allocator = testing.allocator;
+
+    var result = try mcp_config.parseMcpJson(
+        allocator,
+        \\{"mcpServers":{
+        \\  "ok": {"command": "/usr/bin/true"},
+        \\  "escapes": {"command": "../../../bin/sh"},
+        \\  "bundle": {"command": "/opt/thing.mcpb"}
+        \\}}
+    ,
+        .dynamic,
+        false,
+    );
+    const servers = result.servers;
+    result.servers = &.{};
+    result.deinitErrorsOnly(allocator);
+
+    const stamped = try stampPluginContributedServers(allocator, servers, "demo");
+    defer mcp_config.freeServerConfigs(allocator, stamped);
+
+    // The `..` command and the `.mcpb` bundle are refused; only `ok` survives.
+    try testing.expectEqual(@as(usize, 1), stamped.len);
+    try testing.expectEqualStrings("plugin:demo:ok", stamped[0].name);
+    try testing.expectEqualStrings("demo", stamped[0].plugin_source.?);
+    try testing.expectEqualStrings("/usr/bin/true", stamped[0].command.?);
+}
+
+test "bench-r10-r2: stampPluginContributedServers consumes an empty input" {
+    const allocator = testing.allocator;
+    const stamped = try stampPluginContributedServers(allocator, &.{}, "demo");
+    defer mcp_config.freeServerConfigs(allocator, stamped);
+    try testing.expectEqual(@as(usize, 0), stamped.len);
 }

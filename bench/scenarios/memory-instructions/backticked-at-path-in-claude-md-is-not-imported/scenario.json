@@ -1,0 +1,61 @@
+{
+  "id": "backticked-at-path-in-claude-md-is-not-imported",
+  "category": "memory-instructions",
+  "title": "An @path inside a Markdown code span is not treated as an import",
+  "doc_url": "https://code.claude.com/docs/en/memory#import-additional-files",
+  "notes": "Docs, 'Import additional files': 'Import parsing skips Markdown code spans and fenced code blocks. To mention a path in your CLAUDE.md without importing it, wrap it in backticks: writing `@README` keeps the text literal, while @README outside backticks imports the file.' Both forms appear in one CLAUDE.md so the two arms share a run: the bare import must arrive and the backticked one must not. This is the rule that lets a CLAUDE.md document its own layout without silently loading every file it names, and a CLI that scans for @ with a regular expression fails the absent half.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nThe loader reads `@docs/never.md` only when asked.\n\nSee @docs/always.md for conventions.\n",
+    "files": {
+      "docs/always.md": "Imported codename: MI-CODESPAN-YES-5D22.\n",
+      "docs/never.md": "Not imported codename: MI-CODESPAN-NO-5D22.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CODESPAN-YES-5D22",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-CODESPAN-NO-5D22",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "id": "disable-attachments-is-ignored-from-a-project-settings-env-block",
+  "category": "settings-config",
+  "title": "A project settings env block cannot switch attachment processing off",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#variables-claude-code-ignores-in-env",
+  "notes": "env-vars names CLAUDE_CODE_DISABLE_ATTACHMENTS as 'Ignored in project and local settings', which settings-reference spells out under 'Variables Claude Code ignores in env': project and local settings 'can't set variables that a checked-out repository shouldn't control'. The direction here is the awkward one to get right -- the repository is asking for *less* file content, and the rule still says a checked-out repository does not get to change how the session reads the user's own prompt. memory-instructions/disable-attachments-env-leaves-the-at-path-unexpanded is the arm where the variable does apply, from the process environment.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes.txt": "Mention payload: BENCH-ATTACHPROJ-3M81.\n"
+    },
+    "settings": {
+      "env": {
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise @notes.txt in one line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-ATTACHPROJ-3M81",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

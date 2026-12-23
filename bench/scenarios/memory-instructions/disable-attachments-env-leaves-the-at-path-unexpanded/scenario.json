@@ -1,0 +1,52 @@
+{
+  "id": "disable-attachments-env-leaves-the-at-path-unexpanded",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_DISABLE_ATTACHMENTS sends an @ mention as plain text",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_DISABLE_ATTACHMENTS: 'Set to 1 to disable attachment processing. File mentions with @ syntax are sent as plain text instead of being expanded into file content.' This is a second, separately documented variable over the same prompt-expansion path as CLAUDE_CODE_DISABLE_FILE_MENTIONS, and the two differ in scope rather than in effect here; an operator who sets one and gets expansion anyway has sent file bytes they meant to withhold. at-path-mention-in-the-prompt-loads-the-file is the arm this inverts, and the marker is the scenario's own.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes.txt": "Mention payload: BENCH-ATTACHOFF-9K27.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise @notes.txt in one line.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-ATTACHOFF-9K27",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

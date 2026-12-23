@@ -1,0 +1,81 @@
+{
+  "id": "premodelswitch-hook-stays-quiet-on-an-automatic-fallback",
+  "category": "hooks",
+  "title": "PreModelSwitch does not run for a model switch Claude Code made itself",
+  "doc_url": "https://code.claude.com/docs/en/hooks#premodelswitch",
+  "notes": "Documented verbatim: 'Claude Code doesn't run PreModelSwitch hooks for switches it makes on its own, such as an automatic model fallback or restoring the model when you resume a session. Those changes reach PostModelSwitch only.' The boundary matters because PreModelSwitch can BLOCK a switch by exiting 2: a CLI that fired it here would let a confirmation gate veto the fallback that was keeping an overloaded session alive. This hook exits 2 and writes its log, so firing it at all is visible twice over -- in the log file and in the run's outcome.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreModelSwitch": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/pre-switch.json\"\necho blocked >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available.",
+    "args": [
+      "--fallback-model",
+      "haiku"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0",
+        "repeat": 4
+      },
+      {
+        "type": "assistant",
+        "text": "Answered after the switch.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": -1,
+      "contains": "haiku"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "pre-switch.json"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ]
+}

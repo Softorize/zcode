@@ -1,0 +1,68 @@
+{
+ "id": "modes",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "key",
+   "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "mode-1"
+  },
+  {
+   "op": "key",
+   "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "mode-2"
+  },
+  {
+   "op": "key",
+   "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "mode-3"
+  },
+  {
+   "op": "key",
+   "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "mode-4"
+  }
+ ]
+}

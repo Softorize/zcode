@@ -38,13 +38,22 @@ pub const ENV: []const u8 = "CLAUDE_CODE_EXTRA_BODY";
 /// Top-level keys the CLI computes and an operator may not replace. The three
 /// prose-bearing ones (`system`, `messages`, `tools`) are the ones that matter
 /// for safety; the rest are parameters with their own resolution path (a
-/// model alias, an output-token ceiling, a thinking budget, the streaming
-/// switch) that an overlay would quietly invalidate.
+/// model alias, an output-token ceiling, a thinking budget, an effort level,
+/// the streaming switch) that an overlay would quietly invalidate.
+///
+/// `output_config` is on the list because the body writer now owns it: a
+/// second `output_config` member beside the computed one is a duplicate JSON
+/// key, which is where "API Error: 400 Invalid effort level" comes from, and
+/// an operator's copy could also seat a session above a `maxEffortLevel` cap
+/// that a managed settings file set. Dropping it with a warning is the
+/// documented fix ("remove any `output_config.effort` key from
+/// `CLAUDE_CODE_EXTRA_BODY`") applied by the CLI instead of by hand.
 pub const RESERVED = [_][]const u8{
     "context_management",
     "max_tokens",
     "messages",
     "model",
+    "output_config",
     "stream",
     "system",
     "temperature",
@@ -163,8 +172,9 @@ test "isReserved covers every key the Anthropic body writer emits" {
     // providers/anthropic.zig's writeRequestBody (or its stream splice) and
     // not listed here, an operator could shadow it.
     for ([_][]const u8{
-        "model",    "max_tokens", "temperature", "thinking", "system",
-        "messages", "tools",      "tool_choice", "stream",   "context_management",
+        "model",         "max_tokens", "temperature", "thinking", "system",
+        "messages",      "tools",      "tool_choice", "stream",   "context_management",
+        "output_config",
     }) |key| {
         try testing.expect(isReserved(key));
     }

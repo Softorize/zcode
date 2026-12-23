@@ -1,0 +1,114 @@
+{
+  "id": "pretooluse-defer-decision-ends-the-turn-with-the-pending-call",
+  "category": "hooks",
+  "title": "A PreToolUse defer decision ends the turn and reports the pending tool call",
+  "doc_url": "https://code.claude.com/docs/en/hooks#defer-a-tool-call-for-later",
+  "notes": "Documented verbatim: 'permissionDecision ... \"defer\" ends the turn so the tool can be resumed later, and requires non-interactive mode with the -p flag', and, under 'Defer a tool call for later': 'The tool doesn't execute. The turn ends with a result carrying stop_reason: \"tool_deferred\", and the pending tool call stays in the transcript. ... The deferred_tool_use field carries the tool's id, name, and input.' This is the one PreToolUse outcome of the four with no scenario in this suite, and it is the one an SDK host depends on: the whole contract is that the run ends cleanly, the command does NOT run, and the host can read back which call is waiting. A CLI that mapped the unknown value onto a denial would exit with the same code and the same subtype while losing the pending call entirely, which is why the assertions name stop_reason and the deferred_tool_use fields and not just the exit status.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/defer.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "defer.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/defer-payload.json\"\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"defer\",\"permissionDecisionReason\":\"the host application decides this one\"}}'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Make the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_defer_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir deferred",
+              "description": "make the directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Should not be reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "json_path",
+      "path": "$.stop_reason",
+      "equals": "tool_deferred"
+    },
+    {
+      "type": "json_path",
+      "path": "$.deferred_tool_use.id",
+      "equals": "toolu_defer_1"
+    },
+    {
+      "type": "json_path",
+      "path": "$.deferred_tool_use.name",
+      "equals": "Bash"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "file_not_exists",
+      "path": "deferred"
+    },
+    {
+      "type": "hook_fired",
+      "path": "defer-payload.json",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+{
+  "id": "async-posttooluse-hook-additional-context-reaches-a-later-turn",
+  "category": "hooks",
+  "title": "An async PostToolUse hook's additionalContext is delivered on a later turn",
+  "doc_url": "https://code.claude.com/docs/en/hooks#run-a-hook-in-the-background",
+  "notes": "Docs, async hooks: 'After the background process exits, Claude Code delivers the additionalContext and systemMessage fields from the hook's JSON response to Claude on the next conversation turn.' async-posttooluse-hook-does-not-feed-its-exit-2-stderr-to-the-model pins the half that must NOT arrive; nothing pinned the half that must. The hook sleeps so it cannot finish inside the tool call that started it, and the second scripted tool call gives the run a later turn for the context to land on, which is the ordering the sentence above describes.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)",
+          "Bash(sleep:*)"
+        ]
+      }
+    },
+    "hooks": {
+      "PostToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/async-hook.sh",
+              "async": true
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "async-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nsleep 1\nprintf 'ASYNC-CTX-HOOK-RAN\\n' > \"{WORKDIR}/async-hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"BENCH-ASYNCCTX-6E04 the async hook reports the lint is clean\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory, then wait."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_asyncctx_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-async-ctx",
+              "description": "create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_asyncctx_2",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 3",
+              "description": "wait"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "file_exists",
+      "path": "made-async-ctx"
+    },
+    {
+      "type": "hook_fired",
+      "path": "async-hook.log",
+      "contains": "ASYNC-CTX-HOOK-RAN"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-ASYNCCTX-6E04",
+      "where": "messages",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 70
+    }
+  ]
+}

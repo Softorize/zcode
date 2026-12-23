@@ -1,0 +1,30 @@
+{
+  "id": "agents-md-loads-when-there-is-no-claude-md",
+  "category": "memory-instructions",
+  "title": "AGENTS.md is loaded as the project instructions when there is no CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/memory",
+  "notes": "Docs, 'AGENTS.md': with 'an AGENTS.md, and no CLAUDE.md or CLAUDE.local.md in your working directory or above it', Claude reads 'your AGENTS.md', at session start, 'so a repository already set up for other coding agents works without adding a CLAUDE.md, an import, or a setting'. The marker is the scenario's own string planted in the file, so asserting that it came back on the wire reveals nothing model-facing. A CLI that only knows CLAUDE.md sends no instructions at all here.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nProject codename AGENTSMD-MARKER-6B21. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Noted.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "AGENTSMD-MARKER-6B21", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

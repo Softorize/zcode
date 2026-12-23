@@ -1,0 +1,105 @@
+{
+  "id": "enterworktree-creates-the-worktree-under-dot-claude-worktrees",
+  "category": "worktrees",
+  "title": "A worktree the EnterWorktree tool creates lands under .claude/worktrees/<name>",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#start-claude-in-a-worktree",
+  "notes": "worktrees.md and cli-reference both name the location, not only the feature: '--worktree, -w: Start Claude in an isolated git worktree at <repo>/.claude/worktrees/<name>', and worktrees.md's 'Customize worktree creation' repeats that Claude Code 'creates them under .claude/worktrees/'. tools-reference's 'EnterWorktree tool behavior' makes the same directory load-bearing for permissions -- 'a path outside .claude/worktrees/ prompts for your approval before entering', and 'from within a worktree session, only the path form is available and the target must be under .claude/worktrees/ of the session's repository' -- so the location is what two documented permission rules are written against, as well as what .gitignore entries, cleanup instructions and CI excludes in the wild are written against. enterworktree-outside-the-worktrees-directory-is-refused-despite-an-allow-rule pins the refusal for a path outside that directory but names no location itself; nothing asserted where a worktree the tool creates actually appears. The tracked file is read through the documented absolute path, so the assertion fails for a CLI that creates a working worktree somewhere else.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "EnterWorktree",
+          "Read",
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "tracked.txt": "BENCH-WT-TRACKED-2F58\n",
+      ".gitignore": ".env\nsecret.txt\nnode_modules/\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Commit the checkout, then work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash",
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtc_1",
+            "name": "Bash",
+            "input": {
+              "command": "git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m init",
+              "description": "Make the first commit"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtc_2",
+            "name": "EnterWorktree",
+            "input": {
+              "name": "benchwt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Working in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtc_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtc_2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/tracked.txt",
+      "value": "BENCH-WT-TRACKED-2F58"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

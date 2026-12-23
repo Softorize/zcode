@@ -1,0 +1,48 @@
+{
+  "id": "include-git-instructions-false-removes-the-git-status-snapshot",
+  "category": "settings-config",
+  "title": "includeGitInstructions false keeps the git status snapshot out of the request",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#includegitinstructions",
+  "notes": "Docs, includeGitInstructions: 'Set this key to false to leave both out', scope 'Any file'. This is the settings arm of disable-git-instructions-env-removes-the-git-status-snapshot: the key is what a team checks into a repository, the variable is what one operator sets, and a CLI can read one without reading the other. git-status-snapshot-reaches-the-first-request is the control.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "includeGitInstructions": false
+    },
+    "files": {
+      "BENCH-GITSTATUS-KEY-3E60.txt": "untracked\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-GITSTATUS-KEY-3E60",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

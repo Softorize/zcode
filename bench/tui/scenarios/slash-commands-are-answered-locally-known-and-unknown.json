@@ -1,0 +1,41 @@
+{
+  "id": "slash-commands-are-answered-locally-known-and-unknown",
+  "title": "/help is answered locally and an unknown slash command is reported, not sent",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "Two halves of one contract, so they share a session. Deliberately asserts nothing about what help SAYS: the two CLIs paginate help differently -- the reference opens a tabbed overlay whose command list is not on the first page -- and any string common to both would be prose one of them authored. What is checkable without reading their words is the part that actually goes wrong. A CLI that does not recognise a command forwards the line to the model as a prompt, which is why the request count must be zero and neither command's name may appear in any request body; and a CLI whose overlay cannot be dismissed wedges the session, which is why Esc and a fresh readiness barrier follow each one. The unknown command's name must be echoed, because a silent no-op is indistinguishable from a typo that was sent.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/help"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 45},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45},
+    {"op": "submit", "text": "/benchtui-no-such-command-77"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 45},
+    {"op": "expect", "value": "benchtui-no-such-command-77", "timeout_sec": 20},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "a slash command, known or not, is handled locally"},
+    {"type": "request_no_marker", "value": "/help", "kind": "any",
+     "because": "a recognised command must never be forwarded as a prompt"},
+    {"type": "request_no_marker", "value": "benchtui-no-such-command-77", "kind": "any",
+     "because": "an unrecognised command must not be forwarded either"},
+    {"type": "output_contains", "value": "/help",
+     "because": "the command the user typed is echoed"},
+    {"type": "output_contains", "value": "benchtui-no-such-command-77",
+     "because": "the user has to be told which command was not understood"},
+    {"type": "process_running",
+     "because": "neither overlay may wedge the session"}
+  ]
+}

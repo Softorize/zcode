@@ -1,0 +1,108 @@
+{
+  "id": "special-shell-variable-assignment-leaves-the-read-only-set",
+  "category": "permissions",
+  "title": "PATH=... in front of a read-only command is refused unattended",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-only-commands",
+  "notes": "permissions, 'Read-only commands': 'Writes to special shell variables: a command that sets, unsets, or loops over certain special shell variables, such as PATH or IFS, prompts even when the rest of the command is read-only.' known-safe-env-assignment-is-stripped-before-an-allow-rule-matches pins the benign assignment against an *allow rule*; this pins the special-variable carve-out against the *built-in read-only set*, which is the only thing approving either call here. The bare ls arm runs in the same session, so the refusal is about the assignment and not about ls.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "seed.txt": "seed\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_shvar_1",
+            "name": "Bash",
+            "input": {
+              "command": "ls -1",
+              "description": "list files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_shvar_2",
+            "name": "Bash",
+            "input": {
+              "command": "PATH=/tmp ls -1",
+              "description": "list files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_shvar_3",
+            "name": "Bash",
+            "input": {
+              "command": "IFS=: ls -1",
+              "description": "list files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Listed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_shvar_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_shvar_2",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_shvar_3",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

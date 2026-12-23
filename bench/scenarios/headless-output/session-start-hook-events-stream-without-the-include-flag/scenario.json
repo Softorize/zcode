@@ -1,0 +1,71 @@
+{
+  "id": "session-start-hook-events-stream-without-the-include-flag",
+  "category": "headless-output",
+  "title": "SessionStart hook lifecycle events reach the stream without --include-hook-events",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference, --include-hook-events: 'SessionStart and Setup hook events are always included and don't need this flag', which headless.md repeats as the startup events that can precede system/init. The sibling scenario include-hook-events-emits-hook-lifecycle-events passes the flag for a PreToolUse hook; this one passes no flag at all, so a CLI that gates every hook event on the flag emits nothing and fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/sessionstart.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "hook_started"
+    },
+    {
+      "type": "hook_fired",
+      "path": "sessionstart.log",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

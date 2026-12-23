@@ -1,0 +1,40 @@
+{
+  "id": "permission-prompt-deny-leaves-no-file",
+  "title": "Refusing a Write permission prompt leaves nothing on disk",
+  "doc_url": "https://code.claude.com/docs/en/iam",
+  "notes": "The mirror image of the allow scenario, and the one that matters: a refusal has to fail closed. The file is the oracle. The session must also still be usable afterwards -- a refusal returns to the prompt, it does not end the session -- which the closing readiness barrier proves.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "cli": {"permission_mode": "default"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the file now.",
+       "tool_use": [{"id": "toolu_deny_1", "name": "Write",
+                     "input": {"file_path": "benchtui-denied.txt",
+                               "content": "BENCHTUI-WRITE-DENIED\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-DENY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Create benchtui-denied.txt for me."},
+    {"op": "expect", "value": "benchtui-denied.txt", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 60},
+    {"op": "permission_deny"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "ready", "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "file_not_exists", "path": "benchtui-denied.txt",
+     "because": "a refused call writes nothing"},
+    {"type": "process_running",
+     "because": "refusing a call returns to the prompt rather than quitting"}
+  ]
+}

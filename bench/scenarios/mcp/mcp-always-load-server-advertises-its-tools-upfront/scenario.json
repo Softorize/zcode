@@ -1,0 +1,84 @@
+{
+  "id": "mcp-always-load-server-advertises-its-tools-upfront",
+  "category": "mcp",
+  "title": "alwaysLoad on a server's config puts its tools in the first request despite tool search",
+  "doc_url": "https://code.claude.com/docs/en/mcp#exempt-a-server-from-deferral",
+  "notes": "Docs, 'Exempt a server from deferral': 'If a server's tools should always be visible to Claude without a search step, set alwaysLoad to true in that server's configuration. The server's tools then load into context regardless of the ENABLE_TOOL_SEARCH setting' and 'Setting alwaysLoad: true also makes startup wait for the server's tools, capped at the standard 5-second connect timeout, since they must be present when the first prompt is built.' This is the exact inverse of mcp-tool-search-defers-a-connected-servers-tools, which runs the same server with the key absent: that scenario asserts the tool is missing from request 0 and this one asserts it is present, so the pair pins the switch rather than either state on its own.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].status",
+      "equals": "connected",
+      "jsonl_line": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__bench__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

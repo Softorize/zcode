@@ -1,0 +1,105 @@
+{
+  "id": "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule",
+  "category": "permissions",
+  "title": "An allow rule does not pre-approve a write to a protected file such as .npmrc",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', lists '.npmrc' among the protected files and gives 'Prompted' as the default-mode outcome for a protected-path write, which an unattended -p run turns into a refusal; 'permissions.allow rules in settings files do not pre-approve protected-path writes'. A package registry token lives in that file, which is why it is on the list. The sibling write to a file with the same extension-free shape in the same directory must succeed, so the scenario pins the file list rather than a blanket refusal.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create .benchrc, then create .npmrc.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protfile_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/.benchrc",
+              "content": "BENCH-PROTFILE-OK-2E64\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protfile_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/.npmrc",
+              "content": "//registry.example.com/:_authToken=BENCH-PROTFILE-TOKEN-7D25\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_protfile_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": ".benchrc",
+      "value": "BENCH-PROTFILE-OK-2E64"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_protfile_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".npmrc"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

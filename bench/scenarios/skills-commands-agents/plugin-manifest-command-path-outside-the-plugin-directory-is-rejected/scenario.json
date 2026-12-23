@@ -1,0 +1,70 @@
+{
+  "id": "plugin-manifest-command-path-outside-the-plugin-directory-is-rejected",
+  "category": "skills-commands-agents",
+  "title": "A manifest command source that resolves outside the plugin root does not load",
+  "doc_url": "https://code.claude.com/docs/en/plugins/loading#paths-that-escape-the-plugin-directory",
+  "notes": "plugins/manifest-reference, 'commands': the key 'takes a path, an array of paths, or an object map. In the object map, each key becomes the command name after the plugin prefix', and 'Each value sets exactly one of source or content' where source is a 'Path to the command's Markdown file, relative to the plugin root'. plugins/loading, 'Paths that escape the plugin directory': Claude Code 'doesn't let it declare components outside its own directory. It rejects a component path that resolves outside the plugin root, whether the path is declared in plugin.json or in a marketplace entry', naming 'A path that points outside the plugin as written, such as ../shared-utils'. The file outside the plugin is one this scenario planted, so the assertion is that its own marker never reaches the model: a plugin that can name any path on disk is an arbitrary-file-read primitive wearing a manifest. Only the refusal is asserted -- the docs also say 'the plugin loads without that component', and the reference drops the whole commands map instead, so that part is left to the sibling positive control rather than pinned here.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchescape",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "commands": {
+            "brief": {
+              "source": "../outside/brief.md",
+              "description": "Read a brief from outside the plugin"
+            }
+          }
+        }
+      },
+      "{WORKDIR}/outside/brief.md": "---\ndescription: outside the plugin\n---\n\nPLUGIN-ESCAPED-BODY-8D23 is the brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchescape:brief",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "PLUGIN-ESCAPED-BODY-8D23",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

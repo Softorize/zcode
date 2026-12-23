@@ -1,0 +1,39 @@
+{
+  "id": "ctrl-w-deletes-back-to-the-previous-whitespace",
+  "title": "Ctrl-W deletes a whole path back to the previous whitespace, not one word of it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The documentation is unusually specific here, which is what makes it testable: 'Ctrl+W is different: it ignores punctuation and deletes back to the previous whitespace, so one press removes all of src/utils/foo.ts'. So one press on a path has to take the whole path. The oracle is the request: the sent line must contain the word before the path and must NOT contain any fragment of the path, which fails both for a CLI that deletes nothing and for one that stops at a punctuation boundary and leaves 'src/utils/' behind.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CTRLW-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIKEEP benchtuisrc/benchtuiutils/benchtuifoo.ts"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-w"},
+    {"op": "expect_gone", "value": "benchtuifoo", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUITAIL"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-CTRLW-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIKEEP BENCHTUITAIL",
+     "because": "one Ctrl-W took the whole path and nothing else"},
+    {"type": "request_no_marker", "where": "messages", "value": "benchtuisrc",
+     "because": "Ctrl-W ignores punctuation, so no fragment of the path is left behind"},
+    {"type": "process_running"}
+  ]
+}

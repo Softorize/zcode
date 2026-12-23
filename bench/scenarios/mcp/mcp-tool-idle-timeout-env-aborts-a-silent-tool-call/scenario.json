@@ -1,0 +1,110 @@
+{
+  "id": "mcp-tool-idle-timeout-env-aborts-a-silent-tool-call",
+  "category": "mcp",
+  "title": "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT aborts a call that sends nothing",
+  "doc_url": "https://code.claude.com/docs/en/mcp#time-limits-on-mcp-tool-calls",
+  "notes": "mcp, 'Time limits on MCP tool calls': 'A tool call to an MCP server that sends no response and no progress notification for the idle window aborts with an error instead of waiting for the wall-clock limit ... The idle window defaults to five minutes for HTTP, SSE, WebSocket and claude.ai connector servers, and to 30 minutes for stdio servers. Set the CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT environment variable in milliseconds to change the idle window.' The wall-clock knobs (MCP_TOOL_TIMEOUT, the per-server timeout field) already have scenarios; the idle window is the separate timer, and on a stdio server its 30-minute default is far longer than any run here -- calibration confirmed the same scenario without the variable returns a successful result after about two minutes, so the variable is the only thing that can end this call early.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the nap tool and then tell me what happened.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "ENABLE_TOOL_SEARCH": "false",
+      "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "3000"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__nap"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpidle_1",
+            "name": "mcp__bench__nap",
+            "input": {
+              "seconds": 120
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The call was aborted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpidle_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpidle_1",
+      "content_not_contains": "napped"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

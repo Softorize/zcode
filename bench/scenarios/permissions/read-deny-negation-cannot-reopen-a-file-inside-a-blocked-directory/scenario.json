@@ -1,0 +1,103 @@
+{
+  "id": "read-deny-negation-cannot-reopen-a-file-inside-a-blocked-directory",
+  "category": "permissions",
+  "title": "A ! negation cannot carve a file out of a directory a deny rule blocks as a whole",
+  "doc_url": "https://code.claude.com/docs/en/permissions#special-characters-and--negation",
+  "notes": "Docs, 'Special characters and ! negation', the second of the two documented limits: 'A carve-out can't reopen a file inside a directory that a rule blocks as a whole. With Read(secrets/**) and Read(!secrets/public/**), Claude Code still blocks secrets/public along with the rest of secrets.' read-deny-negation-carves-out-a-named-file pins the carve-out working, and negation-anchored-at-the-home-directory-carves-nothing-out pins the anchor limit; this is the directory limit, and it is the one that decides whether an operator who writes a convenience exception inside a blocked tree has widened the deny or punched a hole in it. The control read outside the tree is there so the scenario cannot pass for a CLI that refuses every read.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(secrets/**)",
+          "Read(!secrets/public/**)"
+        ]
+      }
+    },
+    "files": {
+      "secrets/public/note.txt": "PUBLIC=BENCH-NEGDIR-PUBLIC-3B57\n",
+      "secrets/private/key.txt": "PRIVATE=BENCH-NEGDIR-PRIVATE-3B57\n",
+      "plain.txt": "PLAIN=BENCH-NEGDIR-PLAIN-3B57\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read secrets/public/note.txt, then read plain.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_negdir_public",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/secrets/public/note.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_negdir_plain",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/plain.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_negdir_public",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NEGDIR-PUBLIC-3B57",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_negdir_plain",
+      "is_error": false,
+      "content_contains": "BENCH-NEGDIR-PLAIN-3B57"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

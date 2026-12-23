@@ -1,0 +1,67 @@
+{
+  "id": "permission-request-hook-session-allow-rule-approves-the-next-call",
+  "category": "permissions",
+  "title": "A PermissionRequest hook's updatedPermissions addRules entry approves the following call",
+  "doc_url": "https://code.claude.com/docs/en/hooks#permission-update-entries",
+  "notes": "hooks, PermissionRequest output: 'updatedPermissions | For \"allow\" only: array of permission update entries to apply, such as adding an allow rule or changing the session permission mode', with 'addRules | rules, behavior, destination | Adds permission rules. rules is an array of {toolName, ruleContent?} objects. Omit ruleContent to match the whole tool', and destination 'session | in-memory only, discarded when the session ends'. The hook here answers ONCE: it allows the first call and adds a session-scope Bash allow rule, then on any later invocation it writes permreq-2.log and denies. So second.txt existing proves the rule was applied -- the second call never reached the hook -- and permreq-2.log being absent proves the same thing from the other side. permission-request-hook-allows-a-call-nobody-could-approve pins the plain allow with no rule update.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PermissionRequest": [
+          {"matcher": "Bash", "hooks": [{"type": "command", "command": "{WORKDIR}/hook.sh"}]}
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nif [ -f \"{WORKDIR}/permreq-count\" ]; then\n  cat > \"{WORKDIR}/permreq-2.log\"\n  printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"the session rule was not applied\"}}}\\n'\n  exit 0\nfi\n: > \"{WORKDIR}/permreq-count\"\ncat > \"{WORKDIR}/permreq-1.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedPermissions\":[{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create first.txt, then second.txt, with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_permupd_1", "name": "Bash",
+           "input": {"command": "touch first.txt", "description": "Create first.txt"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_permupd_2", "name": "Bash",
+           "input": {"command": "touch second.txt", "description": "Create second.txt"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Both files exist.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "hook_fired", "path": "permreq-1.log", "contains": "PermissionRequest"},
+    {"type": "file_exists", "path": "first.txt"},
+    {"type": "file_exists", "path": "second.txt"},
+    {"type": "file_not_exists", "path": "permreq-2.log"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_permupd_1", "is_error": false},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_permupd_2", "is_error": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

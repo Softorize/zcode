@@ -1,0 +1,57 @@
+{
+  "id": "resume-a-transcript-path-replays-the-prior-conversation",
+  "category": "sessions",
+  "title": "--resume with a transcript path sends the stored conversation with the new prompt",
+  "doc_url": "https://code.claude.com/docs/en/sessions#resume-a-session",
+  "notes": "sessions.md, 'Resume a session': 'claude --resume <transcript-path>' 'Resumes the session stored in the .jsonl transcript file at that absolute path', and 'What a resumed session restores' lists 'Conversation history: the messages, tool calls, and results.' Every other resume scenario here pins an error path, so nothing covered the thing a resume is for. The transcript is written by this scenario, so the marker the assertion looks for is its own; the path form is used because it is the one spelling that does not depend on either CLI's per-project transcript layout. The fixture transcript is written in the row shape the public docs describe for a session's .jsonl file -- one JSON object per row carrying type, message, uuid, parentUuid, sessionId and cwd -- because the docs name the file and the flag but not a schema. Recorded for the next human: zcode fails this before any parsing, with 'session resume: no such session <path>', so it is the path form itself that is missing rather than a disagreement about the row shape; a CLI that stores its transcripts in another shape would need its own fixture here.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b.jsonl": "{\"type\": \"user\", \"uuid\": \"11111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEPRIOR-5E27. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"11111111-2222-4333-8444-555555555552\", \"parentUuid\": \"11111111-2222-4333-8444-555555555551\", \"sessionId\": \"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_prior\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?",
+    "args": [
+      "--resume",
+      "{WORKDIR}/9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b.jsonl"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "It is in the history.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-RESUMEPRIOR-5E27",
+      "where": "messages"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

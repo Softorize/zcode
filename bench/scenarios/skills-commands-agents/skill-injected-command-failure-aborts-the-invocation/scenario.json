@@ -1,0 +1,57 @@
+{
+  "id": "skill-injected-command-failure-aborts-the-invocation",
+  "category": "skills-commands-agents",
+  "title": "A failed injected !`command` aborts the whole skill invocation",
+  "doc_url": "https://code.claude.com/docs/en/skills#when-an-injected-command-fails",
+  "notes": "Docs, 'When an injected command fails': 'A failed command aborts the entire skill invocation, not just its own placeholder. Claude never sees the skill content for that invocation ... With the default bash shell, any non-zero exit code counts as a failure.' The command is a cat of a file that is not there, which is not one of the search and comparison commands the same section carves out, so it exits 1 and the invocation must abort: the skill body marker must be absent from the request. skill-injected-command-output-reaches-the-request covers the success path, and skill-injected-command-exit-1-from-a-search-is-injected covers the carveout. Calibration: the abort is total -- the run ends having made no API request at all and reporting zero turns -- so that, rather than a marker missing from a request, is what the assertions read. The sibling carveout scenario does make its request, so neither passes by accident.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-failinject/SKILL.md": "---\nname: bench-failinject\ndescription: Show the injected bench value. Use when the user asks for the injected bench value.\nallowed-tools: Bash(cat *)\n---\n\nBENCH-FAILBODY-6D18 the injected value is !`cat {WORKDIR}/not-there.txt`. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-failinject"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Should not see the body.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.num_turns",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

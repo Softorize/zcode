@@ -1,0 +1,90 @@
+{
+  "id": "sandbox-denywrite-blocks-a-write-inside-the-working-directory",
+  "category": "sandbox",
+  "title": "sandbox.filesystem.denyWrite blocks a sandboxed write to a path inside the project",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-filesystem-denywrite",
+  "notes": "settings-reference, sandbox.filesystem.denyWrite: 'Block sandboxed commands from writing to specific paths, including paths inside a directory that is otherwise writable.' The working directory is writable by default, so a deny entry inside it is the only thing that can stop the write; the permission layer is out of the way because a bare Bash allow rule covers the call. The enforcement is at the OS level, so the command has to fail rather than the call be refused.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "denyWrite": [
+            "{WORKDIR}/guarded"
+          ]
+        }
+      }
+    },
+    "files": {
+      "guarded/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create guarded/new.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbdw_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch guarded/new.txt",
+              "description": "Create a file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "guarded/new.txt"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "guarded/keep.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbdw_1",
+      "is_error": true
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "id": "claude-md-import-with-escaped-spaces-loads-the-file",
+  "category": "memory-instructions",
+  "title": "An @path import whose path has escaped spaces loads, and the same path unescaped does not",
+  "doc_url": "https://code.claude.com/docs/en/memory#import-additional-files",
+  "notes": "Docs, 'Import additional files': 'To import a file whose path contains spaces, put a backslash before each space. Without the backslashes, the path ends at the first space, even when the import is on a line of its own.' Both forms name the same two files in one CLAUDE.md: the escaped import must arrive, and the unescaped one must not, because its path stops at 'Other' and names a directory rather than the file. A CLI that strips the backslashes without honouring them, or that reads to the end of the line, gets exactly one of the two assertions wrong.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\n- API conventions @Design\\ Docs/api.md\n- Other conventions @Other Docs/misc.md\n",
+    "files": {
+      "Design Docs/api.md": "Escaped-import codename: MI-ESCSPACE-YES-8B40.\n",
+      "Other Docs/misc.md": "Unescaped-import codename: MI-ESCSPACE-NO-8B40.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-ESCSPACE-YES-8B40",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-ESCSPACE-NO-8B40",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

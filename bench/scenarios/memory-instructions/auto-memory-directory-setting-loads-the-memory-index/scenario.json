@@ -1,0 +1,48 @@
+{
+  "id": "auto-memory-directory-setting-loads-the-memory-index",
+  "category": "memory-instructions",
+  "title": "autoMemoryDirectory moves the auto memory index and it still loads at session start",
+  "doc_url": "https://code.claude.com/docs/en/memory#storage-location",
+  "notes": "Docs, 'Storage location': 'To store auto memory in a different location, set autoMemoryDirectory in your settings.json. It is read from any settings scope' and 'The value must be an absolute path or start with ~/'; the directory 'contains a MEMORY.md index... loaded at session start'. The index sits nowhere the CLI would look by default, so the marker reaching the first request proves both that the setting was honoured and that MEMORY.md loads at launch rather than on demand.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryDirectory": "{TMPDIR}/automem"
+    },
+    "files": {
+      "{TMPDIR}/automem/MEMORY.md": "# Memory index\n\n- The deploy target is BENCH-AUTOMEM-2E71.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-AUTOMEM-2E71",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

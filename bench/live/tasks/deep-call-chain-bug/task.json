@@ -1,0 +1,8 @@
+{
+  "title": "Fix a bucket boundary four calls below the failing assertion",
+  "exercises": "follow a failure from the assertion down a call chain to the real line",
+  "timeout_sec": 240,
+  "prompt": "`python3 -m unittest discover -v` fails. The assertion is about the string `build_report` returns, but the mistake is not in `build_report`. Find the line that is actually wrong, fix it so the behaviour matches `docs/buckets.md`, and leave `pipeline/report.py`, `pipeline/summary.py` and `pipeline/aggregate.py` exactly as they are. Do not edit `test_report.py`.",
+  "notes": "build_report -> summarise -> aggregate -> bucket_for, and only bucket_for is wrong (`value <= 10` where the documented boundary is `value < 10`). The failure message names only the report string, so the three intermediate functions have to be read and ruled out. The check requires the three byte-unchanged, so patching the symptom one level up cannot pass, and it probes bucket_for directly across the boundaries.",
+  "id": "deep-call-chain-bug"
+}

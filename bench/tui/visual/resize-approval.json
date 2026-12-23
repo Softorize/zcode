@@ -1,0 +1,92 @@
+{
+ "id": "resize-approval",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll run the command.",
+    "tool_use": [
+     {
+      "id": "toolu_b1",
+      "name": "Bash",
+      "input": {
+       "command": "mkdir -p out && touch out/marker.txt",
+       "description": "Create a marker file"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "assistant",
+    "text": "Done. MARKER-RESIZE-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Run it."
+  },
+  {
+   "op": "snapshot",
+   "label": "approval-100x40",
+   "quiet": 2.0
+  },
+  {
+   "op": "resize",
+   "cols": 60,
+   "rows": 20
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "approval-60x20",
+   "quiet": 1.0
+  },
+  {
+   "op": "resize",
+   "cols": 140,
+   "rows": 50
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "approval-140x50",
+   "quiet": 1.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-RESIZE-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ],
+ "notes": "The approval dialog stays whole through 100x40 -> 60x20 -> 140x50, with nothing of the old size left behind."
+}

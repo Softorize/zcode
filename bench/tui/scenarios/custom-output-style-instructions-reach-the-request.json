@@ -1,0 +1,41 @@
+{
+  "id": "custom-output-style-instructions-reach-the-request",
+  "title": "Switching to a custom output style puts its instructions in the next request",
+  "doc_url": "https://code.claude.com/docs/en/output-styles",
+  "notes": "Documented: a custom output style is a Markdown file in .claude/output-styles, '/output-style <style>' switches to it, and 'Claude Code sends the active style's instructions with every request'. The instruction line is the scenario's own marker, so its arrival on the wire is the whole oracle -- nothing on the screen is read, and no built-in style is named, because the built-in styles' instructions are prose the reference authored. The style is selected by file name, which the docs say becomes the style name.",
+
+  "timeout_sec": 240,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/output-styles/benchtuistyle.md": "---\ndescription: a bench style\nkeep-coding-instructions: true\n---\n\nBENCHTUI-STYLE-RULE-58: end every reply with the word done.\n"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-STYLED-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/output-style benchtuistyle"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45},
+    {"op": "submit", "text": "Answer briefly."},
+    {"op": "expect", "value": "BENCHTUI-STYLED-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "switching a style is local work; only the prompt after it is a turn"},
+    {"type": "request_marker", "value": "BENCHTUI-STYLE-RULE-58", "where": "any",
+     "because": "the active style's instructions are sent with the request"},
+    {"type": "process_running"}
+  ]
+}

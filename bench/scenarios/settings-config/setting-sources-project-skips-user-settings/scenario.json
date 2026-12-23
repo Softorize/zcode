@@ -1,0 +1,51 @@
+{
+  "id": "setting-sources-project-skips-user-settings",
+  "category": "settings-config",
+  "title": "--setting-sources project loads the project settings and skips the user ones",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "CLI reference: '--setting-sources | Comma-separated list of setting sources to load (user, project, local)'. setting-sources-user-skips-project-settings pins the other direction; naming project alone had nothing, and it is the shape a CI job uses to run a checkout's own configuration and nothing from whatever is in the runner image's home. Both scopes set BENCH_SOURCES and a Bash command records what it actually saw, so the winner is proven on disk rather than inferred -- the same device project-settings-env-beats-user-settings-env uses, and the variable is a plain benchmark name so no scope's hardening of sensitive variable names is in play. Bash is pre-approved with --allowedTools rather than a settings rule, because the flag has to be the only thing the scope list cannot take away.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "env": {"BENCH_SOURCES": "from-user-settings"}
+    },
+    "settings": {
+      "env": {"BENCH_SOURCES": "from-project-settings"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record which settings scope won.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_srcs_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"sources=[${BENCH_SOURCES:-UNSET}]\" > sources.txt",
+              "description": "Record the variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Recorded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "sources.txt", "value": "sources=[from-project-settings]\n"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

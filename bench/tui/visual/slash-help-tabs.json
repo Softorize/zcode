@@ -1,0 +1,48 @@
+{
+ "id": "slash-help-tabs",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/help"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "tab"
+  },
+  {
+   "op": "snapshot",
+   "label": "commands",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "tab"
+  },
+  {
+   "op": "snapshot",
+   "label": "custom",
+   "quiet": 2.5
+  }
+ ],
+ "notes": "The /help panel's three tabs: the general tab is only as tall as its content, the commands tab lines its descriptions up on one column."
+}

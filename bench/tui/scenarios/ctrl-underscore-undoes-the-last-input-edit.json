@@ -1,0 +1,39 @@
+{
+  "id": "ctrl-underscore-undoes-the-last-input-edit",
+  "title": "Ctrl-_ undoes the last input edit and the restored line is what is sent",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented in the text-editing table: 'Ctrl+_ or Ctrl+Shift+- | Undo last input edit | Restores the previous input text and cursor position'. A terminal sends one byte (0x1f) for both spellings, which is why the docs list them together and why the harness has one key name for them. The edit being undone is a Ctrl-W, itself documented, and the oracle is the request: the deleted word has to come back whole. The intermediate state is asserted too, so a CLI where Ctrl-W does nothing cannot pass by never having deleted anything.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-UNDO-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "keep BENCHTUI-UNDONE-WORD-58"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-w"},
+    {"op": "expect_gone", "value": "BENCHTUI-UNDONE-WORD-58", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-underscore"},
+    {"op": "expect", "value": "BENCHTUI-UNDONE-WORD-58", "where": "screen", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-UNDO-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "keep BENCHTUI-UNDONE-WORD-58",
+     "because": "the undo restored the whole line the Ctrl-W had cut"},
+    {"type": "process_running"}
+  ]
+}

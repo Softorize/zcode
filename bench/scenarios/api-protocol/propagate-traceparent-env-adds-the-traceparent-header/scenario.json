@@ -1,0 +1,53 @@
+{
+  "id": "propagate-traceparent-env-adds-the-traceparent-header",
+  "category": "api-protocol",
+  "title": "CLAUDE_CODE_PROPAGATE_TRACEPARENT=1 puts a W3C traceparent header on the model request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_PROPAGATE_TRACEPARENT: 'Set to 1 to propagate W3C trace context when ANTHROPIC_BASE_URL points at a custom proxy. Propagation covers the traceparent header on model and HTTP MCP requests and the TRACEPARENT environment variable for Bash, PowerShell, and hook subprocesses. By default, propagation is enabled only when connected directly to the Anthropic API.' Every benchmark run goes through a custom base URL, which is exactly the case the variable exists for: an operator who terminates the model traffic at their own proxy and wants each request to join the trace their platform already keeps. The header's value is only checked for the W3C version prefix and the dash structure, never recorded. Its paired scenario traceparent-header-is-absent-on-a-custom-base-url-by-default pins the default arm, so the two together say the variable is read rather than that the header is always or never sent. Tracing itself is the documented precondition (monitoring-usage.md, 'Traces (beta)': set CLAUDE_CODE_ENABLE_TELEMETRY=1 and CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1, then OTEL_TRACES_EXPORTER), so all three scenarios in this family turn it on and point the span exporter at the same loopback mock; only the propagate switch differs between them.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+      "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+      "OTEL_TRACES_EXPORTER": "otlp",
+      "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+      "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "{BASE_URL}/bench-otel/v1/traces",
+      "OTEL_METRICS_EXPORTER": "none",
+      "OTEL_LOGS_EXPORTER": "none",
+      "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Traced reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_header",
+      "name": "traceparent",
+      "request_index": 0,
+      "contains": "00-"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

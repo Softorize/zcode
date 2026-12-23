@@ -1,0 +1,66 @@
+{
+  "id": "fallback-model-flag-beats-the-fallback-model-setting",
+  "category": "settings-config",
+  "title": "The --fallback-model flag outranks a fallbackModel chain in settings",
+  "doc_url": "https://code.claude.com/docs/en/model-config#fallback-model-chains",
+  "notes": "Docs, 'Fallback model chains': 'To persist a chain across sessions, set fallbackModel in settings as an array' and 'The --fallback-model flag takes precedence over the fallbackModel setting.' fallback-model-flag-switches-after-an-overload and fallback-model-setting-switches-after-an-overload each pin one source working on its own; neither can see what happens when both are set, which is the case an operator hits on a fleet that standardises a chain from settings and then overrides it for one job. The settings entry names an opus model and the flag names haiku, so the id on the request that finally succeeds says which source won.",
+  "timeout_sec": 180,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "fallbackModel": [
+        "claude-opus-4-1-20250805"
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available.",
+    "args": [
+      "--fallback-model",
+      "haiku"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0",
+        "repeat": 6
+      },
+      {
+        "type": "assistant",
+        "text": "Answered by the flag's model.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "contains": "sonnet"
+    },
+    {
+      "type": "request_model",
+      "request_index": -1,
+      "contains": "haiku"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 170
+    }
+  ]
+}

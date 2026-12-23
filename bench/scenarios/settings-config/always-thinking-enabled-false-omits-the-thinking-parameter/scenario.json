@@ -1,0 +1,55 @@
+{
+  "id": "always-thinking-enabled-false-omits-the-thinking-parameter",
+  "category": "settings-config",
+  "title": "alwaysThinkingEnabled false sends thinking disabled on the wire",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#alwaysthinkingenabled",
+  "notes": "alwaysThinkingEnabled: 'Turn extended thinking off for every session by setting this to false. Thinking is on by default, so true changes nothing.' The settings arm of the switch: disable-thinking-env-omits-the-thinking-parameter pins the environment variable and max-thinking-tokens-env-sets-the-thinking-budget pins the positive direction, but the settings key had nothing. Calibration found the two switches are not the same on the wire: the environment variable omits the parameter, while this key sends the Messages API's documented off position, thinking of type disabled with no budget. The budget variable is left unset here so the key is the only thing in play; the documented MAX_THINKING_TOKENS per-session override stays a separate scenario.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "alwaysThinkingEnabled": false
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No thinking parameter.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "thinking.type",
+      "equals": "disabled",
+      "request_index": 0
+    },
+    {
+      "type": "request_body_field",
+      "path": "thinking.budget_tokens",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

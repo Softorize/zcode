@@ -1,0 +1,39 @@
+{
+  "id": "ctrl-s-stashes-the-prompt-and-restores-it",
+  "title": "Ctrl-S stashes the draft and a second Ctrl-S on the empty prompt restores it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Ctrl+S | Stash or restore prompt | With text in the input, stashes it and clears the prompt. Pressed again on an empty prompt, restores the stashed text, cursor position, pasted content, and input mode'. Both halves are needed for an oracle and both are asserted: the marker has to leave the screen on the first press and come back on the second, and the restored line has to arrive on the wire whole. A CLI where Ctrl-S does nothing never clears the input and fails expect_gone; one that clears without stashing never gets the text back and fails the request marker. Ctrl-S is XOFF to a terminal in canonical mode, so the readiness barrier's raw-mode wait is what makes the byte reach the process at all.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-STASH-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "answer about BENCHTUISTASHED67 only"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-s"},
+    {"op": "expect_gone", "value": "BENCHTUISTASHED67", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-s"},
+    {"op": "expect", "value": "BENCHTUISTASHED67", "where": "screen", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-STASH-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "answer about BENCHTUISTASHED67 only",
+     "because": "the restored draft is the one that was stashed, whole"},
+    {"type": "process_running"}
+  ]
+}

@@ -5,6 +5,8 @@ const clock = @import("../core/clock.zig");
 const helpers = @import("helpers.zig");
 const search_fallback = @import("search_fallback.zig");
 const env_mod = @import("../core/env.zig");
+const path_utils = @import("../core/path_utils.zig");
+const tool_error = @import("tool_error.zig");
 
 const testing = std.testing;
 
@@ -23,6 +25,48 @@ pub const GLOB_NO_IGNORE_ENV = "CLAUDE_CODE_GLOB_NO_IGNORE";
 /// does not want build output crowding out source sets the knob.
 pub fn respectsGitignore() bool {
     return env_mod.isEnvDefinedFalsy(GLOB_NO_IGNORE_ENV);
+}
+
+/// How many paths a single Glob call returns at most: "Results are sorted by
+/// modification time and capped at 100 files. If the cap is hit, Claude sees a
+/// truncation flag in the result and can narrow the pattern."
+/// (tools-reference, "Glob patterns and results".)
+///
+/// This is the tool's behaviour, not a default a caller may raise. The cap is
+/// the only thing between `**/*.ts` on a monorepo and a context window spent
+/// listing paths, so a larger `max_results` is clamped DOWN to it rather than
+/// honoured -- the model narrows the pattern instead, which is what the
+/// truncation note in the result asks it to do.
+pub const max_files_returned: usize = 100;
+
+/// `max_results` as `glob` actually applies it: never more than
+/// `max_files_returned`, never fewer than one path.
+///
+/// The clamp is one-sided on purpose. A SMALLER request still narrows -- a
+/// model that asks for the 10 newest matches gets 10 -- while a bigger one,
+/// including the dispatcher's own default, lands on the documented cap. Zero
+/// reads as "unset", not as "return nothing", since a tool call that asks for
+/// no results is a parse artefact rather than a question.
+pub fn effectiveMaxResults(requested: usize) usize {
+    return @min(max_files_returned, @max(@as(usize, 1), requested));
+}
+
+test "effectiveMaxResults clamps a request above the documented cap" {
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(200));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(5000));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(101));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(std.math.maxInt(usize)));
+}
+
+test "effectiveMaxResults leaves a narrower request alone" {
+    try testing.expectEqual(@as(usize, 1), effectiveMaxResults(1));
+    try testing.expectEqual(@as(usize, 10), effectiveMaxResults(10));
+    try testing.expectEqual(@as(usize, 99), effectiveMaxResults(99));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(100));
+}
+
+test "effectiveMaxResults reads zero as unset rather than as no results" {
+    try testing.expectEqual(@as(usize, 1), effectiveMaxResults(0));
 }
 
 /// Result of splitting a pattern into a search-root and a relative
@@ -469,6 +513,98 @@ test "glob rejects a regular file passed as search_path" {
     try testing.expect(std.mem.indexOf(u8, result, "Grep") != null);
 }
 
+test "glob refuses a null byte in the pattern instead of answering a different search" {
+    // The scenario this exists for: `*.txt\0.md`. Through ripgrep the argv
+    // string is NUL-terminated at execve, so rg searches `*.txt` and the
+    // model is handed a different search's answer under the pattern it did
+    // not ask for; through the builtin walker the literal bytes match no
+    // file name, so it comes back "no matches found". Both readings are
+    // wrong, and neither is detectable by the caller -- so the call is
+    // refused before either engine can see it.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A real file the truncated pattern `*.txt` WOULD have matched: the
+    // refusal has to win over a search that could have succeeded.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "findme.txt", .data = "hi" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try glob(testing.allocator, cwd, "*.txt\x00.md", cwd, 10);
+    defer testing.allocator.free(result);
+
+    // Machine-readable half: `agent_tools.traceIsError` consults this and
+    // that verdict is the `tool_result` block's `is_error` on the wire.
+    try testing.expect(tool_error.isError(result));
+    try testing.expect(std.mem.indexOf(u8, result, "null byte") != null);
+    // Names the field the model has to fix, and asks for the byte's removal.
+    try testing.expect(std.mem.indexOf(u8, result, "'pattern'") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "Remove the null byte") != null);
+    // Not an empty search: the file that the truncated pattern would have
+    // matched must not appear as a result row.
+    try testing.expect(std.mem.indexOf(u8, result, "findme.txt") == null);
+    // The diagnostic does not carry the raw NUL onward into JSON or a log.
+    try testing.expect(std.mem.indexOfScalar(u8, result, 0) == null);
+    try testing.expect(std.mem.indexOf(u8, result, "*.txt\\0.md") != null);
+}
+
+test "glob refuses a null byte in the path before it stats the search root" {
+    // The `path` field runs through `statFile`, which reports a NUL as
+    // `error.BadPathName` -- indistinguishable, in the message that branch
+    // emits, from "that directory is missing". The check therefore has to
+    // sit above it, so the model is told what is actually wrong.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "findme.txt", .data = "hi" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const with_nul = try std.fmt.allocPrint(testing.allocator, "{s}\x00/elsewhere", .{cwd});
+    defer testing.allocator.free(with_nul);
+
+    const result = try glob(testing.allocator, cwd, "*.txt", with_nul, 10);
+    defer testing.allocator.free(result);
+
+    try testing.expect(tool_error.isError(result));
+    try testing.expect(std.mem.indexOf(u8, result, "'path'") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "null byte") != null);
+    // NOT the missing-directory message: the path is not missing, it is
+    // unrepresentable.
+    try testing.expect(std.mem.indexOf(u8, result, "directory does not exist") == null);
+    try testing.expect(std.mem.indexOfScalar(u8, result, 0) == null);
+}
+
+test "glob's search-path refusals carry the tool-error marker" {
+    // These three returns are refusals, and nothing in
+    // `agent_tools.outputStartsWithFailureMarker`'s prefix list matches
+    // "glob failed", so unmarked they reached the model as a *successful*
+    // search of a path that was never walked.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "not-a-dir.txt", .data = "hello" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const missing = try glob(testing.allocator, cwd, "*.txt", "/definitely-not-a-real-path-xyzzy", 10);
+    defer testing.allocator.free(missing);
+    try testing.expect(tool_error.isError(missing));
+
+    const not_a_dir = try glob(testing.allocator, cwd, "*.txt", "not-a-dir.txt", 10);
+    defer testing.allocator.free(not_a_dir);
+    try testing.expect(tool_error.isError(not_a_dir));
+
+    // And a search that really ran is still an answer, marker-free --
+    // whether it found anything or not.
+    const ok = try glob(testing.allocator, cwd, "*.txt", cwd, 10);
+    defer testing.allocator.free(ok);
+    try testing.expect(!tool_error.isError(ok));
+}
+
 test "glob lists a gitignored file, unlike Grep" {
     // Documented asymmetry: Glob ignores .gitignore, Grep respects it.
     // ripgrep respects it by default, so without `--no-ignore-vcs` on the
@@ -659,7 +795,186 @@ test "glob dot path short-circuits the validation check" {
     try testing.expect(std.mem.indexOf(u8, result, "directory does not exist") == null);
 }
 
+/// Write `count` files named `cap-NNN.txt` into `dir`, each stamped one second
+/// newer than the last, so `cap-000.txt` is the oldest match and
+/// `cap-{count-1}.txt` the newest.
+///
+/// The mtimes are set explicitly rather than left to the write order: 120
+/// files land inside the same filesystem timestamp tick often enough that a
+/// test relying on write order would assert a tie-break, not an ordering.
+fn writeMtimeLadder(dir: std.Io.Dir, count: usize) !void {
+    const base_ns: i128 = clock.nowNanos() - @as(i128, @intCast(count + 1)) * std.time.ns_per_s;
+    for (0..count) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "cap-{d:0>3}.txt", .{i});
+        try dir.writeFile(rt.io, .{ .sub_path = name, .data = "x\n" });
+
+        const stamp_ns = base_ns + @as(i128, @intCast(i)) * std.time.ns_per_s;
+        const file = try dir.openFile(rt.io, name, .{ .mode = .read_write });
+        defer file.close(rt.io);
+        file.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(stamp_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(stamp_ns) } },
+        }) catch return error.SkipZigTest;
+    }
+}
+
+test "glob caps the result at 100 paths when the caller asks for more" {
+    // The documented cap, end to end through `glob` rather than through
+    // `sortByMtimeAndClip`: the dispatcher hands Glob 200 when the model names
+    // no `max_results`, and before the clamp all 120 matches were named in the
+    // tool_result -- a monorepo-wide pattern spending a context window on
+    // paths, which is the one outcome the cap exists to prevent.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try writeMtimeLadder(tmp.dir, 120);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 200);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\", max_results=200) returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, max_files_returned), std.mem.count(u8, result, "cap-"));
+
+    // The 100 that survive are the NEWEST 100, not the first 100 the engine
+    // happened to walk: clipping has to stay downstream of the mtime sort.
+    try testing.expect(std.mem.indexOf(u8, result, "cap-119.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-020.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-019.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-000.txt") == null);
+
+    // The truncation flag the docs promise, so the model knows to narrow the
+    // pattern instead of believing it saw every match.
+    try testing.expect(std.mem.indexOf(u8, result, "Found 120 matching files (showing top 100") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "20 more files truncated") != null);
+}
+
+test "glob still honours a max_results below the cap" {
+    // The clamp is one-sided: a model that asks for the 10 newest matches gets
+    // 10. Clamping both ways would turn the cap into a floor and make
+    // `max_results` useless for exactly the large codebases its own schema
+    // description points at.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 40, not 120: the in-process walker stops collecting at `max_results * 8`
+    // candidates, so a larger tree would make the total in the header -- and
+    // therefore which files reach the mtime sort at all -- depend on which
+    // engine answered. 40 fits inside the budget either way.
+    try writeMtimeLadder(tmp.dir, 40);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 10);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\", max_results=10) returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, 10), std.mem.count(u8, result, "cap-"));
+    try testing.expect(std.mem.indexOf(u8, result, "cap-039.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-030.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-029.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "30 more files truncated") != null);
+}
+
+test "glob returns every match when fewer than the cap exist" {
+    // The other side of the clamp: it bounds the result, it does not pad or
+    // reshape one. A 3-file repo still gets the no-truncation header.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try writeMtimeLadder(tmp.dir, 3);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 200);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\") over 3 files returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, result, "cap-"));
+    try testing.expect(std.mem.indexOf(u8, result, "files truncated") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "showing top") == null);
+}
+
+/// A field of a Glob call carried a NUL byte, so the call never ran.
+///
+/// Documented behaviour (tools-reference, "Glob permission and input
+/// checks"): "A pattern or path value that contains a null byte returns an
+/// error asking Claude to remove it."
+///
+/// The check has to be an outright refusal rather than a best-effort search,
+/// because every downstream engine reads a NUL as something else:
+///
+///   * ripgrep is spawned through `execve`, whose argv strings are
+///     NUL-terminated, so `*.txt\0.md` reaches rg as `*.txt` -- the model is
+///     handed a different search's answer under the pattern it did not ask
+///     for. That is the truncate-before-the-safe-suffix case the whole
+///     null-byte check exists for.
+///   * the builtin walker compares the pattern byte-for-byte against file
+///     names, which never contain a NUL, so it answers "no matches found" --
+///     a rejected input reported as an absence of files, exactly the
+///     misreading `tools/tool_error.zig` documents.
+///
+/// `tool_error.marker` leads the message so `agent_tools.traceIsError` sets
+/// `is_error` on the wire instead of leaving the refusal in the ordinary
+/// answer slot.
+fn nullByteError(allocator: std.mem.Allocator, field: []const u8, value: []const u8) ![]u8 {
+    const shown = try escapeNulls(allocator, value);
+    defer allocator.free(shown);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\nglob error: the '{s}' value contains a null byte (0x00), which no " ++
+            "filesystem or search engine accepts.\n" ++
+            "This is not an empty result -- the search never ran, and a null byte would " ++
+            "silently truncate the value at that byte rather than match it.\n" ++
+            "Remove the null byte from '{s}' and call Glob again.",
+        .{ tool_error.marker, field, shown },
+    );
+}
+
+/// `value` with each NUL spelled `\0`, so the diagnostic can be written into
+/// JSON, a terminal or a log line without carrying the raw byte along -- a
+/// message that smuggles the NUL one layer further out is the same bug.
+fn escapeNulls(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, value.len + 8);
+    for (value) |byte| {
+        if (byte == 0) {
+            try out.appendSlice(allocator, "\\0");
+        } else {
+            try out.append(allocator, byte);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, search_path: []const u8, max_results: usize) ![]u8 {
+    // The documented 100-file cap is applied HERE, once, so that every engine
+    // below it -- ripgrep and the in-process walker -- and the mtime sort that
+    // decides which 100 survive all see the same bound. A caller's larger
+    // number cannot get past this line.
+    const limit = effectiveMaxResults(max_results);
+
+    // Refuse a NUL in either field FIRST -- before tilde expansion, before
+    // `extractGlobBaseDirectory`, before the search-path stat. Every one of
+    // those steps would otherwise either swallow the byte (the split cuts the
+    // pattern at a metacharacter and hands the halves on) or answer a
+    // question the caller did not ask (`statFile` reports the NUL as
+    // `error.BadPathName`, which reads as "that directory is missing").
+    if (path_utils.hasNullByte(pattern)) return nullByteError(allocator, "pattern", pattern);
+    if (path_utils.hasNullByte(search_path)) return nullByteError(allocator, "path", search_path);
+
     // Tilde expansion for both the pattern and the search_path.
     // Without this, `~/Documents/**/*.zig` is literally walked as
     // `./~/Documents/**/*.zig` and returns nothing -- the screenshot
@@ -709,6 +1024,13 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     //
     // Skip validation when search_path is "." (the default) since
     // that's always the cwd and always exists.
+    //
+    // Every return below is a refusal, not an answer, so each opens with
+    // `tool_error.marker`. They used to come back unmarked, and nothing in
+    // `agent_tools.outputStartsWithFailureMarker`'s prefix list matches
+    // "glob failed", so a Glob over a path that does not exist reached the
+    // model as a *successful* search of it -- "there are no .zig files
+    // there" rather than "there is no there".
     if (!std.mem.eql(u8, effective_search_path, ".")) {
         // Resolve relative paths against cwd so we stat the same
         // directory rg would eventually walk.
@@ -720,29 +1042,29 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
             error.FileNotFound, error.BadPathName, error.NameTooLong => {
                 return std.fmt.allocPrint(
                     allocator,
-                    "glob failed: directory does not exist: {s}. Current working directory is {s}. Use an absolute path or a path relative to cwd.",
-                    .{ effective_search_path, cwd },
+                    "{s}\nglob failed: directory does not exist: {s}. Current working directory is {s}. Use an absolute path or a path relative to cwd.",
+                    .{ tool_error.marker, effective_search_path, cwd },
                 );
             },
             error.AccessDenied => {
                 return std.fmt.allocPrint(
                     allocator,
-                    "glob failed: permission denied: {s}",
-                    .{effective_search_path},
+                    "{s}\nglob failed: permission denied: {s}",
+                    .{ tool_error.marker, effective_search_path },
                 );
             },
             else => return std.fmt.allocPrint(
                 allocator,
-                "glob failed: cannot stat {s}: {s}",
-                .{ effective_search_path, @errorName(err) },
+                "{s}\nglob failed: cannot stat {s}: {s}",
+                .{ tool_error.marker, effective_search_path, @errorName(err) },
             ),
         };
 
         if (stat.kind != .directory) {
             return std.fmt.allocPrint(
                 allocator,
-                "glob failed: path is not a directory: {s} (kind={s}). Pass a directory path; use Grep for file-content search.",
-                .{ effective_search_path, @tagName(stat.kind) },
+                "{s}\nglob failed: path is not a directory: {s} (kind={s}). Pass a directory path; use Grep for file-content search.",
+                .{ tool_error.marker, effective_search_path, @tagName(stat.kind) },
             );
         }
     }
@@ -791,7 +1113,7 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
             cwd,
             effective_pattern,
             effective_search_path,
-            max_results,
+            limit,
             respect_ignore,
         ),
         else => return err,
@@ -834,7 +1156,7 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // modification time". Without the sort, the model would see
     // whatever order rg emitted, which for large result sets is
     // rarely the most useful first-N.
-    return try sortByMtimeAndClip(allocator, cwd, effective_listing, @max(@as(usize, 1), max_results));
+    return try sortByMtimeAndClip(allocator, cwd, effective_listing, limit);
 }
 
 /// Drop the lines of a `rg --files` listing that git's ignore rules match.
@@ -909,7 +1231,7 @@ fn globWithoutRipgrep(
         .root_abs = root_abs,
         .display_root = effective_search_path,
         .pattern = effective_pattern,
-        .max_results = @max(@as(usize, 1), max_results),
+        .max_results = effectiveMaxResults(max_results),
         // ripgrep roots its `--glob` matcher at the directory it was invoked
         // in, so a candidate under an absolute search path is matched with
         // that prefix stripped. Without this, `Glob("src/*.js", "/abs/src")`
@@ -926,7 +1248,7 @@ fn globWithoutRipgrep(
         return std.fmt.allocPrint(allocator, "no matches found\n{s}", .{search_fallback.engine_note});
     }
 
-    const sorted = try sortByMtimeAndClip(allocator, cwd, listing, @max(@as(usize, 1), max_results));
+    const sorted = try sortByMtimeAndClip(allocator, cwd, listing, effectiveMaxResults(max_results));
     defer allocator.free(sorted);
     return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ sorted, search_fallback.engine_note });
 }

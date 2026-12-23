@@ -310,7 +310,115 @@ pub fn truncateToWidth(s: []const u8, max_cells: usize) []const u8 {
     return s;
 }
 
+/// Byte index just past the grapheme cluster that starts at `i`.
+/// Always strictly greater than `i` for `i < s.len`, so a caller can
+/// walk a string with it without stalling; invalid UTF-8 advances one
+/// byte, which is the same "never stall, never undershoot" rule
+/// `displayWidth` uses.
+fn clusterEnd(s: []const u8, i: usize) usize {
+    const first = decodeAt(s, i);
+    if (!first.valid) return @min(s.len, i + 1);
+    // The one multi-codepoint cluster an ASCII scalar can head.
+    if (first.cp < 0x80 and isKeycapBase(first.cp)) {
+        if (keycapCluster(s, first)) |kc| return kc;
+    }
+    return graphemeCluster(s, first).next;
+}
+
+/// Byte index just past the grapheme cluster containing `pos` (or
+/// `pos` itself when it is already at or past the end). This is the
+/// cursor position one "character" to the right of `pos`.
+///
+/// Editing a prompt a byte at a time is the bug this exists to stop:
+/// one press moving or deleting a single byte of a multi-byte scalar
+/// leaves a torn UTF-8 fragment behind. The documented editing model
+/// counts characters, not bytes -- the word-motion section of the
+/// interactive-mode docs says the shortcuts "still move or delete one
+/// word at a time" in text written without spaces, such as Chinese or
+/// Japanese, and a single character is the smallest case of the same
+/// promise.
+pub fn nextClusterEnd(s: []const u8, pos: usize) usize {
+    if (pos >= s.len) return s.len;
+    return clusterEnd(s, pos);
+}
+
+/// Byte index where the grapheme cluster ending at `pos` begins -- the
+/// cursor position one "character" to the left of `pos`. Returns 0 for
+/// `pos == 0`. See `nextClusterEnd` for why clusters rather than bytes.
+///
+/// Scans forward from the start of the string rather than walking
+/// backwards: a UTF-8 lead byte can be found by scanning back, but a
+/// cluster boundary cannot (a ZWJ run, a flag pair or a keycap is only
+/// recognisable from its base forwards), and a prompt line is short
+/// enough that the difference never shows.
+pub fn previousClusterStart(s: []const u8, pos: usize) usize {
+    const limit = @min(pos, s.len);
+    if (limit == 0) return 0;
+    var i: usize = 0;
+    var last: usize = 0;
+    while (i < limit) {
+        const end = clusterEnd(s, i);
+        // The cluster starting at `i` reaches `limit`, so `i` is the
+        // start of the one the cursor sits just after. A cluster that
+        // straddles `limit` (the cursor is mid-cluster, e.g. after a
+        // partial paste) is treated the same way: deleting it whole is
+        // what keeps the buffer valid UTF-8.
+        if (end >= limit) return i;
+        last = end;
+        i = end;
+    }
+    return last;
+}
+
 const testing = std.testing;
+
+test "previousClusterStart steps back one whole scalar, not one byte" {
+    // "ab漢字" -- the two CJK scalars are three bytes each.
+    const s = "ab\u{6f22}\u{5b57}";
+    try testing.expectEqual(@as(usize, 8), s.len);
+    try testing.expectEqual(@as(usize, 5), previousClusterStart(s, 8));
+    try testing.expectEqual(@as(usize, 2), previousClusterStart(s, 5));
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, 2));
+    try testing.expectEqual(@as(usize, 0), previousClusterStart(s, 1));
+    try testing.expectEqual(@as(usize, 0), previousClusterStart(s, 0));
+}
+
+test "previousClusterStart treats an emoji as one unit" {
+    const s = "x\u{1F642}";
+    try testing.expectEqual(@as(usize, 5), s.len);
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, 5));
+}
+
+test "previousClusterStart deletes a ZWJ sequence whole" {
+    // A ZWJ family: three scalars joined by two ZWJs is one glyph, so
+    // one press has to take all five scalars.
+    const s = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, s.len));
+}
+
+test "previousClusterStart folds a combining mark into its base" {
+    const s = "ae\u{0301}";
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, s.len));
+}
+
+test "previousClusterStart keeps a flag pair together" {
+    const s = "a\u{1F1EF}\u{1F1F5}";
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, s.len));
+}
+
+test "nextClusterEnd steps forward one whole scalar" {
+    const s = "a\u{6f22}b";
+    try testing.expectEqual(@as(usize, 1), nextClusterEnd(s, 0));
+    try testing.expectEqual(@as(usize, 4), nextClusterEnd(s, 1));
+    try testing.expectEqual(@as(usize, 5), nextClusterEnd(s, 4));
+    try testing.expectEqual(@as(usize, 5), nextClusterEnd(s, 5));
+}
+
+test "cluster walks never stall on invalid UTF-8" {
+    const s = "a\xffb";
+    try testing.expectEqual(@as(usize, 2), nextClusterEnd(s, 1));
+    try testing.expectEqual(@as(usize, 1), previousClusterStart(s, 2));
+}
 
 test "ASCII width matches byte length" {
     try testing.expectEqual(@as(usize, 5), displayWidth("hello"));

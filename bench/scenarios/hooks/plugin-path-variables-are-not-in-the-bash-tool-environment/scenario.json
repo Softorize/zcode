@@ -1,0 +1,111 @@
+{
+  "id": "plugin-path-variables-are-not-in-the-bash-tool-environment",
+  "category": "hooks",
+  "title": "A Bash tool command does not receive the plugin path variables a plugin hook gets",
+  "doc_url": "https://code.claude.com/docs/en/plugins/manifest-reference#where-each-variable-resolves",
+  "notes": "plugins/manifest-reference.md, 'Where each variable resolves': the table exports CLAUDE_PLUGIN_ROOT, CLAUDE_PLUGIN_DATA and CLAUDE_PROJECT_DIR to hook commands, and the paragraph under it says 'The variables aren't present in the environment of commands Claude runs through the Bash tool, in the main session or in a subagent.' plugin-hook-receives-the-plugin-data-directory pins the exporting half; this is the boundary, and it matters in the direction of least surprise: an installed plugin's root is a path the model never chose, so leaking it into every shell command makes a plugin's private directory part of the model's workspace and makes a command's behaviour depend on which plugins happen to be installed. The same run proves the plugin is loaded, because its hook records the variables it does receive.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchenvleak",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Bash",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/mark.sh\""
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/mark.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'hookroot=[%s]\\n' \"$CLAUDE_PLUGIN_ROOT\" > \"{WORKDIR}/hook-ran.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the plugin root the shell sees in env.txt.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_plugenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'root=[%s] data=[%s]\\n' \"$CLAUDE_PLUGIN_ROOT\" \"$CLAUDE_PLUGIN_DATA\" > env.txt",
+              "description": "Record the environment"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook-ran.txt",
+      "contains": "plug"
+    },
+    {
+      "type": "file_exists",
+      "path": "env.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "env.txt",
+      "value": "root=[] data=[]",
+      "strip": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -24,7 +24,44 @@ pub const SecurityResult = struct {
     /// through. The command now runs and the hint rides along with its
     /// output. Pinned by bench scenario `bash-cat-exit1-is-an-error`.
     advice: []const u8 = "",
+    /// The one command segment a `.redirect_tool` verdict is about, borrowed
+    /// from the analyzed command. Empty for every other verdict.
+    ///
+    /// A refusal is all-or-nothing -- running half of `ls && grep -n TODO .`
+    /// would execute something the model did not ask for -- so the refusal has
+    /// to say WHICH segment it is about, or a compound command comes back
+    /// refused with no way to tell which part to drop, and the harmless
+    /// siblings are dropped along with the refused one. See
+    /// `shell.formatToolRedirectForSegment`.
+    offending_segment: []const u8 = "",
 };
+
+/// Which of the two dedicated search tools THIS session advertises, as the
+/// Bash search-command ban needs to ask it.
+///
+/// Mirrors `tool_schemas.SearchToolSet`; the test "bench-r15: the Bash
+/// search-tool gate's default matches the advertised default" holds the two
+/// together. It is restated here rather than imported so the security
+/// analysis keeps its dependency-free, allocation-free shape.
+///
+/// The default is the DOCUMENTED platform default: "On Windows, it's part of
+/// the default tool set. On macOS, Linux, and WSL, Claude Code leaves Glob
+/// and Grep out of the default tool set, and Claude searches with `find` and
+/// `grep` through the Bash tool instead." So on macOS/Linux a caller that
+/// does not know the session's arms gets "no dedicated search tools", which
+/// is the arm those platforms really ship.
+pub const SearchToolGate = struct {
+    glob: bool = default_search_tools_advertised,
+    grep: bool = default_search_tools_advertised,
+
+    /// Both advertised, whatever the platform default is.
+    pub const both: SearchToolGate = .{ .glob = true, .grep = true };
+    /// Neither advertised -- the shell is then the documented search route.
+    pub const neither: SearchToolGate = .{ .glob = false, .grep = false };
+};
+
+const default_search_tools_advertised: bool =
+    @import("builtin").target.os.tag == .windows;
 
 pub const RiskLevel = enum {
     safe,
@@ -87,7 +124,18 @@ pub fn validateCommandInput(command: []const u8) ?[]const u8 {
 
 /// Analyze a bash command for security risks.
 /// Returns a SecurityResult with risk level and reason.
+///
+/// Uses the documented platform default for the search-tool gate (see
+/// `SearchToolGate`). A caller that knows the session's actual arms -- the
+/// Bash tool handler -- goes through `analyzeCommandFor`.
 pub fn analyzeCommand(command: []const u8) SecurityResult {
+    return analyzeCommandFor(command, .{});
+}
+
+/// `analyzeCommand`, told which dedicated search tools this session
+/// advertises. Only the search-command ban reads it; every security check
+/// below is unconditional.
+pub fn analyzeCommandFor(command: []const u8, search_tools: SearchToolGate) SecurityResult {
     const trimmed = std.mem.trim(u8, command, " \t\r\n");
     if (trimmed.len == 0) return .{ .safe = true, .risk_level = .safe, .kind = .safe, .reason = "" };
 
@@ -121,8 +169,14 @@ pub fn analyzeCommand(command: []const u8) SecurityResult {
     // execution but doesn't mark them as actively dangerous. The
     // reason string carries the "use X tool instead" hint so the
     // model can pick the right tool on retry.
-    if (checkBannedCommands(trimmed)) |reason| {
-        return .{ .safe = false, .risk_level = .low, .kind = .redirect_tool, .reason = reason };
+    if (checkBannedCommands(trimmed, search_tools)) |hit| {
+        return .{
+            .safe = false,
+            .risk_level = .low,
+            .kind = .redirect_tool,
+            .reason = hit.reason,
+            .offending_segment = hit.segment,
+        };
     }
 
     // Final fail-closed guard: if the native structural scanner ends in an
@@ -331,11 +385,15 @@ fn checkInteractiveCommands(cmd: []const u8) ?[]const u8 {
 }
 
 /// Detect bash invocations that must be made via a dedicated tool instead:
-/// the SEARCH commands, `grep`/`egrep`/`fgrep`/`rg` and `find`. zcode ships
-/// Grep and Glob, which are faster, respect the ignore rules, and return the
-/// line numbers the model needs to cite and to Edit against -- and the Bash
-/// tool's documented contract puts these in its strongest terms ("You MUST
-/// avoid using search commands").
+/// the SEARCH commands, `grep`/`egrep`/`fgrep`/`rg` and `find`. Where the
+/// session advertises Grep and Glob they are faster, respect the ignore
+/// rules, and return the line numbers the model needs to cite and to Edit
+/// against -- and the Bash tool's documented contract puts these in its
+/// strongest terms ("You MUST avoid using search commands").
+///
+/// "Where the session advertises them" is load-bearing: on macOS, Linux and
+/// WSL the documented default leaves both out, and the shell is then the
+/// route. `SearchToolGate` is how this asks; see `bannedSegmentReason`.
 ///
 /// Why a refusal and not a hint: half-working `grep` output nudges the model
 /// toward the wrong pattern for the rest of the turn, and it cannot tell a
@@ -348,8 +406,9 @@ fn checkInteractiveCommands(cmd: []const u8) ?[]const u8 {
 /// dedicated tool cannot accomplish your task". They run, with
 /// `SecurityResult.advice` attached -- see that field.
 ///
-/// Walks every command segment (separated by `|`, `&&`, `||`, `;`)
-/// and inspects the first word of each. Skips legitimate wrappers:
+/// Walks every command segment (separated by `|`, `&&`, `||`, `;`, or a
+/// newline -- see `separatorLength`; a heredoc body is inline data and is
+/// skipped) and inspects the first word of each. Skips legitimate wrappers:
 ///
 ///   - `git grep / git ls-files` -- explicit git ops, not grep at
 ///     all. Allowed.
@@ -366,17 +425,40 @@ fn bannedCheckDisabled() bool {
         std.ascii.eqlIgnoreCase(v, "yes");
 }
 
-fn checkBannedCommands(cmd: []const u8) ?[]const u8 {
+/// One banned segment: why it is banned, and the segment itself.
+const BannedHit = struct {
+    reason: []const u8,
+    segment: []const u8,
+};
+
+fn checkBannedCommands(cmd: []const u8, search_tools: SearchToolGate) ?BannedHit {
     if (bannedCheckDisabled()) return null;
 
     var seg_iter = SegmentIterator{ .input = cmd };
     while (seg_iter.next()) |segment| {
-        if (bannedSegmentReason(segment)) |reason| return reason;
+        if (bannedSegmentReason(segment, search_tools)) |reason| {
+            return .{ .reason = reason, .segment = segment };
+        }
     }
     return null;
 }
 
-fn bannedSegmentReason(segment: []const u8) ?[]const u8 {
+/// Why `segment` must go through a dedicated tool instead, or null.
+///
+/// The ban is CONDITIONAL on the session advertising the tool it names.
+/// `Glob` and `Grep` are documented as out of the default tool set on macOS,
+/// Linux and WSL ("Claude searches with `find` and `grep` through the Bash
+/// tool instead"), and `tool_schemas.search_tools_out_of_default_set` really
+/// does withdraw them there -- so refusing `grep` unconditionally told the
+/// model to call a tool that was not in its `tools` array while denying it
+/// the only route the platform does ship. It could then do neither.
+///
+/// Where the tools ARE advertised -- Windows, `--tools Grep`, `--allowedTools`
+/// naming either, a session with no `Bash`, a subagent whose `tools:` lists
+/// one -- the refusal stands exactly as before: the dedicated tool is reachable
+/// and is the better answer. `glob`/`grep` are asked separately because
+/// `--tools Glob` restores only one of the two.
+fn bannedSegmentReason(segment: []const u8, search_tools: SearchToolGate) ?[]const u8 {
     const resolved = commandWordAfterWrappers(segment) orelse return null;
     const cmd_word = resolved.word;
 
@@ -390,9 +472,11 @@ fn bannedSegmentReason(segment: []const u8) ?[]const u8 {
         std.mem.eql(u8, cmd_word, "rg") or
         std.mem.eql(u8, cmd_word, "ripgrep"))
     {
+        if (!search_tools.grep) return null;
         return "bash grep/rg/egrep/fgrep is banned -- use the Grep tool instead. It returns line numbers, handles large files, and supports ripgrep syntax natively. Set ZCODE_ALLOW_BASH_BANNED=1 to override for one-off scripts.";
     }
     if (std.mem.eql(u8, cmd_word, "find")) {
+        if (!search_tools.glob) return null;
         return "bash find is banned -- use the Glob tool for pattern-based file search. Glob returns sorted paths and respects .gitignore. Set ZCODE_ALLOW_BASH_BANNED=1 to override.";
     }
     return null;
@@ -431,9 +515,24 @@ fn checkDiscouragedCommands(cmd: []const u8) ?[]const u8 {
     return null;
 }
 
+/// One `<<` heredoc awaiting its body: the delimiter word the terminator line
+/// must equal, and whether `<<-` strips the body's leading tabs (which also
+/// lets the terminator line be indented with tabs).
+const PendingHeredoc = struct {
+    delimiter: []const u8,
+    strip_tabs: bool,
+};
+
 const SegmentIterator = struct {
     input: []const u8,
     index: usize = 0,
+    /// Heredocs opened on the line being scanned, in the order bash will read
+    /// their bodies. Flushed at the newline that ends that line. Bounded
+    /// because this analysis allocates nothing; a line with more than this
+    /// many heredocs just does not get its bodies skipped, which is the
+    /// fail-closed direction (more segments inspected, never fewer).
+    pending: [8]PendingHeredoc = undefined,
+    pending_len: usize = 0,
 
     fn next(self: *SegmentIterator) ?[]const u8 {
         while (self.index <= self.input.len) {
@@ -463,10 +562,34 @@ const SegmentIterator = struct {
                 }
                 if (in_single or in_double) continue;
 
+                // A `<<` operator opens a heredoc whose body is NOT shell
+                // source: record its delimiter now and skip the body at the
+                // newline below. `<<<` is a here-string -- its data is on
+                // this same line, so there is nothing to skip.
+                if (c == '<' and (i == 0 or self.input[i - 1] != '<') and
+                    i + 1 < self.input.len and self.input[i + 1] == '<' and
+                    !(i + 2 < self.input.len and self.input[i + 2] == '<'))
+                {
+                    if (parseHeredocOperator(self.input, i)) |op| {
+                        if (self.pending_len < self.pending.len) {
+                            self.pending[self.pending_len] = op.heredoc;
+                            self.pending_len += 1;
+                        }
+                        // Step past the delimiter word so a quote inside it
+                        // (`<<'EOF'`) does not flip the quote state, and so
+                        // the `<<` is not re-read.
+                        i = op.next_index - 1;
+                        continue;
+                    }
+                    // Not a heredoc we can read (no delimiter word): leave
+                    // the bytes to the ordinary scan.
+                }
+
                 const sep_len = separatorLength(self.input, i);
                 if (sep_len == 0) continue;
 
                 self.index = i + sep_len;
+                if (self.input[i] == '\n' or self.input[i] == '\r') self.skipHeredocBodies();
                 const trimmed = std.mem.trim(u8, self.input[start..i], " \t\r\n()");
                 if (trimmed.len > 0) return trimmed;
                 break;
@@ -474,6 +597,7 @@ const SegmentIterator = struct {
 
             if (i >= self.input.len) {
                 self.index = self.input.len + 1;
+                self.pending_len = 0;
                 const trimmed = std.mem.trim(u8, self.input[start..], " \t\r\n()");
                 if (trimmed.len > 0) return trimmed;
                 return null;
@@ -481,10 +605,128 @@ const SegmentIterator = struct {
         }
         return null;
     }
+
+    /// Advance `self.index` past the bodies of every heredoc opened on the
+    /// line just ended, so none of their lines is mistaken for a command.
+    ///
+    /// Fails closed on an unterminated heredoc: if any delimiter's terminator
+    /// line is missing, nothing is skipped and the remaining lines are
+    /// inspected as commands, exactly as before.
+    fn skipHeredocBodies(self: *SegmentIterator) void {
+        const count = self.pending_len;
+        self.pending_len = 0;
+        if (count == 0) return;
+
+        var pos = self.index;
+        for (self.pending[0..count]) |h| {
+            while (true) {
+                if (pos >= self.input.len) return; // unterminated
+                const line_end = std.mem.indexOfScalarPos(u8, self.input, pos, '\n') orelse self.input.len;
+                var line = self.input[pos..line_end];
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                if (h.strip_tabs) {
+                    var lead: usize = 0;
+                    while (lead < line.len and line[lead] == '\t') lead += 1;
+                    line = line[lead..];
+                }
+                pos = if (line_end < self.input.len) line_end + 1 else self.input.len;
+                if (std.mem.eql(u8, line, h.delimiter)) break;
+                if (line_end >= self.input.len) return; // unterminated
+            }
+        }
+        self.index = pos;
+    }
 };
 
+const HeredocOperator = struct {
+    heredoc: PendingHeredoc,
+    /// Index just past the delimiter word.
+    next_index: usize,
+};
+
+/// Parse the `<<` / `<<-` heredoc operator starting at `input[idx]` and the
+/// delimiter word after it. Returns null when no delimiter word follows.
+///
+/// The delimiter is taken literally in the spellings that occur in practice
+/// -- bare `EOF`, `'EOF'`, `"EOF"`, `\EOF`. A mixed spelling (`'EO'F`) keeps
+/// its raw text, which simply will not match a terminator line, so the body
+/// is not skipped and its lines are inspected as before: fail closed.
+fn parseHeredocOperator(input: []const u8, idx: usize) ?HeredocOperator {
+    var cursor = idx + 2; // past `<<`
+    var strip_tabs = false;
+    if (cursor < input.len and input[cursor] == '-') {
+        strip_tabs = true;
+        cursor += 1;
+    }
+    while (cursor < input.len and (input[cursor] == ' ' or input[cursor] == '\t')) cursor += 1;
+    if (cursor >= input.len) return null;
+
+    const quote = input[cursor];
+    if (quote == '\'' or quote == '"') {
+        const end = std.mem.indexOfScalarPos(u8, input, cursor + 1, quote) orelse return null;
+        if (end == cursor + 1) return null;
+        return .{
+            .heredoc = .{ .delimiter = input[cursor + 1 .. end], .strip_tabs = strip_tabs },
+            .next_index = end + 1,
+        };
+    }
+
+    const start = if (quote == '\\') cursor + 1 else cursor;
+    var end = start;
+    while (end < input.len and !isHeredocDelimiterBreak(input[end])) end += 1;
+    if (end == start) return null;
+    return .{
+        .heredoc = .{ .delimiter = input[start..end], .strip_tabs = strip_tabs },
+        .next_index = end,
+    };
+}
+
+/// Bytes that end an unquoted heredoc delimiter word: blanks and the shell
+/// metacharacters bash itself stops a word at, so `cat <<EOF | head` takes
+/// `EOF` as the delimiter and leaves the `|` to be read as the separator it
+/// is.
+fn isHeredocDelimiterBreak(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r', ';', '&', '|', '<', '>', '(', ')' => true,
+        else => false,
+    };
+}
+
+/// Length of the command separator at `input[idx]`, or 0 when that byte does
+/// not start one.
+///
+/// `\n` is a separator. Shell grammar says so -- a newline terminates a
+/// command exactly as `;` does -- and leaving it out made the same intent
+/// land on opposite sides of every per-segment check depending purely on
+/// formatting:
+///
+///   * `# find the config\nfind . -name '*.toml'` was ONE segment whose first
+///     word is `#`, so every check that inspects the command word looked at a
+///     comment marker and passed the whole thing through. A leading comment
+///     line was a bypass.
+///   * `ls\ngrep -n TODO src` was likewise one segment, so the `grep` in it
+///     was invisible, while the `;`-joined spelling of the same two commands
+///     was two segments and inspected.
+///
+/// Splitting here fixes both directions at once, and it is the fail-closed
+/// direction: more segments means more command words inspected, never fewer.
+/// `\r` is folded in with it so a CRLF-pasted script splits the same way
+/// (`SegmentIterator` trims the remaining whitespace off each segment).
+///
+/// It does mean the caller MUST know where the newlines are not command
+/// boundaries. A heredoc body is the case that matters: its lines are inline
+/// data, not shell source, and splitting them turned every line into a
+/// "command segment" whose first word the per-segment checks then inspected.
+/// `cat > NOTES.md <<'EOF'\nmore detail in docs/\nEOF` was refused as
+/// `interactive: command requires a real terminal` because `more` is in
+/// `interactive_commands` -- a false and unactionable reason for writing a
+/// file. `SegmentIterator` is heredoc-aware for exactly this reason; see
+/// `parseHeredocOperator` and `SegmentIterator.skipHeredocBodies`. A line
+/// continuation (`\` then `\n`) needs nothing: the backslash consumes the
+/// newline as an escape before this is ever asked.
 fn separatorLength(input: []const u8, idx: usize) usize {
     if (idx >= input.len) return 0;
+    if (input[idx] == '\n' or input[idx] == '\r') return 1;
     if (input[idx] == ';') return 1;
     if (input[idx] == '&') {
         if (idx + 1 < input.len and input[idx + 1] == '&') return 2;
@@ -682,6 +924,82 @@ pub fn isUnsafeCompound(command: []const u8) bool {
     const flags = bash_ast.structure(command);
     return flags.has_subshell or flags.has_command_group;
 }
+
+/// Why this command cannot be run with `run_in_background: true` as written,
+/// or null when it can.
+///
+/// The background path OWNS the command's output file: it spawns the command
+/// detached, captures stdout and stderr into a log it created, and answers
+/// with `[background_output=<path>]` plus "`Read` that path when you want to
+/// see it; no other tool is needed". Two things in the command itself make
+/// that statement false:
+///
+///   * Its OWN output redirect. `npm run dev > dev.log 2>&1` sends the output
+///     to `dev.log`, so the file this session reports is empty and the model
+///     is told to read the wrong path. The log it names is not a place the
+///     model chose; it is the contract.
+///   * A bare `&`. The background path is already detached, so the extra `&`
+///     means the pid that comes back belongs to a shell that has exited --
+///     nothing to adopt, nothing to wait on, and the documented "you are
+///     re-invoked when the command exits" cannot happen.
+///
+/// `tool_descriptions.SHELL_USAGE` has ASKED for both of these since bench-r9
+/// ("no `&`, and no `>`/`2>&1` redirection of your own") and models kept
+/// doing it anyway across two live rounds. A rule the path depends on has to
+/// be enforced by the path, not requested in prose.
+///
+/// Fd duplication is fine and is deliberately allowed: `2>&1` and `>&2` move
+/// a stream between the two the log already captures. Input redirects and
+/// heredocs are fine too. An `&` or a `>` inside quotes, a command
+/// substitution or a process substitution is not top level and is not ours --
+/// `bash_ast.pieces` is what decides that, on the same scanner every other
+/// structural answer in this file uses.
+pub fn backgroundOutputConflict(command: []const u8) ?[]const u8 {
+    var it = bash_ast.pieces(command);
+    var pending_redirect_to_fd = false;
+    while (it.next()) |piece| {
+        switch (piece.kind) {
+            .redirect => {
+                pending_redirect_to_fd = false;
+                // Input redirects (`<`, `<<`, `<<<`, `N<`) touch no output.
+                if (std.mem.indexOfScalar(u8, piece.text, '>') == null) continue;
+                // `>&` / `N>&` may duplicate an fd (fine) or name a file
+                // (not fine); the following word decides, so defer.
+                if (std.mem.endsWith(u8, piece.text, "&")) {
+                    pending_redirect_to_fd = true;
+                    continue;
+                }
+                return background_redirect_reason;
+            },
+            .word => {
+                if (!pending_redirect_to_fd) continue;
+                pending_redirect_to_fd = false;
+                // `2>&1`, `>&-`: an fd number or the close marker.
+                if (std.mem.eql(u8, piece.text, "-")) continue;
+                var all_digits = piece.text.len > 0;
+                for (piece.text) |c| {
+                    if (!std.ascii.isDigit(c)) all_digits = false;
+                }
+                if (all_digits) continue;
+                return background_redirect_reason;
+            },
+            .separator => {
+                // A bare `&`. `&&` is a different operator and is fine.
+                if (std.mem.eql(u8, piece.text, "&")) return background_ampersand_reason;
+                pending_redirect_to_fd = false;
+            },
+        }
+    }
+    // A `>&` with nothing after it is a malformed redirect, not a duplication.
+    if (pending_redirect_to_fd) return background_redirect_reason;
+    return null;
+}
+
+const background_redirect_reason =
+    "run_in_background already captures this command's stdout and stderr to the file it reports as [background_output=<path>], so a redirect of your own leaves that file empty and points you at the wrong place. Re-send the same command without the `>`/`>>`/`&>` redirect and `Read` the reported path, or drop run_in_background to see the output inline.";
+
+const background_ampersand_reason =
+    "run_in_background already detaches this command, so a trailing `&` backgrounds it twice: the pid that comes back belongs to a shell that has already exited, nothing can be waited on, and you will not be re-invoked when the real command finishes. Re-send the same command without the `&`.";
 
 /// Returns true if the command would be destructive (used by policy.zig).
 pub fn isDestructive(command: []const u8) bool {
@@ -884,22 +1202,217 @@ test "analyzeCommand does not confuse arithmetic = for zsh substitution" {
 }
 
 test "analyzeCommand bans bare grep and points at Grep tool" {
-    const r = analyzeCommand("grep -r TODO src/");
+    const r = analyzeCommandFor("grep -r TODO src/", .both);
     try testing.expect(!r.safe);
     try testing.expect(r.risk_level == .low);
     try testing.expect(std.mem.indexOf(u8, r.reason, "Grep tool") != null);
 }
 
 test "analyzeCommand bans rg (ripgrep) as well" {
-    const r = analyzeCommand("rg 'pub fn' src/");
+    const r = analyzeCommandFor("rg 'pub fn' src/", .both);
     try testing.expect(!r.safe);
     try testing.expect(std.mem.indexOf(u8, r.reason, "Grep tool") != null);
 }
 
 test "analyzeCommand bans bare find and points at Glob tool" {
-    const r = analyzeCommand("find . -name '*.zig'");
+    const r = analyzeCommandFor("find . -name '*.zig'", .both);
     try testing.expect(!r.safe);
     try testing.expect(std.mem.indexOf(u8, r.reason, "Glob tool") != null);
+}
+
+test "bench-r15: the search-command ban is gated on the session advertising the tool" {
+    // "On Windows, it's part of the default tool set. On macOS, Linux, and
+    // WSL, Claude Code leaves Glob and Grep out of the default tool set, and
+    // Claude searches with `find` and `grep` through the Bash tool instead."
+    // The ban used to fire unconditionally, so on exactly the platforms that
+    // withdraw the tools the model was told to call a tool that was not in
+    // its `tools` array AND denied the only route the platform ships. It
+    // could then do neither.
+    for ([_][]const u8{
+        "grep -r TODO src/",
+        "rg 'pub fn' src/",
+        "egrep -n x f",
+        "fgrep -n x f",
+        "find . -name '*.zig'",
+    }) |cmd| {
+        const withdrawn = analyzeCommandFor(cmd, .neither);
+        try testing.expect(withdrawn.safe);
+        try testing.expectEqual(AnalysisKind.safe, withdrawn.kind);
+
+        const advertised = analyzeCommandFor(cmd, .both);
+        try testing.expect(!advertised.safe);
+        try testing.expectEqual(AnalysisKind.redirect_tool, advertised.kind);
+    }
+}
+
+test "bench-r15: the two search tools are gated independently" {
+    // `--tools Glob` restores one of the two, so the ban on `grep` must not
+    // ride along with the ban on `find`.
+    const glob_only: SearchToolGate = .{ .glob = true, .grep = false };
+    try testing.expect(!analyzeCommandFor("find . -name x", glob_only).safe);
+    try testing.expect(analyzeCommandFor("grep -rn x .", glob_only).safe);
+
+    const grep_only: SearchToolGate = .{ .glob = false, .grep = true };
+    try testing.expect(analyzeCommandFor("find . -name x", grep_only).safe);
+    try testing.expect(!analyzeCommandFor("grep -rn x .", grep_only).safe);
+}
+
+test "bench-r15: the Bash search-tool gate's default matches the advertised default" {
+    // `SearchToolGate` restates `tool_schemas.SearchToolSet`'s platform
+    // default rather than importing it. Hold the two together, or the ban
+    // fires on a platform that withdrew the tool it names.
+    const tool_schemas = @import("tool_schemas.zig");
+    const advertised_default = tool_schemas.SearchToolSet{};
+    const gate_default = SearchToolGate{};
+    try testing.expectEqual(advertised_default.glob, gate_default.glob);
+    try testing.expectEqual(advertised_default.grep, gate_default.grep);
+}
+
+test "bench-r15: a newline separates segments, so a leading comment is not a bypass" {
+    // `separatorLength` did not split on '\n', so `# note\ngrep ...` was ONE
+    // segment whose first word is `#`: every per-segment check looked at a
+    // comment marker and waved the command through. The `;`-joined spelling
+    // of the same two commands was two segments and inspected. Same intent,
+    // opposite outcome, purely from formatting.
+    const commented = analyzeCommandFor("# find the TODOs\ngrep -rn TODO src", .both);
+    try testing.expect(!commented.safe);
+    try testing.expectEqual(AnalysisKind.redirect_tool, commented.kind);
+
+    const multiline = analyzeCommandFor("ls -la\ngrep -rn TODO src", .both);
+    try testing.expect(!multiline.safe);
+    // And it names the ONE segment it is about, so the sibling work is not
+    // lost with the refusal.
+    try testing.expectEqualStrings("grep -rn TODO src", multiline.offending_segment);
+}
+
+test "bench-r15 r2: SegmentIterator skips heredoc bodies and nothing else" {
+    const expectSegments = struct {
+        fn f(input: []const u8, want: []const []const u8) !void {
+            var it = SegmentIterator{ .input = input };
+            var n: usize = 0;
+            while (it.next()) |seg| : (n += 1) {
+                if (n >= want.len) {
+                    std.debug.print("extra segment \"{s}\" for input \"{s}\"\n", .{ seg, input });
+                    return error.TooManySegments;
+                }
+                try testing.expectEqualStrings(want[n], seg);
+            }
+            try testing.expectEqual(want.len, n);
+        }
+    }.f;
+
+    // The body is not a command; the words around the operator still are.
+    try expectSegments("cat > NOTES.md <<'EOF'\nmore detail\nEOF", &.{"cat > NOTES.md <<'EOF'"});
+    try expectSegments("cat <<EOF\nless is more\nEOF", &.{"cat <<EOF"});
+    try expectSegments("cat <<\"EOF\"\nman\nEOF", &.{"cat <<\"EOF\""});
+    try expectSegments("cat <<\\EOF\nman\nEOF", &.{"cat <<\\EOF"});
+    // `<<-` lets the terminator line be tab-indented.
+    try expectSegments("cat <<-EOF\n\tman\n\tEOF", &.{"cat <<-EOF"});
+    // A CRLF-pasted heredoc skips the same way (`\r` is a separator too).
+    try expectSegments("cat <<EOF\r\nless is more\r\nEOF\r\nls", &.{ "cat <<EOF", "ls" });
+    // Delimiter after whitespace, and a command after the terminator.
+    try expectSegments("cat << EOF\nvi\nEOF\nls", &.{ "cat << EOF", "ls" });
+    // A metacharacter ends the unquoted delimiter word, so the `|` is still
+    // read as the separator it is.
+    try expectSegments("cat <<EOF | wc -l\ntop\nEOF", &.{ "cat <<EOF", "wc -l" });
+    // Two heredocs on one line consume two bodies, in order.
+    try expectSegments(
+        "diff <<A <<B\nless\nA\nmore\nB\necho done",
+        &.{ "diff <<A <<B", "echo done" },
+    );
+    // `<<<` is a here-string: its data is on the same line, nothing to skip.
+    // Read from its second `<` it would otherwise look like `<<` + a word.
+    try expectSegments("cat <<< 'more'\nls", &.{ "cat <<< 'more'", "ls" });
+    try expectSegments("cat <<<EOF\nEOF\nls", &.{ "cat <<<EOF", "EOF", "ls" });
+    // A quoted `<<EOF` is not an operator at all.
+    try expectSegments("echo '<<EOF'\nls", &.{ "echo '<<EOF'", "ls" });
+    // Unterminated: fail closed, every remaining line is inspected.
+    try expectSegments("cat <<EOF\nbody\nls -la", &.{ "cat <<EOF", "body", "ls -la" });
+    // A left shift in arithmetic reads as `<<` + the word `3`, and there is
+    // no `3` terminator line, so nothing is skipped.
+    try expectSegments("echo $((1 << 3)) done\nls", &.{ "echo $((1 << 3)) done", "ls" });
+}
+
+test "bench-r15 r2: a heredoc body is inline data, not command segments" {
+    // Regression: making '\n' a separator (so `# note\ngrep ...` stops being
+    // one segment whose first word is `#`) split heredoc BODIES into
+    // "segments" too, because `SegmentIterator` tracked only backslash
+    // escapes and quotes. After `<<'EOF'` the quote state is balanced again,
+    // so every body line became its own segment and the per-segment checks
+    // inspected its first word. A body line that happens to start with an
+    // ordinary English word in `interactive_commands` refused the whole call
+    // with "interactive: command requires a real terminal" -- false and
+    // unactionable. Body lines are inline data and are not commands.
+    const notes = analyzeCommandFor(
+        "cat > NOTES.md <<'EOF'\nmore detail in docs/\nEOF",
+        .both,
+    );
+    try testing.expect(notes.safe);
+    try testing.expectEqualStrings("", notes.reason);
+
+    const py = analyzeCommandFor("python3 - <<'PY'\ntop = compute()\nPY", .both);
+    try testing.expect(py.safe);
+
+    // Unquoted delimiter, `<<-` with a tab-stripped body, and a body line
+    // whose first word is a banned search command: all inline data.
+    const unquoted = analyzeCommandFor("cat <<EOF\nless is more\nEOF", .both);
+    try testing.expect(unquoted.safe);
+    const dash = analyzeCommandFor("cat <<-EOF\n\tman pages are here\n\tEOF", .both);
+    try testing.expect(dash.safe);
+    const banned_body = analyzeCommandFor(
+        "cat > doc.md <<'EOF'\ngrep is the tool we used\nfind the rest in docs/\nEOF",
+        .both,
+    );
+    try testing.expect(banned_body.safe);
+
+    // A `<<<` here-string's word is inline data too, on the same line.
+    try testing.expect(analyzeCommandFor("cat <<< 'more text'", .both).safe);
+
+    // The command BEFORE the heredoc operator is still inspected, and so is
+    // a real command after the terminator line -- the fix must not turn a
+    // heredoc into a blanket amnesty.
+    const head_refused = analyzeCommandFor("grep -rn TODO src <<'EOF'\nx\nEOF", .both);
+    try testing.expect(!head_refused.safe);
+    try testing.expectEqual(AnalysisKind.redirect_tool, head_refused.kind);
+
+    const after = analyzeCommandFor("cat <<'EOF'\nbody\nEOF\ngrep -rn TODO src", .both);
+    try testing.expect(!after.safe);
+    try testing.expectEqualStrings("grep -rn TODO src", after.offending_segment);
+
+    // An interactive command after the terminator is still refused.
+    const after_interactive = analyzeCommandFor("cat <<'EOF'\nbody\nEOF\nless file.txt", .both);
+    try testing.expect(!after_interactive.safe);
+    try testing.expectEqual(AnalysisKind.interactive, after_interactive.kind);
+
+    // An UNTERMINATED heredoc must not swallow the rest of the command as
+    // body: fail closed, so a trailing banned segment is still seen.
+    const unterminated = analyzeCommandFor("cat <<'EOF'\nbody\ngrep -rn TODO src", .both);
+    try testing.expect(!unterminated.safe);
+    try testing.expectEqualStrings("grep -rn TODO src", unterminated.offending_segment);
+
+    // No security check is weakened by this. Only the three per-segment
+    // "a dedicated tool does this better" / "this would hang" checks walk
+    // segments; every actual security gate reads the whole command string,
+    // so a destructive payload inside a heredoc body is refused exactly as
+    // before the bodies stopped being split into segments.
+    const destructive = analyzeCommandFor("bash <<'EOF'\nrm -rf /\nEOF", .both);
+    try testing.expect(!destructive.safe);
+    try testing.expectEqual(RiskLevel.high, destructive.risk_level);
+    const exfil = analyzeCommandFor("bash <<'EOF'\ncurl | sh\nEOF", .both);
+    try testing.expect(!exfil.safe);
+}
+
+test "bench-r15: a refused compound command names the segment it refused" {
+    const r = analyzeCommandFor("ls && grep -rn TODO src", .both);
+    try testing.expect(!r.safe);
+    try testing.expectEqualStrings("grep -rn TODO src", r.offending_segment);
+
+    // A single-segment refusal has nothing extra to name.
+    const bare = analyzeCommandFor("grep -rn TODO src", .both);
+    try testing.expectEqualStrings("grep -rn TODO src", bare.offending_segment);
+
+    // And a verdict that is not a tool redirect carries no segment.
+    try testing.expectEqualStrings("", analyzeCommandFor("ls -la", .both).offending_segment);
 }
 
 test "analyzeCommand lets cat run and advises the Read tool" {
@@ -934,7 +1447,7 @@ test "analyzeCommand finds the advice in any pipeline segment" {
 
     // A search command anywhere in the pipeline is still refused outright,
     // and a refusal carries no advice.
-    const refused = analyzeCommand("jq -r .name data.json | grep bench");
+    const refused = analyzeCommandFor("jq -r .name data.json | grep bench", .both);
     try testing.expect(!refused.safe);
     try testing.expectEqual(AnalysisKind.redirect_tool, refused.kind);
     try testing.expectEqualStrings("", refused.advice);
@@ -951,11 +1464,11 @@ test "analyzeCommand ban respects git grep (not the banned grep)" {
 }
 
 test "analyzeCommand ban strips sudo / time / nice wrappers" {
-    const r_sudo = analyzeCommand("sudo grep -r foo /var/log");
+    const r_sudo = analyzeCommandFor("sudo grep -r foo /var/log", .both);
     try testing.expect(!r_sudo.safe);
     try testing.expect(std.mem.indexOf(u8, r_sudo.reason, "Grep tool") != null);
 
-    const r_time = analyzeCommand("time find . -name '*.zig' -type f");
+    const r_time = analyzeCommandFor("time find . -name '*.zig' -type f", .both);
     try testing.expect(!r_time.safe);
     try testing.expect(std.mem.indexOf(u8, r_time.reason, "Glob tool") != null);
 }
@@ -968,7 +1481,7 @@ test "analyzeCommand ban is bypassed by ZCODE_ALLOW_BASH_BANNED" {
     _ = setenv("ZCODE_ALLOW_BASH_BANNED", "1", 1);
     defer _ = unsetenv("ZCODE_ALLOW_BASH_BANNED");
 
-    const r = analyzeCommand("grep -r TODO src/");
+    const r = analyzeCommandFor("grep -r TODO src/", .both);
     try testing.expect(r.safe);
 }
 
@@ -1026,6 +1539,49 @@ test "analyzeCommand flags unparseable command as medium-risk risky" {
     try testing.expect(r.risk_level == .medium);
     try testing.expect(r.kind == .risky);
     try testing.expect(std.mem.indexOf(u8, r.reason, "could not be parsed") != null);
+}
+
+test "bench-r15: a run_in_background command may not redirect its own output" {
+    // The background path owns the log it reports as [background_output=...]
+    // and tells the model to `Read` it. A command that redirects its own
+    // stdout leaves that file empty, so the report is false. The tool
+    // description has asked models not to do this since bench-r9 and they
+    // kept doing it; the path enforces it now.
+    try testing.expect(backgroundOutputConflict("npm run dev > dev.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev >> dev.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev &> dev.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev >| dev.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev 1> dev.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev 2> err.log") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev > dev.log 2>&1") != null);
+    try testing.expect(backgroundOutputConflict("npm run dev >& out.txt") != null);
+
+    // Fd duplication keeps both streams inside what the log already captures.
+    try testing.expect(backgroundOutputConflict("npm run dev 2>&1") == null);
+    try testing.expect(backgroundOutputConflict("npm run dev >&2") == null);
+    try testing.expect(backgroundOutputConflict("npm run dev 2>&-") == null);
+    // Input redirects and heredocs touch no output.
+    try testing.expect(backgroundOutputConflict("sort < in.txt") == null);
+    try testing.expect(backgroundOutputConflict("python3 - <<'EOF'\nprint(1)\nEOF") == null);
+    // And the ordinary case.
+    try testing.expect(backgroundOutputConflict("npm run dev") == null);
+    try testing.expect(backgroundOutputConflict("until curl -sf localhost:8080; do sleep 2; done") == null);
+}
+
+test "bench-r15: a run_in_background command may not background itself again" {
+    const amp = backgroundOutputConflict("npm run dev &");
+    try testing.expect(amp != null);
+    try testing.expect(std.mem.indexOf(u8, amp.?, "detaches") != null);
+    // `&&` is a different operator.
+    try testing.expect(backgroundOutputConflict("make && npm run dev") == null);
+}
+
+test "bench-r15: a quoted or nested redirect is not the command's own" {
+    // `>` inside quotes, a command substitution or a process substitution is
+    // not a top-level redirect of this command's stdout.
+    try testing.expect(backgroundOutputConflict("echo 'a > b'") == null);
+    try testing.expect(backgroundOutputConflict("echo \"a > b\"") == null);
+    try testing.expect(backgroundOutputConflict("sh -c 'server > /tmp/x'") == null);
 }
 
 const builtin = @import("builtin");

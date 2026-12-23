@@ -1,0 +1,4 @@
+Keep these notes.  They move, they do not change.
+
+  - two spaces of indent here
+  - and a trailing blank line below

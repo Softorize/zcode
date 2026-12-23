@@ -1,0 +1,111 @@
+{
+  "id": "worktree-isolation-refuses-a-command-whose-program-is-computed",
+  "category": "worktrees",
+  "title": "An isolated worktree session refuses a Bash command whose program name is computed at runtime",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#how-claude-code-enforces-isolation",
+  "notes": "Docs, 'How Claude Code enforces isolation', the fourth check: 'Command shape: Claude Code blocks a Bash or Monitor command when it can't verify from the command text that any git the command runs stays inside the worktree. That happens, for example, when the command name is computed at runtime, when the syntax can't be parsed, or when an expansion such as ${!name} or ${ command; } could run a command the text doesn't spell out ... You can't turn this check off.' This is the check that makes the other three a boundary rather than a text filter: without it, BENCHGIT=git; $BENCHGIT -C <main> status walks straight past the git-redirect check. The plain pwd in the second turn is the control arm.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nmkdir -p \"{TMPDIR}/iso-shape\" >&2\necho \"{TMPDIR}/iso-shape\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the indirect command, then print the directory.",
+    "args": [
+      "--worktree",
+      "iso-shape"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtshape_1",
+            "name": "Bash",
+            "input": {
+              "command": "BENCHGIT=git; $BENCHGIT -C {WORKDIR} status",
+              "description": "Status through an indirect program name"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtshape_2",
+            "name": "Bash",
+            "input": {
+              "command": "pwd",
+              "description": "Print the working directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtshape_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtshape_2",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

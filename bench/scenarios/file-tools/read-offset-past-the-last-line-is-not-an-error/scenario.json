@@ -1,0 +1,78 @@
+{
+  "id": "read-offset-past-the-last-line-is-not-an-error",
+  "category": "file-tools",
+  "title": "A Read offset past the end of the file comes back as a notice, not an error",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#read-tool-behavior",
+  "notes": "Documented: 'Reading an empty file returns a notice that the file exists but its contents are empty, and an offset past the last line returns a notice giving the file's line count.' A notice and an error are different signals to the model: on an error the model reaches for a shell command, on a notice it corrects the offset and reads again. read-offset-limit-window pins the window arithmetic; the off-the-end case was uncovered. The file's own text must not come back, which is what separates a notice from a silent clamp to the first page.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "short.txt": "READ-OFF-L1\nREAD-OFF-L2\nREAD-OFF-L3\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read short.txt from line 99."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_off",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/short.txt",
+              "offset": 99
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "That offset is past the end.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_off",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_off",
+      "content_not_contains": "READ-OFF-L1"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

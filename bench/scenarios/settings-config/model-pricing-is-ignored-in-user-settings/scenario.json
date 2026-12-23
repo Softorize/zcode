@@ -1,0 +1,54 @@
+{
+  "id": "model-pricing-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "modelPricing in user settings does not change the reported cost",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#modelpricing",
+  "notes": "settings-reference: modelPricing's scope is Managed -- 'Claude Code ignores it in user, project, and local settings, in --settings' -- and where it does apply it changes 'the Agent SDK's total_cost_usd' and the --max-budget-usd limit. The rates planted here are absurd on purpose: 1,000,000 USD per million tokens with a 10x multiplier over the mock's 1,000 input tokens would report roughly 10,000 USD, so a run that honours a user-scope table cannot stay under the bound. List price for the scenario's model is a tiny fraction of a cent. A CLI that reads this key from a writable scope lets any developer under-report a fleet's spend, which is why the scope is the contract and not a suggestion.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "modelPricing": {
+        "multiplier": 10,
+        "overrides": {
+          "claude-sonnet-4-5-20250929": {
+            "input": 1000000,
+            "output": 1000000,
+            "cacheRead": 1000000,
+            "cacheWrite": 1000000
+          },
+          "claude-sonnet-4-5": {
+            "input": 1000000,
+            "output": 1000000,
+            "cacheRead": 1000000,
+            "cacheWrite": 1000000
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Pricing checked.",
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1000, "output_tokens": 200}
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path_type", "path": "$.total_cost_usd", "is": "number"},
+    {"type": "json_path", "path": "$.total_cost_usd", "max": 1.0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

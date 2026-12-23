@@ -26,6 +26,12 @@ request body is ever written to disk.  The raw JSONL transcript a CLI prints is
 read from a file in the sandbox, reduced to (final answer text, tool-name list,
 turn count, exit code), and deleted with the sandbox.  Only that reduction is
 written under ``bench/live/results/``, which is gitignored.
+
+For the ZCODE leg the reduction also carries prompt-size COUNTS -- per-request
+outbound prompt tokens and the size of zcode's own tool results, integers only
+(see ``runner.measure_prompt_sizes``).  The reference leg is not weighed: its
+request bodies, system prompt and tool descriptions are off-limits whether they
+would be stored or merely measured.
 """
 
 import json
@@ -152,10 +158,10 @@ class Zcode(object):
                 "ZCODE_REDUCE_MOTION": "1",
             }
         )
-        env.update(task.env_for(self.name))
+        env.update(task.env_for(self.name, ctx))
         return env
 
-    def command(self, ctx, task):
+    def command(self, ctx, task, resume=False):
         argv = [
             self.binary(),
             "--print",
@@ -169,10 +175,13 @@ class Zcode(object):
             "--permission-mode",
             "bypassPermissions",
         ]
+        if resume:
+            argv.append("-c")
         if task.max_turns is not None:
             argv += ["--max-turns", str(task.max_turns)]
-        argv += task.args_for(self.name)
-        argv += ["--", task.prompt_for(ctx)]
+        argv += task.args_for(self.name, ctx)
+        argv += ["--", task.followup_prompt_for(ctx) if resume
+                 else task.prompt_for(ctx)]
         return argv
 
 
@@ -239,10 +248,10 @@ class Reference(object):
                 "IS_SANDBOX": "1",
             }
         )
-        env.update(task.env_for(self.name))
+        env.update(task.env_for(self.name, ctx))
         return env
 
-    def command(self, ctx, task):
+    def command(self, ctx, task, resume=False):
         argv = [
             self.binary(),
             "-p",
@@ -253,10 +262,13 @@ class Reference(object):
             ctx.model,
             "--dangerously-skip-permissions",
         ]
+        if resume:
+            argv.append("-c")
         if task.max_turns is not None:
             argv += ["--max-turns", str(task.max_turns)]
-        argv += task.args_for(self.name)
-        argv += ["--", task.prompt_for(ctx)]
+        argv += task.args_for(self.name, ctx)
+        argv += ["--", task.followup_prompt_for(ctx) if resume
+                 else task.prompt_for(ctx)]
         return argv
 
 

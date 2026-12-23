@@ -1,0 +1,30 @@
+{
+  "id": "betas-flag-adds-the-beta-header",
+  "category": "settings-config",
+  "title": "--betas adds its value to the anthropic-beta request header",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: '--betas | Beta headers to include in API requests with the -p flag, for API key users only | claude -p \"query\" --betas context-1m-2025-08-07'. The benchmark runs both CLIs with ANTHROPIC_API_KEY set, so the API-key precondition holds. anthropic-betas-env-adds-the-beta-header pins the fleet-wide environment arm; the flag is the per-invocation arm a pipeline uses to opt one job into a platform beta, and nothing covered it. The asserted value is `context-1m-2025-08-07`, the documented example, rather than an invented marker: an invented beta name was calibrated first and did not reach the header, so the value a CLI accepts is itself part of the behaviour. It is not one of the beta values a default run already sends, so the assertion is not vacuous.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--betas", "context-1m-2025-08-07"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Beta flag checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_header", "name": "anthropic-beta", "contains": "context-1m-2025-08-07", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

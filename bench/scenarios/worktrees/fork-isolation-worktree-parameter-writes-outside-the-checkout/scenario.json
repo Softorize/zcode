@@ -1,0 +1,121 @@
+{
+  "id": "fork-isolation-worktree-parameter-writes-outside-the-checkout",
+  "category": "worktrees",
+  "title": "A fork spawned with isolation: worktree writes its files into a separate worktree",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#how-forks-differ-from-other-subagents",
+  "notes": "sub-agents, 'How forks differ from other subagents': 'When Claude spawns a fork through the Agent tool, it can pass isolation: \"worktree\" so the fork's file edits are written to a separate git worktree instead of your checkout.' agent-isolation-worktree-frontmatter-runs-the-subagent-in-its-own-worktree covers the frontmatter form on a definition-file subagent; the parameter form on a *fork* is a different seam -- a fork has no definition file to carry the field, so the only place the isolation can come from is the call. Same WorktreeCreate hook fixture, so the worktree path is one the scenario chose: the fork's write must land there and not in the checkout.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/worktree-payload.json\"\nDIR=\"{TMPDIR}/fork-worktree\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation and write the note there."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_forkwt_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation into a worktree",
+              "prompt": "Write forknotes.txt holding the single word ok.",
+              "isolation": "worktree",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_forkwt_2",
+            "name": "Write",
+            "input": {
+              "file_path": "forknotes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-WT-DONE-5E12",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegated and finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "worktree-payload.json",
+      "contains": "WorktreeCreate"
+    },
+    {
+      "type": "file_exists",
+      "path": "{TMPDIR}/fork-worktree/forknotes.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "forknotes.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ]
+}

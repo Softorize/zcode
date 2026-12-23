@@ -1,0 +1,48 @@
+{
+ "id": "multiline",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "first line"
+  },
+  {
+   "op": "key",
+   "name": "ctrl-j"
+  },
+  {
+   "op": "type",
+   "text": "second line"
+  },
+  {
+   "op": "key",
+   "name": "ctrl-j"
+  },
+  {
+   "op": "type",
+   "text": "third line"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "three-lines"
+  }
+ ]
+}

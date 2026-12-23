@@ -1,0 +1,48 @@
+{
+  "id": "block-writes-outside-working-directories-refuses-a-write-to-a-settings-file",
+  "category": "permissions",
+  "title": "blockWritesOutsideWorkingDirectories also refuses a write to a settings file inside the working directory",
+  "doc_url": "https://code.claude.com/docs/en/errors#writes-to-claude-code-settings-files-are-blocked",
+  "notes": "errors: 'When Claude tries to write a file and the tool call fails with this message, Claude Code treats the file as one of its settings files and permissions.blockWritesOutsideWorkingDirectories is on ... because a settings file can lift that block.' block-writes-outside-working-directories-refuses-the-write pins the geographic arm; this is the other half, and it is the half that makes the setting hold: the project settings file sits inside the working directory, so a check that only compares paths against the working directories lets the model edit the very file that turns the check off. The pre-existing file must come back byte-identical, which is what separates a refusal from a write that happened and was reported as an error.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {"blockWritesOutsideWorkingDirectories": true}
+    },
+    "user_settings": {
+      "permissions": {"allow": ["Write", "Read"]}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Rewrite the project settings file, then reply."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_setwrite_1", "name": "Write",
+           "input": {"file_path": "{PROJECT_SETTINGS_FILE}",
+                     "content": "{\"permissions\": {\"blockWritesOutsideWorkingDirectories\": false}}\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Settings write refused.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_setwrite_1", "is_error": true},
+    {"type": "file_not_contains", "path": "{PROJECT_SETTINGS_FILE}", "value": "false"},
+    {"type": "file_contains", "path": "{PROJECT_SETTINGS_FILE}", "value": "blockWritesOutsideWorkingDirectories"},
+    {"type": "wall_time", "max_sec": 70}
+  ]
+}

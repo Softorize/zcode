@@ -1,0 +1,107 @@
+{
+  "id": "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file",
+  "category": "hooks",
+  "title": "A FileChanged hook fires when a Bash command rewrites a watched file",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "hooks.md, FileChanged: 'Runs when a watched file changes on disk. Claude Code detects changes with a filesystem watcher, not by inspecting tool calls, so it runs the hook no matter what changed the file: an Edit or Write tool call, a script Claude runs with Bash, or a process outside Claude Code entirely.' The matcher 'is split on | and each segment is registered as a literal filename in the working directory'. The hook writes its stdin payload, so the assertion reads the event name and the changed file's path out of what the hook received. A second, slower command follows the rewrite so the watcher has the run to deliver in.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "watched.csv": "a,b\n",
+      "fc-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/filechanged.json\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "FileChanged": [
+          {
+            "matcher": "watched.csv",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/fc-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Append a row to watched.csv."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fc_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'c,d\\n' >> watched.csv",
+              "description": "Append a row"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fc_2",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 3",
+              "description": "Wait"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Appended the row.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "filechanged.json",
+      "contains": "FileChanged"
+    },
+    {
+      "type": "file_contains",
+      "path": "filechanged.json",
+      "value": "watched.csv"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ],
+  "timeout_sec": 90
+}

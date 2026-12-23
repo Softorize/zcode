@@ -1,0 +1,62 @@
+{
+  "id": "workflows-disabled-env-removes-the-workflow-tool",
+  "category": "tools",
+  "title": "CLAUDE_CODE_DISABLE_WORKFLOWS takes the Workflow tool out of the advertised set",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_DISABLE_WORKFLOWS: 'Set to 1 to disable workflows. Equivalent to the disableWorkflows setting', and workflows.md 'Turn workflows off'. Workflow is in the default headless tool set, so the flag-free arm would advertise it; naming it in --tools pins that an explicit request does not bring it back either. The settings-file arm lives in settings-config/disable-workflows-setting-removes-the-workflow-tool.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--tools",
+      "Workflow,Read,Bash"
+    ],
+    "env": {
+      "CLAUDE_CODE_DISABLE_WORKFLOWS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Workflow"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

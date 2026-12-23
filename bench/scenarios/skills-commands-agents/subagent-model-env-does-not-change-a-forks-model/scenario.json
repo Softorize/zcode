@@ -1,0 +1,84 @@
+{
+  "id": "subagent-model-env-does-not-change-a-forks-model",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_SUBAGENT_MODEL leaves a fork on the parent conversation's model",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#fork-the-current-conversation",
+  "notes": "sub-agents, 'How forks differ from other subagents': 'Model | Fork: Same as the parent conversation | Non-fork subagent: Follows the subagent model order'. subagent-model-env-sets-the-subagent-model pins the variable for a definition-file subagent; this is the arm that says the same variable must not move a fork, because a fork reuses the parent's prompt cache and a different model would throw that away. The assertion is on the model field of the nested request, which is structure rather than prose.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation to draft the summary.",
+    "env": {
+      "CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-4-5-20251001"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_model_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-5B07 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-REPLY-3E62",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "{MODEL}"
+    },
+    {
+      "type": "request_model",
+      "request_index": 1,
+      "equals": "{MODEL}"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_fork_model_1",
+      "is_error": false,
+      "content_contains": "FORK-REPLY-3E62"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

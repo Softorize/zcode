@@ -1,0 +1,48 @@
+{
+  "id": "required-maximum-version-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "requiredMaximumVersion in user settings does not stop the run",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#requiredmaximumversion",
+  "notes": "Settings reference, requiredMaximumVersion: 'Scope: Managed. Claude Code gives no warning when it ignores the key elsewhere.' A ceiling that any user could write into their own settings.json would be a denial-of-service on their own tooling, and a ceiling a repository could write into a checkout would be one on everybody who clones it. required-minimum-version-is-ignored-in-user-settings pins the floor; this pins the ceiling. The value is below every shipped version, so a CLI that honoured the key here would refuse to start.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "requiredMaximumVersion": "0.0.1"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

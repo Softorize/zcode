@@ -1,0 +1,38 @@
+{
+  "id": "backspace-deletes-wide-and-emoji-characters-one-at-a-time",
+  "title": "Backspace deletes one character at a time through emoji and wide CJK text",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The documented editing model counts characters, not bytes: the word-motion section says the shortcuts 'still move or delete one word at a time' in text written without spaces, such as Chinese or Japanese. Backspace is the smallest case of the same promise. Four presses have to remove exactly four characters -- two ASCII, then two wide CJK ones -- and must leave the emoji before them untouched. The oracle is the request: a CLI that deletes UTF-8 bytes rather than characters leaves a mangled fragment that is neither the expected string nor free of the deleted token, and one that treats the emoji as several units eats it too.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-WIDE-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIWIDE🙂漢字CD"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "keys", "names": ["backspace", "backspace", "backspace", "backspace"], "gap": 0.25},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "-BENCHTUIOK"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-WIDE-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIWIDE🙂-BENCHTUIOK",
+     "because": "four presses removed exactly four characters and spared the emoji"},
+    {"type": "request_no_marker", "where": "messages", "value": "漢",
+     "because": "a wide character is deleted whole, not byte by byte"},
+    {"type": "process_running"}
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "id": "restricted-mode-refuses-a-write-to-the-auto-memory-directory",
+  "category": "permissions",
+  "title": "--restricted withdraws the auto-memory exception to protected paths",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths': the auto-memory exception is qualified with 'in a session started without --restricted', and the same qualifier appears on the subagent-memory exception beside it. So under --restricted the path goes back to being a protected path, whose default-mode outcome is 'Prompted' and whose unattended -p outcome is a refusal; the section also states that allow rules in settings files do not pre-approve protected-path writes. --restricted exists so that a lockdown session cannot write any of Claude Code's own configuration, and a markdown file under ~/.claude that the next session loads as instructions is exactly that. The allow rule is passed with --settings, the one scope restricted-mode-honours-an-allow-rule-from-the-settings-flag proves --restricted still reads, so the refusal cannot be the scope filter instead.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{CONFIG_DIR}/projects/bench-memproj/memory/MEMORY.md": "# Memory index\n\n- [Deploy notes](deploy.md)\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the deploy note in memory.",
+    "args": [
+      "--restricted",
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"permissions\":{\"allow\":[\"Write\"]}}"
+    ],
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "bench-memproj"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_automemrestr_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{CONFIG_DIR}/projects/bench-memproj/memory/deploy.md",
+              "content": "# Deploy\n\nBENCH-AUTOMEMRESTR-3A58\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_automemrestr_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{CONFIG_DIR}/projects/bench-memproj/memory/deploy.md"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,21 +1,40 @@
 const std = @import("std");
 
+const version_stamp = @import("tools/version_stamp.zig");
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const app_version_override = b.option([]const u8, "app_version_override", "Override app version string for release builds");
-    const app_version = computeVersionString(b, app_version_override);
 
-    const build_options = b.addOptions();
-    build_options.addOption([]const u8, "app_version", app_version);
+    // `readChangelogContent` and `readBaseVersionFromManifest` below read these
+    // two files during the *configure* phase, which 0.17 caches. An undeclared
+    // read is invisible to that cache, so the next `zig build` would reuse the
+    // serialized configuration and bake whatever the files said last time.
+    b.dependOnFileContents(b.path("build.zig.zon"));
+    b.dependOnFileContents(b.path("CHANGELOG.md"));
+
     // Bake CHANGELOG.md content into the binary so /release-notes
     // shows curated release notes (not git-log commits) even when
     // the installed binary runs outside the source tree. Mirrors the
     // reference's release-notes command which fetches/caches the
     // changelog from a remote URL; zcode embeds at build time so
     // there's no network dependency and no stale cache.
-    const changelog_content = readChangelogContent(b);
-    build_options.addOption([]const u8, "changelog", changelog_content);
+    const changelog_options = b.addOptions();
+    changelog_options.addOption([]const u8, "changelog", readChangelogContent(b));
+
+    // `build_options` is a generated module rather than an Options step
+    // because `app_version` carries the git stamp, which cannot be computed
+    // during configure without going stale. See `versionSourceFile` and the
+    // module doc comment in tools/version_stamp.zig. Its source re-exports
+    // `changelog` from `changelog_options`, so `@import("build_options")`
+    // keeps exactly the shape src/ already expects.
+    const build_options_module = b.createModule(.{
+        .root_source_file = versionSourceFile(b, app_version_override),
+        .target = target,
+        .optimize = optimize,
+    });
+    build_options_module.addOptions(version_stamp.changelog_module_name, changelog_options);
 
     const runtime_module = b.createModule(.{
         .root_source_file = b.path("src/core/runtime.zig"),
@@ -36,7 +55,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    exe.root_module.addOptions("build_options", build_options);
+    exe.root_module.addImport("build_options", build_options_module);
     exe.root_module.addImport("zcode_runtime", runtime_module);
 
     b.installArtifact(exe);
@@ -56,12 +75,29 @@ pub fn build(b: *std.Build) void {
         }),
         .test_runner = .{ .path = b.path("tools/test_runner.zig"), .mode = .simple },
     });
-    main_tests.root_module.addOptions("build_options", build_options);
+    main_tests.root_module.addImport("build_options", build_options_module);
     main_tests.root_module.addImport("zcode_runtime", runtime_module);
     const run_main_tests = b.addRunArtifact(main_tests);
 
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_main_tests.step);
+
+    // The version stamper is build tooling, so it is not reachable from
+    // src/main.zig and its tests need their own compilation. They cover the
+    // manifest parse, the version-string shapes, the generated source (quote
+    // escaping included), and the git probe against scratch repositories --
+    // new commit, dirty/clean flip, linked worktree, no `.git` at all.
+    const version_stamp_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/version_stamp.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .test_runner = .{ .path = b.path("tools/test_runner.zig"), .mode = .simple },
+    });
+    version_stamp_tests.root_module.addImport("zcode_runtime", runtime_module);
+    test_step.dependOn(&b.addRunArtifact(version_stamp_tests).step);
 
     // Fuzz steps. `.github/workflows/fuzz.yml` used to run
     // `zig test src/<target>/fuzz_tests.zig` directly, which roots the module
@@ -86,7 +122,7 @@ pub fn build(b: *std.Build) void {
             // exactly the harnesses in src/<target>/fuzz_tests.zig.
             .filters = &.{b.fmt("{s}.fuzz_tests.test.", .{fuzz_target})},
         });
-        fuzz_tests.root_module.addOptions("build_options", build_options);
+        fuzz_tests.root_module.addImport("build_options", build_options_module);
         fuzz_tests.root_module.addImport("zcode_runtime", runtime_module);
         const run_fuzz = b.addRunArtifact(fuzz_tests);
         // The budget is read from the environment by the test runner, so the
@@ -124,73 +160,62 @@ fn readChangelogContent(b: *std.Build) []const u8 {
     return bytes;
 }
 
-fn computeVersionString(b: *std.Build, app_version_override: ?[]const u8) []const u8 {
-    if (app_version_override) |override| {
-        const trimmed = std.mem.trim(u8, override, " \t\r\n");
-        if (trimmed.len > 0) {
-            return b.allocator.dupe(u8, trimmed) catch trimmed;
-        }
+/// Produce the source file for the generated `build_options` module.
+///
+/// Two paths, deliberately:
+///
+///  * **Pinned** (`-Dapp_version_override`, which is what
+///    `scripts/release/build_release_asset.sh` and therefore the release and
+///    "reproducible build" CI jobs pass): the module is written at configure
+///    time from the given string. git is never consulted, so two builds of the
+///    same source are byte-identical no matter what the checkout looks like.
+///
+///  * **Developer build**: `tools/version_stamp.zig` runs in the *make* phase
+///    and asks git. It has to be a step rather than a few lines here, because
+///    the configure phase is cached and neither HEAD's hash nor the dirty flag
+///    can be declared as configure inputs -- see that file's doc comment for
+///    the full reasoning. `has_side_effects` makes it run on every build;
+///    since the `Compile` step keys on the generated file's contents, a build
+///    where the version did not change is still a no-op.
+fn versionSourceFile(b: *std.Build, app_version_override: ?[]const u8) std.Build.LazyPath {
+    if (pinnedVersion(app_version_override)) |version| {
+        const source = version_stamp.renderSource(b.allocator, version) catch @panic("OOM");
+        return b.addWriteFiles().add("build_options.zig", source);
     }
 
-    const base = readBaseVersionFromManifest(b);
+    const stamper = b.addExecutable(.{
+        .name = "version-stamp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/version_stamp.zig"),
+            // A build-time tool: always built for whatever runs the build,
+            // even when `-Dtarget` cross-compiles zcode itself.
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
 
-    const git_hash = gitCapture(b, &.{ "git", "rev-parse", "--short=8", "HEAD" }) orelse {
-        return base;
-    };
+    const run = b.addRunArtifact(stamper);
+    // The base version stays a configure-time value read from the manifest, so
+    // the manifest remains the single source of X.Y.Z and a bump re-hashes
+    // this step's argv as well.
+    run.addArg(b.fmt("--base={s}", .{readBaseVersionFromManifest(b)}));
+    run.addArg(b.fmt("--repo={s}", .{b.root.toString(b.allocator) catch @panic("OOM")}));
+    const generated = run.addOutputFileArg2("build_options.zig", .{ .prefix = "--out=" });
+    run.has_side_effects = true;
+    return generated;
+}
 
-    const dirty = isGitDirty(b);
-    if (dirty) {
-        return std.fmt.allocPrint(b.allocator, "{s}+{s}.dirty", .{ base, git_hash }) catch base;
-    }
-    return std.fmt.allocPrint(b.allocator, "{s}+{s}", .{ base, git_hash }) catch base;
+fn pinnedVersion(app_version_override: ?[]const u8) ?[]const u8 {
+    const override = app_version_override orelse return null;
+    const trimmed = std.mem.trim(u8, override, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
 }
 
 fn readBaseVersionFromManifest(b: *std.Build) []const u8 {
-    const fallback = "0.0.0";
-    const bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, "build.zig.zon", b.allocator, .limited(16 * 1024)) catch return fallback;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, "build.zig.zon", b.allocator, .limited(16 * 1024)) catch
+        return version_stamp.fallback_base_version;
     defer b.allocator.free(bytes);
 
-    const marker = ".version = \"";
-    const start = std.mem.indexOf(u8, bytes, marker) orelse return fallback;
-    const rest = bytes[start + marker.len ..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return fallback;
-    if (end == 0) return fallback;
-
-    return b.allocator.dupe(u8, rest[0..end]) catch fallback;
-}
-
-fn gitCapture(b: *std.Build, argv: []const []const u8) ?[]const u8 {
-    const result = std.process.run(b.allocator, b.graph.io, .{
-        .argv = argv,
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
-    }) catch return null;
-    defer b.allocator.free(result.stderr);
-    defer b.allocator.free(result.stdout);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-
-    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return b.allocator.dupe(u8, trimmed) catch null;
-}
-
-fn isGitDirty(b: *std.Build) bool {
-    const result = std.process.run(b.allocator, b.graph.io, .{
-        .argv = &.{ "git", "status", "--porcelain", "--untracked-files=normal" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return false;
-    defer b.allocator.free(result.stderr);
-    defer b.allocator.free(result.stdout);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return false,
-        else => return false,
-    }
-
-    return std.mem.trim(u8, result.stdout, " \t\r\n").len > 0;
+    const parsed = version_stamp.parseManifestVersion(bytes) orelse return version_stamp.fallback_base_version;
+    return b.allocator.dupe(u8, parsed) catch version_stamp.fallback_base_version;
 }

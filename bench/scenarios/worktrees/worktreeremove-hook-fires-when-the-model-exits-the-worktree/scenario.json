@@ -1,0 +1,112 @@
+{
+  "id": "worktreeremove-hook-fires-when-the-model-exits-the-worktree",
+  "category": "worktrees",
+  "title": "ExitWorktree with remove runs the WorktreeRemove hook with the worktree path",
+  "doc_url": "https://code.claude.com/docs/en/hooks#worktreeremove",
+  "notes": "hooks reference, WorktreeRemove: 'Runs when Claude Code cleans up a worktree that your WorktreeCreate hook created. The event fires when ... You ask Claude to exit and remove the worktree during a session, and Claude removes it with the ExitWorktree tool', and 'Claude Code passes the path returned by WorktreeCreate as worktree_path in the hook input.' The docs also say 'expect ExitWorktree to refuse unless Claude passes discard_changes: true' for a hook-created worktree. WorktreeCreate had three scenarios and its paired cleanup event had none, so a WorktreeCreate hook that allocates something -- a branch, a container, a lease -- had no pinned way to be told to release it. The hook deletes the directory, which is also the documented contract: 'Hook exits 0: if the worktree's directory is still there, remove it yourself, because Claude Code doesn't fall back to git.'",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "ExitWorktree"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ],
+        "WorktreeRemove": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/remove-worktree.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nDIR=\"{TMPDIR}/wtremove-dir\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      },
+      "remove-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/wtremove-payload.json\"\nrm -rf \"{TMPDIR}/wtremove-dir\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Leave the worktree and remove it.",
+    "args": [
+      "--worktree",
+      "benchwtrm",
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "ExitWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtrm_1",
+            "name": "ExitWorktree",
+            "input": {
+              "action": "remove",
+              "discard_changes": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Left the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "wtremove-payload.json",
+      "contains": "WorktreeRemove"
+    },
+    {
+      "type": "file_contains",
+      "path": "wtremove-payload.json",
+      "value": "wtremove-dir"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{TMPDIR}/wtremove-dir"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

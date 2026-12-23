@@ -13,9 +13,33 @@ looks like.
    interactive approval unless `--approve-high` / `yolo` is set.
 2. **Sandbox profile** (`src/core/sandbox.zig`). A config-level
    mode: `read-only`, `workspace-write`, `no-network`,
-   `danger-full-access`. Applied by wrapping the child command
-   in `sandbox-exec` (macOS) or `bwrap` (Linux) with a profile
-   derived from the mode.
+   `danger-full-access`. Two separate boundaries come out of it.
+   The in-process authorizer (workspace path containment, the
+   `read-only` mutation refusals, the `no-network` tool refusals)
+   is always in force. The OS wrapper -- `sandbox-exec` (macOS) or
+   `bwrap` (Linux) around the child command -- is **opt-in**:
+   `sandbox.enabled` in a `settings.json`, or the operator naming
+   the profile themselves (`--sandbox`, or the `sandbox` key in a
+   `config.toml`), switches it on. `sandbox_settings
+   .shellIsolationRequested` is the single answer, and
+   `sandbox.shellSandboxActive` is what the shell layer asks.
+   The documented default is off ("The sandbox is off by
+   default"), and it has to be: `/bin/ps` is set-uid root on macOS
+   and Seatbelt refuses `forbidden-exec-sugid` categorically, so an
+   always-on wrapper made `ps aux` -- a documented no-prompt
+   read-only command -- impossible to run.
+   Because `sandbox.enabled` is the switch, an `enabled: false`
+   GRANTS (it removes the wrapper from every Bash child at once),
+   so `sandbox_settings.load` reads it from a repository's own
+   `.claude/settings.json` / `settings.local.json` only in a tree
+   workspace trust covers -- the same gate `excludedCommands` and
+   `filesystem.disabled: true` sit behind. An `enabled: true` is
+   restrictive and is honoured from every scope.
+   The **credential floor** is not part of the wrapper and applies
+   either way (`shell.applyCredentialFloorToPlan`): zcode's own
+   provider keys, `ZCODE_*`, the loader overrides and the named
+   third-party tokens never reach a Bash child under a profile that
+   asks for isolation.
 3. **Destructive-shell guard** (`src/tools/bash_security.zig`).
    Pattern-blocks `rm -rf /`, `:(){:|:&};:`, `mkfs`, pipe-to-shell
    installers, etc., before the child ever spawns.

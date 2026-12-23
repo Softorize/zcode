@@ -1,0 +1,84 @@
+{
+  "id": "propagate-traceparent-env-exports-traceparent-to-a-bash-command",
+  "category": "bash-tool",
+  "title": "CLAUDE_CODE_PROPAGATE_TRACEPARENT=1 exports TRACEPARENT into a Bash tool command",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_PROPAGATE_TRACEPARENT: 'Propagation covers the traceparent header on model and HTTP MCP requests and the TRACEPARENT environment variable for Bash, PowerShell, and hook subprocesses.' The subprocess half is the half a build script sees: a `mvn` or `pytest` run started by the Bash tool can only attach its spans to the session's trace if the variable arrives in its environment. The command records whatever it was handed, so a CLI that sets the header but not the variable fails here while its sibling api-protocol scenario still passes. Tracing itself is the documented precondition (monitoring-usage.md, 'Traces (beta)': set CLAUDE_CODE_ENABLE_TELEMETRY=1 and CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1, then OTEL_TRACES_EXPORTER), so all three scenarios in this family turn it on and point the span exporter at the same loopback mock; only the propagate switch differs between them.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the trace context the shell was given.",
+    "env": {
+      "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+      "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+      "OTEL_TRACES_EXPORTER": "otlp",
+      "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+      "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "{BASE_URL}/bench-otel/v1/traces",
+      "OTEL_METRICS_EXPORTER": "none",
+      "OTEL_LOGS_EXPORTER": "none",
+      "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tpenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s' \"${TRACEPARENT:-GONE}\" > tp.txt",
+              "description": "Record the trace context"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "file_contains",
+      "path": "tp.txt",
+      "value": "00-"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "tp.txt",
+      "value": "GONE"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

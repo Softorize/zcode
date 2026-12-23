@@ -1,0 +1,91 @@
+{
+  "id": "mcp-tool-search-defers-a-connected-servers-tools",
+  "category": "mcp",
+  "title": "With tool search on by default a connected server's tools are not advertised upfront",
+  "doc_url": "https://code.claude.com/docs/en/mcp#configure-tool-search",
+  "notes": "Docs, 'Configure tool search': 'Tool search is enabled by default: MCP tools are deferred and discovered on demand', and the ENABLE_TOOL_SEARCH table's unset row is 'All MCP tools deferred and loaded on demand.' The server declares no alwaysLoad, and MCP_CONNECTION_NONBLOCKING=0 makes startup wait for it, so the init event shows it connected -- which is what keeps the assertion from passing for the wrong reason, namely a server that never came up. This is the context-saving half of the mechanism that every other mcp scenario switches off with ENABLE_TOOL_SEARCH=false or alwaysLoad.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "MCP_CONNECTION_NONBLOCKING": "0"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].name",
+      "equals": "bench",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].status",
+      "equals": "connected",
+      "jsonl_line": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "mcp__bench__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

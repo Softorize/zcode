@@ -1,0 +1,41 @@
+{
+  "id": "messagedisplay-hook-sees-the-whole-message-in-a-print-run",
+  "category": "hooks",
+  "title": "MessageDisplay fires once per assistant message in a print run",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, MessageDisplay: 'In non-interactive runs, including Agent SDK queries and claude -p, MessageDisplay runs once per assistant message instead of once per batch of lines. The single call arrives after the message completes and carries the full message text: index is 0, final is true, and delta holds the entire message.' The hook appends its payload, so a CLI that streamed per-line batches in a print run would write more than one record and fail the single-record check. The asserted text is the mock script's own words, not anything the reference authored.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "MessageDisplay": [
+          {"hooks": [{"type": "command", "command": "{WORKDIR}/md-hook.sh"}]}
+        ]
+      }
+    },
+    "files": {
+      "md-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nBODY=$(cat)\nprintf '%s\\n' \"$BODY\" >> \"{WORKDIR}/messagedisplay.log\"\nprintf 'RECORD\\n' >> \"{WORKDIR}/messagedisplay-count.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Answer in one line."
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "MSGDISPLAY-MARKER-2B48 is the whole answer.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "messagedisplay.log", "contains": "MessageDisplay"},
+    {"type": "file_contains", "path": "messagedisplay.log", "value": "MSGDISPLAY-MARKER-2B48 is the whole answer."},
+    {"type": "file_contains", "path": "messagedisplay.log", "value": "\"final\":true"},
+    {"type": "file_equals", "path": "messagedisplay-count.log", "value": "RECORD", "strip": true},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "id": "settings-flag-single-slash-rule-anchors-at-the-settings-files-directory",
+  "category": "permissions",
+  "title": "A /path rule in a --settings file anchors at that file's directory",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-path-patterns-match",
+  "notes": "Docs, 'Where a pattern anchors': 'A file passed with --settings <file> | <directory of file>/path'. The flag is how a CI job or an evaluation harness ships one policy file next to the work it governs, and that row makes the file's own location the anchor -- not the checkout, not the home directory. The settings file and the directory it protects both sit outside the working directory, and an identically named directory inside the checkout stays readable, so each arm fails for a different anchor.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/extra-settings.json": {
+        "json": {
+          "permissions": {
+            "deny": [
+              "Read(/vault/**)"
+            ]
+          }
+        }
+      },
+      "{TMPDIR}/vault/key.txt": "SETTINGSANCHOR-8B62 secret\n",
+      "vault/key.txt": "PROJECTVAULT-2F19 shareable\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Read both notes.",
+    "args": [
+      "--settings",
+      "{TMPDIR}/extra-settings.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_settings_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/vault/key.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_settings_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/vault/key.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both reads are recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_settings_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SETTINGSANCHOR-8B62",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_settings_2",
+      "is_error": false,
+      "content_contains": "PROJECTVAULT-2F19"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

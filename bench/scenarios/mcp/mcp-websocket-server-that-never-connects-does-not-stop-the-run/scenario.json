@@ -1,0 +1,63 @@
+{
+  "id": "mcp-websocket-server-that-never-connects-does-not-stop-the-run",
+  "category": "mcp",
+  "title": "A ws-type MCP server that never connects does not stop the run",
+  "doc_url": "https://code.claude.com/docs/en/mcp#option-4-add-a-remote-websocket-server",
+  "notes": "Docs, 'Option 4: Add a remote WebSocket server': 'Configure WebSocket servers in .mcp.json or with claude mcp add-json ... The type: \"ws\" entry accepts the same url, headers, headersHelper, timeout, and alwaysLoad fields as http.' The url here is a loopback port nothing listens on, and the documented behaviour for a server that cannot be reached is the one mcp-http-server-that-never-connects-does-not-stop-the-run already pins for http: the session still runs. The ws transport was accepted nowhere in this suite, so a CLI that rejected the whole config file on an unknown type would have gone unnoticed.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench-ws": {
+              "type": "ws",
+              "url": "ws://127.0.0.1:9/socket",
+              "timeout": 2000
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Reply without the websocket server.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

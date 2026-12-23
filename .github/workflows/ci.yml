@@ -261,3 +261,69 @@ jobs:
           name: parity-bench-zcode
           path: bench/results/zcode.json
           if-no-files-found: ignore
+
+  parity-bench-tui:
+    # Non-blocking, and for a second reason on top of the one above: this tier
+    # drives a real pseudo-terminal and waits on "the output went quiet" and
+    # "the screen now shows X", so its scenarios are timing-sensitive in a way
+    # the scripted tier's are not. Three consecutive local runs on macOS were
+    # identical (51/66 passing, 46/61 of the scored scenarios, baseline holds),
+    # which is why it is here at all; on a two-core Linux runner that has not
+    # been measured, and a slow runner must never be able to stop a PR landing.
+    # Promote it to blocking only after the Linux leg has been quiet for a few
+    # releases.
+    #
+    # Sequential on purpose (--jobs is left at its default of 1): a pty is a
+    # scarcer resource than a pipe, and sequential is the shape the local
+    # stability runs used.
+    name: interactive parity benchmark (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      # Same reason as the scripted job: bwrap is the only enforced shell
+      # sandbox backend on Linux, and this tier runs a real shell-mode command.
+      - name: Install the Linux sandbox backend
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          bwrap --version
+
+      - name: Build the binary under test
+        run: zig build -Doptimize=ReleaseSafe
+
+      # Calibrates the tier's own assertion vocabulary against synthetic
+      # captures: no CLI, no pty, no model, no network. A scenario run cannot
+      # catch a check that looks at less than it claims -- every scenario
+      # still passes, and passes for the wrong reason -- so this has to be a
+      # gate of its own rather than a thing to remember to run.
+      - name: Calibrate the interactive assertion vocabulary
+        run: python3 bench/tui/selftest.py
+
+      - name: Check the interactive baseline
+        env:
+          # The runner's `claude` is absent and must stay absent: this job
+          # only ever runs the zcode leg, against the local scripted mock.
+          BENCH_ZCODE_BIN: ${{ github.workspace }}/zig-out/bin/zcode
+        run: |
+          python3 --version
+          bench/tui/run.sh --check-baseline
+
+      - name: Upload the interactive benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parity-bench-tui-zcode
+          path: bench/tui/results/zcode.json
+          if-no-files-found: ignore

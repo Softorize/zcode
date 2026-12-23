@@ -1,0 +1,31 @@
+{
+  "id": "whitespace-only-prompt-is-refused-without-a-model-request",
+  "category": "headless-output",
+  "title": "A whitespace-only prompt is refused instead of being sent to the model",
+  "doc_url": "https://code.claude.com/docs/en/errors#input-contained-only-whitespace",
+  "notes": "errors: 'In non-interactive mode, Claude Code refuses a prompt made up entirely of spaces, tabs, or newlines instead of sending it, because the API rejects messages with no visible text', and for a prompt argument 'claude exits with Error: Input contained only whitespace.' The version note says what the behaviour replaces: 'Before v2.1.229, Claude Code sent the whitespace-only message to the API, which rejected the request with a 400 error.' So the contract is the absent request as much as the exit status -- a script whose prompt variable came out empty must not be billed for a 400. The assertion names neither message, only the exit and the empty capture.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "   \t  "
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Should never be reached.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "request_count", "equals": 0},
+    {"type": "request_count", "kind": "side", "equals": 0},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

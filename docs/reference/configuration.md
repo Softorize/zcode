@@ -89,14 +89,15 @@ not taking effect.
 | `default_provider` | `anthropic` | Provider used when `--provider` is absent. |
 | `default_model` | `claude-opus-4-6` | Model used when `--model` is absent. |
 | `small_fast_model` | `claude-haiku-4-5` | Cheap secondary passes (e.g. WebFetch summarization). |
-| `available_models` | empty | Comma-separated allow-list offered by `/models`. |
+| `available_models` | empty | Comma-separated allow-list offered by `/models`. It also constrains every model *selection*: `--model`, `default_model`, settings.json's `model`, an agent definition's `model:` and the model Claude passes with an `Agent` call all fall back to the first listed entry when they name something outside the list. `/model <id>` outside the list is refused outright instead, so the typist is told. `availableModels` in settings.json is the same list — but because the first entry also *becomes* `default_model` and `small_fast_model`, and the list outranks `--model`, a repo-supplied file sets it only in a tree `zcode trust allow` covers (both the `.zcode/config.toml` key and the `settings.json` one). |
+| `enforce_available_models` | `false` | Closes the paths `available_models` leaves open on its own: a model that reaches the pre-call gate outside the list is narrowed to a listed one instead of ending the call, and a `model_overrides` entry whose mapped id is not in the list is dropped at config load (the map is the one route applied *after* the gate). With it on, nothing outside the list is put on a request. Same trust rule as the list it belongs to. `enforceAvailableModels` in settings.json. |
 | `fallback_provider`, `fallback_model` | empty | Where to route when the primary provider is overloaded. |
 | `local_base_url` | `http://127.0.0.1:11434` | Ollama-compatible endpoint for the `local` provider. |
-| `provider_timeout_ms` | `60000` | Per-request timeout. |
+| `provider_timeout_ms` | `60000` | How long a provider connection may make **no progress** before the request is abandoned — an idle / time-to-first-byte budget, not a cap on how long a reply may take. A generation that keeps producing output runs as long as it needs to, under a separate absolute ceiling (10x this value, at least 30 minutes, at most 6 hours). Raise it for a slow local model that takes a long time to emit its first token. |
 | `provider_retry_count` | `2` | Retries per request. |
-| `approval_mode` | `tiered-auto` | `tiered-auto`, `manual` or `strict`. See the permissions guide. |
+| `approval_mode` | `default` | `default`, `tiered-auto`, `manual` or `strict` (plus the reference spellings `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). See the permissions guide. |
 | `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |
-| `model_context_window` | `200000` | Budget used for context selection. Kept as set, except when the provider reports a real window for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which wins because it is the window the model is actually served with. A provider adapter's own default never overrides it. |
+| `model_context_window` | `200000` | Budget used for context selection. Written in a config file it is **kept as set**, in both directions, because an operator naming the window is usually naming a ceiling discovery cannot see. The `200000` default is not such a statement: it loses to a real window the provider reports for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which is the window the model is actually served with. A provider adapter's own fallback window never overrides either, and nor does a reported window far larger than any server serves. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` outranks all of them. See the providers guide. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
 | `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
 | `max_history_turns` | `24` | Conversation turns kept in the prompt. |
@@ -111,7 +112,7 @@ or a user can override them.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `approval_mode` | `tiered-auto` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
+| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
 | `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
@@ -157,7 +158,9 @@ additionally include home-level files as user-global defaults.
 `@relative/or/absolute/path.md` imports are resolved recursively, depth-limited
 and cycle-safe (`instruction_imports_enabled`,
 `instruction_import_max_depth`, `instruction_file_cap_bytes`,
-`instruction_total_cap_bytes`).
+`instruction_total_cap_bytes`). An imported file may import others in turn, to
+a maximum depth of **four hops** from the file that started the chain; the
+fifth is dropped with a warning. `instruction_import_max_depth` moves the cap.
 
 ## Other files under `~/.zcode`
 

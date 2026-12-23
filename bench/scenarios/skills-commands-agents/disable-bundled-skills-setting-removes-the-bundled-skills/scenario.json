@@ -1,0 +1,72 @@
+{
+  "id": "disable-bundled-skills-setting-removes-the-bundled-skills",
+  "category": "skills-commands-agents",
+  "title": "disableBundledSkills in user settings drops the bundled skills and keeps the rest",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#disablebundledskills",
+  "notes": "skills.md, 'Bundled skills': 'Claude Code includes a set of bundled skills, such as /doctor, /code-review, /batch, /debug, /loop, and /claude-api', and 'To turn bundled skills off, use the disableBundledSkills setting.' settings-reference adds that Claude Code 'removes bundled skills and workflows entirely', that 'Skills from plugins, .claude/skills/, and .claude/commands/ are unaffected', and that '/doctor stays typable like the built-in commands; to hide it, set DISABLE_DOCTOR_COMMAND instead.' The three assertions are exactly those three sentences: claude-api goes, the project skill stays, doctor stays. The skills array of the stream-json init event is the published inventory, so nothing here reads model-facing prose. This is the settings arm; settings-reference gives the key the scope 'Any file' and names CLAUDE_CODE_DISABLE_BUNDLED_SKILLS as the per-session override, so a fleet can standardise on either.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "disableBundledSkills": true
+    },
+    "files": {
+      ".claude/skills/benchkept/SKILL.md": "---\nname: benchkept\ndescription: A project skill that a bundled-skills lockdown leaves alone.\n---\n\nReply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_not_contains",
+      "path": "$.skills",
+      "value": "claude-api",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.skills",
+      "contains": "benchkept",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.slash_commands",
+      "contains": "doctor",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

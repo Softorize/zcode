@@ -1,0 +1,114 @@
+{
+  "id": "project-settings-single-slash-rule-anchors-at-the-working-directory",
+  "category": "permissions",
+  "title": "A /path rule in project settings anchors at the primary working directory",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-path-patterns-match",
+  "notes": "Docs, 'Where a pattern anchors': 'Project settings at .claude/settings.json | <primary working directory>/path', and the example 'Edit(/docs/**): edits in <primary working directory>/docs/, not /docs/ or <primary working directory>/.claude/docs/'. The sibling scenario pins the user-settings row of the same table; this one pins the project row, which resolves somewhere else entirely. The identically named directory outside the checkout is the control: a CLI that read the single slash as a filesystem root would refuse that one instead.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "vault/key.txt": "PROJANCHOR-3B47 secret\n",
+      "{TMPDIR}/vault/key.txt": "OUTSIDEVAULT-6E22 shareable\n"
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(/vault/**)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Read both notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_project-_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/vault/key.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_project-_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/vault/key.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both reads are recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_project-_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "PROJANCHOR-3B47",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_project-_2",
+      "is_error": false,
+      "content_contains": "OUTSIDEVAULT-6E22"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

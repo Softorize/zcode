@@ -30,6 +30,41 @@ pub const HookType = enum { command, prompt, http, agent, mcp_tool, script };
 /// guard fail closed.
 pub const OnFailure = enum { proceed, block };
 
+/// WHERE a def was declared, as a first-class property of the def.
+///
+/// It exists because `once` is the one field whose meaning is scoped by its
+/// declaration site rather than by its value: "Only honored for hooks declared
+/// in skill frontmatter; ignored in settings files and agent frontmatter."
+/// A settings-file `once` must therefore do nothing at all -- an operator's
+/// standing `PreToolUse` guard is a policy, and retiring it after one call
+/// turns that policy into a one-shot.
+///
+/// This cannot be inferred at the dispatch site. The proxy that was used there
+/// ("does this def have a backing settings.json path?") is the exact INVERSE of
+/// the rule: a path exists precisely for a settings file, and is absent
+/// precisely for the session registry, which is where skill frontmatter lands.
+///
+/// Every parse defaults to `.settings`, because `parse` only ever reads a
+/// settings-shaped document (settings.json, a plugin's `hooks/hooks.json`, or
+/// the synthetic settings JSON a frontmatter `hooks:` block is rendered into).
+/// `session_hooks.registerFrontmatterOwned` re-tags its defs on the way into
+/// the registry, which is the one place that knows whether an agent or a skill
+/// declared them, and `hooks.runPluginFileHooks` re-tags a plugin's as
+/// `.plugin` for the same reason.
+///
+/// It has a second job, which is why `.plugin` is a value here rather than a
+/// detail of the one caller: the DE-DUPLICATION SCOPE. "If you define the same
+/// handler in more than one settings file, it runs once. A plugin's or skill's
+/// copy of the same handler stays separate." So the dedup key is blind to
+/// WHICH settings file a def came from and aware of which KIND of source it
+/// came from -- see `hooks.dedupSeen`. A plugin tagged `.settings` because its
+/// `hooks/hooks.json` is settings-shaped collided with the user's own copy of
+/// a byte-identical command and was skipped before it ever ran.
+///
+/// `once` is unaffected: it is honoured only for `.skill_frontmatter`, so a
+/// plugin def does not self-retire either before or after this.
+pub const SourceKind = enum { settings, agent_frontmatter, skill_frontmatter, plugin };
+
 pub const HookDef = struct {
     event: hook_event.Event,
     matcher: []const u8 = "*",
@@ -39,7 +74,23 @@ pub const HookDef = struct {
     body: []const u8 = "",
     model: []const u8 = "",
     timeout_s: ?u32 = null,
+    /// `once`: "If true, Claude Code removes the hook after its first
+    /// successful run. A run that fails, blocks with exit code 2, or times out
+    /// leaves the hook in place." Honoured only when `source` is
+    /// `.skill_frontmatter` -- see `SourceKind`.
     once: bool = false,
+    /// See `SourceKind`. Parsed defs are always `.settings`; the session
+    /// registry re-tags frontmatter defs as it stores them, and
+    /// `hooks.runPluginFileHooks` re-tags a plugin's.
+    source: SourceKind = .settings,
+    /// Which PLUGIN declared this def, as its documented `<name>@<origin>`
+    /// id. Set only when `source` is `.plugin`, and only so two plugins that
+    /// ship the same handler command keep separate dedup identities -- "a
+    /// plugin's [...] copy of the same handler stays separate" is about the
+    /// handler's origin, and two different plugins are two different origins.
+    /// Borrowed from the caller's plugin list for the duration of the
+    /// dispatch.
+    plugin_id: []const u8 = "",
     is_async: bool = false,
     /// Permission-rule pre-filter (`if`), e.g. "Bash(git *)". Borrows from Parsed.
     if_cond: []const u8 = "",

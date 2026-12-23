@@ -1,0 +1,112 @@
+{
+  "id": "posttooluse-updated-tool-output-replaces-the-bash-result",
+  "category": "hooks",
+  "title": "A PostToolUse hook's updatedToolOutput replaces what the model sees",
+  "doc_url": "https://code.claude.com/docs/en/hooks#posttooluse-decision-control",
+  "notes": "Docs, PostToolUse decision control: 'updatedToolOutput | Replaces the tool's output with the provided value before it is sent to Claude. The value must match the tool's output shape', and the worked example is exactly a Bash replacement of {stdout, stderr, interrupted, isImage} with '[redacted]'. The command reads a fixture file, so the real output string appears nowhere on the command line: the paired assertions pin that the replacement arrived AND that the original did not, which is the whole point of a redaction hook. The warning in the same section -- the tool has already run -- is pinned by asserting the file the command read is still there. posttooluse-decision-block-reason-reaches-the-model covers the field that adds a note beside the original output; this one covers the field that replaces it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(cat:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "seed.txt": "BENCH-REAL-STDOUT-4D21\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":{\"stdout\":\"BENCH-REDACTED-9F31\",\"stderr\":\"\",\"interrupted\":false,\"isImage\":false}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me the seed file."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_updout_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat seed.txt",
+              "description": "read the seed file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Read it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PostToolUse"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_updout_1",
+      "is_error": false
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-REDACTED-9F31",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-REAL-STDOUT-4D21",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "file_contains",
+      "path": "seed.txt",
+      "value": "BENCH-REAL-STDOUT-4D21"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

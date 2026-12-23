@@ -787,16 +787,30 @@ pub const RuntimeKeybindings = struct {
         else
             chord;
 
-        if (hasLongerChordPrefix(self.entries, contexts, test_chord)) {
-            return .{ .result = .chord_started };
-        }
-
-        if (lookupRuntimeBindingWithContexts(self.entries, contexts, test_chord)) |binding| {
-            return .{
-                .result = .match,
-                .action = binding.action,
-                .command = binding.command,
-            };
+        // Context precedence outranks chord length. `contexts` is ordered
+        // most-specific-first (e.g. `{ .PromptSuggestions, .Chat, .Global }`),
+        // and this used to ask "is `test_chord` the prefix of a longer chord in
+        // ANY of them?" before looking for an exact match in ANY of them. A
+        // longer chord in a less specific context therefore shadowed an exact
+        // single-key binding in a more specific one: `tab tab` (Chat, density
+        // toggle) swallowed the `tab` that accepts the showing autocomplete
+        // suggestion (PromptSuggestions), so Tab started a chord instead of
+        // completing, and the key AFTER it was consumed cancelling that chord.
+        // Resolving one context at a time keeps chords reachable -- a prefix
+        // still beats an exact match WITHIN a context, which is what makes
+        // `tab tab` typeable at a plain prompt -- while letting the specific
+        // context win outright.
+        for (contexts) |context| {
+            if (hasLongerChordPrefix(self.entries, &[_]BindingContext{context}, test_chord)) {
+                return .{ .result = .chord_started };
+            }
+            if (lookupRuntimeBinding(self.entries, context, test_chord)) |binding| {
+                return .{
+                    .result = .match,
+                    .action = binding.action,
+                    .command = binding.command,
+                };
+            }
         }
 
         if (self.entries.len == 0) {
@@ -1944,6 +1958,39 @@ test "default chat runtime bindings expose session switcher and density toggle c
     const density_match = kb.resolveChord(&contexts, "tab", "tab");
     try testing.expect(density_match.result == .match);
     try testing.expectEqual(@as(?BindingAction, .chat_density_toggle), density_match.action);
+}
+
+// bench-r26 `tab-completes-a-command-name-at-the-prompt`: "`Tab` | Accept an
+// autocomplete suggestion ... While autocomplete suggestions are showing in
+// the prompt input, accepts the selected suggestion."
+// (code.claude.com/docs/en/interactive-mode)
+//
+// Chord detection used to run across the WHOLE context list before any exact
+// match was looked for, so `tab tab` in Chat (the density toggle) shadowed
+// `tab` in PromptSuggestions. Tab then started a chord instead of accepting,
+// AND the next key -- the Enter meant to run the completed command -- was
+// consumed cancelling that chord. Both halves are asserted here.
+test "a specific context's single key beats a less specific context's chord prefix" {
+    var kb = try defaultRuntimeKeybindings(testing.allocator);
+    defer kb.deinit(testing.allocator);
+
+    const suggesting = [_]BindingContext{ .PromptSuggestions, .Chat, .Global };
+    const accept = kb.resolveChord(&suggesting, null, "tab");
+    try testing.expect(accept.result == .match);
+    try testing.expectEqual(@as(?BindingAction, .prompt_open), accept.action);
+
+    // Nothing pending, so the Enter that follows is a real Enter.
+    const enter = kb.resolveChord(&suggesting, null, "enter");
+    try testing.expect(enter.result == .match);
+    try testing.expectEqual(@as(?BindingAction, .prompt_open), enter.action);
+
+    // And the chord is still reachable where no more specific context claims
+    // the key, which is the whole reason `tab tab` is spelled as a chord.
+    const plain = [_]BindingContext{ .Chat, .Global };
+    try testing.expect(kb.resolveChord(&plain, null, "tab").result == .chord_started);
+    const toggle = kb.resolveChord(&plain, "tab", "tab");
+    try testing.expect(toggle.result == .match);
+    try testing.expectEqual(@as(?BindingAction, .chat_density_toggle), toggle.action);
 }
 
 // config-layout-10: ~/.claude/keybindings.json is read when zcode's own

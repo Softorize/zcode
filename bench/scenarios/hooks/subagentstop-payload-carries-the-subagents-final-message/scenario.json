@@ -1,0 +1,102 @@
+{
+  "id": "subagentstop-payload-carries-the-subagents-final-message",
+  "category": "hooks",
+  "title": "A SubagentStop hook's stdin carries the subagent's own reply and transcript path",
+  "doc_url": "https://code.claude.com/docs/en/hooks#subagentstop",
+  "notes": "hooks.md, 'SubagentStop input': the event receives 'stop_hook_active, agent_id, agent_type, agent_transcript_path, and last_assistant_message. The transcript_path is the main session's transcript, while agent_transcript_path is the subagent's own transcript stored in a nested subagents/ folder. The last_assistant_message field contains the text content of the subagent's final response.' subagentstop-hook-fires-when-a-subagent-finishes asserts only that the event fired, so nothing pinned either field -- and the two are what an audit hook needs to record what a delegated run concluded without racing the transcript writer. The reply matched is the one this scenario's mock scripted for the nested loop.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-reporter.md": "---\nname: bench-reporter\ndescription: A subagent that exists to finish and report.\nbackground: false\n---\n\nReply with one line and stop.\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/substop-payload.json\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "SubagentStop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench reporter."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_subrep_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-reporter",
+              "description": "Run the bench reporter",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBREPORT-REPLY-4D71",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "hook_fired",
+      "path": "substop-payload.json",
+      "contains": "SubagentStop"
+    },
+    {
+      "type": "file_contains",
+      "path": "substop-payload.json",
+      "value": "last_assistant_message"
+    },
+    {
+      "type": "file_contains",
+      "path": "substop-payload.json",
+      "value": "BENCH-SUBREPORT-REPLY-4D71"
+    },
+    {
+      "type": "file_contains",
+      "path": "substop-payload.json",
+      "value": "agent_transcript_path"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

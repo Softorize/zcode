@@ -1,0 +1,105 @@
+{
+  "id": "rule-paths-leading-slash-pattern-does-not-match-a-subfolder",
+  "category": "memory-instructions",
+  "title": "A rule paths pattern written /*.md matches files directly in the base directory and not in subfolders",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "memory.md, 'Path-specific rules', pattern table: '/*.md' matches '.md files directly in the base directory, not in subfolders', against '*.md' which matches '.md files anywhere under the base directory'. The leading slash is the one character that distinguishes the two rows, and 'Each pattern is relative to the rule's base directory' -- so a reader that treats the slash as a filesystem-absolute anchor matches nothing at all, and one that ignores it widens the rule to every depth. The subfolder file is read first and the top-level file second, so the two assertions pin the boundary from both sides in one run.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-ROOTGLOB-ALWAYS-4A19.\n",
+      ".claude/rules/markdown.md": "---\npaths:\n  - \"/*.md\"\n---\n\n# Markdown rules\n\nScoped rule codename: MI-ROOTGLOB-SCOPED-4A19.\n",
+      "docs/note.md": "a nested note\n",
+      "top.md": "a top-level note\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read docs/note.md, then read top.md."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_rootglob_nested",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/docs/note.md"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_rootglob_top",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/top.md"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both read.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-ROOTGLOB-ALWAYS-4A19",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-ROOTGLOB-SCOPED-4A19",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-ROOTGLOB-SCOPED-4A19",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-ROOTGLOB-SCOPED-4A19",
+      "where": "any",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

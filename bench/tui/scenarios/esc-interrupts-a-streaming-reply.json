@@ -1,0 +1,37 @@
+{
+  "id": "esc-interrupts-a-streaming-reply",
+  "title": "Esc interrupts a reply that is still streaming",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The mock pauses 1500ms before EVERY SSE event, so the text delta of the reply does not leave the server until roughly 4.5s after the request. Esc is pressed about 2.5s in. If the CLI really aborted the stream, BENCHTUI-STREAMED-LATE never arrives at the client and so can never be on the screen; if it merely stopped drawing, the marker is still in the byte stream and the scenario fails. The session must survive, which the closing readiness barrier proves.",
+
+  "timeout_sec": 200,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "slow", "delay_ms": 1500,
+       "text": "BENCHTUI-STREAMED-LATE is the whole answer.",
+       "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Take your time answering this."},
+    {"op": "sleep", "seconds": 2.5},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "expect_absent", "value": "BENCHTUI-STREAMED-LATE", "where": "all"},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "the turn was asked for exactly once and then abandoned"},
+    {"type": "output_not_contains", "value": "BENCHTUI-STREAMED-LATE",
+     "because": "an interrupted stream never delivers its tail"},
+    {"type": "process_running",
+     "because": "interrupting a turn returns to the prompt, it does not quit"}
+  ]
+}

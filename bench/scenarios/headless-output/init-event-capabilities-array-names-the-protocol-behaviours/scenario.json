@@ -1,0 +1,66 @@
+{
+  "id": "init-event-capabilities-array-names-the-protocol-behaviours",
+  "category": "headless-output",
+  "title": "The stream-json init event carries a capabilities array for feature detection",
+  "doc_url": "https://code.claude.com/docs/en/headless#read-session-metadata",
+  "notes": "headless.md, 'Read session metadata': 'The event also carries an optional capabilities array of strings naming the protocol behaviors this Claude Code version implements, such as interrupt_receipt_v1 or interrupt_cancel_queued_v1. Check it to feature-detect instead of comparing version strings, and ignore values you don't recognize.' init-event-names-the-credential-source-and-the-command-inventory pins the other init fields; this is the one field whose whole purpose is to let a host stop parsing version strings, so a stream with no capabilities array sends every integrator back to the version comparison the docs tell them to drop. The assertion is on the array and on the one capability the docs name first, not on the whole list, because the docs also say unknown values are to be ignored -- the list is open-ended by design.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "system",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.capabilities",
+      "is": "array",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.capabilities",
+      "contains": "interrupt_receipt_v1",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

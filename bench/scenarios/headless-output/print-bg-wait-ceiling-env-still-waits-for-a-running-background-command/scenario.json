@@ -1,0 +1,48 @@
+{
+  "id": "print-bg-wait-ceiling-env-still-waits-for-a-running-background-command",
+  "category": "headless-output",
+  "title": "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS does not cut off a background command the conversation started",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS | Ceiling in milliseconds on idle waiting for background work, such as subagents and workflows, after the final turn in non-interactive mode with the -p flag ... When idle waiting reaches the ceiling, Claude Code stops waiting for the remaining background tasks. A running background command that the main conversation started holds the run open past it.' That last sentence is the contract under test, and it is the one a build pipeline depends on: the ceiling bounds *idle* waiting, not a command that is still producing output, so lowering it must not silently truncate the work. The ceiling is 1 ms, so a ceiling applied to the command itself would end the run long before the file appears; the command sleeps and then writes, and the file has to be on disk when the process exits. bash-background-does-not-block pins the default-budget arm.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Bash"]}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the slow background job, then reply.",
+    "env": {
+      "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "1"
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_bgceiling_1", "name": "Bash",
+           "input": {"command": "sh -c 'sleep 5; echo BENCH-BGCEILING-DONE-6F27 > {WORKDIR}/bg-done.txt'",
+                     "description": "Start the slow background job",
+                     "run_in_background": true}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Background job started.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_contains", "path": "bg-done.txt", "value": "BENCH-BGCEILING-DONE-6F27"},
+    {"type": "wall_time", "min_sec": 4, "max_sec": 70}
+  ]
+}

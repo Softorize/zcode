@@ -1,0 +1,58 @@
+{
+  "id": "mcp-allowlist-command-entry-expands-an-environment-variable",
+  "category": "mcp",
+  "title": "A serverCommand allowlist entry written with ${VAR} matches the expanded path",
+  "doc_url": "https://code.claude.com/docs/en/managed-mcp#environment-variables-in-servercommand-and-serverurl-entries",
+  "notes": "managed-mcp.md, 'Environment variables in serverCommand and serverUrl entries': 'serverCommand and serverUrl values expand before matching. Both the policy entry and the server's configured value go through ${VAR} and ${VAR:-default} expansion, so an entry written as [\"${HOME}/bin/server\"] matches a server config that uses either the same reference or the expanded path.' This is what lets one managed policy cover machines whose home or install prefix differs, so a CLI that compared the entry literally would refuse every server on every machine while the policy looked correct. The entry here references a variable set in the launch environment and the server config spells the same path out in full, which is the 'expanded path' half of the sentence; the second server, outside the referenced directory, still has to be blocked so the match is not vacuous.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedMcpServers": [
+        {"serverCommand": ["python3", "-I", "-u", "${BENCH_MCP_HOME}/mcp_server.py"]}
+      ]
+    },
+    "files": {
+      "approved/mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "elsewhere/mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "approved": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/approved/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "elsewhere": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/elsewhere/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"],
+    "env": {"BENCH_MCP_HOME": "{WORKDIR}/approved"}
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__approved__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__elsewhere__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

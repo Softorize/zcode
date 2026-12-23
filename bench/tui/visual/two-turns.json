@@ -1,0 +1,53 @@
+{
+ "id": "two-turns",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "First answer. MARKER-ONE",
+    "stop_reason": "end_turn"
+   },
+   {
+    "type": "assistant",
+    "text": "Second answer. MARKER-TWO",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "First question?"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-ONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Second question?"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-TWO",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

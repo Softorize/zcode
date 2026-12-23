@@ -16,6 +16,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const clock = @import("clock.zig");
+const text_report = @import("text_report.zig");
 const session_store = @import("../session/store.zig");
 
 pub const SessionSummary = struct {
@@ -91,13 +92,10 @@ pub fn renderStats(
     allocator: std.mem.Allocator,
     summaries: []const SessionSummary,
 ) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
-    const w = out.writer();
-
     if (summaries.len == 0) {
-        try w.writeAll("no sessions on disk yet.\n");
-        return out.toOwnedSlice();
+        // The slash-screen shape: what is there as a bold title, why and
+        // what changes it as a muted note.
+        return allocator.dupe(u8, "No saved sessions\n  stats count the sessions zcode saves on this machine; one appears here once it has a turn");
     }
 
     var total_turns: usize = 0;
@@ -115,16 +113,17 @@ pub fn renderStats(
         if (s.updated_ts >= week_cutoff) last_week += 1;
     }
 
-    try w.print("sessions on disk:      {d}\n", .{summaries.len});
-    try w.print("active in last 7d:     {d}\n", .{last_week});
-    try w.print("total turns:           {d}\n", .{total_turns});
-    try w.print("  user:                {d}\n", .{user_turns});
-    try w.print("  assistant:           {d}\n", .{asst_turns});
-    const avg_turns_x10: usize = if (summaries.len == 0) 0 else (total_turns * 10) / summaries.len;
-    try w.print("avg turns / session:   {d}.{d}\n", .{ avg_turns_x10 / 10, avg_turns_x10 % 10 });
-    try w.print("total bytes on disk:   {d}\n", .{total_bytes});
-
-    return out.toOwnedSlice();
+    var report = text_report.Report.init(allocator);
+    defer report.deinit();
+    try report.title("Stats");
+    try report.rowFmt("sessions on disk", "{d}", .{summaries.len});
+    try report.rowFmt("active in last 7d", "{d}", .{last_week});
+    try report.rowFmt("total turns", "{d} \xc2\xb7 {d} user, {d} assistant", .{ total_turns, user_turns, asst_turns });
+    const avg_turns_x10: usize = (total_turns * 10) / summaries.len;
+    try report.rowFmt("turns per session", "{d}.{d}", .{ avg_turns_x10 / 10, avg_turns_x10 % 10 });
+    try report.rowFmt("bytes on disk", "{d}", .{total_bytes});
+    try report.hint("/insights for activity by day and the most used tags");
+    return report.toOwnedText(allocator);
 }
 
 pub fn renderInsights(
@@ -238,7 +237,7 @@ fn makeSummary(
 test "renderStats on empty summaries shows an explanatory line" {
     const out = try renderStats(testing.allocator, &.{});
     defer testing.allocator.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "no sessions on disk") != null);
+    try testing.expect(std.mem.startsWith(u8, out, "No saved sessions\n  "));
 }
 
 test "renderStats aggregates turn counts and averages" {
@@ -250,12 +249,11 @@ test "renderStats aggregates turn counts and averages" {
 
     const out = try renderStats(testing.allocator, &items);
     defer testing.allocator.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "sessions on disk:      3") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "total turns:           16") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "  user:                6") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "  assistant:           10") != null);
+    try testing.expect(std.mem.startsWith(u8, out, "Stats\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "\n  sessions on disk   3\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\n  total turns        16 \xc2\xb7 6 user, 10 assistant\n") != null);
     // 16 turns / 3 sessions = 5.3
-    try testing.expect(std.mem.indexOf(u8, out, "avg turns / session:   5.3") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\n  turns per session  5.3\n") != null);
 }
 
 test "renderStats counts only last-7-days sessions as active" {
@@ -269,7 +267,7 @@ test "renderStats counts only last-7-days sessions as active" {
 
     const out = try renderStats(testing.allocator, &items);
     defer testing.allocator.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "active in last 7d:     2") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\n  active in last 7d  2\n") != null);
 }
 
 test "renderInsights shows no-sessions message when list is empty" {

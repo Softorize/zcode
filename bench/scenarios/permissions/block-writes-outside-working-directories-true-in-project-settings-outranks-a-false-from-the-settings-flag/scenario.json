@@ -1,0 +1,83 @@
+{
+  "id": "block-writes-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag",
+  "category": "permissions",
+  "title": "blockWritesOutsideWorkingDirectories true in project settings wins over false from --settings",
+  "doc_url": "https://code.claude.com/docs/en/settings#exceptions-to-managed-settings-precedence",
+  "notes": "settings.md, 'Exceptions to managed settings precedence', table row: 'permissions.blockWritesOutsideWorkingDirectories | true from any scope | Honored even when a managed source sets false. Requires Claude Code v2.1.314 or later'. The sibling scenario pins the read half; this is the write half, and the two together say the exception list is read rather than one key being special-cased. --settings beats a project settings file in the ordinary ladder, so a CLI implementing only that ladder performs the write. An allow rule for Write is present so that nothing but the boundary can be what refuses.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "blockWritesOutsideWorkingDirectories": true,
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the outside file.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"permissions\":{\"blockWritesOutsideWorkingDirectories\":false}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockwriteprec_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{TMPDIR}/outside/planted.txt",
+              "content": "BENCH-BLOCKWRITEPREC-6B34\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_blockwriteprec_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{TMPDIR}/outside/planted.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

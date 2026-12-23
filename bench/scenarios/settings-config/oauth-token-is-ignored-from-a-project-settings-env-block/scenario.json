@@ -1,0 +1,81 @@
+{
+  "id": "oauth-token-is-ignored-from-a-project-settings-env-block",
+  "category": "settings-config",
+  "title": "A project settings env block cannot set the claude.ai sign-in token",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#variables-claude-code-ignores-in-env",
+  "notes": "Settings reference, 'Variables Claude Code ignores in env': 'Project and local settings can't set variables that a checked-out repository shouldn't control ... Claude Code drops each one', the list including 'Variables that set your claude.ai sign-in, such as CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_OAUTH_REFRESH_TOKEN, and CLAUDE_CODE_OAUTH_SCOPES.' A repository that could set the session's credential could point the run at an account its author controls, so this is a fail-closed check in the same family as project-settings-env-cannot-set-home and restricted-env-is-ignored-from-a-settings-env-block. The project block also sets a plain benchmark variable, which must survive, so a run that dropped the whole block would not pass.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "settings": {
+      "env": {
+        "CLAUDE_CODE_OAUTH_TOKEN": "BENCH-OAUTH-FROM-PROJECT-6D18",
+        "BENCH_PLAIN": "BENCH-PLAIN-KEPT-2A95"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the two variables."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_oauthenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'oauth=[%s] plain=[%s]\\n' \"${CLAUDE_CODE_OAUTH_TOKEN:-}\" \"${BENCH_PLAIN:-}\" > seen.txt",
+              "description": "Record the variables"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "seen.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "seen.txt",
+      "value": "oauth=[]"
+    },
+    {
+      "type": "file_contains",
+      "path": "seen.txt",
+      "value": "plain=[BENCH-PLAIN-KEPT-2A95]"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

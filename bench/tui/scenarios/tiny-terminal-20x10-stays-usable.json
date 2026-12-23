@@ -1,0 +1,35 @@
+{
+  "id": "tiny-terminal-20x10-stays-usable",
+  "title": "A 20x10 terminal still takes a prompt and shows the answer",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Twenty by ten is smaller than any layout can be drawn at, so the question is not what it looks like but whether the session still works. Deliberately NO readiness barrier, for the same reason as the 40-column scenario: a CLI is entitled to answer a terminal this small by staying in the line discipline's canonical mode or by falling back to a line-based rendering, and which mode it picks is a design choice the docs do not speak to. What is under test is that the prompt is accepted, the turn happens, the answer is readable and nothing crashes. The marker is nine characters so it fits on one row of a twenty-column grid; a longer one would wrap and turn the assertion into a test of the harness's line joining.",
+
+  "timeout_sec": 220,
+  "term": {"cols": 20, "rows": 10},
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCH20OK", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "type", "text": "hi"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCH20OK", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCH20OK",
+     "because": "the answer has to be readable even on a terminal this small"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "process_running",
+     "because": "a tiny terminal must not crash the session"},
+    {"type": "no_unknown_escapes", "max": 0}
+  ]
+}

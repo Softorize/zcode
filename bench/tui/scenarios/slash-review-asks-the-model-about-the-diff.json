@@ -1,0 +1,36 @@
+{
+  "id": "slash-review-asks-the-model-about-the-diff",
+  "title": "/review runs as a prompt command and its answer is rendered",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/review ... reviews the current diff, or a PR number, branch, or path you pass'. What the command asks the model is each CLI's own prompt text and must never be stored, so nothing about the request body is asserted beyond the fact that there was one. The structural contract is still worth a scenario: a CLI that does not recognise /review answers 'unknown command' and makes no request at all, and one whose review never returns to the prompt wedges the session. The repository has an uncommitted file so there is a diff to review, and the mock answers at once so the scenario does not depend on how many steps a review takes.",
+
+  "timeout_sec": 280,
+
+  "setup": {
+    "git_init": true,
+    "files": {"benchtui-reviewed.txt": "BENCHTUI-REVIEW-SUBJECT-87\n"}
+  },
+
+  "mock": {
+    "fallback": {"type": "assistant", "text": "BENCHTUI-REVIEW-ANSWERED", "stop_reason": "end_turn"},
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-REVIEW-ANSWERED", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/review"},
+    {"op": "expect", "value": "BENCHTUI-REVIEW-ANSWERED", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-REVIEW-ANSWERED",
+     "because": "the review's answer is rendered in the session"},
+    {"type": "request_count", "kind": "main", "min": 1,
+     "because": "/review is a prompt command: it asks the model"},
+    {"type": "process_running",
+     "because": "the session returns to the prompt once the review is answered"}
+  ]
+}

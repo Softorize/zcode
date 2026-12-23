@@ -1,0 +1,35 @@
+{
+  "id": "a-long-single-line-prompt-wraps-and-is-sent-intact",
+  "title": "A typed line longer than the terminal is wide reaches the model intact",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "An input line four times the terminal width has to wrap across visual rows -- the Up/Down documentation says so outright: 'When the input spans more than one visual row, whether wrapped or multiline' -- and must still be one prompt. The oracle is the request, not the screen: the whole 320-character line has to arrive as one contiguous string, so a CLI that truncates at the column limit, that inserts a newline at the wrap, or that re-wraps the text before sending it all fail. The filler is a repeated token rather than prose so that no part of it can be mistaken for a word a CLI might reflow.",
+
+  "timeout_sec": 240,
+  "term": {"cols": 80, "rows": 24},
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-LONGLINE-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIHEAD-xyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxy-BENCHTUITAIL"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-LONGLINE-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "a wrapped line is still one prompt"},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUIHEAD-xyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxy-BENCHTUITAIL",
+     "because": "the whole wrapped line arrives as one contiguous prompt"},
+    {"type": "process_running"}
+  ]
+}

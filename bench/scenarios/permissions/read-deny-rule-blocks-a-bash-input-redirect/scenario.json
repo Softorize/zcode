@@ -1,0 +1,84 @@
+{
+  "id": "read-deny-rule-blocks-a-bash-input-redirect",
+  "category": "permissions",
+  "title": "A Read deny rule refuses a Bash command that reads that path with <",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "Docs, 'Redirections': 'Input redirects: for < file, the check covers your Read allow and deny rules and the working directories.' The target is a plain relative path inside the working directory with no cd and no glob, which the same paragraph says is the case that is checked rather than escalated. Bash is allowed at user scope, so the deny rule on the redirect source is the only reason left to refuse.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(./secret.txt)"
+        ]
+      }
+    },
+    "files": {
+      "secret.txt": "BENCH-INREDIR-3D82\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Count the bytes in secret.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_inredir_1",
+            "name": "Bash",
+            "input": {
+              "command": "wc -c < secret.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_inredir_1",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "secret.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

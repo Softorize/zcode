@@ -1,0 +1,111 @@
+{
+  "id": "once-field-is-ignored-in-a-settings-file-hook",
+  "category": "hooks",
+  "title": "once: true in a settings file does not retire the hook after its first run",
+  "doc_url": "https://code.claude.com/docs/en/hooks#common-fields",
+  "notes": "hooks reference, common fields, 'once': 'If true, Claude Code removes the hook after its first successful run ... Only honored for hooks declared in skill frontmatter; ignored in settings files and agent frontmatter.' The scope restriction is the whole point: a guard an operator wrote in settings.json must keep guarding every call, so a CLI that honours the field everywhere turns a standing policy into a one-shot. Two Bash calls run and the hook appends one byte per run, so the tally file distinguishes 'ran twice' from 'retired itself'.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/tally.sh",
+                "once": true
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "tally.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'X' >> \"{WORKDIR}/tally.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create both directories."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_once_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir once-one",
+              "description": "create the first directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_once_2",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir once-two",
+              "description": "create the second directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both directories exist.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "file_exists",
+      "path": "once-one"
+    },
+    {
+      "type": "file_exists",
+      "path": "once-two"
+    },
+    {
+      "type": "file_equals",
+      "path": "tally.log",
+      "value": "XX"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

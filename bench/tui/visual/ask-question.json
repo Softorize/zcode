@@ -1,0 +1,65 @@
+{
+ "id": "ask-question",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_q1",
+      "name": "AskUserQuestion",
+      "input": {
+       "questions": [
+        {
+         "question": "Which library should we use?",
+         "header": "Library",
+         "multiSelect": false,
+         "options": [
+          {
+           "label": "Alpha",
+           "description": "The first choice"
+          },
+          {
+           "label": "Beta",
+           "description": "The second choice"
+          }
+         ]
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "OK.",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Ask me."
+  },
+  {
+   "op": "snapshot",
+   "label": "question",
+   "quiet": 3.0
+  }
+ ]
+}

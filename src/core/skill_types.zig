@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
+const frontmatter_nested = @import("frontmatter_nested.zig");
+const refused_names = @import("refused_names.zig");
 
 pub const SkillScope = enum { builtin, user, workspace, plugin, mcp };
 
@@ -29,6 +31,64 @@ pub fn contextName(ctx: SkillContext) []const u8 {
         .inline_skill => "inline",
         .fork => "fork",
     };
+}
+
+/// How much of a skill the two audiences get to see, as the settings.json
+/// `skillOverrides` map states it (public docs, "Override skill visibility from
+/// settings"). The documented table:
+///
+///     value                   listed to Claude     in the `/` menu
+///     "on"                    name + description   yes
+///     "name-only"             name only            yes
+///     "user-invocable-only"   hidden               yes
+///     "off"                   hidden               hidden
+///
+/// A skill absent from `skillOverrides` is `.on`, which is why that is the
+/// field default on `SkillSpec` -- a construction site that knows nothing about
+/// overrides keeps the pre-existing behaviour.
+///
+/// The enum lives in this leaf module (rather than beside the settings reader
+/// in `skill_settings.zig`) so `SkillSpec` can carry it without this module
+/// gaining a dependency on the settings machinery.
+pub const ListingVisibility = enum {
+    on,
+    name_only,
+    user_invocable_only,
+    off,
+
+    /// Whether the awareness listing injected for the model may show this
+    /// skill at all.
+    pub fn listedToModel(self: ListingVisibility) bool {
+        return switch (self) {
+            .on, .name_only => true,
+            .user_invocable_only, .off => false,
+        };
+    }
+
+    /// Whether the listing may show the skill's description/when-to-use text,
+    /// as opposed to its bare name.
+    pub fn showsDescription(self: ListingVisibility) bool {
+        return self == .on;
+    }
+
+    /// Whether the user-facing `/` menu (and `/name` invocation) may reach it.
+    pub fn listedToUser(self: ListingVisibility) bool {
+        return self != .off;
+    }
+};
+
+/// Parse one `skillOverrides` value: exactly the four documented spellings,
+/// case- and whitespace-insensitive. Returns null for anything else, so an
+/// unrecognised value is SKIPPED and the skill keeps its default `.on` -- a
+/// typo must not be able to hide a skill, and guessing at a near-miss spelling
+/// would make a typo and a real state indistinguishable to whoever wrote it.
+pub fn parseListingVisibility(raw: []const u8) ?ListingVisibility {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "on")) return .on;
+    if (std.ascii.eqlIgnoreCase(trimmed, "name-only")) return .name_only;
+    if (std.ascii.eqlIgnoreCase(trimmed, "user-invocable-only")) return .user_invocable_only;
+    if (std.ascii.eqlIgnoreCase(trimmed, "off")) return .off;
+    return null;
 }
 
 pub const SkillSpec = struct {
@@ -85,6 +145,13 @@ pub const SkillSpec = struct {
     /// the loader itself does not interpret), preserved opaquely the same way
     /// `hooks_json` is. Empty string = no metadata declared.
     metadata_json: []u8,
+    /// settings.json `skillOverrides` state for this skill, resolved at load
+    /// time by `skills.applyOverrides` from the table `skill_settings`
+    /// reads off the settings sources (see `ListingVisibility`).
+    /// Defaults to `.on` -- the documented behaviour for a skill with no
+    /// override entry -- so every construction site that predates the setting
+    /// keeps working unchanged. Not an owned field: nothing to free.
+    listing_visibility: ListingVisibility = .on,
 
     pub fn deinit(self: *SkillSpec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -154,6 +221,48 @@ pub fn clone(allocator: std.mem.Allocator, skill: *const SkillSpec) !SkillSpec {
         .disallowed_tools = try dupeStrList(allocator, skill.disallowed_tools),
         .argument_hint = try allocator.dupe(u8, skill.argument_hint),
         .metadata_json = try allocator.dupe(u8, skill.metadata_json),
+        // Not an owned field, but it must be carried: `findByName` clones the
+        // spec it returns, and a clone that reset this to the `.on` default
+        // would hand every consumer downstream of it an un-overridden skill.
+        .listing_visibility = skill.listing_visibility,
+    };
+}
+
+/// A NON-OWNING `SkillSpec` carrying only the three fields the agent runtime's
+/// skill tool-surface restriction reads (`name`, `allowed_tools`,
+/// `disallowed_tools`); every other field is an empty borrowed slice.
+///
+/// It exists for the user-invoked `/name` path, which resolves a skill, keeps
+/// only the frontmatter the turn has to act on, and drops the spec long before
+/// the restriction is installed. Rebuilding a whole owned spec there just to
+/// hand three lists to `AgentRuntime.setActiveSkillRestriction` would allocate
+/// (and have to free) a dozen strings nobody reads.
+///
+/// The result owns NOTHING: never call `deinit` on it, and never let it outlive
+/// the slices passed in.
+pub fn restrictionView(name: []u8, allowed_tools: [][]u8, disallowed_tools: [][]u8) SkillSpec {
+    return .{
+        .name = name,
+        .description = &.{},
+        .when_to_use = &.{},
+        .prompt = &.{},
+        .scope = .user,
+        .source_path = &.{},
+        .allowed_tools = allowed_tools,
+        .arg_names = &.{},
+        .model = &.{},
+        .effort = &.{},
+        .context = .inline_skill,
+        .agent = &.{},
+        .paths = &.{},
+        .user_invocable = true,
+        .disable_model_invocation = false,
+        .version = &.{},
+        .aliases = &.{},
+        .hooks_json = &.{},
+        .disallowed_tools = disallowed_tools,
+        .argument_hint = &.{},
+        .metadata_json = &.{},
     };
 }
 
@@ -257,21 +366,21 @@ pub fn parse(
             .prompt = try allocator.dupe(u8, block.rest),
             .scope = scope,
             .source_path = try allocator.dupe(u8, source_path),
-            .allowed_tools = try parseCommaList(allocator, getEither(fm, "allowed-tools", "allowedTools") orelse ""),
-            .arg_names = try parseSpaceList(allocator, frontmatter.getValue(fm, "arguments") orelse ""),
+            .allowed_tools = try parseFmListEither(allocator, fm, "allowed-tools", "allowedTools"),
+            .arg_names = try parseArgNames(allocator, fm),
             .model = try allocator.dupe(u8, frontmatter.getValue(fm, "model") orelse ""),
             .effort = try allocator.dupe(u8, frontmatter.getValue(fm, "effort") orelse ""),
             .context = parseContext(frontmatter.getValue(fm, "context")),
             .agent = try allocator.dupe(u8, frontmatter.getValue(fm, "agent") orelse ""),
-            .paths = try parseCommaList(allocator, frontmatter.getValue(fm, "paths") orelse ""),
+            .paths = try parseFmList(allocator, fm, "paths"),
             .user_invocable = parseBool(getEither(fm, "user-invocable", "user_invocable"), true),
             .disable_model_invocation = parseBool(getEither(fm, "disable-model-invocation", "disableModelInvocation"), false),
             .version = try allocator.dupe(u8, frontmatter.getValue(fm, "version") orelse ""),
-            .aliases = try parseCommaList(allocator, frontmatter.getValue(fm, "aliases") orelse ""),
-            .hooks_json = try allocator.dupe(u8, jsonObjectFrom(fm, "hooks")),
-            .disallowed_tools = try parseCommaList(allocator, getEither(fm, "disallowed-tools", "disallowedTools") orelse ""),
+            .aliases = try parseFmList(allocator, fm, "aliases"),
+            .hooks_json = try jsonObjectAlloc(allocator, fm, "hooks"),
+            .disallowed_tools = try parseFmListEither(allocator, fm, "disallowed-tools", "disallowedTools"),
             .argument_hint = try allocator.dupe(u8, getEither(fm, "argument-hint", "argumentHint") orelse ""),
-            .metadata_json = try allocator.dupe(u8, jsonObjectFrom(fm, "metadata")),
+            .metadata_json = try jsonObjectAlloc(allocator, fm, "metadata"),
         };
     }
 
@@ -316,13 +425,33 @@ fn getEither(fm: []const u8, key_a: []const u8, key_b: []const u8) ?[]const u8 {
 /// `dirname` with no prefix (the common flat case), behaves exactly as before.
 /// A frontmatter name the author already wrote WITH its own `:` is trusted
 /// verbatim as an explicit full override. Caller owns the returned slice.
+///
+/// A frontmatter name holding a character Claude Code refuses is IGNORED and
+/// the directory name stands: skills.md, "Characters a skill name can't hold"
+/// -- "A skill still loads when these characters are only in [...] its
+/// frontmatter `name`[: the] `/` menu doesn't show the `name` value and typing
+/// it doesn't invoke the skill." Not loading the skill is the answer for a
+/// refused DIRECTORY name, which `skills.appendFromDir` handles; here the
+/// override is simply not honoured. Each `:`-separated segment is checked on
+/// its own, because `:` is the namespace separator the names are built from
+/// and is not itself refused.
 fn effectiveSkillName(allocator: std.mem.Allocator, dirname: []const u8, fm_name: ?[]const u8) ![]u8 {
     const n = fm_name orelse return allocator.dupe(u8, dirname);
     if (n.len == 0) return allocator.dupe(u8, dirname);
+    if (anySegmentRefused(n)) return allocator.dupe(u8, dirname);
     if (std.mem.indexOfScalar(u8, n, ':') != null) return allocator.dupe(u8, n);
     const prefix = if (std.mem.lastIndexOfScalar(u8, dirname, ':')) |idx| dirname[0..idx] else "";
     if (prefix.len == 0) return allocator.dupe(u8, n);
     return std.fmt.allocPrint(allocator, "{s}:{s}", .{ prefix, n });
+}
+
+/// Whether any `:`-separated segment of `name` holds a refused character.
+fn anySegmentRefused(name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, name, ':');
+    while (it.next()) |segment| {
+        if (refused_names.isRefused(segment)) return true;
+    }
+    return false;
 }
 
 /// Description from frontmatter, handling inline and `description: |` block
@@ -374,11 +503,58 @@ fn parseContext(v: ?[]const u8) SkillContext {
 /// slice aliases into `fm`; the caller dupes it. Only the JSON-object form is
 /// supported (a constrained format in place of a YAML sub-parser); a non-`{`
 /// value degrades to "" rather than faulting.
+///
+/// This is the INLINE half only. The spelling the docs actually show for
+/// `hooks:` is an indented YAML block, which `frontmatter.getValue` stops
+/// short of -- go through `jsonObjectAlloc` to accept both.
 pub fn jsonObjectFrom(fm: []const u8, key: []const u8) []const u8 {
     const v = frontmatter.getValue(fm, key) orelse return "";
     const t = std.mem.trim(u8, v, " \t\r");
     if (t.len == 0 or t[0] != '{') return "";
     return t;
+}
+
+/// A frontmatter field that holds an object, as owned JSON text, in EITHER
+/// spelling: the inline `key: {...}` one `jsonObjectFrom` reads, or the
+/// indented YAML block the public docs show --
+///
+///     hooks:
+///       PreToolUse:
+///         - matcher: "Bash"
+///           hooks:
+///             - type: command
+///               command: ./hook.sh
+///
+/// which is the shape `frontmatter_nested.blockToJson` already converts for
+/// an agent file's `mcpServers:` and `experimental:`. Reading only the inline
+/// form meant a `hooks:` block written the documented way parsed to "", so
+/// `hooksSettingsJson` returned null and the hooks silently never ran.
+///
+/// Returns `""` (owned, empty) when the field is absent or does not convert to
+/// a JSON *object*: these fields are wrapped into a settings-shaped `{"hooks":
+/// <obj>}` and handed to the hook parser, so a block that came out as a scalar
+/// or a sequence is no more usable than a missing one. Fail-closed on purpose
+/// -- a half-read `hooks:` block names commands that get spawned. The caller
+/// owns the returned slice.
+pub fn jsonObjectAlloc(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) ![]u8 {
+    const inline_obj = jsonObjectFrom(fm, key);
+    if (inline_obj.len != 0) return allocator.dupe(u8, inline_obj);
+    return (try nestedJsonObject(allocator, fm, key)) orelse allocator.dupe(u8, "");
+}
+
+/// `key`'s indented block as JSON text, but only when it converts to an
+/// object. Null on a missing block, a conversion failure, or a non-object.
+fn nestedJsonObject(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) !?[]u8 {
+    const json = (frontmatter_nested.blockToJson(allocator, fm, key) catch null) orelse return null;
+    var keep = false;
+    defer if (!keep) allocator.free(json);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+
+    keep = true;
+    return json;
 }
 
 /// skills-11: wrap a skill's opaque `hooks_json` into a settings-shaped object
@@ -513,11 +689,102 @@ fn parseBool(v: ?[]const u8, default: bool) bool {
 // allowed-tools / list parsing (deep module #2)
 // ===========================================================================
 
-/// Parse a comma-separated frontmatter value into an owned list of trimmed,
-/// non-empty entries. Handles the `allowed-tools` and `paths` fields. The YAML
-/// inline-list/block-sequence forms are out of scope (flat frontmatter only).
+/// Parse an already-extracted comma-separated value into an owned list of
+/// trimmed, non-empty entries. This is the raw splitter only: a frontmatter
+/// key whose value is a list goes through `parseFmList`, which also accepts
+/// the flow- and block-sequence spellings this one cannot see.
 pub fn parseCommaList(allocator: std.mem.Allocator, value: []const u8) ![][]u8 {
     return splitList(allocator, value, ',');
+}
+
+/// Parse a LIST-valued frontmatter key in any of the three spellings YAML
+/// allows, which is what every list-shaped key in a SKILL.md's frontmatter is
+/// documented to accept:
+///
+///     allowed-tools: Read, Grep
+///     allowed-tools: [Read, Grep]
+///     allowed-tools:
+///       - Read
+///       - Grep
+///
+/// `parseCommaList` over `frontmatter.getValue` handles only the first.
+/// `getValue` returns the text after the colon on the key's own line, so the
+/// flow sequence parsed to the entries `[Read` and `Grep]`, and the BLOCK
+/// sequence parsed to nothing at all -- the key line has nothing after its
+/// colon, which reads as "the key was never declared". For `arguments:` that
+/// meant a skill written the way the docs write it declared no names, so its
+/// `$issue`/`$branch` placeholders stayed literal in the rendered body.
+///
+/// `frontmatter.getListValue` is the reader that already knows all three
+/// spellings, per-item quoting included (`agents.parseFmList` goes through it
+/// for the same reason). Its result is `[]const []const u8`; `SkillSpec` owns
+/// `[][]u8`, hence the copy.
+fn parseFmList(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) ![][]u8 {
+    const items = try frontmatter.getListValue(allocator, fm, key);
+    defer frontmatter.freeList(allocator, items);
+
+    const out = try allocator.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |item, i| {
+        out[i] = try allocator.dupe(u8, item);
+        filled = i + 1;
+    }
+    return out;
+}
+
+/// `parseFmList` over whichever of two spellings of the same key is present.
+/// `getValue` is the presence test on purpose: it answers non-null for every
+/// spelling of the value, the block sequence included (whose key line reads as
+/// the empty string), so an `allowed-tools:` block is not skipped in favour of
+/// an absent `allowedTools`.
+fn parseFmListEither(
+    allocator: std.mem.Allocator,
+    fm: []const u8,
+    key_a: []const u8,
+    key_b: []const u8,
+) ![][]u8 {
+    const key = if (frontmatter.getValue(fm, key_a) != null) key_a else key_b;
+    return parseFmList(allocator, fm, key);
+}
+
+/// Parse the `arguments:` frontmatter key into the ordered list of named
+/// positional argument names that `argument_substitution` maps to positions.
+///
+/// The field "accepts a space-separated string or a YAML list", so it is the
+/// one list key with a fourth spelling -- `arguments: issue branch` names two
+/// arguments, not one called "issue branch". Every YAML list spelling goes
+/// through `parseFmList`'s reader, and each item is then split on whitespace,
+/// which leaves all four forms naming the same two arguments:
+///
+///     arguments: issue branch
+///     arguments: issue, branch
+///     arguments: [issue, branch]
+///     arguments:
+///       - issue
+///       - branch
+fn parseArgNames(allocator: std.mem.Allocator, fm: []const u8) ![][]u8 {
+    const items = try frontmatter.getListValue(allocator, fm, "arguments");
+    defer frontmatter.freeList(allocator, items);
+
+    var out = std.array_list.Managed([]u8).init(allocator);
+    errdefer freeStrListManaged(allocator, &out);
+    for (items) |item| {
+        const words = try parseSpaceList(allocator, item);
+        defer allocator.free(words);
+        // Ownership of each word moves into `out` as it is appended; anything
+        // not yet moved is still this loop's to free.
+        var moved: usize = 0;
+        errdefer for (words[moved..]) |w| allocator.free(w);
+        for (words) |w| {
+            try out.append(w);
+            moved += 1;
+        }
+    }
+    return out.toOwnedSlice();
 }
 
 /// Parse a whitespace-separated value into an owned list (for `arguments`).
@@ -665,6 +932,80 @@ test "bundled-skills-02: a bare frontmatter name is re-namespaced under the call
         var spec = try parse(testing.allocator, raw, "dirname", .user, "/p");
         defer spec.deinit(testing.allocator);
         try testing.expectEqualStrings("committer", spec.name);
+    }
+}
+
+test "parse reads every list key in all of YAML's list spellings" {
+    const alloc = testing.allocator;
+
+    // bench-r20: the documented spelling of `arguments` in skills.md is a YAML
+    // list, and the block sequence is how a multi-line one is normally written.
+    // Read with the scalar reader it yielded NO names at all, so `$issue` and
+    // `$branch` were never substituted and shipped to the model literally
+    // while `$ARGUMENTS[0]`/`$1` in the same body expanded.
+    {
+        const raw =
+            "---\nname: bench-args\ndescription: d\narguments:\n  - issue\n  - branch\n" ++
+            "allowed-tools:\n  - Read\n  - \"Bash(git status:*)\"\ndisallowed-tools:\n  - WebFetch\n" ++
+            "paths:\n  - src/**/*.zig\naliases:\n  - ba\n---\nbody\n";
+        var spec = try parse(alloc, raw, "bench-args", .user, "/p");
+        defer spec.deinit(alloc);
+
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+        // The sibling list keys had the same bug: a block sequence read as
+        // "no allowed-tools declared", which for a tool restriction fails
+        // OPEN.
+        try testing.expectEqual(@as(usize, 2), spec.allowed_tools.len);
+        try testing.expectEqualStrings("Read", spec.allowed_tools[0]);
+        try testing.expectEqualStrings("Bash(git status:*)", spec.allowed_tools[1]);
+        try testing.expectEqual(@as(usize, 1), spec.disallowed_tools.len);
+        try testing.expectEqualStrings("WebFetch", spec.disallowed_tools[0]);
+        try testing.expectEqual(@as(usize, 1), spec.paths.len);
+        try testing.expectEqualStrings("src/**/*.zig", spec.paths[0]);
+        try testing.expectEqual(@as(usize, 1), spec.aliases.len);
+        try testing.expectEqualStrings("ba", spec.aliases[0]);
+    }
+
+    // The flow sequence, which the `$name` docs use verbatim
+    // (`arguments: [issue, branch]`), and which the comma splitter used to
+    // mangle into `[issue` and `branch]`.
+    {
+        const raw = "---\nname: z\ndescription: d\narguments: [issue, branch]\nallowed-tools: [Read, Grep]\n---\nbody\n";
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+        try testing.expectEqual(@as(usize, 2), spec.allowed_tools.len);
+        try testing.expectEqualStrings("Read", spec.allowed_tools[0]);
+        try testing.expectEqualStrings("Grep", spec.allowed_tools[1]);
+    }
+
+    // `arguments` alone also accepts a space-separated string ("Accepts a
+    // space-separated string or a YAML list"), so the inline forms must not
+    // regress into one name with a space in it.
+    for ([_][]const u8{
+        "---\nname: z\ndescription: d\narguments: issue branch\n---\nbody\n",
+        "---\nname: z\ndescription: d\narguments: issue, branch\n---\nbody\n",
+        "---\nname: z\ndescription: d\narguments:\n  - issue branch\n---\nbody\n",
+    }) |raw| {
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+    }
+
+    // An absent key still yields an empty list, not a one-entry list of "".
+    {
+        const raw = "---\nname: z\ndescription: d\n---\nbody\n";
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 0), spec.arg_names.len);
+        try testing.expectEqual(@as(usize, 0), spec.allowed_tools.len);
+        try testing.expectEqual(@as(usize, 0), spec.paths.len);
     }
 }
 
@@ -876,6 +1217,69 @@ test "skills-11: parse extracts a single-line JSON hooks block; absent yields em
     }
 }
 
+test "a nested YAML hooks block is read, not only the inline-JSON spelling" {
+    const alloc = testing.allocator;
+    const hook_config = @import("hook_config.zig");
+
+    // This is the spelling the public docs show, and the only one an author
+    // writing YAML would reach for. It used to parse to "" -- `getValue`
+    // returns the empty remainder of the `hooks:` line -- so
+    // `hooksSettingsJson` returned null and the hooks silently never ran.
+    const raw =
+        \\---
+        \\name: guarded
+        \\description: d
+        \\hooks:
+        \\  PreToolUse:
+        \\    - matcher: "Bash"
+        \\      hooks:
+        \\        - type: command
+        \\          command: ./pre.sh
+        \\          timeout: 7
+        \\---
+        \\body
+        \\
+    ;
+    var spec = try parse(alloc, raw, "guarded", .workspace, "/p");
+    defer spec.deinit(alloc);
+    try testing.expect(spec.hooks_json.len > 0);
+
+    // ...and it reaches the hook engine in the same shape the inline form does.
+    const settings = (try hooksSettingsJson(alloc, &spec)).?;
+    defer alloc.free(settings);
+    var parsed = try hook_config.parse(alloc, settings);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.defs.len);
+    try testing.expectEqualStrings("Bash", parsed.defs[0].matcher);
+    try testing.expectEqualStrings("./pre.sh", parsed.defs[0].body);
+    try testing.expectEqual(@as(?u32, 7), parsed.defs[0].timeout_s);
+}
+
+test "jsonObjectAlloc: both spellings in, everything that is not an object out" {
+    const alloc = testing.allocator;
+
+    const cases = [_]struct { fm: []const u8, want_object: bool }{
+        // Inline JSON, unchanged from before.
+        .{ .fm = "hooks: {\"PreToolUse\":[]}\n", .want_object = true },
+        // An indented block.
+        .{ .fm = "hooks:\n  PreToolUse:\n    - matcher: \"*\"\n", .want_object = true },
+        // Absent.
+        .{ .fm = "name: x\n", .want_object = false },
+        // Present but a scalar: not an object, so nothing to wrap.
+        .{ .fm = "hooks: notjson\n", .want_object = false },
+        // A block that converts to a SEQUENCE, not a mapping. Fail-closed:
+        // these entries name commands to spawn, so a shape the hook parser
+        // cannot read is treated as "no hooks", never half-read.
+        .{ .fm = "hooks:\n  - PreToolUse\n  - PostToolUse\n", .want_object = false },
+    };
+    for (cases) |c| {
+        const got = try jsonObjectAlloc(alloc, c.fm, "hooks");
+        defer alloc.free(got);
+        try testing.expectEqual(c.want_object, got.len > 0);
+        if (c.want_object) try testing.expect(got[0] == '{');
+    }
+}
+
 test "skills-11: hooksSettingsJson wraps the block and parses via hook_config" {
     const alloc = testing.allocator;
     const hook_config = @import("hook_config.zig");
@@ -1074,4 +1478,21 @@ test "parseBool and parseContext defaults" {
     try testing.expectEqual(SkillContext.fork, parseContext("fork"));
     try testing.expectEqual(SkillContext.inline_skill, parseContext(null));
     try testing.expectEqual(SkillContext.inline_skill, parseContext("inline"));
+}
+
+test "restrictionView carries only the three restriction fields and owns nothing" {
+    var name = "notools".*;
+    var tool = "Bash".*;
+    var disallowed = [_][]u8{&tool};
+    const view = restrictionView(&name, &.{}, &disallowed);
+
+    try std.testing.expectEqualStrings("notools", view.name);
+    try std.testing.expectEqual(@as(usize, 0), view.allowed_tools.len);
+    try std.testing.expectEqual(@as(usize, 1), view.disallowed_tools.len);
+    try std.testing.expectEqualStrings("Bash", view.disallowed_tools[0]);
+    // Every other string field is empty, so nothing downstream mistakes the
+    // view for a loadable skill -- and there is nothing to free.
+    try std.testing.expectEqual(@as(usize, 0), view.prompt.len);
+    try std.testing.expectEqual(@as(usize, 0), view.description.len);
+    try std.testing.expectEqual(@as(usize, 0), view.source_path.len);
 }

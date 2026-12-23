@@ -1,0 +1,47 @@
+{
+  "id": "json-result-event-carries-a-uuid",
+  "category": "headless-output",
+  "title": "Every stream-json event, the result included, carries its own uuid",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "The SDK reference types uuid as a required field of both result arms, alongside session_id -- and session_id is shared by every event of the run while uuid identifies the one event, which is what lets a consumer de-duplicate a replayed or re-delivered stream. json-result-envelope-fields asserts session_id and not uuid. This run reads it off the stream-json result line and off the assistant line, asserts both are strings, and asserts the result's uuid is not the session id, which is the mistake a CLI makes when it fills the field by copying the one id it already has.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Uuid check reply.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 208,
+          "output_tokens": 6,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path_type", "path": "$.uuid", "is": "string", "jsonl_line": -1},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string", "jsonl_line": -1},
+    {"type": "json_path_type", "path": "$.uuid", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_differs", "path": "$.uuid", "other_path": "$.session_id", "jsonl_line": -1},
+    {"type": "json_path_differs", "path": "$.uuid", "jsonl_line": 0, "other_path": "$.uuid", "other_jsonl_line": -1},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

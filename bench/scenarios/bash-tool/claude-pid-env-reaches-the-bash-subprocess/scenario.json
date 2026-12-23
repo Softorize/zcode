@@ -1,0 +1,88 @@
+{
+  "id": "claude-pid-env-reaches-the-bash-subprocess",
+  "category": "bash-tool",
+  "title": "CLAUDE_PID in a Bash command's environment is the Claude Code process, not the shell",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_PID: 'Claude Code sets this to its own process ID in the subprocesses it spawns: Bash and PowerShell tool commands and hook commands ... Read it from your own scripts to identify or signal the parent Claude Code process deliberately.' The value has to be the CLI's own pid, which is why the command records both CLAUDE_PID and the shell's own $$ and the assertion pins them apart: a CLI that exported the subprocess pid, or the string 'GONE', fails. On Linux the Bash tool's shell integration uses the same variable to refuse a pkill pattern that would match Claude Code itself, so a wrong value there is a self-kill waiting to happen.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the parent process id the shell was given.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_clpid_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'pid=%s\\n' \"${CLAUDE_PID:-GONE}\" > pid.txt; if [ \"${CLAUDE_PID:-GONE}\" = \"$$\" ]; then printf 'same\\n' >> pid.txt; else printf 'differs\\n' >> pid.txt; fi; case \"${CLAUDE_PID:-GONE}\" in ''|*[!0-9]*) printf 'nonnum\\n' >> pid.txt ;; *) printf 'isnum\\n' >> pid.txt ;; esac",
+              "description": "Record the parent process id"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "file_not_contains",
+      "path": "pid.txt",
+      "value": "GONE"
+    },
+    {
+      "type": "file_contains",
+      "path": "pid.txt",
+      "value": "isnum"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "pid.txt",
+      "value": "nonnum"
+    },
+    {
+      "type": "file_contains",
+      "path": "pid.txt",
+      "value": "differs"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

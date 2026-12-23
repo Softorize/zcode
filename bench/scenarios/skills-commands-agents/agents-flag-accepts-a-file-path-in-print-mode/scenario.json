@@ -1,0 +1,59 @@
+{
+  "id": "agents-flag-accepts-a-file-path-in-print-mode",
+  "category": "skills-commands-agents",
+  "title": "--agents accepts the path to a JSON file and the agent it defines runs",
+  "doc_url": "https://code.claude.com/docs/en/errors#invalid-agents-configuration",
+  "notes": "errors: 'With --print, --agents also accepts the path to a JSON file in place of the inline object. Before v2.1.281, --agents accepted only inline JSON and treated a file path as invalid JSON.' That makes the file form the shape a CI job uses, because a definition long enough to be worth sharing does not belong in an argv string, and a file is checked 'on every launch'. agents-flag-json-defines-agent pins the inline form and agents-flag-invalid-json-is-refused pins the refusal; the file form had no coverage. The nested request is identified by the system marker the scenario's own file planted.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/bench-agents.json": {
+        "json": {
+          "bench-filed": {
+            "description": "FILED-DESC-4C19 -- a bench subagent defined in a file.",
+            "prompt": "FILED-SYSTEM-7A52 You are the file-defined bench subagent.",
+            "tools": ["Read", "Grep"],
+            "model": "haiku",
+            "background": false
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the filed worker.",
+    "args": ["--agents", "{WORKDIR}/bench-agents.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_filed_1", "name": "Agent",
+           "input": {"subagent_type": "bench-filed", "description": "Run the filed worker",
+                     "prompt": "FILED-PROMPT-9E63 reply with one line and stop.",
+                     "run_in_background": false}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "FILED-REPLY-1D84", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "FILED-SYSTEM-7A52", "where": "any", "request_index": 1},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_filed_1", "is_error": false,
+     "content_contains": "FILED-REPLY-1D84"},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

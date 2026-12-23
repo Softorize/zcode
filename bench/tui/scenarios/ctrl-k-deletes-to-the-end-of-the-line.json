@@ -1,0 +1,39 @@
+{
+  "id": "ctrl-k-deletes-to-the-end-of-the-line",
+  "title": "Ctrl-K deletes from the cursor to the end of the line",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: Ctrl+K 'Delete to end of line'. The cursor is put mid-line with four Left presses rather than with a word motion, so the scenario depends only on arrow keys and the key under test. The oracle is the request: the tail has to be gone and the head has to be intact, which fails both for a CLI where Ctrl-K is unbound and for one that clears the whole line.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CTRLK-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIKEEPDROP"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "keys", "names": ["left", "left", "left", "left"], "gap": 0.2},
+    {"op": "quiet", "seconds": 0.6, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-k"},
+    {"op": "expect_gone", "value": "BENCHTUIKEEPDROP", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-CTRLK-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIKEEP",
+     "because": "everything before the cursor survives"},
+    {"type": "request_no_marker", "where": "messages", "value": "BENCHTUIKEEPDROP",
+     "because": "everything from the cursor to the end of the line is deleted"},
+    {"type": "process_running"}
+  ]
+}

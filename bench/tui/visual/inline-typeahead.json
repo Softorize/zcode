@@ -1,0 +1,76 @@
+{
+ "id": "inline-typeahead",
+ "term": {
+  "cols": 60,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "zcode_config": {
+   "ui_fullscreen": false
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 400,
+    "text": "First reply arrives slowly over a little while so you can type.",
+    "stop_reason": "end_turn"
+   },
+   {
+    "type": "assistant",
+    "text": "Second reply. MARKER-SECOND",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "expect",
+   "value": "zcode v",
+   "where": "screen",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "submit",
+   "text": "First."
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "type",
+   "text": "queued question"
+  },
+  {
+   "op": "snapshot",
+   "label": "typing",
+   "quiet": 0.3
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-SECOND",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

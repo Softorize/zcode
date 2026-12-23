@@ -1,0 +1,90 @@
+{
+  "id": "mcp-startup-wait-zero-does-not-wait-for-a-slow-server",
+  "category": "mcp",
+  "title": "CLAUDE_CODE_MCP_STARTUP_WAIT_MS=0 starts the first turn without waiting",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "env-vars, CLAUDE_CODE_MCP_STARTUP_WAIT_MS: 'How long in milliseconds the first turn of a non-interactive session waits for MCP servers that are still connecting, in place of the default first-turn wait ... Set to 0 to skip the wait for every other server.' The headless doc states the default the variable replaces: 'When you pass --mcp-config with -p, Claude Code waits for still-pending servers before running the first turn, up to the MCP_TIMEOUT startup timeout, 30 seconds by default.' A CI job whose one slow server must not hold every run for half a minute is the case the variable exists for, and it had no reader in this suite. The server is wrapped in a twelve-second sleep, so a run that honours the zero reaches its first turn with the server not yet connected and finishes well inside the wall-time bound, while a run that keeps the default wait does not.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "slow": {
+              "type": "stdio",
+              "command": "/bin/sh",
+              "args": [
+                "-c",
+                "sleep 12; exec python3 -I -u {WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "CLAUDE_CODE_MCP_STARTUP_WAIT_MS": "0"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].name",
+      "equals": "slow",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].status",
+      "not_equals": "connected",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 11
+    }
+  ]
+}

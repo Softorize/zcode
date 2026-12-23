@@ -1,0 +1,55 @@
+{
+  "id": "enable-workflows-false-removes-the-workflow-tool",
+  "category": "settings-config",
+  "title": "enableWorkflows: false takes the Workflow tool off the advertised set",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#enableworkflows",
+  "notes": "settings-reference, enableWorkflows: 'Turn dynamic workflows on or off for yourself when your plan's default isn't what you want', with false meaning 'Claude Code turns dynamic workflows off for you'. It is a different key from disableWorkflows, which disable-workflows-setting-removes-the-workflow-tool covers: that one is the organisation's switch and this one is the user's, they live at different scopes, and the docs are explicit that they interact -- 'enableWorkflows: true can't turn workflows back on while any source turns workflows off'. A CLI that read only the organisation's spelling would leave the tool advertised for every user who turned it off, which is a per-request cost as well as a surprise.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "enableWorkflows": false
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Workflow"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

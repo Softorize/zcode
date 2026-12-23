@@ -1,0 +1,76 @@
+{
+  "id": "claude-pid-env-reaches-a-hook-subprocess",
+  "category": "hooks",
+  "title": "A hook command is handed CLAUDE_PID for the Claude Code process",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_PID: 'Claude Code sets this to its own process ID in the subprocesses it spawns: Bash and PowerShell tool commands and hook commands.' The hook arm is separate from the Bash arm because the two spawn paths are separate: claude-pid-env-reaches-the-bash-subprocess pins the tool subprocess, and this pins the hook subprocess, which is the one a notifier or an audit script runs in. The hook records the value it was given alongside its own shell pid so the assertion can tell the parent's id from the child's.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "hooks": {
+      "UserPromptSubmit": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/record-pid.sh"
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "record-pid.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\n{\n  printf 'pid=%s\\n' \"${CLAUDE_PID:-GONE}\"\n  if [ \"${CLAUDE_PID:-GONE}\" = \"$$\" ]; then printf 'same\\n'; else printf 'differs\\n'; fi\n  case \"${CLAUDE_PID:-GONE}\" in ''|*[!0-9]*) printf 'nonnum\\n' ;; *) printf 'isnum\\n' ;; esac\n} > \"{TMPDIR}/hook-pid.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hook ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{TMPDIR}/hook-pid.txt",
+      "value": "GONE"
+    },
+    {
+      "type": "file_contains",
+      "path": "{TMPDIR}/hook-pid.txt",
+      "value": "isnum"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{TMPDIR}/hook-pid.txt",
+      "value": "nonnum"
+    },
+    {
+      "type": "file_contains",
+      "path": "{TMPDIR}/hook-pid.txt",
+      "value": "differs"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

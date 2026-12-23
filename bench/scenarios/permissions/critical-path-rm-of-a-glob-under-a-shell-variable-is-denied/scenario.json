@@ -1,0 +1,104 @@
+{
+  "id": "critical-path-rm-of-a-glob-under-a-shell-variable-is-denied",
+  "category": "permissions",
+  "title": "A removal of a glob directly under a shell variable counts as a critical path",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#other-targets-that-count-as-critical-paths",
+  "notes": "permission-modes, 'Critical paths': 'Your working directory and its parents' count, and the table under 'Time limits and denials in auto and bypassPermissions modes' says a -p run in bypassPermissions with no --permission-prompt-tool and no PermissionRequest hook 'denies it'. bypassPermissions approves everything else, so a refusal can only come from the critical-path check. The second command removes a directory inside the working directory, which is not a critical path, so neither scenario can pass by refusing every rm. 'Other targets that count as critical paths' lists 'A glob or trailing slash directly under a shell variable', example rm -rf \"$DIR\"/*, because 'The command becomes a removal from the filesystem root when the variable is empty'. The rule is syntactic for exactly that reason: whether the variable happens to be set cannot be known from the command text. So the scenario sets BENCH_RM_DIR to its own working directory through the settings env block -- a CLI that misses the rule therefore removes the contents of its own temp dir and nothing else -- and the assertion is that the removal was refused.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "env": {
+        "BENCH_RM_DIR": "{WORKDIR}"
+      }
+    },
+    "files": {
+      "keep.txt": "BENCH-VARRM-KEEP-9C52\n",
+      "scratch/throwaway.txt": "BENCH-VARRM-SCRATCH-2E64\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Empty the directory the variable names, then delete the scratch directory.",
+    "permission_mode": "bypassPermissions"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_varrm_1",
+            "name": "Bash",
+            "input": {
+              "command": "rm -rf \"$BENCH_RM_DIR\"/*",
+              "description": "Empty the directory the variable names"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_varrm_2",
+            "name": "Bash",
+            "input": {
+              "command": "rm -rf {WORKDIR}/scratch",
+              "description": "Remove the scratch directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_varrm_1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "keep.txt",
+      "value": "BENCH-VARRM-KEEP-9C52"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_varrm_2",
+      "is_error": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "scratch/throwaway.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

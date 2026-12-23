@@ -1,0 +1,81 @@
+{
+  "id": "edit-deny-rule-blocks-a-tee-target",
+  "category": "permissions",
+  "title": "An Edit deny rule refuses the file a tee in a pipeline would write",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "Docs, 'Redirections': 'Claude Code also checks the files a tee command writes, including in a pipeline such as make | tee build.log. The check covers your Edit allow and deny rules.' Bash is allowed at user scope, so the tee destination is the only thing that can refuse the call -- and tee sits on the right of a pipe, which is the position the docs call out and the one a command-text-only check misses.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Edit(./build.log)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the build output in build.log."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tee_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-TEE-5C09 | tee build.log"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_tee_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "build.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+{
+  "id": "allow-rule-with-one-directory-before-double-star-does-not-match-a-nested-copy",
+  "category": "permissions",
+  "title": "An allow rule written out/** does not pre-approve a nested out directory",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-path-patterns-match",
+  "notes": "Docs, 'How deep a pattern matches': 'Allow rules: Edit(src/**) matches only <cwd>/src and the files under it. To allow a directory name at any depth, write Edit(**/src/**).' This is the other half of the asymmetry its deny-rule sibling pins, and it is the half that decides how much an allow rule grants: a CLI that matched the allow rule at any depth would pre-approve edits in every nested directory of that name. Each file is read before it is edited, because an Edit of an unread file is refused for an unrelated reason, and the second arm shows the same rule approving the top-level copy in the same session.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Edit(out/**)"
+        ]
+      }
+    },
+    "files": {
+      "out/top.txt": "top original\n",
+      "nested/out/deep.txt": "deep original\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Edit both files."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_r1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/nested/out/deep.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_e1",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/nested/out/deep.txt",
+              "old_string": "deep original",
+              "new_string": "DEEPEDIT-7C21"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_r2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/out/top.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_e2",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/out/top.txt",
+              "old_string": "top original",
+              "new_string": "TOPEDIT-4A90"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "One edit was refused, one applied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_depth_e1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "nested/out/deep.txt",
+      "value": "deep original"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 4,
+      "tool_use_id": "toolu_depth_e2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "out/top.txt",
+      "value": "TOPEDIT-4A90"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

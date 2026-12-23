@@ -24,6 +24,11 @@
 //! operator has trusted -- or, in a run that cannot prompt, only with an
 //! explicit `ALLOW_UNTRUSTED_ENV` opt-in. Being non-interactive is not by
 //! itself permission to execute it.
+//!
+//! Key invariant 3 (bench-r13): "arriving from the checkout" is a PROVENANCE
+//! question, not a scope question. A `--mcp-config` entry sits in the `local`
+//! scope for precedence reasons, so the gate consults
+//! `ServerConfig.from_cli_flag` before the scope -- see `helperGatedOff`.
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
@@ -98,9 +103,11 @@ pub fn getMcpServerHeaders(
 ) ![]HeaderEntry {
     const helper = cfg.headers_helper orelse return dupHeaderEntries(allocator, cfg.headers);
 
-    // Trust gate: a project/local helper is not run in interactive mode unless
-    // trust has been accepted. Non-interactive runs skip the gate.
-    if (helperGatedOff(cfg.name, cfg.scope, opts)) {
+    // Trust gate: a helper that arrived with the CHECKOUT runs only for a
+    // trusted workspace (or, in a run that cannot prompt, with the explicit
+    // opt-in). Being non-interactive is not itself permission -- and an entry
+    // the operator named on the command line was never the checkout's.
+    if (helperGatedOff(cfg, opts)) {
         return dupHeaderEntries(allocator, cfg.headers);
     }
 
@@ -130,12 +137,30 @@ pub fn getMcpServerHeaders(
 ///     possibly attacker-authored and arriving by `git clone`): runs only when
 ///     the workspace is trusted, or when the run cannot prompt AND the operator
 ///     set `ALLOW_UNTRUSTED_ENV` explicitly.
-fn helperGatedOff(server_name: []const u8, scope: ConfigScope, opts: Options) bool {
-    const scoped = switch (scope) {
+///
+/// bench-r13: the decision is "who wrote this entry", and after the scoped
+/// merge the SCOPE can no longer answer that on its own. A `--mcp-config`
+/// entry joins the `local` scope -- it has to, because CLI-supplied config
+/// wins the reference's precedence -- so judging it by scope judged a file the
+/// operator named on their own command line as if it had been found in the
+/// checkout, and the documented `headersHelper` behaviour ("Claude Code runs
+/// the helper fresh on each connection, at session start and on reconnect")
+/// never happened for the one place the docs introduce it: an organization's
+/// own config handed to the CLI. `ServerConfig.from_cli_flag` is the
+/// provenance field that does answer it, so the gate reads that and only then
+/// falls through to the scope. `.local` itself is NOT widened: a
+/// `~/.claude.json` project entry carries `from_cli_flag == false` and stays
+/// gated exactly as before.
+fn helperGatedOff(cfg: *const ServerConfig, opts: Options) bool {
+    // Provenance first: this invocation's own command line is the operator
+    // speaking, the same standing `user`/`enterprise` scope has.
+    if (cfg.from_cli_flag) return false;
+    const scoped = switch (cfg.scope) {
         .project, .local => true,
         else => false,
     };
     if (!scoped) return false;
+    const server_name = cfg.name;
     if (opts.workspace_trusted or opts.trust_accepted(server_name)) return false;
     // Narrow automation carve-out: no one to ask AND an explicit opt-in.
     if (!opts.interactive and opts.allow_untrusted) return false;
@@ -589,6 +614,55 @@ test "mcp-ide-05: the untrusted opt-in does NOT apply to an interactive run" {
         .interactive = true,
         .allow_untrusted = true,
     });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expectEqual(@as(usize, 0), headers.len);
+}
+
+test "bench-r13: a --mcp-config helper is never trust-gated, at either scoped scope" {
+    const allocator = testing.allocator;
+    // `--mcp-config` entries are parsed at `.local` for PRECEDENCE (CLI config
+    // wins), so scope alone cannot tell them from a `~/.claude.json` project
+    // entry. `from_cli_flag` can: the operator named this file on their own
+    // command line, which is the same standing `user` scope has.
+    //
+    // Driven in the arm the old code failed in -- never trusted, cannot
+    // prompt, no opt-in -- which is what a `zcode -p --mcp-config ...` run is.
+    for ([_]ConfigScope{ .local, .project }) |scope| {
+        var cfg = try makeRemoteConfig(
+            allocator,
+            scope,
+            "https://x.example/mcp",
+            "echo '{\"X-Token\":\"abc\"}'",
+            &.{},
+        );
+        defer cfg.deinit(allocator);
+        cfg.from_cli_flag = true;
+
+        const headers = try getMcpServerHeaders(allocator, &cfg, .{ .interactive = false });
+        defer freeHeaders(allocator, headers);
+
+        try testing.expectEqualStrings("abc", headerValue(headers, "X-Token").?);
+    }
+}
+
+test "bench-r13: the provenance carve-out does NOT widen .local generally" {
+    const allocator = testing.allocator;
+    // The companion assertion to the test above, and the one that would have
+    // caught the lazy fix: a `~/.claude.json` `projects["<cwd>"].mcpServers`
+    // entry is ALSO `.local` scope, is also keyed on the checkout, and carries
+    // `from_cli_flag == false`. It stays gated.
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .local,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{},
+    );
+    defer cfg.deinit(allocator);
+    try testing.expect(!cfg.from_cli_flag);
+
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{ .interactive = false });
     defer freeHeaders(allocator, headers);
 
     try testing.expectEqual(@as(usize, 0), headers.len);

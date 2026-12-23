@@ -1,0 +1,75 @@
+{
+  "id": "stream-json-tool-result-is-error-for-a-failed-tool",
+  "category": "headless-output",
+  "title": "A stream-json tool_result for a tool that ran and failed carries is_error true",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "The stream's tool_result blocks are documented output ('the run's tool_use and tool_result blocks'), and the tool_result block's own contract is that a failed call is flagged: 'when a client tool fails or a call is invalid, send a tool_result block with is_error set to true'. Both halves together are what this pins: the flag a stream-json consumer reads has to be the same judgment the model is given, or the consumer cannot tell a failed Edit from a successful one. The failure is produced without any CLI-specific setup -- an Edit on a file that was never Read is refused by both CLIs (see tools/edit-replaces-text, which does the Read first for exactly that reason) -- so nothing here depends on a particular error string. is_error is asserted on BOTH sides of the same call: the stdout event and the request body that answers it.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Read", "Edit"]
+      }
+    },
+    "files": {
+      "config.ini": "name = old-value\nkeep = untouched\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Change name in config.ini to new-value."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Edit"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_failed_edit_1",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/config.ini",
+              "old_string": "name = old-value",
+              "new_string": "name = new-value"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That edit did not apply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "request_count", "equals": 2},
+
+    {"type": "file_unchanged", "path": "config.ini"},
+
+    {"type": "json_path", "path": "$.type", "equals": "assistant", "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.content[0].type", "equals": "tool_use", "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.content[0].id", "equals": "toolu_failed_edit_1", "jsonl_line": -4},
+
+    {"type": "json_path", "path": "$.type", "equals": "user", "jsonl_line": -3},
+    {"type": "json_path", "path": "$.message.content[0].type", "equals": "tool_result", "jsonl_line": -3},
+    {"type": "json_path", "path": "$.message.content[0].tool_use_id", "equals": "toolu_failed_edit_1", "jsonl_line": -3},
+    {"type": "json_path", "path": "$.message.content[0].is_error", "equals": true, "jsonl_line": -3},
+
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_failed_edit_1", "is_error": true},
+
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

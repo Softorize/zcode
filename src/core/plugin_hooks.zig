@@ -150,9 +150,13 @@ pub fn runForEvent(allocator: std.mem.Allocator, ctx: RunContext) !RunResult {
         if (m.event != ctx.event) continue;
         if (tool_event) {
             if (!hook_matcher.matchesTool(m.tool_matcher, ctx.tool_name, ctx.tool_args)) continue;
-        } else {
+        } else if (hook_event.hasMatcherSupport(ctx.event)) {
             if (!hook_matcher.matchesField(m.tool_matcher, ctx.match_field)) continue;
         }
+        // Otherwise the event has no matcher support and the `matcher` is
+        // "silently ignored" -- the same skip `hooks.processDef` applies, so a
+        // manifest `Stop` hook with a leftover tool-name matcher fires here
+        // exactly as a settings.json one does.
 
         ran = true;
         var single = try runSingle(allocator, m, ctx);
@@ -219,8 +223,10 @@ fn runSingle(allocator: std.mem.Allocator, m: PluginMatcher, ctx: RunContext) !R
     try env_map.put("ZCODE_TOOL_OUTPUT", tool_output_slice);
     try env_map.put("ZCODE_TOOL_SUCCESS", if (ctx.tool_success) "1" else "0");
 
-    // CLAUDE_* plugin alias set (same contract as plugins.runSingle).
-    const plugin_data = try std.fs.path.join(allocator, &.{ m.plugin_root, "data" });
+    // CLAUDE_* plugin alias set (same contract as plugins.runSingle), which
+    // includes where CLAUDE_PLUGIN_DATA points: `plugins.dataDirAlloc`, not
+    // anything under `m.plugin_root`.
+    const plugin_data = try plugins.dataDirAlloc(allocator, m.plugin_id);
     defer allocator.free(plugin_data);
     try env_map.put("CLAUDE_PLUGIN_ROOT", m.plugin_root);
     try env_map.put("CLAUDE_PLUGIN_DATA", plugin_data);

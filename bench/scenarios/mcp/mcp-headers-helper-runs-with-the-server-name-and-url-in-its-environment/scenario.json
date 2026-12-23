@@ -1,0 +1,52 @@
+{
+  "id": "mcp-headers-helper-runs-with-the-server-name-and-url-in-its-environment",
+  "category": "mcp",
+  "title": "An http server's headersHelper runs at session start with the server name and URL exported",
+  "doc_url": "https://code.claude.com/docs/en/mcp#dynamic-headers-with-headershelper",
+  "notes": "headersHelper is the documented way an organization gives an http MCP server a short-lived credential without writing it into a config file: 'Claude Code runs the helper fresh on each connection, at session start and on reconnect', and it 'sets these environment variables when executing the helper': CLAUDE_CODE_MCP_SERVER_NAME (the name of the MCP server) and CLAUDE_CODE_MCP_SERVER_URL (the URL of the MCP server), so that 'a single helper script ... serves multiple MCP servers'. This scenario has the helper record its own environment and working arguments to a file and assert both variables arrived with the values the config named. The server's URL is a closed loopback port, so the connection fails immediately and the run still has to finish -- the helper runs before the connection, which is the whole point of it. Nothing about the helper's output is asserted beyond the run surviving; the credential itself never leaves the temp dir.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "headers-helper.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\n{\n  echo \"NAME=${CLAUDE_CODE_MCP_SERVER_NAME}\"\n  echo \"URL=${CLAUDE_CODE_MCP_SERVER_URL}\"\n} >> \"{WORKDIR}/helper-env.txt\"\necho '{\"Authorization\": \"Bearer bench-helper-token\"}'\n"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "benchhttp": {
+              "type": "http",
+              "url": "http://127.0.0.1:9/bench-mcp",
+              "headersHelper": "{WORKDIR}/headers-helper.sh"
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "The helper ran.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "helper-env.txt"},
+    {"type": "file_contains", "path": "helper-env.txt", "value": "NAME=benchhttp"},
+    {"type": "file_contains", "path": "helper-env.txt", "value": "URL=http://127.0.0.1:9/bench-mcp"},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

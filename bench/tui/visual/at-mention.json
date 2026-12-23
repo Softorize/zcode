@@ -1,0 +1,62 @@
+{
+ "id": "at-mention",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "calc.py": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\nprint(add(1, 2))\n",
+   "README.md": "# Demo\n\nA demo project.\n",
+   "src/app.js": "console.log('hi');\n",
+   "src/util.js": "export const x = 1;\n"
+  }
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "@"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "at"
+  },
+  {
+   "op": "type",
+   "text": "src"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "at-src"
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
+   "op": "snapshot",
+   "label": "esc"
+  }
+ ]
+}

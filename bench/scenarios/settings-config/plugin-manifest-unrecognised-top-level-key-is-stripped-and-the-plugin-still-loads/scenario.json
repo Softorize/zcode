@@ -1,0 +1,115 @@
+{
+  "id": "plugin-manifest-unrecognised-top-level-key-is-stripped-and-the-plugin-still-loads",
+  "category": "settings-config",
+  "title": "An unrecognized top-level key in plugin.json is stripped and the plugin still loads",
+  "doc_url": "https://code.claude.com/docs/en/plugins/manifest-reference#unrecognized-keys",
+  "notes": "plugins/manifest-reference.md: 'An unrecognized top-level key is stripped, and an unrecognized key inside a userConfig option, channels entry, lspServers config, or monitors entry is rejected.' The two halves are one decision written two ways, and a loader that validates the manifest with one strict schema refuses every plugin written for a newer Claude Code than the one reading it -- which is what the lenient top level exists to prevent. Here the stripped key sits beside a well-formed userConfig option, so the strict and lenient regions are both present in one file and only the documented one may fail.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchlenient",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "benchUnknownTopLevelKey": {
+            "note": "ignored"
+          },
+          "userConfig": {
+            "api_endpoint": {
+              "type": "string",
+              "title": "API endpoint",
+              "description": "Where to post"
+            }
+          }
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Write",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/mark.sh\""
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/mark.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'BENCH-PLUGINHOOK-RAN\\n' > \"{WORKDIR}/hook-ran.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_pluglenient_1",
+            "name": "Write",
+            "input": {
+              "file_path": "notes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook-ran.txt",
+      "contains": "BENCH-PLUGINHOOK-RAN"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}
