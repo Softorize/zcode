@@ -27,6 +27,48 @@ pub fn respectsGitignore() bool {
     return env_mod.isEnvDefinedFalsy(GLOB_NO_IGNORE_ENV);
 }
 
+/// How many paths a single Glob call returns at most: "Results are sorted by
+/// modification time and capped at 100 files. If the cap is hit, Claude sees a
+/// truncation flag in the result and can narrow the pattern."
+/// (tools-reference, "Glob patterns and results".)
+///
+/// This is the tool's behaviour, not a default a caller may raise. The cap is
+/// the only thing between `**/*.ts` on a monorepo and a context window spent
+/// listing paths, so a larger `max_results` is clamped DOWN to it rather than
+/// honoured -- the model narrows the pattern instead, which is what the
+/// truncation note in the result asks it to do.
+pub const max_files_returned: usize = 100;
+
+/// `max_results` as `glob` actually applies it: never more than
+/// `max_files_returned`, never fewer than one path.
+///
+/// The clamp is one-sided on purpose. A SMALLER request still narrows -- a
+/// model that asks for the 10 newest matches gets 10 -- while a bigger one,
+/// including the dispatcher's own default, lands on the documented cap. Zero
+/// reads as "unset", not as "return nothing", since a tool call that asks for
+/// no results is a parse artefact rather than a question.
+pub fn effectiveMaxResults(requested: usize) usize {
+    return @min(max_files_returned, @max(@as(usize, 1), requested));
+}
+
+test "effectiveMaxResults clamps a request above the documented cap" {
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(200));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(5000));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(101));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(std.math.maxInt(usize)));
+}
+
+test "effectiveMaxResults leaves a narrower request alone" {
+    try testing.expectEqual(@as(usize, 1), effectiveMaxResults(1));
+    try testing.expectEqual(@as(usize, 10), effectiveMaxResults(10));
+    try testing.expectEqual(@as(usize, 99), effectiveMaxResults(99));
+    try testing.expectEqual(@as(usize, 100), effectiveMaxResults(100));
+}
+
+test "effectiveMaxResults reads zero as unset rather than as no results" {
+    try testing.expectEqual(@as(usize, 1), effectiveMaxResults(0));
+}
+
 /// Result of splitting a pattern into a search-root and a relative
 /// glob. Both slices point into the input pattern (no allocation).
 pub const GlobBaseSplit = struct {
@@ -753,6 +795,117 @@ test "glob dot path short-circuits the validation check" {
     try testing.expect(std.mem.indexOf(u8, result, "directory does not exist") == null);
 }
 
+/// Write `count` files named `cap-NNN.txt` into `dir`, each stamped one second
+/// newer than the last, so `cap-000.txt` is the oldest match and
+/// `cap-{count-1}.txt` the newest.
+///
+/// The mtimes are set explicitly rather than left to the write order: 120
+/// files land inside the same filesystem timestamp tick often enough that a
+/// test relying on write order would assert a tie-break, not an ordering.
+fn writeMtimeLadder(dir: std.Io.Dir, count: usize) !void {
+    const base_ns: i128 = clock.nowNanos() - @as(i128, @intCast(count + 1)) * std.time.ns_per_s;
+    for (0..count) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "cap-{d:0>3}.txt", .{i});
+        try dir.writeFile(rt.io, .{ .sub_path = name, .data = "x\n" });
+
+        const stamp_ns = base_ns + @as(i128, @intCast(i)) * std.time.ns_per_s;
+        const file = try dir.openFile(rt.io, name, .{ .mode = .read_write });
+        defer file.close(rt.io);
+        file.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(stamp_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(stamp_ns) } },
+        }) catch return error.SkipZigTest;
+    }
+}
+
+test "glob caps the result at 100 paths when the caller asks for more" {
+    // The documented cap, end to end through `glob` rather than through
+    // `sortByMtimeAndClip`: the dispatcher hands Glob 200 when the model names
+    // no `max_results`, and before the clamp all 120 matches were named in the
+    // tool_result -- a monorepo-wide pattern spending a context window on
+    // paths, which is the one outcome the cap exists to prevent.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try writeMtimeLadder(tmp.dir, 120);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 200);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\", max_results=200) returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, max_files_returned), std.mem.count(u8, result, "cap-"));
+
+    // The 100 that survive are the NEWEST 100, not the first 100 the engine
+    // happened to walk: clipping has to stay downstream of the mtime sort.
+    try testing.expect(std.mem.indexOf(u8, result, "cap-119.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-020.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-019.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-000.txt") == null);
+
+    // The truncation flag the docs promise, so the model knows to narrow the
+    // pattern instead of believing it saw every match.
+    try testing.expect(std.mem.indexOf(u8, result, "Found 120 matching files (showing top 100") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "20 more files truncated") != null);
+}
+
+test "glob still honours a max_results below the cap" {
+    // The clamp is one-sided: a model that asks for the 10 newest matches gets
+    // 10. Clamping both ways would turn the cap into a floor and make
+    // `max_results` useless for exactly the large codebases its own schema
+    // description points at.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 40, not 120: the in-process walker stops collecting at `max_results * 8`
+    // candidates, so a larger tree would make the total in the header -- and
+    // therefore which files reach the mtime sort at all -- depend on which
+    // engine answered. 40 fits inside the budget either way.
+    try writeMtimeLadder(tmp.dir, 40);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 10);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\", max_results=10) returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, 10), std.mem.count(u8, result, "cap-"));
+    try testing.expect(std.mem.indexOf(u8, result, "cap-039.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-030.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "cap-029.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "30 more files truncated") != null);
+}
+
+test "glob returns every match when fewer than the cap exist" {
+    // The other side of the clamp: it bounds the result, it does not pad or
+    // reshape one. A 3-file repo still gets the no-truncation header.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try writeMtimeLadder(tmp.dir, 3);
+
+    const result = try glob(testing.allocator, cwd, "cap-*.txt", ".", 200);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"cap-*.txt\") over 3 files returned:\n[{s}]\n", .{result});
+
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, result, "cap-"));
+    try testing.expect(std.mem.indexOf(u8, result, "files truncated") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "showing top") == null);
+}
+
 /// A field of a Glob call carried a NUL byte, so the call never ran.
 ///
 /// Documented behaviour (tools-reference, "Glob permission and input
@@ -807,6 +960,12 @@ fn escapeNulls(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
 }
 
 pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, search_path: []const u8, max_results: usize) ![]u8 {
+    // The documented 100-file cap is applied HERE, once, so that every engine
+    // below it -- ripgrep and the in-process walker -- and the mtime sort that
+    // decides which 100 survive all see the same bound. A caller's larger
+    // number cannot get past this line.
+    const limit = effectiveMaxResults(max_results);
+
     // Refuse a NUL in either field FIRST -- before tilde expansion, before
     // `extractGlobBaseDirectory`, before the search-path stat. Every one of
     // those steps would otherwise either swallow the byte (the split cuts the
@@ -954,7 +1113,7 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
             cwd,
             effective_pattern,
             effective_search_path,
-            max_results,
+            limit,
             respect_ignore,
         ),
         else => return err,
@@ -997,7 +1156,7 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // modification time". Without the sort, the model would see
     // whatever order rg emitted, which for large result sets is
     // rarely the most useful first-N.
-    return try sortByMtimeAndClip(allocator, cwd, effective_listing, @max(@as(usize, 1), max_results));
+    return try sortByMtimeAndClip(allocator, cwd, effective_listing, limit);
 }
 
 /// Drop the lines of a `rg --files` listing that git's ignore rules match.
@@ -1072,7 +1231,7 @@ fn globWithoutRipgrep(
         .root_abs = root_abs,
         .display_root = effective_search_path,
         .pattern = effective_pattern,
-        .max_results = @max(@as(usize, 1), max_results),
+        .max_results = effectiveMaxResults(max_results),
         // ripgrep roots its `--glob` matcher at the directory it was invoked
         // in, so a candidate under an absolute search path is matched with
         // that prefix stripped. Without this, `Glob("src/*.js", "/abs/src")`
@@ -1089,7 +1248,7 @@ fn globWithoutRipgrep(
         return std.fmt.allocPrint(allocator, "no matches found\n{s}", .{search_fallback.engine_note});
     }
 
-    const sorted = try sortByMtimeAndClip(allocator, cwd, listing, @max(@as(usize, 1), max_results));
+    const sorted = try sortByMtimeAndClip(allocator, cwd, listing, effectiveMaxResults(max_results));
     defer allocator.free(sorted);
     return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ sorted, search_fallback.engine_note });
 }

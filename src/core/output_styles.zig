@@ -3,6 +3,7 @@ const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
 const plugins_mod = @import("plugins.zig");
+const parse_helpers = @import("parse_helpers.zig");
 
 pub const StyleScope = enum {
     builtin,
@@ -44,8 +45,10 @@ const BuiltinStyle = struct {
     description: []const u8,
     prompt: []const u8,
     /// styles-onboarding-01: keep the base coding section for this builtin.
-    /// `default` keeps it (base behavior); Explanatory/Learning keep it (they
-    /// layer on top); Investigative is a tone overlay so it keeps it too.
+    /// `Default` keeps it (base behavior); every other built-in keeps it too,
+    /// per output-styles, "Built-in output styles": "Each of the four other
+    /// built-in styles keeps those instructions and adds its own."
+    /// Investigative is a zcode-native tone overlay, so it keeps it as well.
     keep_coding_instructions: bool = true,
 };
 
@@ -66,14 +69,91 @@ const EXPLANATORY_FEATURE_PROMPT =
     \\These insights should be included in the conversation, not in the codebase. You should generally focus on interesting insights that are specific to the codebase or the code you just wrote, rather than general programming concepts.
 ;
 
+// ── bench-r27: the documented built-in roster, in its documented spelling ──
+//
+// output-styles, "Built-in output styles": "Claude Code starts in the
+// **Default** style ... Each of the four other built-in styles keeps those
+// instructions and adds its own", and the table names those four: Proactive,
+// Concise, Explanatory, Learning. Two of them were simply missing from this
+// table, so `/output-style concise` -- the example the docs give for the
+// command -- answered "output style not found: concise".
+//
+// The NAMES are capitalised because the name is also what gets written to a
+// settings file, and output-styles, "Change your output style" is explicit
+// about the spelling there: "In the `outputStyle` field, match the letter case
+// of the style's name, such as `Proactive`, `Concise`, `Explanatory`, or
+// `Learning`. The `/output-style` command ignores case." So the argument is
+// matched case-insensitively (`findByName`) and the style's own `name` is what
+// gets RECORDED -- `/output-style concise` saves `Concise`.
+//
+// The two new bodies are zcode's own prose for the documented behaviour, not
+// the reference's instruction text, which is not public.
 const builtin_styles = [_]BuiltinStyle{
     .{
-        .name = "default",
+        .name = "Default",
         .description = "Default concise execution-first coding-agent style.",
         .prompt = "",
     },
     .{
-        .name = "explanatory",
+        // "Responses lead with the result and leave out preamble, narration,
+        // and recaps" -- with two documented exceptions that are the reason
+        // the body spells them out rather than just saying "be brief": a style
+        // that clips an error report or a destructive-action confirmation is
+        // withholding what the user needs in order to act safely.
+        .name = "Concise",
+        .description = "Responses lead with the result and leave out preamble, narration and recaps.",
+        .prompt =
+        \\Output style: Concise.
+        \\
+        \\Open each response with the outcome: what you did, or what the answer
+        \\is. Leave out the lead-in, the step-by-step narration of work the user
+        \\can already see, and the closing recap. A simple question gets one to
+        \\three sentences.
+        \\
+        \\Do the engineering work in full. Brevity governs what you say about
+        \\the work, never how carefully you do it.
+        \\
+        \\Write at full length wherever shortening would cost the user
+        \\something:
+        \\
+        \\- Anything they asked to have explained or expanded. A request for
+        \\  detail overrides this style for that answer.
+        \\- Anything they need in order to act safely. Error text, failing test
+        \\  output, security warnings and the confirmation you ask for before a
+        \\  destructive action keep their complete content.
+        ,
+    },
+    .{
+        // "Claude starts work right away and makes reasonable assumptions
+        // rather than asking about routine decisions", plus the two things the
+        // docs attach to it: the in-conversation check before destructive or
+        // shared-system work, and the warning that this style is NOT a
+        // permission mode.
+        .name = "Proactive",
+        .description = "Start work immediately and assume the routine decisions instead of asking.",
+        .prompt =
+        \\Output style: Proactive.
+        \\
+        \\Start implementing as soon as a task arrives. Settle routine decisions
+        \\yourself with a reasonable assumption, say in one line which
+        \\assumption you took, and keep going rather than stopping to ask. Do
+        \\not switch into plan mode unless a plan is what was asked for. Expect
+        \\to be redirected: a correction mid-task is the normal way this work
+        \\gets steered, not a failure.
+        \\
+        \\Check with the user in the conversation first, before you:
+        \\
+        \\- delete or overwrite data that is not trivially recoverable;
+        \\- change a system that is shared with others, or a production system.
+        \\
+        \\That check is an instruction in this style, not a permission prompt.
+        \\It sits on top of whatever the session's permission mode already asks
+        \\about: selecting this style changes nothing about which tool calls run
+        \\without approval.
+        ,
+    },
+    .{
+        .name = "Explanatory",
         .description = "zcode explains its implementation choices and the codebase's patterns.",
         .prompt =
         \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should provide educational insights about the codebase along the way.
@@ -84,7 +164,7 @@ const builtin_styles = [_]BuiltinStyle{
         ++ EXPLANATORY_FEATURE_PROMPT,
     },
     .{
-        .name = "learning",
+        .name = "Learning",
         .description = "zcode pauses and asks you to write small pieces of code for hands-on practice.",
         .prompt =
         \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should help users learn more about the codebase through hands-on practice and educational insights.
@@ -124,7 +204,10 @@ const builtin_styles = [_]BuiltinStyle{
         ++ EXPLANATORY_FEATURE_PROMPT,
     },
     .{
-        .name = "investigative",
+        // zcode-native, with no documented counterpart -- capitalised for
+        // consistency with the roster above, since the name is what a
+        // settings file records.
+        .name = "Investigative",
         .description = "Lead with evidence, distinguish confirmed findings from inference, and stay source-grounded.",
         .prompt =
         \\Output style: investigative.
@@ -310,6 +393,140 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []c
         try out.writer().writeByte('\n');
     }
     return out.toOwnedSlice();
+}
+
+/// bench-r27: record `canonical_name` as the project's selected output style in
+/// `<cwd>/.claude/settings.local.json`.
+///
+/// output-styles, "Change your output style": "The command and both menus save
+/// your choice to `.claude/settings.local.json` at the [local project level]",
+/// and the value to write is the style's own spelling -- "In the `outputStyle`
+/// field, match the letter case of the style's name". So the caller passes the
+/// `name` off a resolved `OutputStyle`, never the user's argument: the command
+/// "ignores case" on input and is exact on output. `<cwd>/.claude` is the same
+/// local-settings location `config_parse` READS `outputStyle` from, so the
+/// choice survives into the next session.
+///
+/// This is a MERGE, not a write, and for the same reason
+/// `permission_grant_store.appendAllowRule` is: that file is where a repository
+/// keeps its `permissions.deny` and `permissions.ask` lists, so a
+/// read-modify-write that lost a key would turn a cosmetic style switch into a
+/// privilege escalation. Every other key, top-level or nested, is copied
+/// forward as the same JSON node and re-serialized; only `outputStyle` is
+/// touched.
+///
+/// Which is why a file that exists and does not read as a JSON **object** is
+/// refused with `error.UnreadableSettings` and left exactly as it was. Copying
+/// a key forward requires having read it, and a trailing comma or a half-saved
+/// file means none of them can be read -- there is nothing to copy and the
+/// merge has no safe result. Writing a fresh root holding only `outputStyle`
+/// would be precisely the escalation above. An empty (or whitespace-only) file
+/// has no keys to lose and is not refused.
+pub fn persistLocalSelection(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    canonical_name: []const u8,
+) !void {
+    if (cwd.len == 0) return error.NoWorkspace;
+
+    const dir_path = try std.fs.path.join(allocator, &.{ cwd, ".claude" });
+    defer allocator.free(dir_path);
+    const settings_path = try std.fs.path.join(allocator, &.{ dir_path, "settings.local.json" });
+    defer allocator.free(settings_path);
+
+    try std.Io.Dir.cwd().createDirPath(rt.io, dir_path);
+
+    const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => try allocator.dupe(u8, ""),
+        else => return err,
+    };
+    defer allocator.free(existing);
+
+    var parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed) |*p| p.deinit();
+    const body = std.mem.trim(u8, parse_helpers.stripBom(existing), " \t\r\n");
+    if (body.len > 0) {
+        parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, body) catch
+            return error.UnreadableSettings;
+        if (parsed.?.value != .object) return error.UnreadableSettings;
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
+    // Rebuilt rather than mutated in place: a value copy of a parsed
+    // ObjectMap desyncs its `entries` pointer on the next realloc (CLAUDE.md,
+    // "File ObjectMap.put after parse").
+    var root_map: std.json.ObjectMap = .empty;
+    if (parsed) |p| {
+        var it = p.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, "outputStyle")) continue;
+            try root_map.put(sa, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    try root_map.put(sa, "outputStyle", .{ .string = try sa.dupe(u8, canonical_name) });
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try std.json.Stringify.value(std.json.Value{ .object = root_map }, .{ .whitespace = .indent_2 }, out.writer());
+    try out.writer().writeByte('\n');
+
+    try writeFileAtomic(allocator, settings_path, out.items());
+}
+
+fn writeFileAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
+    defer allocator.free(tmp_path);
+    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
+
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, bytes);
+        file.sync(rt.io) catch {};
+    }
+
+    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+}
+
+/// bench-r27: the whole of `/output-style <name>` that is not front-end
+/// specific -- resolve the name, hand back the style's canonical spelling, and
+/// record it locally. Both front ends call this so there is one behaviour:
+/// "The command and both menus save your choice."
+///
+/// Returns null when nothing matches `raw_name`, which is the caller's cue to
+/// report the miss; a resolved style is returned by value and the caller owns
+/// it. `save_error` carries a persistence failure instead of aborting: the
+/// switch itself already took effect in the session, so a read-only checkout
+/// costs the user the *persistence* of the choice and not the choice.
+pub const Selection = struct {
+    style: OutputStyle,
+    save_error: ?anyerror,
+
+    pub fn deinit(self: *Selection, allocator: std.mem.Allocator) void {
+        self.style.deinit(allocator);
+    }
+};
+
+pub fn select(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []const u8) !?Selection {
+    var style = (try findByName(allocator, cwd, raw_name)) orelse return null;
+    errdefer style.deinit(allocator);
+
+    var save_error: ?anyerror = null;
+    persistLocalSelection(allocator, cwd, style.name) catch |err| {
+        std.log.warn(
+            "output styles: could not save the selected style to .claude/settings.local.json: {s}",
+            .{@errorName(err)},
+        );
+        save_error = err;
+    };
+
+    return .{ .style = style, .save_error = save_error };
 }
 
 fn appendBuiltinStyles(allocator: std.mem.Allocator, out: *std.array_list.Managed(OutputStyle)) !void {
@@ -538,11 +755,248 @@ test "list includes builtin output styles" {
     var found_default = false;
     var found_investigative = false;
     for (styles) |style| {
-        if (std.mem.eql(u8, style.name, "default")) found_default = true;
-        if (std.mem.eql(u8, style.name, "investigative")) found_investigative = true;
+        if (std.mem.eql(u8, style.name, "Default")) found_default = true;
+        if (std.mem.eql(u8, style.name, "Investigative")) found_investigative = true;
     }
     try testing.expect(found_default);
     try testing.expect(found_investigative);
+}
+
+// ── bench-r27: the documented built-in roster ──────────────────────────────
+//
+// output-styles, "Built-in output styles": Default plus four others --
+// Proactive, Concise, Explanatory, Learning. Two were missing outright, which
+// is why `/output-style concise` -- the example the docs give for the command
+// -- could not resolve.
+
+test "bench-r27: every documented built-in style resolves, in its documented spelling" {
+    const wanted = [_][]const u8{ "Default", "Proactive", "Concise", "Explanatory", "Learning" };
+    for (wanted) |name| {
+        var style = (try findByName(testing.allocator, ".", name)) orelse {
+            std.debug.print("missing built-in output style: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        };
+        defer style.deinit(testing.allocator);
+        // The spelling the table carries IS the documented one, byte for byte:
+        // it is what a settings file records, and "In the `outputStyle` field,
+        // match the letter case of the style's name".
+        try testing.expectEqualStrings(name, style.name);
+        try testing.expectEqual(StyleScope.builtin, style.scope);
+        // "Each of the four other built-in styles keeps those instructions and
+        // adds its own", so no built-in replaces the base coding section.
+        try testing.expect(style.keep_coding_instructions);
+    }
+}
+
+test "bench-r27: a lower-case argument resolves to the canonical spelling" {
+    // "The `/output-style` command ignores case" -- but the name that comes
+    // back (and therefore the name that gets recorded) is the style's own.
+    const inputs = [_][]const u8{ "concise", "CONCISE", "cOnCiSe" };
+    for (inputs) |raw| {
+        var style = (try findByName(testing.allocator, ".", raw)).?;
+        defer style.deinit(testing.allocator);
+        try testing.expectEqualStrings("Concise", style.name);
+    }
+
+    var proactive = (try findByName(testing.allocator, ".", "proactive")).?;
+    defer proactive.deinit(testing.allocator);
+    try testing.expectEqualStrings("Proactive", proactive.name);
+}
+
+test "bench-r27: the Concise style instructs brevity without clipping what the user needs" {
+    var style = (try findByName(testing.allocator, ".", "concise")).?;
+    defer style.deinit(testing.allocator);
+
+    // "Responses lead with the result and leave out preamble, narration, and
+    // recaps", and a simple question gets "one to three sentences".
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "outcome") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "three sentences") != null);
+    // The two documented exceptions. A style that clipped an error report or a
+    // destructive-action confirmation would be withholding what the user needs
+    // in order to act safely, which is the one thing brevity may not cost.
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "act safely") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "destructive") != null);
+}
+
+test "bench-r27: the Proactive style keeps its check-in and is not a permission mode" {
+    var style = (try findByName(testing.allocator, ".", "proactive")).?;
+    defer style.deinit(testing.allocator);
+
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "assumption") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "plan mode") != null);
+    // "The style's instructions also tell Claude to check with you in the
+    // conversation before an action that deletes data or changes a shared or
+    // production system."
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "production") != null);
+    // "Switching to the Proactive style doesn't change your permission mode."
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "permission mode") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "not a permission prompt") != null);
+}
+
+// ── bench-r27: persisting the selection ────────────────────────────────────
+
+test "bench-r27: select records the canonical name in local settings" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The argument is lower case; what gets stored is `Concise`.
+    var selection = (try select(alloc, cwd, "concise")).?;
+    defer selection.deinit(alloc);
+    try testing.expectEqualStrings("Concise", selection.style.name);
+    try testing.expect(selection.save_error == null);
+
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("Concise", parsed.value.object.get("outputStyle").?.string);
+}
+
+test "bench-r27: select reports a name that matches nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try testing.expect((try select(alloc, cwd, "zzz-no-such-style")) == null);
+
+    // And nothing was written: a miss must not leave a settings file behind
+    // naming a style that does not exist.
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(1024)),
+    );
+}
+
+test "bench-r27: persistLocalSelection keeps every other settings key, deny rules included" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.local.json",
+        .data =
+        \\{
+        \\  "outputStyle": "Learning",
+        \\  "permissions": { "deny": ["Bash(rm:*)"], "allow": ["Bash(git status)"] },
+        \\  "env": { "BENCH_R27": "1" }
+        \\}
+        ,
+    });
+
+    try persistLocalSelection(alloc, cwd, "Explanatory");
+
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+
+    // The one key asked about changed...
+    try testing.expectEqualStrings("Explanatory", root.get("outputStyle").?.string);
+    // ...and nothing else did. A style switch that dropped a `deny` rule would
+    // turn a cosmetic change into a privilege escalation.
+    const perms = root.get("permissions").?.object;
+    try testing.expectEqualStrings("Bash(rm:*)", perms.get("deny").?.array.items[0].string);
+    try testing.expectEqualStrings("Bash(git status)", perms.get("allow").?.array.items[0].string);
+    try testing.expectEqualStrings("1", root.get("env").?.object.get("BENCH_R27").?.string);
+}
+
+test "bench-r27: persistLocalSelection refuses a settings file it cannot read" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const malformed = "{ \"permissions\": { \"deny\": [\"Bash(rm:*)\"], } }\n";
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = malformed });
+
+    try testing.expectError(error.UnreadableSettings, persistLocalSelection(alloc, cwd, "Concise"));
+
+    // Left byte-for-byte alone: the deny rule in there cannot be copied
+    // forward if it cannot be parsed, so the merge has no safe result and the
+    // file is not rewritten.
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    try testing.expectEqualStrings(malformed, body);
+
+    // The selection still resolves and still reports the failure to save,
+    // rather than reading as "the style does not exist".
+    var selection = (try select(alloc, cwd, "concise")).?;
+    defer selection.deinit(alloc);
+    try testing.expectEqualStrings("Concise", selection.style.name);
+    try testing.expectEqual(@as(?anyerror, error.UnreadableSettings), selection.save_error);
+}
+
+test "bench-r27: persistLocalSelection writes into an empty settings file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Nothing to lose -> not refused, unlike the malformed case above.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = "  \n" });
+
+    try persistLocalSelection(alloc, cwd, "Proactive");
+
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"outputStyle\": \"Proactive\"") != null);
+}
+
+test "bench-r27: a custom style selected by name is recorded under its own spelling" {
+    // The command is not built-in-only: a workspace style resolves the same
+    // way, and what gets written is the style's `name`, not the argument.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.claude/output-styles");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/output-styles/diagrams-first.md",
+        .data = "---\n" ++
+            "name: Diagrams first\n" ++
+            "description: Lead every explanation with a diagram\n" ++
+            "keep-coding-instructions: true\n" ++
+            "---\n\nStart with a diagram.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "repo");
+    defer alloc.free(cwd);
+
+    var selection = (try select(alloc, cwd, "diagrams FIRST")).?;
+    defer selection.deinit(alloc);
+    try testing.expectEqualStrings("Diagrams first", selection.style.name);
+    try testing.expect(selection.save_error == null);
+
+    const path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"outputStyle\": \"Diagrams first\"") != null);
 }
 
 test "workspace output style overrides builtin" {
@@ -1023,8 +1477,9 @@ test "styles-onboarding-02: no plugin styles -> resolve honors the configured na
     // No forced plugin style -> null.
     try testing.expect((try forcedPluginStyle(alloc, cwd)) == null);
 
-    // resolve still honors the requested builtin name.
+    // resolve still honors the requested builtin name, case-insensitively,
+    // and hands back the style's own canonical spelling.
     var resolved = try resolve(alloc, cwd, "explanatory");
     defer resolved.deinit(alloc);
-    try testing.expectEqualStrings("explanatory", resolved.name);
+    try testing.expectEqualStrings("Explanatory", resolved.name);
 }

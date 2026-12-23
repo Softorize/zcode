@@ -242,9 +242,89 @@ fn signalCommandGroup(pid: i32, sig: std.posix.SIG) bool {
     return true;
 }
 
-/// SIGTERM every `run_in_background` command still tracked, without waiting.
+/// How `signalUntilGone` repeats a signal: this many sends at most, this far
+/// apart.
+const resend_passes: usize = 6;
+const resend_gap_ns: u64 = 4 * std.time.ns_per_ms;
+
+/// Send `sig` to every group in `pids` until it has no members left, a bounded
+/// number of times. Entries are zeroed as their groups empty.
 ///
-/// Async-signal-safe (atomic loads plus `getpgid`/`kill`), so this is what the
+/// One `kill(-pgid, sig)` is not enough, because it can miss a process that is
+/// being forked: on macOS the kernel's walk of the group can pass it by, and on
+/// Linux a libc that blocks signals around `fork` lets the parent finish the
+/// fork with the signal still pending, which a child does not inherit. The
+/// wrapper leading the group dies of the signal, `leadsOwnGroup` then refuses
+/// any later attempt, and the child runs for ever under pid 1.
+///
+/// Freezing the group with SIGSTOP first, so that one send would do, was tried
+/// and lost MORE groups on Linux: a parent frozen inside that blocked window
+/// completes its fork on SIGCONT, after the signal has been and gone.
+///
+/// Async-signal-safe: `kill` and `nanosleep`. Bounded in total, not per group,
+/// and it returns as soon as every group is empty.
+fn signalUntilGone(pids: *[max_adopted]i32, sig: std.posix.SIG) void {
+    var pass: usize = 0;
+    while (pass < resend_passes) : (pass += 1) {
+        if (pass > 0) sleepNs(resend_gap_ns);
+        var any_alive = false;
+        for (pids) |*pid| {
+            if (pid.* == 0) continue;
+            if (!groupHasMembers(pid.*)) {
+                pid.* = 0;
+                continue;
+            }
+            any_alive = true;
+            signalKnownGroup(pid.*, sig);
+        }
+        if (!any_alive) return;
+    }
+}
+
+/// SIGTERM, once, the process group of every pid in `pids`, zeroing the entries
+/// it will not aim at. Returns how many groups were signalled.
+fn terminateGroups(pids: *[max_adopted]i32) u32 {
+    var aimed: u32 = 0;
+    for (pids) |*pid| {
+        if (pid.* == 0) continue;
+        if (signalCommandGroup(pid.*, std.posix.SIG.TERM)) aimed += 1 else pid.* = 0;
+    }
+    return aimed;
+}
+
+/// Signal a group this sweep has ALREADY proved it owns, without asking
+/// `leadsOwnGroup` again: the leader may have died since, and the members it
+/// left behind are exactly who the signal is for. Sound only for a group seen
+/// alive moments ago, because a pid is not reissued while a group of that
+/// number still has members.
+fn signalKnownGroup(pid: i32, sig: std.posix.SIG) void {
+    if (pid <= 0 or isSelf(pid)) return;
+    std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), sig) catch {};
+}
+
+/// Does process group `pgid` still have a member? The leader exiting does not
+/// make this false, which is the difference from `pidAlive`.
+fn groupHasMembers(pgid: i32) bool {
+    if (pgid <= 0) return false;
+    std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+fn adoptedSnapshot() [max_adopted]i32 {
+    var pids: [max_adopted]i32 = @splat(0);
+    for (&adopted, &pids) |*slot, *pid| pid.* = slot.load(.acquire);
+    return pids;
+}
+
+/// SIGTERM every `run_in_background` command still tracked, resending for a few
+/// milliseconds to whatever is left (see `signalUntilGone`). It does not wait
+/// out a graceful shutdown. The resend is for this path only: the process is
+/// about to exit, so nothing else will ever stop a child the first send missed.
+///
+/// Async-signal-safe (see `signalUntilGone`), so this is what the
 /// SIGINT/SIGTERM/SIGHUP/SIGQUIT handler in `main.zig` calls. Deliberately
 /// does NOT clear the slots of the commands it signals: a signal handler exits
 /// the process straight afterwards, and a non-handler caller wants
@@ -255,11 +335,10 @@ fn signalCommandGroup(pid: i32, sig: std.posix.SIG) bool {
 /// reissued to somebody else.
 pub fn killAdoptedGroups() void {
     pruneDead();
-    for (&adopted) |*slot| {
-        const pid = slot.load(.acquire);
-        if (pid == 0) continue;
-        _ = signalCommandGroup(pid, std.posix.SIG.TERM);
-    }
+    var pids = adoptedSnapshot();
+    if (terminateGroups(&pids) == 0) return;
+    sleepNs(resend_gap_ns);
+    signalUntilGone(&pids, std.posix.SIG.TERM);
 }
 
 /// Stop every `run_in_background` command still tracked: SIGTERM the group,
@@ -276,20 +355,12 @@ pub fn stopAdopted() u32 {
     // whether the pids in the table were still the commands they were
     // registered for.
     pruneDead();
-    var stopped: u32 = 0;
-    for (&adopted) |*slot| {
-        const pid = slot.load(.acquire);
-        if (pid == 0) continue;
-        // A slot this will not aim at -- this process, its own group, or a pid
-        // that no longer leads a group of its own -- is not a command this can
-        // stop, and counting it would spend the whole grace period polling a
-        // process that is alive by definition. Drop it instead.
-        if (!signalCommandGroup(pid, std.posix.SIG.TERM)) {
-            _ = slot.cmpxchgStrong(pid, 0, .acq_rel, .acquire);
-            continue;
-        }
-        stopped += 1;
-    }
+    // A slot `terminateGroups` will not aim at -- this process, its own group,
+    // or a pid that no longer leads a group of its own -- comes back zeroed. It
+    // is not a command this can stop, and counting it would spend the whole
+    // grace period polling a process that is alive by definition.
+    var pids = adoptedSnapshot();
+    const stopped = terminateGroups(&pids);
     if (stopped == 0) {
         for (&adopted) |*slot| slot.store(0, .release);
         return 0;
@@ -305,22 +376,25 @@ pub fn stopAdopted() u32 {
     // has returned, and nothing there may depend on `rt.io` still being a
     // working `std.Io` -- a cleanup that hangs is worse than the orphan it
     // was cleaning up.
+    //
+    // By GROUP, not by the wrapper's pid: the wrapper is a plain `/bin/sh` that
+    // dies of the SIGTERM at once, and asking about it alone skipped the
+    // SIGKILL for a grandchild that ignored the signal. A group seen empty is
+    // dropped on the spot so its number is never aimed at again.
     var waited: usize = 0;
     while (waited < grace_polls) : (waited += 1) {
         var any_alive = false;
-        for (&adopted) |*slot| {
-            const pid = slot.load(.acquire);
-            if (pid != 0 and pidAlive(pid)) any_alive = true;
+        for (&pids) |*pid| {
+            if (pid.* == 0) continue;
+            if (groupHasMembers(pid.*)) any_alive = true else pid.* = 0;
         }
         if (!any_alive) break;
         sleepNs(grace_poll_ns);
     }
-    for (&adopted) |*slot| {
-        const pid = slot.swap(0, .acq_rel);
-        if (pid == 0) continue;
-        if (!pidAlive(pid)) continue;
-        _ = signalCommandGroup(pid, std.posix.SIG.KILL);
-    }
+    signalUntilGone(&pids, std.posix.SIG.KILL);
+    // Released only now, so a signal landing during the grace period above
+    // still finds these commands in the registry.
+    for (&adopted) |*slot| slot.store(0, .release);
     return stopped;
 }
 
@@ -1425,10 +1499,72 @@ test "bench-r22: the signal-handler sweep reaches a background command's group" 
     try testing.expect(adopt(pid));
 
     // `killAdoptedGroups` is what `main.zig`'s SIGINT/SIGTERM/SIGHUP/SIGQUIT
-    // handler calls, so it must be a plain SIGTERM to the group with no
-    // allocation, no clock and no waiting. The sweep is what the handler can
+    // handler calls, so it must be async-signal-safe: no allocation,
+    // no `rt.io` clock and no waiting for the command to exit. The sweep is what the handler can
     // afford; the escalation belongs to `stopAdopted`.
     killAdoptedGroups();
+    try testing.expect(awaitGroupGone(pgid, 150));
+}
+
+/// Start `script` under a wrapper that leads its own group, the shape
+/// `task.spawnDetachedScript` leaves behind, and wait for it to touch `ready`.
+fn startScriptGroupForTest(tmp: *testing.TmpDir, script: []const u8) !i32 {
+    const rt_mod = @import("zcode_runtime");
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, tmp);
+    defer testing.allocator.free(dir);
+    tmp.dir.deleteFile(rt_mod.io, "ready") catch {};
+    try tmp.dir.writeFile(rt_mod.io, .{ .sub_path = "job.sh", .data = script });
+    const launch = "if command -v setsid >/dev/null 2>&1; then setsid /bin/sh job.sh >/dev/null 2>&1 & echo $!; " ++
+        "else set -m; /bin/sh job.sh >/dev/null 2>&1 & echo $!; fi";
+    const result = try std.process.run(testing.allocator, rt_mod.io, .{
+        .argv = &.{ "/bin/sh", "-c", launch },
+        .cwd = .{ .path = dir },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    const pid = try std.fmt.parseInt(i32, std.mem.trim(u8, result.stdout, " \r\n"), 10);
+    errdefer killGroupForTest(pid);
+    if (!awaitGroupLeadership(pid, group_leadership_tries)) return error.FixtureCommandIsNotAGroupLeader;
+    var n: usize = 0;
+    while (n < 5000) : (n += 1) {
+        if (tmp.dir.access(rt_mod.io, "ready", .{})) |_| return pid else |_| sleepNs(std.time.ns_per_ms);
+    }
+    return error.FixtureNeverStarted;
+}
+
+test "the signal-handler sweep does not lose a child that is being forked" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A bounded chain of subshells, each forking the next, so the sweep almost
+    // always lands inside a fork. A single SIGTERM lost about 7% of these; the
+    // loop is what turns that into a test that fails without the resend.
+    var i: u64 = 0;
+    while (i < 60) : (i += 1) {
+        const pgid = try startScriptGroupForTest(&tmp, "f(){ [ $1 -gt 30 ] && exec sleep 20; (f $(($1+1)); :); }\n: > ready\nf 0\n:\n");
+        errdefer killGroupForTest(pgid);
+        try testing.expect(adopt(pgid));
+        sleepNs((i % 10) * std.time.ns_per_ms);
+        killAdoptedGroups();
+        try testing.expect(awaitGroupGone(pgid, 150));
+        resetForTest();
+    }
+}
+
+test "stopAdopted kills a grandchild that ignores SIGTERM after its wrapper is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pgid = try startScriptGroupForTest(&tmp, "/bin/sh -c 'trap \"\" TERM; : > ready; while :; do sleep 0.2; done'\n:\n");
+    errdefer killGroupForTest(pgid);
+    try testing.expect(adopt(pgid));
+    try testing.expectEqual(@as(u32, 1), stopAdopted());
     try testing.expect(awaitGroupGone(pgid, 150));
 }
 

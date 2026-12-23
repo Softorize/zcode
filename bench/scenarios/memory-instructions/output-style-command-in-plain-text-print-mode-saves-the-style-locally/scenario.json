@@ -1,0 +1,47 @@
+{
+  "id": "output-style-command-in-plain-text-print-mode-saves-the-style-locally",
+  "category": "memory-instructions",
+  "title": "/output-style in a plain-text non-interactive run selects a built-in style and records it in local settings",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#change-your-output-style",
+  "notes": "The print-text twin of output-style-command-in-print-mode-saves-the-style-locally. output-styles says the command 'also works in non-interactive mode and Agent SDK sessions', and non-interactive mode has more than one shape: the sibling scenario drives --output-format json, this one drives the DEFAULT text output. The two go down different code paths in zcode -- the json/stream-json transports route into sdk/headless.zig, while plain text keeps the legacy single-turn runner -- so a change landed on one of them passes the sibling and still sends /output-style to the model here, which is why both shapes are covered. Same observables as the sibling: the local settings file names the chosen style under its canonical spelling ('match the letter case of the style's name' there, while 'The /output-style command ignores case' on input), and the run spends no model request because the command is answered locally.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-text",
+    "prompt": "/output-style concise"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Unused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "outputStyle"
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "Concise"
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

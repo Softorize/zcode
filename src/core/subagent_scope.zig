@@ -132,6 +132,33 @@ pub fn spawnExceedsDepth(parent_depth: u8, max_depth: u8) bool {
     return @as(u16, parent_depth) + 1 > @as(u16, max_depth);
 }
 
+/// `CLAUDE_CODE_FORK_SUBAGENT`: the fork-mode switch. "Fork mode lets Claude
+/// start a fork on its own", and "Turn fork mode off: set
+/// `CLAUDE_CODE_FORK_SUBAGENT` to `0`".
+pub const FORK_SUBAGENT_ENV: []const u8 = "CLAUDE_CODE_FORK_SUBAGENT";
+
+/// Is fork mode on for this session?
+///
+/// "Fork mode is on by default", so an UNSET variable is on and only an
+/// explicitly falsy value turns it off -- `env.isDefinedFalsy`, the same
+/// on-by-default shape the other documented `=0` switches use. Being
+/// deliberate about the asymmetry: a value the documentation does not define
+/// (`CLAUDE_CODE_FORK_SUBAGENT=maybe`) leaves the default standing rather
+/// than switching a capability off on a typo, and the empty string is not a
+/// setting at all.
+///
+/// This is a switch on the MODE, not a depth and not a permission. The
+/// separate ways to stop a fork each keep their own reader: `"Agent(fork)"`
+/// in `permissions.deny` is a rule the permission store answers, the spawn
+/// depth ceiling is `maxSpawnDepthFromEnv`, and "a fork can't spawn further
+/// forks" is a flat rule on the spawning runtime. With the mode off, the
+/// Agent tool has no fork to launch, so the call is refused -- never
+/// downgraded to a fresh subagent, which would hand the model a child
+/// WITHOUT the conversation it asked to fork under the same tool call.
+pub fn forkSubagentEnabled() bool {
+    return !env.isDefinedFalsy(env.getenv(FORK_SUBAGENT_ENV));
+}
+
 /// `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`: "Disables the built-in Explore
 /// and Plan subagents."
 pub const DISABLE_EXPLORE_PLAN_ENV: []const u8 = "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS";
@@ -587,6 +614,28 @@ test "maxSpawnDepthFromEnv falls back to the documented default" {
     try testing.expectEqual(DEFAULT_MAX_SPAWN_DEPTH, maxSpawnDepthFromEnv());
     try env.setOverride(MAX_SPAWN_DEPTH_ENV, "0");
     try testing.expectEqual(DEFAULT_MAX_SPAWN_DEPTH, maxSpawnDepthFromEnv());
+}
+
+test "forkSubagentEnabled is on by default and off only when explicitly falsy" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // "Fork mode is on by default from Claude Code v2.1.302": unset is on.
+    try testing.expect(forkSubagentEnabled());
+
+    // "Turn fork mode off: set `CLAUDE_CODE_FORK_SUBAGENT` to `0`."
+    for ([_][]const u8{ "0", "false", "no", "off", " 0 ", "OFF" }) |falsy| {
+        try env.setOverride(FORK_SUBAGENT_ENV, falsy);
+        try testing.expect(!forkSubagentEnabled());
+    }
+
+    // Everything else leaves the documented default standing: a value the
+    // documentation does not define must not switch a capability off on a
+    // typo, and the empty string is not a setting at all.
+    for ([_][]const u8{ "1", "true", "yes", "on", "", "maybe", "zero" }) |not_falsy| {
+        try env.setOverride(FORK_SUBAGENT_ENV, not_falsy);
+        try testing.expect(forkSubagentEnabled());
+    }
 }
 
 test "parseMaxConcurrent takes any positive whole number and ignores the rest" {

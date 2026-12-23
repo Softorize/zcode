@@ -24,6 +24,7 @@ const wire_protocol = @import("../core/wire_protocol.zig");
 const types = @import("../core/types.zig");
 const std_io = @import("../core/std_io.zig");
 const backoff = @import("../core/backoff.zig");
+const env_mod = @import("../core/env.zig");
 const providers = @import("mod.zig");
 
 /// A loopback HTTP server that answers a scripted sequence of responses and
@@ -522,16 +523,16 @@ test "retry table: a server-supplied retry-after is obeyed and a hostile one is 
     // test must not pay for, and `adapterRetryDelayMs` is the single place
     // every adapter's loop now computes it.
     const retry_after_2s = [_]common.HeaderPair{.{ .name = "retry-after", .value = "2" }};
-    try testing.expectEqual(@as(u64, 2000), common.adapterRetryDelayMs(&retry_after_2s, 0));
+    try testing.expectEqual(@as(u64, 2000), common.adapterRetryDelayMs(&retry_after_2s, 0, null));
     // ...on every attempt, not just the first: the header outranks the whole
     // computed schedule, so it does not drift upward with the attempt count.
-    try testing.expectEqual(@as(u64, 2000), common.adapterRetryDelayMs(&retry_after_2s, 5));
+    try testing.expectEqual(@as(u64, 2000), common.adapterRetryDelayMs(&retry_after_2s, 5, null));
 
     // A day-long retry-after must not be able to park the turn.
     const hostile = [_]common.HeaderPair{.{ .name = "retry-after", .value = "86400" }};
     try testing.expectEqual(
         common.ADAPTER_RETRY_DELAY_CEILING_MS,
-        common.adapterRetryDelayMs(&hostile, 0),
+        common.adapterRetryDelayMs(&hostile, 0, null),
     );
 
     // With no timing header the client's own exponential schedule applies,
@@ -545,7 +546,7 @@ test "retry table: a server-supplied retry-after is obeyed and a hostile one is 
         const doubled = std.math.shl(u64, common.ADAPTER_RETRY_BASE_MS, @min(attempt, 20));
         const floor = @min(doubled, common.ADAPTER_RETRY_MAX_MS);
         const ceiling = floor + floor / backoff.JITTER_DIVISOR;
-        const got = common.adapterRetryDelayMs(&.{}, @intCast(attempt));
+        const got = common.adapterRetryDelayMs(&.{}, @intCast(attempt), null);
         if (got < floor or got > ceiling) {
             std.log.err("attempt {d}: {d}ms outside [{d}, {d}]", .{ attempt, got, floor, ceiling });
             return error.TestUnexpectedResult;
@@ -553,9 +554,58 @@ test "retry table: a server-supplied retry-after is obeyed and a hostile one is 
     }
     // And it really is exponential and really is capped -- not linear, not
     // unbounded. The doubling has to be visible past the jitter band.
-    try testing.expect(common.adapterRetryDelayMs(&.{}, 6) > common.adapterRetryDelayMs(&.{}, 0) * 8);
-    try testing.expect(common.adapterRetryDelayMs(&.{}, 30) <= common.ADAPTER_RETRY_MAX_MS * 5 / 4);
+    try testing.expect(common.adapterRetryDelayMs(&.{}, 6, null) > common.adapterRetryDelayMs(&.{}, 0, null) * 8);
+    try testing.expect(common.adapterRetryDelayMs(&.{}, 30, null) <= common.ADAPTER_RETRY_MAX_MS * 5 / 4);
     _ = &alloc;
+}
+
+test "retry table: an operator's 529 base reaches an adapter's own send loop" {
+    // Seven of the eight adapters retry `error.ServerOverloaded` inside their
+    // own `send` loop -- `shouldRetryHttpError` lists it as retriable and only
+    // `anthropic.zig` hands the first one straight up -- so on an openai /
+    // azure / gemini / groq / deepseek / openrouter / local backend THIS is
+    // the loop that rides out a capacity burst. An operator who sets
+    // CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS to 10s and still gets a
+    // retry ~100ms later has exactly the failure the variable exists to stop.
+    //
+    // Asserted on the computed wait rather than by sleeping: the wait is the
+    // one thing a test must not pay for, and `adapterRetryDelayMs` is the
+    // single place all eight loops compute it.
+    try env_mod.setOverride(backoff.OVERLOAD_BASE_DELAY_ENV, "10000");
+    defer env_mod.clearOverrides();
+
+    // A range, not an exact value: the computed wait is spread by up to +25%,
+    // and an exact assertion here would be asserting the jitter is absent.
+    const pinned = common.adapterRetryDelayMs(&.{}, 0, error.ServerOverloaded);
+    try testing.expect(pinned >= 10_000);
+    try testing.expect(pinned <= 10_000 + 10_000 / backoff.JITTER_DIVISOR);
+
+    // The pin is the base of a schedule, not a flat wait: it still doubles.
+    const second = common.adapterRetryDelayMs(&.{}, 1, error.ServerOverloaded);
+    try testing.expect(second >= 20_000);
+
+    // The top of the operator window (32s) is above this loop's own 30s cap,
+    // and a cap under the base would come back SHORTER than what was asked
+    // for. It must also stay under the single-wait ceiling.
+    try env_mod.setOverride(backoff.OVERLOAD_BASE_DELAY_ENV, "32000");
+    const top = common.adapterRetryDelayMs(&.{}, 0, error.ServerOverloaded);
+    try testing.expect(top >= backoff.OVERLOAD_BASE_DELAY_MAX_MS);
+    try testing.expect(top <= common.ADAPTER_RETRY_DELAY_CEILING_MS);
+
+    // Only the overload class moves. The variable is named for the 529, and a
+    // 500 or a transport fault is not what the operator slowed down.
+    for ([_]anyerror{ error.HttpTransport, error.ConnectionTimeout, error.RateLimited }) |other| {
+        const got = common.adapterRetryDelayMs(&.{}, 0, other);
+        try testing.expect(got <= common.ADAPTER_RETRY_BASE_MS + common.ADAPTER_RETRY_BASE_MS / backoff.JITTER_DIVISOR);
+    }
+
+    // And a server-supplied wait still outranks the pin: `retry-after` is an
+    // instruction, the pin is this client's own guess at one.
+    const retry_after_2s = [_]common.HeaderPair{.{ .name = "retry-after", .value = "2" }};
+    try testing.expectEqual(
+        @as(u64, 2000),
+        common.adapterRetryDelayMs(&retry_after_2s, 0, error.ServerOverloaded),
+    );
 }
 
 test "retry table: a stream that already produced output is never re-sent" {

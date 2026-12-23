@@ -137,7 +137,7 @@ pub const builtin_schemas = [_]types.ToolSchema{
     .{
         .name = "Glob",
         .description = desc.GLOB,
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \\\"undefined\\\" or \\\"null\\\" - simply omit it for the default behavior. Must be a valid directory path if provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Defaults to 200. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \\\"undefined\\\" or \\\"null\\\" - simply omit it for the default behavior. Must be a valid directory path if provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Results are capped at 100 regardless; a smaller value narrows further. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
         .usage_hint = desc.GLOB_USAGE,
         .is_read_only = true,
     },
@@ -467,7 +467,20 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // tools-23: `subagent_type` is the reference-exact field name; `agent`
         // stays a documented alias -- dispatch (agent.zig parseArgs) accepts
         // both.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or a custom name. \\\"fork\\\" forks yourself: background, your full context, always your model (a model override is ignored). Anything else, or omitted, starts a fresh general-purpose agent.\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override: model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run in a background thread; the result arrives as a task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Set to 'worktree' to run in an isolated git worktree. Excludes cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory. Excludes isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name, distinct from subagent_type; routes SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Child session mode: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word description of the task.\"}},\"required\":[\"prompt\"]}",
+        //
+        // tools-23 r2: the `fork` sentence used to begin "background, your
+        // full context", which is what the spawn path did when a fork was
+        // pinned to a background thread regardless. A fork now honours
+        // `run_in_background` like any other spawn, so that word told the
+        // model the opposite of the behaviour: it would leave the flag unset
+        // for a detached fork and then wait for a task notification where a
+        // `tool_result` now comes back on the same `tool_use`. The two
+        // refusals are named for the same reason -- a nested fork and a fork
+        // under `CLAUDE_CODE_FORK_SUBAGENT=0` both come back as an error
+        // result, and the model has no way to anticipate either from a
+        // description that lists only what a fork inherits. See
+        // `agent_runtime.spawnForkAgent` and the fork intercept above it.
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or a custom name. \\\"fork\\\" forks yourself: your full context, always your model (a model override is ignored), and run_in_background honoured exactly as on any other spawn. A fork cannot spawn a further fork -- that call comes back as an error, as does any fork while fork mode is turned off. Anything else, or omitted, starts a fresh general-purpose agent.\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override: model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run in a background thread; the result arrives as a task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Set to 'worktree' to run in an isolated git worktree. Excludes cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory. Excludes isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name, distinct from subagent_type; routes SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Child session mode: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word description of the task.\"}},\"required\":[\"prompt\"]}",
         .usage_hint = "Use to delegate independent subtasks to a sub-agent with isolated context. Good for: parallel exploration, separate verification, focused code review. Set run_in_background=true for async work. Do NOT use for trivially simple tasks. Never delegate understanding -- synthesize findings yourself.",
         .search_hint = "delegate a subtask to a sub-agent",
     },
@@ -2151,6 +2164,44 @@ test "bench-r15: the disclosure log is idempotent, bounded and copies its names"
 
 test "builtin schemas include expanded tool set" {
     try testing.expect(builtin_schemas.len >= 40);
+}
+
+test "tools-23: the Agent schema does not tell the model a fork is always background" {
+    // tools-23 r2. The schema is the only description of `subagent_type` the
+    // model ever sees, so a sentence it contradicts is worse than a missing
+    // one: "background" steered the model away from `run_in_background: true`
+    // for a detached fork, and towards waiting for a task notification where
+    // a foreground fork now answers with a `tool_result` on the same
+    // `tool_use`. `agent_runtime.spawnForkAgent` branches on the flag like
+    // every other spawn; this pins the prose to that behaviour.
+    var agent_schema: ?types.ToolSchema = null;
+    for (builtin_schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "Agent")) agent_schema = schema;
+    }
+    const schema = agent_schema orelse return error.AgentSchemaMissing;
+
+    // The claim, in the one sentence that describes a fork.
+    const fork_idx = std.mem.indexOf(u8, schema.json_schema, "forks yourself:") orelse
+        return error.ForkSentenceMissing;
+    const sentence_end = std.mem.indexOfScalarPos(u8, schema.json_schema, fork_idx, '.') orelse schema.json_schema.len;
+    const fork_sentence = schema.json_schema[fork_idx..sentence_end];
+
+    // The sentence names the FIELD, `run_in_background`, which of course
+    // contains the word -- so that mention is scrubbed before the word itself
+    // is looked for. What may not come back is a fork described as background
+    // in its own right.
+    const scrubbed = try std.mem.replaceOwned(u8, testing.allocator, fork_sentence, "run_in_background", "that flag");
+    defer testing.allocator.free(scrubbed);
+    try testing.expect(!std.mem.eql(u8, scrubbed, fork_sentence)); // the field is named at all
+    if (std.ascii.findIgnoreCase(scrubbed, "background") != null) {
+        std.debug.print("Agent schema still calls a fork background: {s}\n", .{fork_sentence});
+        return error.ForkDescribedAsBackground;
+    }
+
+    // And the two gates a fork call can come back refused by are named, so a
+    // refusal is not the first the model hears of either rule.
+    try testing.expect(std.mem.indexOf(u8, schema.json_schema, "cannot spawn a further fork") != null);
+    try testing.expect(std.ascii.findIgnoreCase(schema.json_schema, "fork mode is turned off") != null);
 }
 
 test "no file-mutating tool's prose offers Bash as a route around the edit path" {

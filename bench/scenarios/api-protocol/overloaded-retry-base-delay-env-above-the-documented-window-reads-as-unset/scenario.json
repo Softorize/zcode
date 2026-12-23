@@ -1,0 +1,54 @@
+{
+  "id": "overloaded-retry-base-delay-env-above-the-documented-window-reads-as-unset",
+  "category": "api-protocol",
+  "title": "A CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS above the documented window leaves the default backoff in place",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS: 'Give whole milliseconds from 500 to 32000 in plain digits; Claude Code treats any other value as unset.' The third arm of the pair that already covers a readable pin and a non-numeric value: a number OUTSIDE 500..32000 is also an 'any other value', so the typo this catches is a stray extra zero rather than a stray unit suffix. 320000 is a fat-fingered 32000; read as a pin at the top of the window it would make every 529 wait the 32 s cap, so the same single 529 must instead be retried at the default backoff and the run must finish quickly.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS": "320000"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded"
+      },
+      {
+        "type": "assistant",
+        "text": "Retried at the default backoff.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Retried at the default backoff."
+    },
+    {
+      "type": "request_count",
+      "min": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 6
+    }
+  ]
+}
