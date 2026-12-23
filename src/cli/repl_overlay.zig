@@ -2788,6 +2788,14 @@ const PickerKey = struct {
     chord: []const u8 = "",
 };
 
+/// Whether a CSI body (after `ESC [`) is a wheel step: true for up, false
+/// for down, null for anything else.
+fn wheelDirection(seq: []const u8) ?bool {
+    if (std.mem.startsWith(u8, seq, "<64;")) return true;
+    if (std.mem.startsWith(u8, seq, "<65;")) return false;
+    return null;
+}
+
 fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
     // A resize: the picker paints itself again at the new size.
     if (!repl_input.waitByteOrResize(fd)) return .{ .event = .none, .chord = "" };
@@ -2849,6 +2857,9 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
             }
 
             const final = seq[len - 1];
+            if (wheelDirection(seq[0..len])) |up| {
+                return if (up) .{ .event = .up, .chord = "up" } else .{ .event = .down, .chord = "down" };
+            }
             if (final == 'u') {
                 if (repl_input.parseKittyKeyPayload(seq[0 .. len - 1])) |key| {
                     const has_ctrl = (key.mods >= 5) and (((key.mods - 1) & 4) != 0);
@@ -3467,6 +3478,9 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
             }
 
             const final = seq[len - 1];
+            if (wheelDirection(seq[0..len])) |up| {
+                return if (up) .{ .event = .up, .chord = "up" } else .{ .event = .down, .chord = "down" };
+            }
             if (final == 'u') {
                 if (repl_input.parseKittyKeyPayload(seq[0 .. len - 1])) |key| {
                     const has_ctrl = (key.mods >= 5) and (((key.mods - 1) & 4) != 0);

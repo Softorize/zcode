@@ -346,6 +346,7 @@ pub fn runInteractive(
         .command = repl_commands.replCommandCallback,
         .approval_bridge = replApprovalBridgeCallback,
         .ask_user_bridge = replAskUserBridgeCallback,
+        .replay = replReplayCallback,
     };
 
     const git_branch = try detectGitBranch(allocator, cwd);
@@ -402,6 +403,67 @@ fn replCallback(
     _ = allocator;
     const runtime: *AgentRuntime = @ptrCast(@alignCast(ctx));
     return runtime.handlePromptWithModeAndReporter(prompt, reporter, mode);
+}
+
+/// `repl.Handler.replay`: the session's history, turn by turn. A tool turn is
+/// told through the callbacks a running call reports to, so it reads the way
+/// it did when it ran.
+fn replReplayCallback(ctx: *anyopaque, sink: repl.ReplaySink) void {
+    const runtime: *AgentRuntime = @ptrCast(@alignCast(ctx));
+    for (runtime.history.view()) |turn| switch (turn.role) {
+        .user => sink.user(sink.ctx, turn.content),
+        .assistant => sink.assistant(sink.ctx, turn.content),
+        .tool => if (StoredToolCall.parse(turn.content)) |call| {
+            const emit = @import("agent_tools.zig");
+            if (call.refused)
+                emit.emitRefusedToolTraceToReporter(sink.tools, call.name, call.args, call.output)
+            else
+                emit.emitToolTraceToReporter(sink.tools, call.name, call.args, call.output);
+        },
+        // Notes to the model.
+        .system => {},
+    };
+}
+
+/// A tool turn as history stores it:
+/// "tool=NAME\nargs=...\nstate=...\nrisk=...\noutput=...".
+const StoredToolCall = struct {
+    name: []const u8,
+    args: []const u8,
+    output: []const u8,
+    refused: bool,
+
+    fn parse(content: []const u8) ?StoredToolCall {
+        if (!std.mem.startsWith(u8, content, "tool=")) return null;
+        const args_at = std.mem.find(u8, content, "\nargs=") orelse return null;
+        // The arguments and the output are free text that may hold any of
+        // these words; only the three fields in a row are the header's.
+        var from = args_at;
+        while (std.mem.findPos(u8, content, from, "\nstate=")) |state_at| : (from = state_at + 1) {
+            const state_end = std.mem.findScalarPos(u8, content, state_at + 1, '\n') orelse return null;
+            if (!std.mem.startsWith(u8, content[state_end..], "\nrisk=")) continue;
+            const risk_end = std.mem.findScalarPos(u8, content, state_end + 1, '\n') orelse return null;
+            if (!std.mem.startsWith(u8, content[risk_end..], "\noutput=")) continue;
+            const state = content[state_at + "\nstate=".len .. state_end];
+            return .{
+                .name = content["tool=".len..args_at],
+                .args = content[args_at + "\nargs=".len .. state_at],
+                .output = content[risk_end + "\noutput=".len ..],
+                .refused = std.mem.eql(u8, state, "denied") or std.mem.eql(u8, state, "blocked"),
+            };
+        }
+        return null;
+    }
+};
+
+test "a stored tool turn parses back into the call, whatever its arguments say" {
+    const call = StoredToolCall.parse("tool=Bash\nargs=command=printf 'a\nstate=x'\nstate=user_approved\nrisk=LOW\noutput=a\nstate=x\n").?;
+    try std.testing.expectEqualStrings("Bash", call.name);
+    try std.testing.expectEqualStrings("command=printf 'a\nstate=x'", call.args);
+    try std.testing.expectEqualStrings("a\nstate=x\n", call.output);
+    try std.testing.expect(!call.refused);
+    try std.testing.expect(StoredToolCall.parse("tool=Bash\nargs=x\nstate=denied\nrisk=LOW\noutput=no").?.refused);
+    try std.testing.expect(StoredToolCall.parse("plain text") == null);
 }
 
 fn replStatusMetricsProvider(ctx: *anyopaque) repl.StatusMetrics {
@@ -1037,6 +1099,7 @@ pub fn resumeSessionInteractive(
         .command = repl_commands.replCommandCallback,
         .approval_bridge = replApprovalBridgeCallback,
         .ask_user_bridge = replAskUserBridgeCallback,
+        .replay = replReplayCallback,
     };
 
     const git_branch = try detectGitBranch(allocator, cwd);
@@ -1045,6 +1108,7 @@ pub fn resumeSessionInteractive(
     var options = replOptionsFromConfig(cfg, yolo_mode, cwd, git_branch);
     ui_theme.setActiveStyle(sessionStyle(&options, cfg));
     options.initial_prompt = initial_prompt;
+    options.resumed = true;
     options.status_metrics_provider = .{
         .ctx = &runtime,
         .get = replStatusMetricsProvider,

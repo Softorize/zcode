@@ -1063,6 +1063,7 @@ const painter_sources = [_]PainterSource{
     .{ .path = "src/cli/repl_report.zig", .source = @embedFile("../cli/repl_report.zig") },
     .{ .path = "src/cli/repl_session.zig", .source = @embedFile("../cli/repl_session.zig") },
     .{ .path = "src/cli/repl_spinner.zig", .source = @embedFile("../cli/repl_spinner.zig") },
+    .{ .path = "src/cli/repl_selection.zig", .source = @embedFile("../cli/repl_selection.zig") },
     .{ .path = "src/cli/repl_status_job.zig", .source = @embedFile("../cli/repl_status_job.zig") },
     .{ .path = "src/cli/repl_suspend.zig", .source = @embedFile("../cli/repl_suspend.zig") },
     .{ .path = "src/cli/repl_text_paste.zig", .source = @embedFile("../cli/repl_text_paste.zig") },

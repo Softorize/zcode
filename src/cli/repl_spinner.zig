@@ -8,6 +8,7 @@ const spinner_glyph = @import("../core/spinner_glyph.zig");
 const streaming_child = @import("../core/streaming_child.zig");
 const ui_theme = @import("../core/ui_theme.zig");
 const wcwidth = @import("../core/wcwidth.zig");
+const repl_selection = @import("repl_selection.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
 /// How often, at most, the frame is repainted while a reply streams in. Every
@@ -295,8 +296,6 @@ pub const SpinnerState = struct {
     prompt_queue_count: usize = 0,
     /// Set to true when a scroll event occurs and a re-render is needed
     scroll_render_needed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Current absolute scroll offset for live rendering during thinking
-    live_scroll_offset: usize = 0,
     /// Live-redraw callback invoked from the spinner thread when a
     /// scroll event fires during thinking. The main thread wires
     /// this up with a closure over the transcript, options, and the
@@ -308,11 +307,6 @@ pub const SpinnerState = struct {
     /// re-render is deferred until after the turn completes.
     live_redraw_ctx: ?*anyopaque = null,
     live_redraw_fn: ?LiveRedrawCallback = null,
-    /// Last wall-clock ns the live redraw callback fired. Rapid wheel
-    /// bursts can produce more events than the terminal can paint.
-    /// We still poll input every few milliseconds, but cap actual
-    /// redraws at the display-friendly cadence below.
-    last_live_redraw_ns: i128 = 0,
     /// Markdown render state for streaming output formatting
     stream_md_state: repl_markdown.MarkdownRenderState = .{},
     /// Inline mode: the streamed reply's layout state (code block, table),
@@ -620,7 +614,6 @@ pub const SpinnerState = struct {
         self.stream_token_count = 0;
         self.inline_streamed_text = false;
         self.inline_reply_line_start = true;
-        self.live_scroll_offset = 0;
         self.queued_input_len = 0;
         // NOTE: prompt_queue is INTENTIONALLY not cleared here.
         // reset() runs at the start of every new turn but the main
@@ -633,7 +626,6 @@ pub const SpinnerState = struct {
         self.escape_press_count.store(0, .release);
         self.scroll_offset_delta.store(0, .release);
         self.scroll_render_needed.store(false, .release);
-        self.last_live_redraw_ns = 0;
         self.queued_input_submitted.store(false, .release);
         self.stream_md_state = repl_markdown.MarkdownRenderState{};
         self.stream_reply_state = .{};
@@ -961,8 +953,6 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
     while (!done.load(.acquire)) {
         // Keys first: Esc and Ctrl+C must work in every state of the turn.
         _ = drainInputDuringThinking(state);
-        // A scroll is applied by the live redraw callback itself.
-        _ = state.scroll_render_needed.swap(false, .acquire);
 
         if (fixed_input_border) {
             // Fullscreen: the streamed reply is part of the transcript, so
@@ -1216,6 +1206,16 @@ fn drainInputDuringThinking(state: *SpinnerState) usize {
             },
         }
     }
+    if (state.scroll_render_needed.swap(false, .acq_rel) and state.use_fullscreen) {
+        // Scrolled, or the selection changed: a whole frame, which carries
+        // the indicator and the composer row with it.
+        @import("repl_agent.zig").repaintTurnFrame(state);
+        var copied_buf: [64]u8 = undefined;
+        if (repl_selection.copyPending(&copied_buf)) |notice| {
+            state.setNotice(notice, 2_000);
+            repaint = true;
+        } else repaint = false;
+    }
     if (repaint and state.use_fullscreen and state.indicator_active.load(.acquire)) {
         state.write_mutex.lock(rt.io) catch {};
         paintIndicatorLocked(state);
@@ -1465,48 +1465,19 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                     if ((code & 0x7f) == 64) scroll_change = WHEEL_STEP;
                     if ((code & 0x7f) == 65) scroll_change = -WHEEL_STEP;
                 }
+                if (seq_buf[1] == '<') {
+                    if (@import("repl_input.zig").parseSgrMouse(seq_buf[1..seq_n])) |ev| {
+                        const action = repl_selection.handleMouse(ev);
+                        scroll_change = action.scroll;
+                        if (action.repaint) state.scroll_render_needed.store(true, .release);
+                    }
+                }
                 if (scroll_change != 0) {
-                    _ = if (scroll_change > 0)
-                        state.scroll_offset_delta.fetchAdd(scroll_change, .release)
-                    else
-                        state.scroll_offset_delta.fetchSub(-scroll_change, .release);
-                    state.mutex.lock(rt.io) catch {};
-                    if (scroll_change > 0) {
-                        state.live_scroll_offset +|= @intCast(scroll_change);
-                    } else {
-                        state.live_scroll_offset -|= @as(usize, @intCast(-scroll_change));
-                    }
-                    // Rate-limit the synchronous live redraw callback
-                    // to ~60 fps. A fast wheel burst can fire 50+
-                    // events/second; firing redraw_fn per event used
-                    // to stall the spinner thread against main-thread
-                    // work and made zcode appear unresponsive after
-                    // a scroll. The cumulative delta is already in
-                    // scroll_offset_delta, so coalesced events still
-                    // produce the correct final scroll position --
-                    // we just skip drawing each intermediate step.
-                    const now_ns = clock.nowNanos();
-                    const since_last_ns = now_ns - state.last_live_redraw_ns;
-                    const allow_redraw = since_last_ns >= 16 * std.time.ns_per_ms;
-                    var redraw_ctx: ?*anyopaque = null;
-                    var redraw_fn: ?LiveRedrawCallback = null;
-                    if (allow_redraw) {
-                        state.last_live_redraw_ns = now_ns;
-                        redraw_ctx = state.live_redraw_ctx;
-                        redraw_fn = state.live_redraw_fn;
-                    }
-                    state.mutex.unlock(rt.io);
+                    // Only recorded here: `drainInputDuringThinking` repaints
+                    // once for every event that was waiting, so a fast wheel
+                    // costs one frame per batch and no step is dropped.
+                    _ = state.scroll_offset_delta.fetchAdd(scroll_change, .release);
                     state.scroll_render_needed.store(true, .release);
-                    if (redraw_ctx != null and redraw_fn != null) {
-                        redraw_fn.?(redraw_ctx.?, scroll_change);
-                        // The redraw is a whole frame: put the indicator
-                        // back at once rather than a frame later.
-                        if (state.indicator_active.load(.acquire)) {
-                            state.write_mutex.lock(rt.io) catch {};
-                            paintIndicatorLocked(state);
-                            state.write_mutex.unlock(rt.io);
-                        }
-                    }
                 }
             }
         }

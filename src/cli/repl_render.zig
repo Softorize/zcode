@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
 const repl_spinner = @import("repl_spinner.zig");
 const repl_markdown = @import("repl_markdown.zig");
@@ -6,6 +7,7 @@ const repl_input = @import("repl_input.zig");
 const repl_attachments = @import("repl_attachments.zig");
 const repl_help = @import("repl_help.zig");
 const repl_footer = @import("repl_footer.zig");
+const repl_selection = @import("repl_selection.zig");
 const figures = @import("../core/figures.zig");
 const format_mod = @import("../core/format.zig");
 const ui_theme = @import("../core/ui_theme.zig");
@@ -350,7 +352,7 @@ fn utf8RowBoundary(line: []const u8, start_byte: usize, width: usize) struct { e
 /// typical terminals render as two cells: CJK ideographs, Hangul syllables,
 /// Hiragana/Katakana, Fullwidth forms, and the common emoji ranges. This
 /// is a small hand-rolled table rather than the full Unicode EAW database.
-fn isWideCodepoint(cp: u21) bool {
+pub fn isWideCodepoint(cp: u21) bool {
     if (cp < 0x1100) return false;
     return switch (cp) {
         // Hangul Jamo
@@ -2320,6 +2322,43 @@ pub fn writeTranscriptTail(writer: anytype, transcript: *const UiTranscript, fir
     try paintTranscriptRows(writer, transcript, width, start_row, end_row, options);
 }
 
+/// `paintTranscriptRows` with the selected cells in inverse video.
+fn paintSelectedTranscriptRows(writer: anytype, transcript: *const UiTranscript, cols: usize, start_row: usize, end_row: usize, range: repl_selection.Range, options: anytype) !void {
+    var painted = std_io.StringBuilder.init(rt.gpa);
+    defer painted.deinit();
+    try paintTranscriptRows(painted.writer(), transcript, cols, start_row, end_row, options);
+    var it = std.mem.splitScalar(u8, painted.items(), '\n');
+    var row = start_row;
+    while (it.next()) |bytes| : (row += 1) {
+        if (range.columns(row)) |c| {
+            try repl_selection.writeHighlightedRow(writer, bytes, c.from, c.to);
+        } else {
+            try writer.writeAll(bytes);
+        }
+        if (it.peek() != null) try writer.writeByte('\n');
+    }
+}
+
+/// Hand the selected text over to be copied, off-screen rows included.
+fn extractSelection(transcript: *const UiTranscript, cols: usize, total_rows: usize, range: repl_selection.Range, options: anytype) !void {
+    if (range.start.row >= total_rows) return;
+    const end_row = @min(range.end.row + 1, total_rows);
+    var painted = std_io.StringBuilder.init(rt.gpa);
+    defer painted.deinit();
+    try paintTranscriptRows(painted.writer(), transcript, cols, range.start.row, end_row, options);
+    var text = std_io.StringBuilder.init(rt.gpa);
+    defer text.deinit();
+    var it = std.mem.splitScalar(u8, painted.items(), '\n');
+    var row = range.start.row;
+    while (it.next()) |bytes| : (row += 1) {
+        const c = range.columns(row) orelse break;
+        if (row >= end_row) break;
+        if (row > range.start.row) try text.appendSlice("\n");
+        try repl_selection.appendRowText(&text, bytes, c.from, c.to);
+    }
+    repl_selection.setCopied(try rt.gpa.dupe(u8, std.mem.trim(u8, text.items(), "\n")));
+}
+
 fn renderFullScreenInternal(
     writer: anytype,
     transcript: *const UiTranscript,
@@ -2369,8 +2408,16 @@ fn renderFullScreenInternal(
     if (show_earlier_indicator) try writeEarlierIndicator(writer, start_row, cols, options);
 
     if (show_transcript) {
-        try paintTranscriptRows(writer, transcript, cols, start_row, end_row, options);
+        const screen_top = 1 + topContextBarRows(options) + @as(usize, @intFromBool(show_earlier_indicator));
+        repl_selection.setView(.{ .screen_top = screen_top, .first_row = start_row, .rows = end_row - start_row });
+        if (repl_selection.takeCopyRequest()) |range| extractSelection(transcript, cols, total_rows, range, options) catch {};
+        if (repl_selection.range()) |range| {
+            try paintSelectedTranscriptRows(writer, transcript, cols, start_row, end_row, range, options);
+        } else {
+            try paintTranscriptRows(writer, transcript, cols, start_row, end_row, options);
+        }
     } else {
+        repl_selection.setView(.{});
         try renderCollapsedTranscriptPlaceholder(writer, transcript, cols, options);
     }
 
@@ -4671,11 +4718,11 @@ pub fn modeLabel(mode: anytype) []const u8 {
 }
 
 /// Whether the fullscreen session asks the terminal to report the mouse
-/// (config `ui_mouse_capture`, set once by `repl.run`). Off by default: with
-/// mouse reporting on, click and drag go to zcode instead of the terminal,
-/// so text cannot be selected and copied the ordinary way. Turning it on
-/// buys wheel scrolling of the transcript; PageUp / PageDown scroll either
-/// way.
+/// (config `ui_mouse_capture`, on by default, set once by `repl.run`). With
+/// it on the wheel scrolls the transcript and a drag selects text that zcode
+/// copies itself (`repl_selection`); most terminals still do their own
+/// selection with a modifier held. Off, the terminal keeps the mouse and
+/// only the keyboard scrolls.
 pub var mouse_capture: bool = false;
 
 pub fn enterAltScreen(writer: anytype) !void {

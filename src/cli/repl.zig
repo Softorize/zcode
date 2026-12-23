@@ -58,6 +58,7 @@ const thinking_render = @import("../core/thinking_render.zig");
 const memory_mod = @import("../core/memory.zig");
 const status_line_mod = @import("../core/status_line.zig");
 const repl_status_job_mod = @import("repl_status_job.zig");
+const repl_selection_mod = @import("repl_selection.zig");
 const paths_mod = @import("../core/paths.zig");
 const trust_mod = @import("../core/trust.zig");
 const trust_capabilities_mod = @import("../core/trust_capabilities.zig");
@@ -170,6 +171,18 @@ pub const Handler = struct {
     command: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, command: []const u8) anyerror!?[]u8 = null,
     approval_bridge: ?*const fn (ctx: *anyopaque, bridge: ?ApprovalBridge) void = null,
     ask_user_bridge: ?*const fn (ctx: *anyopaque, bridge: ?AskUserBridge) void = null,
+    /// Tell the conversation the session already holds, oldest first, to
+    /// `sink`: what `--continue`, `--resume` and `/resume` put on screen.
+    replay: ?*const fn (ctx: *anyopaque, sink: ReplaySink) void = null,
+};
+
+/// Where a resumed conversation goes, one call per turn.
+pub const ReplaySink = struct {
+    ctx: *anyopaque,
+    user: *const fn (ctx: *anyopaque, text: []const u8) void,
+    assistant: *const fn (ctx: *anyopaque, text: []const u8) void,
+    /// Tool calls, through the same callbacks a running turn reports to.
+    tools: ProgressReporter,
 };
 
 pub const ApprovalBridge = struct {
@@ -255,9 +268,12 @@ pub const Options = struct {
     /// false so a fresh session opens on the condensed startup banner
     /// instead; `ui_show_top_bar = true` in config restores it.
     show_top_bar: bool = false,
-    /// Config `ui_mouse_capture`: report the mouse to zcode (wheel scroll)
-    /// at the cost of the terminal's own drag-to-select. Default off.
-    mouse_capture: bool = false,
+    /// Config `ui_mouse_capture`: the wheel scrolls the transcript and a
+    /// drag selects and copies its text. Default on.
+    mouse_capture: bool = true,
+    /// The session was opened with `--continue` / `--resume`: show the
+    /// conversation it holds before the first prompt.
+    resumed: bool = false,
     /// r3-chrome-01: renders the pre-2.1.261-parity welcome surface (a
     /// bordered "terminal workbench" card plus a "Quick reference" tips
     /// list) instead of the condensed glyph + version/model/cwd header.
@@ -686,7 +702,20 @@ const LiveScrollContext = struct {
     write_mutex: *std.Io.Mutex,
     spinner_state: *SpinnerState,
     scratch: *std_io.StringBuilder,
+    /// The transcript's height, and the width it was laid out at, when the
+    /// last frame of this turn was painted.
+    painted_rows: usize = 0,
+    painted_cols: usize = 0,
 };
+
+/// The scroll offset (rows up from the end) that keeps the same text on
+/// screen after the transcript went from `old_rows` to `new_rows`, never past
+/// its top. At the end (0) the view keeps following new text.
+fn anchoredScrollOffset(offset: usize, old_rows: usize, new_rows: usize, max_off: usize) usize {
+    if (offset == 0) return 0;
+    const kept = if (new_rows >= old_rows) offset + (new_rows - old_rows) else @max(1, offset -| (old_rows - new_rows));
+    return @min(kept, max_off);
+}
 
 /// LiveRedrawCallback implementation: apply the scroll delta to the
 /// caller's scroll_offset, then redraw the whole transcript via
@@ -725,6 +754,19 @@ fn liveScrollRedraw(ctx: *anyopaque, delta: i32) void {
         lsc.scroll_offset.* +|= @intCast(delta);
     } else if (delta < 0) {
         lsc.scroll_offset.* -|= @as(usize, @intCast(-delta));
+    }
+
+    // Someone reading further up stays where they are while the reply grows
+    // under them, and the offset stops at the top: counting past it would
+    // make the same number of wheel steps down do nothing.
+    {
+        const cols = terminalCols();
+        const max_off = maxScrollOffset(lsc.transcript, terminalRows(), cols, lsc.options.*);
+        const total = repl_render_mod.transcriptVisualRows(lsc.transcript, cols, lsc.options.*);
+        const before = if (lsc.painted_cols == cols and lsc.painted_rows > 0) lsc.painted_rows else total;
+        lsc.scroll_offset.* = anchoredScrollOffset(lsc.scroll_offset.*, before, total, max_off);
+        lsc.painted_rows = total;
+        lsc.painted_cols = cols;
     }
 
     // Clear the spinner's delta so the post-turn apply is a no-op.
@@ -1310,7 +1352,11 @@ fn runSlashCommandUi(
     repl_agent_mod.separateTranscriptBlock(transcript, allocator);
     if (maybe_output) |output| {
         defer allocator.free(output);
-        try transcript.appendText(allocator, output);
+        if (isResumedAnswer(command, output)) {
+            try showResumedSession(allocator, transcript, &options, handler);
+        } else {
+            try transcript.appendText(allocator, output);
+        }
     } else {
         try transcript.appendLine(allocator, fallback_text);
     }
@@ -1444,6 +1490,94 @@ fn appendInputLine(allocator: std.mem.Allocator, transcript: *UiTranscript, prom
     try transcript.appendLine(allocator, repl_render_mod.transcriptUserBlockStartMarker());
     try transcript.appendText(allocator, line);
     try transcript.appendLine(allocator, repl_render_mod.transcriptUserBlockEndMarker());
+}
+
+/// The transcript a resumed conversation is written to.
+const ReplayTarget = struct {
+    allocator: std.mem.Allocator,
+    transcript: *UiTranscript,
+    options: *const Options,
+
+    fn user(ctx: *anyopaque, text: []const u8) void {
+        const self: *ReplayTarget = @ptrCast(@alignCast(ctx));
+        const typed = typedPromptText(text);
+        if (typed.len == 0) return;
+        repl_agent_mod.separateTranscriptBlock(self.transcript, self.allocator);
+        appendInputLine(self.allocator, self.transcript, self.options.prompt_label, typed, self.options.ui_legacy_transcript) catch {};
+        repl_agent_mod.separateTranscriptBlock(self.transcript, self.allocator);
+    }
+
+    fn assistant(ctx: *anyopaque, text: []const u8) void {
+        const self: *ReplayTarget = @ptrCast(@alignCast(ctx));
+        repl_agent_mod.separateTranscriptBlock(self.transcript, self.allocator);
+        appendAssistantTranscriptOutput(self.allocator, self.transcript, text) catch {};
+    }
+};
+
+/// What the person typed, out of a stored user turn. zcode puts the contents
+/// of @-mentioned files and its own notes for the model in front of their
+/// words (`core/at_file_refs.zig`), and sometimes a note behind them; a turn
+/// that is only such a note has nothing of theirs.
+fn typedPromptText(stored: []const u8) []const u8 {
+    var text = std.mem.trim(u8, stored, " \t\r\n");
+    const wrappers = [_]struct { open: []const u8, close: []const u8 }{
+        .{ .open = "<file path=\"", .close = "</file>" },
+        .{ .open = "<system-reminder", .close = "</system-reminder>" },
+        .{ .open = "<task-notification", .close = "</task-notification>" },
+        .{ .open = "<local-command", .close = ">\n\n" },
+    };
+    strip: while (true) {
+        for (wrappers) |w| {
+            if (!std.mem.startsWith(u8, text, w.open)) continue;
+            const end = std.mem.find(u8, text, w.close) orelse return "";
+            text = std.mem.trimStart(u8, text[end + w.close.len ..], " \t\r\n");
+            continue :strip;
+        }
+        break;
+    }
+    if (std.mem.find(u8, text, "\n<system-reminder")) |at| text = std.mem.trimEnd(u8, text[0..at], " \t\r\n");
+    return text;
+}
+
+/// Write the conversation the session already holds to the transcript, as it
+/// looked while it happened. Before, a resumed session opened on an empty
+/// screen: the model had the conversation, the person saw a new session.
+fn replayConversation(allocator: std.mem.Allocator, transcript: *UiTranscript, options: *const Options, handler: Handler) void {
+    const replay = handler.replay orelse return;
+    var target: ReplayTarget = .{ .allocator = allocator, .transcript = transcript, .options = options };
+    // Only its transcript side is used: nothing paints until the end.
+    var state = SpinnerState{};
+    state.use_fullscreen = true;
+    state.transcript = transcript;
+    state.transcript_allocator = allocator;
+    state.applyUiOptions(options.*);
+    replay(handler.ctx, .{
+        .ctx = &target,
+        .user = ReplayTarget.user,
+        .assistant = ReplayTarget.assistant,
+        .tools = .{
+            .ctx = &state,
+            .update = replProgressUpdate,
+            .emit_edit_block = replEmitEditBlock,
+            .emit_tool_output = repl_agent_mod.replEmitToolOutput,
+            .emit_diff_block = repl_agent_mod.replEmitDiffBlock,
+            .emit_tool_refusal = repl_agent_mod.replEmitToolRefusal,
+        },
+    });
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+}
+
+/// `/resume <id>` answered that another session is now the current one: the
+/// transcript becomes that session's.
+fn isResumedAnswer(command: []const u8, output: []const u8) bool {
+    return (std.mem.startsWith(u8, command, "/resume ") or std.mem.startsWith(u8, command, "/continue ")) and
+        std.mem.startsWith(u8, output, "resumed session ");
+}
+
+fn showResumedSession(allocator: std.mem.Allocator, transcript: *UiTranscript, options: *const Options, handler: Handler) !void {
+    transcript.clear(allocator);
+    try appendWelcomeBanner(allocator, transcript, options.*);
+    replayConversation(allocator, transcript, options, handler);
 }
 
 fn appendTranscriptDivider(allocator: std.mem.Allocator, transcript: *UiTranscript, label: []const u8) !void {
@@ -7592,12 +7726,19 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         raw_mode.enable();
         try appendWelcomeBanner(allocator, &transcript, options);
         appendReleaseNotesOnStartup(allocator, &transcript, options);
+        if (options.resumed) replayConversation(allocator, &transcript, &options, handler);
         welcome_active = true;
         try renderFullScreen(writer, &transcript, true, "", 0, "", .execution, options);
     } else {
         try writeWelcomeHeader(allocator, writer, options);
         if (small_terminal) try writeSmallTerminalNote(writer, shouldStyle(options), MIN_COLS, MIN_ROWS, cols_now);
         writeReleaseNotesOnStartup(allocator, writer, options);
+        if (options.resumed) {
+            var held = UiTranscript.init(allocator, options.transcript_max_lines);
+            defer held.deinit(allocator);
+            replayConversation(allocator, &held, &options, handler);
+            try writeInlineTranscriptBlock(writer, &held, 0, options);
+        }
     }
     defer {
         raw_mode.disable();
@@ -7839,6 +7980,8 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var idle_last_escape_ms: i64 = 0;
     var prompt_surface_selection: ?usize = null;
     var prompt_frame_current = false;
+    // A mouse drag changed the selection and no frame has shown it yet.
+    var selection_dirty = false;
     // The terminal size the composer's frame was last painted for.
     var frame_resize_generation = repl_input_mod.resizeGeneration();
     // A panel opened from the prompt repaints this frame under itself when
@@ -8213,6 +8356,36 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // (paste, autocomplete, etc.) modified input_buf without updating cursor.
                 if (input_cursor > input_buf.items().len) input_cursor = input_buf.items().len;
                 syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
+
+                if (repl_input_mod.takeLastMouseEvent()) |mouse_ev| {
+                    const action = repl_selection_mod.handleMouse(mouse_ev);
+                    if (action.scroll > 0) {
+                        scroll_offset = @min(scroll_offset + 1, max_off);
+                    } else if (action.scroll < 0) {
+                        scroll_offset -|= 1;
+                    }
+                    if (mouse_ev.action == .release and action.repaint) {
+                        // The frame extracts the selected text; the notice
+                        // about it goes on the frame after that.
+                        try renderPromptFrame(writer, &transcript, input_buf.items(), input_cursor, scroll_offset, merged_hint, slash_suggestion_selection, mode, options);
+                        var copied_buf: [64]u8 = undefined;
+                        if (repl_selection_mod.copyPending(&copied_buf)) |notice| setHint(&input_hint_buf, &input_hint_len, notice);
+                        selection_dirty = false;
+                    } else {
+                        // Paint once per batch: while more of the drag is
+                        // waiting only remember that something changed.
+                        selection_dirty = selection_dirty or action.repaint;
+                        if (repl_status_job_mod.stdinReadableWithin(0)) {
+                            prompt_frame_current = true;
+                        } else {
+                            prompt_frame_current = !selection_dirty;
+                            selection_dirty = false;
+                        }
+                    }
+                    continue;
+                }
+                // Typing drops the selection, as it does everywhere else.
+                if (input_buf.items().len != input_len_before or ev == .escape) _ = repl_selection_mod.clear();
 
                 switch (ev) {
                     .none => {
@@ -11050,7 +11223,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
                 if (maybe_output) |output| {
                     defer allocator.free(output);
-                    if (use_fullscreen) {
+                    if (use_fullscreen and isResumedAnswer(line, output)) {
+                        try showResumedSession(allocator, &transcript, &options, handler);
+                        scroll_offset = 0;
+                        try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
+                    } else if (use_fullscreen) {
                         try appendSlashCommandOutput(allocator, &transcript, line, output);
                         try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                     } else {
@@ -12896,4 +13073,28 @@ test "vimNormalEcho reports nothing when the buffer did not grow at the cursor" 
     try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 3, "ab", 2));
     // Grew, but not at the cursor: not an echo of a keystroke.
     try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 1, "abcd", 1));
+}
+
+test "reading further up during a turn: the view keeps its place and stops at the top" {
+    // Following the end: new rows do not move it.
+    try testing.expectEqual(@as(usize, 0), anchoredScrollOffset(0, 100, 130, 90));
+    // Scrolled up 10 rows, 5 new rows arrive below: same text on screen.
+    try testing.expectEqual(@as(usize, 15), anchoredScrollOffset(10, 100, 105, 90));
+    // Scrolled past the top: counted only as far as the top.
+    try testing.expectEqual(@as(usize, 90), anchoredScrollOffset(500, 100, 100, 90));
+    // A shorter transcript never snaps a reader back to the end.
+    try testing.expectEqual(@as(usize, 1), anchoredScrollOffset(3, 100, 90, 80));
+}
+
+test "a stored user turn replays as what was typed, and zcode's own notes not at all" {
+    try testing.expectEqualStrings("fix the parser", typedPromptText("fix the parser\n"));
+    try testing.expectEqualStrings("fix it", typedPromptText("fix it\n<system-reminder>\nx\n</system-reminder>"));
+    try testing.expectEqualStrings("", typedPromptText("<system-reminder>\nx\n</system-reminder>"));
+    try testing.expectEqualStrings("explain @a.py and @b.py", typedPromptText("<file path=\"a.py\">\nx=1\n</file>\n\n<file path=\"b.py\">\ny=2\n</file>\n\nexplain @a.py and @b.py"));
+}
+
+test "only an answer that a session was resumed swaps the transcript" {
+    try testing.expect(isResumedAnswer("/resume abc", "resumed session abc (4 turns)"));
+    try testing.expect(!isResumedAnswer("/resume abc", "no session matches 'abc'"));
+    try testing.expect(!isResumedAnswer("/btw", "resumed session abc (4 turns)"));
 }
