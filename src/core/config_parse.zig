@@ -1809,6 +1809,7 @@ fn isManagedLockableKey(key: []const u8) bool {
         "session_encryption_enabled",
         "session_retention_days",
         "audit_retention_days",
+        "audit_fail_closed",
         "privacy_redact_prompt_bodies",
         "update_require_signature",
         "update_pinned_version",
@@ -2850,6 +2851,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         // doesn't make the i128 cutoff arithmetic do something silly.
         const parsed = try parseConfigInt(u32, key, value);
         cfg.session_retention_days = @min(parsed, 3650);
+    } else if (std.mem.eql(u8, key, "audit_fail_closed")) {
+        cfg.audit_fail_closed = parseBool(value);
     } else if (std.mem.eql(u8, key, "audit_retention_days")) {
         const parsed = try parseConfigInt(u32, key, value);
         cfg.audit_retention_days = @min(parsed, 3650);

@@ -1876,6 +1876,17 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // `audit verify` runs here, before config loading and long before the
+    // audit logger starts: it is strictly read-only, and the logger would
+    // otherwise have created today's log file (and a key, if missing) in
+    // the very directory being checked -- which is how deleting the log
+    // used to verify as "OK: 0 entries".
+    if (opts.command == .audit_verify) {
+        const code = try runAuditVerify(allocator, &opts);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
     // regression fix: `resolveWorktreePath` below hands back a heap-owned
     // path that gets stashed into `opts.cwd`; `resolveWorkingDirectory`
     // (right after this block) only ever reads through that pointer and
@@ -2677,19 +2688,48 @@ pub fn main(init: std.process.Init) !void {
         unreachable;
     };
 
-    var audit = logger_mod.AuditLogger.initWithRetention(allocator, loaded_cfg.paths.logs_dir, loaded_cfg.config.audit_retention_days) catch |err| {
-        const stderr = std_io.stderrWriter();
-        try stderr.print("error: audit logger failed to start: {s}\n", .{@errorName(err)});
-        try stderr.writeAll(
-            "  - The audit log HMAC key could not be loaded or created.\n" ++
-                "  - Check permissions on the logs directory (shown above).\n" ++
-                "  - Delete hmac.key to force regeneration, or chmod it to 0600.\n" ++
-                "  - zcode refuses to run with an insecure (zero) integrity key.\n",
+    // The sealed head's mirror lives in zcode_home, outside the log
+    // directory, so removing the directory (log and key together) is
+    // noticed by the next writer instead of silently starting over.
+    const audit_mirror_path = try std.fs.path.join(allocator, &.{ loaded_cfg.paths.zcode_home, logger_mod.head_file_name });
+    defer allocator.free(audit_mirror_path);
+    const audit_options: logger_mod.Options = .{
+        .retention_days = loaded_cfg.config.audit_retention_days,
+        .anchor_mirror_path = audit_mirror_path,
+    };
+    // A logger that cannot start (an unwritable or full log directory, an
+    // unreadable key) used to stop every command, `doctor` included, with
+    // advice to delete hmac.key -- which makes every earlier entry
+    // unverifiable. Now zcode says what is wrong and keeps going on a logger
+    // that records nothing: `doctor` reports it as a failed check, and
+    // `audit_fail_closed` makes tools refuse.
+    var audit = logger_mod.AuditLogger.initWithOptions(allocator, loaded_cfg.paths.logs_dir, audit_options) catch |err| blk: {
+        try std_io.stderrWriter().print(
+            "warning: the audit log in {s} cannot be used ({s}): {s}.\n  - zcode continues, but nothing is recorded in the audit log{s}.\n  - `zcode doctor` shows this as the audit_log check.\n",
+            .{
+                loaded_cfg.paths.logs_dir,
+                @errorName(err),
+                logger_mod.startupProblem(err),
+                if (loaded_cfg.config.audit_fail_closed) "; tools refuse to run because audit_fail_closed = true" else "",
+            },
         );
-        std.process.exit(2);
+        break :blk try logger_mod.AuditLogger.initUnavailable(allocator, loaded_cfg.paths.logs_dir, audit_options, err);
     };
     defer audit.deinit();
-    audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies);
+    // `--no-session-persistence` keeps bodies out of the audit log whatever
+    // `privacy_redact_prompt_bodies` says: a run told not to write the
+    // conversation to disk must not leave it in the log instead.
+    audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies or loaded_cfg.config.no_session_persistence);
+    audit.setFailClosed(loaded_cfg.config.audit_fail_closed);
+    // Every event the logger writes is shipped when shipping is enabled, so
+    // session, API and permission events reach the collector too.
+    if (loaded_cfg.config.cloud_telemetry_opt_in and loaded_cfg.config.control_plane_url.len > 0) {
+        try audit.setRemote(loaded_cfg.config.control_plane_url, loaded_cfg.config.control_plane_token);
+    }
+    // Modules that are not handed the logger (policy sync, config writes,
+    // the keychain) record through this; events recorded before now are
+    // written here.
+    logger_mod.installProcessLogger(&audit);
 
     // enterprise-ops-002: start the OTLP push exporter.
     //
@@ -3480,74 +3520,10 @@ fn dispatch(
         .config_show => try printResolvedConfig(allocator, cfg, stdout),
         .config_path => try printConfigPaths(allocator, stdout),
         .config_schema => try @import("core/config_schema.zig").writeSchema(stdout),
-        .audit_verify => blk: {
-            var resolved = try @import("core/paths.zig").resolve(allocator);
-            defer resolved.deinit(allocator);
-            const logs_dir = resolved.logs_dir;
-            const target_path = if (opts.subject) |s|
-                try allocator.dupe(u8, s)
-            else pick: {
-                // Default: today's audit-<bucket>.jsonl in the logs dir.
-                const day_bucket: i64 = @divTrunc(clock.nowSeconds(), 86_400);
-                const name = try std.fmt.allocPrint(allocator, "audit-{d}.jsonl", .{day_bucket});
-                defer allocator.free(name);
-                break :pick try std.fs.path.join(allocator, &.{ logs_dir, name });
-            };
-            defer allocator.free(target_path);
-
-            const result = logger_mod.verifyLog(allocator, logs_dir, target_path) catch |err| switch (err) {
-                // Distinguish "no log there" / "wrong kind of path" /
-                // "unreadable" from the chain-break path below so the
-                // operator gets an actionable hint instead of the
-                // agent-runtime-style `FileNotFound (provider=...,
-                // model=...)` line that used to bubble up.
-                error.FileNotFound => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: file not found: {s}\n  - Run `zcode config path` to see the audit log directory.\n  - Run `ls ~/.zcode/logs/` to list available audit buckets.\n",
-                        .{target_path},
-                    );
-                    std.process.exit(2);
-                },
-                error.IsDir => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: path is a directory, expected an audit-NNNNN.jsonl file: {s}\n  - Point at a specific bucket file, e.g. `zcode audit verify {s}/audit-20567.jsonl`.\n",
-                        .{ target_path, target_path },
-                    );
-                    std.process.exit(2);
-                },
-                error.AccessDenied => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: permission denied: {s}\n  - Check the file's mode and owner; zcode does not elevate.\n",
-                        .{target_path},
-                    );
-                    std.process.exit(2);
-                },
-                error.InvalidHmacKey => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: invalid HMAC key at {s}/hmac.key\n  - Expected exactly 32 raw bytes.\n  - Delete the key to rotate, or restore the original key before verifying archived logs.\n",
-                        .{logs_dir},
-                    );
-                    std.process.exit(2);
-                },
-                error.InsecureHmacKeyPermissions => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: insecure HMAC key permissions at {s}/hmac.key\n  - Run `chmod 600 {s}/hmac.key` and ensure only the owning user/admin can read it.\n",
-                        .{ logs_dir, logs_dir },
-                    );
-                    std.process.exit(2);
-                },
-                else => return err,
-            };
-            if (result.ok) {
-                try stdout.print("OK: {d} entries verified in {s}.\n", .{ result.entries, target_path });
-            } else {
-                try stdout.print(
-                    "FAIL: chain break at line {d}: {s}\n  file: {s}\n  verified {d} entries before the break.\n",
-                    .{ result.first_bad_line, result.reason, target_path, result.entries - 1 },
-                );
-                std.process.exit(1);
-            }
-            break :blk;
+        // Normally answered before config loading (see `runAuditVerify`).
+        .audit_verify => {
+            const code = try runAuditVerify(allocator, opts);
+            if (code != 0) std.process.exit(code);
         },
         .session_list => try session_mgmt.cmdSessionList(allocator, store, cwd, opts.all_projects, stdout),
         .session_resume => blk: {
@@ -4017,6 +3993,87 @@ fn dispatch(
             if (code != 0) std.process.exit(code);
         },
     }
+    recordCommandAuditEvent(audit, opts);
+}
+
+/// One audit record for each CLI command that changes credentials, trust or
+/// keys. Reached only when the command's arm above returned normally: every
+/// failure path there exits or returns an error first. Never records a
+/// secret value -- `keychain set` takes the secret in `opts.prompt`, which
+/// is not read here.
+fn recordCommandAuditEvent(audit: *logger_mod.AuditLogger, opts: *const cli.CliOptions) void {
+    const Ev = struct { event: []const u8, command: []const u8 };
+    const ev: Ev = switch (opts.command) {
+        .keychain_set => .{ .event = "credential_change", .command = "keychain set" },
+        .keychain_delete => .{ .event = "credential_change", .command = "keychain delete" },
+        .login, .providers_login => .{ .event = "credential_change", .command = "login" },
+        .providers_logout => .{ .event = "credential_change", .command = "logout" },
+        .trust_allow => .{ .event = "trust_change", .command = "trust allow" },
+        .trust_revoke => .{ .event = "trust_change", .command = "trust revoke" },
+        .trust_hook_allow => .{ .event = "trust_change", .command = "trust hook-allow" },
+        .trust_hook_revoke => .{ .event = "trust_change", .command = "trust hook-revoke" },
+        .trust_marketplace_allow => .{ .event = "trust_change", .command = "trust marketplace allow" },
+        .trust_marketplace_block => .{ .event = "trust_change", .command = "trust marketplace block" },
+        .trust_marketplace_unblock => .{ .event = "trust_change", .command = "trust marketplace unblock" },
+        .session_rotate_key => .{ .event = "key_rotation", .command = "session rotate-key" },
+        else => return,
+    };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    w.print("{f}", .{std.json.fmt(.{ .command = ev.command, .subject = opts.subject orelse "" }, .{})}) catch return;
+    audit.log(ev.event, w.buffered()) catch {};
+}
+
+/// `zcode audit verify [path] [--key <file>]`. Returns the documented exit
+/// code (docs/security/AUDIT_LOG.md, "Verification"); 2 for anything that
+/// stops verification from starting.
+fn runAuditVerify(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !u8 {
+    const stdout = std_io.stdoutWriter();
+    const stderr = std_io.stderrWriter();
+    var resolved = try @import("core/paths.zig").resolve(allocator);
+    defer resolved.deinit(allocator);
+
+    // With no path: every retained day in the logs directory, checked
+    // against the sealed head and its mirror in zcode_home.
+    const default_mode = opts.subject == null;
+    const target = opts.subject orelse resolved.logs_dir;
+    const mirror: ?[]u8 = if (default_mode) try std.fs.path.join(allocator, &.{ resolved.zcode_home, logger_mod.head_file_name }) else null;
+    defer if (mirror) |m| allocator.free(m);
+
+    const key_shown: []const u8 = opts.audit_key_path orelse "hmac.key next to the log";
+    var report = logger_mod.verifyPath(allocator, target, .{ .key_path = opts.audit_key_path, .mirror_path = mirror }) catch |err| {
+        switch (err) {
+            error.FileNotFound => try stderr.print(
+                "error: audit verify: file not found: {s}\n  - Run `zcode config path` to see the audit log directory.\n  - Run `ls ~/.zcode/logs/` to list available audit buckets.\n",
+                .{target},
+            ),
+            error.NoAuditFiles => try stderr.print(
+                "error: audit verify: path is a directory with no audit-NNNNN.jsonl files: {s}\n  - Point at a directory holding audit-<day>.jsonl files, or at one such file.\n",
+                .{target},
+            ),
+            error.AccessDenied => try stderr.print(
+                "error: audit verify: permission denied: {s}\n  - Check the mode and owner of the log and its key; zcode does not elevate.\n",
+                .{target},
+            ),
+            error.HmacKeyMissing => try stderr.print(
+                "error: audit verify: HMAC key missing ({s}); cannot verify {s}\n  - Copy hmac.key next to the log, or pass --key <file>.\n",
+                .{ key_shown, target },
+            ),
+            error.InvalidHmacKey => try stderr.print(
+                "error: audit verify: invalid HMAC key ({s})\n  - Expected exactly 32 raw bytes.\n  - Restore the original key before verifying archived logs.\n",
+                .{key_shown},
+            ),
+            error.InsecureHmacKeyPermissions => try stderr.print(
+                "error: audit verify: insecure HMAC key permissions ({s})\n  - Run `chmod 600` on the key and ensure only the owning user/admin can read it.\n",
+                .{key_shown},
+            ),
+            else => return err,
+        }
+        return 2;
+    };
+    defer report.deinit();
+    try report.render(stdout);
+    return report.exitCode();
 }
 
 /// Render a one-shot assistant reply the same way the legacy plain-text
@@ -4638,6 +4695,7 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("session_encryption_enabled = {}\n", .{cfg.session_encryption_enabled});
     try writer.print("session_retention_days = {d}\n", .{cfg.session_retention_days});
     try writer.print("privacy_redact_prompt_bodies = {}\n", .{cfg.privacy_redact_prompt_bodies});
+    try writer.print("audit_fail_closed = {}\n", .{cfg.audit_fail_closed});
     try writer.print("tool_output_artifact_threshold_bytes = {d}\n", .{cfg.tool_output_artifact_threshold_bytes});
     try writer.print("feature_kill_switches = \"{s}\"\n", .{cfg.feature_kill_switches});
     try writer.print("cloud_telemetry_opt_in = {}\n", .{cfg.cloud_telemetry_opt_in});

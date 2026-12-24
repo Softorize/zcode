@@ -114,10 +114,11 @@ or a user can override them.
 | --- | --- | --- |
 | `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
-| `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
+| `privacy_redact_prompt_bodies` | `true` | Keeps prompt, response, tool-argument and tool-output bodies out of audit records; they keep lengths and SHA-256 digests. Set `false` to log bodies (in plaintext). |
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
+| `audit_fail_closed` | `false` | Refuse to run tools while the audit log cannot be written, instead of warning once and recording the gap later. |
 | `update_require_signature` | `false` | Updates are verified either way. `true` also makes `ZCODE_ALLOW_UNSIGNED_UPDATE` ineffective; `false`, even when managed, does not turn verification off. |
 | `update_pinned_version` | empty | Pin the fleet to one version during a staged rollout. |
 | `egress_allowlist` | empty | Approved hosts for provider, update, marketplace, MCP and control-plane traffic. |
