@@ -1000,7 +1000,7 @@ const TurnEventLog = struct {
     /// an earlier turn is joined at runtime teardown, not at turn end, so it
     /// can still be appending here while the next turn starts.
     fn reset(self: *TurnEventLog) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.clearLocked();
     }
@@ -1009,7 +1009,7 @@ const TurnEventLog = struct {
     /// backing store with no lock at all, unlike every appender, so a late
     /// hook firing on a background sub-agent thread raced the free.
     fn deinit(self: *TurnEventLog) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.clearLocked();
         self.entries.deinit(self.allocator);
@@ -1023,7 +1023,7 @@ const TurnEventLog = struct {
     fn onHookEvent(ctx: *anyopaque, obs: hooks_mod.EventObservation) void {
         const self: *TurnEventLog = @ptrCast(@alignCast(ctx));
         if (!obs.ran) return;
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         const tool_name = self.allocator.dupe(u8, obs.tool_name) catch return;
         self.entries.append(self.allocator, .{
@@ -1045,7 +1045,7 @@ const TurnEventLog = struct {
     /// firing on a background sub-agent thread really can land here while the
     /// main thread is appending.
     fn appendLifecycle(self: *TurnEventLog, ev: hook_events_mod.Event) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
 
         const hook_id = self.allocator.dupe(u8, ev.hook_id) catch return;
@@ -1097,7 +1097,7 @@ const TurnEventLog = struct {
     /// appender here -- a call refused on a background sub-agent thread lands
     /// here while the main thread is appending.
     fn appendDenial(self: *TurnEventLog, denial: permission_events.Denial) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
 
         const tool_name = self.allocator.dupe(u8, denial.tool_name) catch return;
@@ -1136,7 +1136,7 @@ const TurnEventLog = struct {
     /// background sub-agent thread really can land here while the main thread
     /// is appending.
     fn appendNotice(self: *TurnEventLog, notice: hook_notice.Notice) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         const message = self.allocator.dupe(u8, notice.message) catch return;
         self.entries.append(self.allocator, .{
@@ -1188,7 +1188,7 @@ const TurnEventLog = struct {
     fn onChunk(ctx: *anyopaque, chunk: []const u8) void {
         const self: *TurnEventLog = @ptrCast(@alignCast(ctx));
         if (chunk.len == 0) return;
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         const owned = self.allocator.dupe(u8, chunk) catch return;
         self.entries.append(self.allocator, .{ .delta = owned }) catch self.allocator.free(owned);
@@ -1205,7 +1205,7 @@ const TurnEventLog = struct {
     /// actually happened.
     fn onRetryEvent(ctx: ?*anyopaque, event: http_common.RetryEvent) void {
         const self: *TurnEventLog = @ptrCast(@alignCast(ctx orelse return));
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.entries.append(self.allocator, .{
             .retry = .{
@@ -1246,7 +1246,7 @@ const TurnEventLog = struct {
     /// Write the collected lines, in order, to `writer`. `session_id` is the
     /// turn's real session id, which is why this runs after the turn.
     fn emit(self: *TurnEventLog, writer: anytype, session_id: []const u8) !void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         for (self.entries.items) |entry| switch (entry) {
             .delta => |d| {
@@ -1933,7 +1933,7 @@ fn runTurn(
     var errors: []const []const u8 = terminalReasonErrors(combined.terminal_reason);
 
     const usage = blk: {
-        runtime.token_status_lock.lock(rt.io) catch {};
+        runtime.token_status_lock.lockUncancelable(rt.io);
         defer runtime.token_status_lock.unlock(rt.io);
         break :blk output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
@@ -3745,7 +3745,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // alongside `last_text`/`last_thinking` below.
             const errors: []const []const u8 = terminalReasonErrors(tr.terminal_reason);
             const usage = blk: {
-                runtime.token_status_lock.lock(rt.io) catch {};
+                runtime.token_status_lock.lockUncancelable(rt.io);
                 defer runtime.token_status_lock.unlock(rt.io);
                 break :blk output.Usage{
                     .input_tokens = runtime.token_status.total_input_tokens,

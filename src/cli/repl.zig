@@ -744,7 +744,7 @@ fn liveScrollRedraw(ctx: *anyopaque, delta: i32) void {
         _ = std.c.write(std.Io.File.stderr().handle, (msg).ptr, (msg).len);
     }
 
-    lsc.write_mutex.lock(rt.io) catch {};
+    lsc.write_mutex.lockUncancelable(rt.io);
     defer lsc.write_mutex.unlock(rt.io);
 
     // Apply the delta. Positive = user scrolled UP (see older
@@ -3152,7 +3152,7 @@ fn snapshotQueuedPromptPreview(
     out: *QueuePreviewSnapshot,
 ) void {
     out.* = .{};
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     defer state.mutex.unlock(rt.io);
 
     const count = @min(state.prompt_queue_count, out.items.len);
@@ -11543,7 +11543,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         }
         {
-            spinner_state.mutex.lock(rt.io) catch {};
+            spinner_state.mutex.lockUncancelable(rt.io);
             defer spinner_state.mutex.unlock(rt.io);
             const qlen = spinner_state.queued_input_len;
             if (qlen > 0 and queued_prompt == null) {

@@ -25,7 +25,7 @@ var session_id_len: usize = 0;
 
 pub fn setSessionId(id: []const u8) void {
     const n = @min(id.len, session_id_storage.len);
-    session_id_mutex.lock(rt.io) catch {};
+    session_id_mutex.lockUncancelable(rt.io);
     defer session_id_mutex.unlock(rt.io);
     @memcpy(session_id_storage[0..n], id[0..n]);
     session_id_len = n;
@@ -39,7 +39,7 @@ pub fn setSessionId(id: []const u8) void {
 /// value -- which is two independent chances to observe two different
 /// sessions.
 fn sessionIdSnapshot(buf: *[session_id_storage.len]u8) []const u8 {
-    session_id_mutex.lock(rt.io) catch {};
+    session_id_mutex.lockUncancelable(rt.io);
     defer session_id_mutex.unlock(rt.io);
     const n = session_id_len;
     @memcpy(buf[0..n], session_id_storage[0..n]);

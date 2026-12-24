@@ -53,7 +53,7 @@ pub fn getSessionStartDate() []const u8 {
         return cached_date[0..10];
     }
 
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
 
     if (cached_date_initialized.load(.acquire)) {
@@ -69,7 +69,7 @@ pub fn getSessionStartDate() []const u8 {
 /// re-reads the environment and clock. Unit tests rely on this to set
 /// the override env var after the first call captured the real date.
 pub fn resetCacheForTesting() void {
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
     cached_date_initialized.store(false, .release);
 }

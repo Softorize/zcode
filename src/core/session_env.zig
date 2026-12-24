@@ -41,7 +41,7 @@ pub fn set(allocator: std.mem.Allocator, name: []const u8, value: []const u8) !v
         if (c < 0x20 or c == 0x7f) return error.InvalidEnvVarName;
     }
 
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
 
     store_allocator = allocator;
@@ -65,7 +65,7 @@ pub fn set(allocator: std.mem.Allocator, name: []const u8, value: []const u8) !v
 
 /// Remove an env var. No-op when the var isn't set.
 pub fn unset(allocator: std.mem.Allocator, name: []const u8) void {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     if (store.fetchRemove(name)) |kv| {
         allocator.free(kv.key);
@@ -75,7 +75,7 @@ pub fn unset(allocator: std.mem.Allocator, name: []const u8) void {
 
 /// Drop every session env var. Frees all owned storage.
 pub fn clear(allocator: std.mem.Allocator) void {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     var it = store.iterator();
     while (it.next()) |kv| {
@@ -87,7 +87,7 @@ pub fn clear(allocator: std.mem.Allocator) void {
 
 /// Count of currently-set session env vars.
 pub fn count() usize {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     return store.count();
 }
@@ -96,7 +96,7 @@ pub fn count() usize {
 /// and valid until the next set/unset/clear call for the same
 /// key. For safe long-lived use, dupe it.
 pub fn get(name: []const u8) ?[]const u8 {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     if (store.get(name)) |v| return v;
     return null;
@@ -110,7 +110,7 @@ pub fn get(name: []const u8) ?[]const u8 {
 /// execBashHook). Keys that look like a shell-unsafe name are
 /// skipped defensively.
 pub fn applyToEnvMap(env_map: *std.process.Environ.Map) !void {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     var it = store.iterator();
     while (it.next()) |kv| {
@@ -122,7 +122,7 @@ pub fn applyToEnvMap(env_map: *std.process.Environ.Map) !void {
 /// key so output is stable across runs. Caller owns the
 /// returned slice.
 pub fn formatList(allocator: std.mem.Allocator) ![]u8 {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     const n = store.count();
     if (n == 0) {
         mutex.unlock(rt.io);

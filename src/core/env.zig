@@ -28,7 +28,7 @@ var override_mutex: std.Io.Mutex = .init;
 /// runs. The allocator is the long-lived process allocator (rt.gpa); the map
 /// outlives any single request.
 pub fn setOverride(name: []const u8, value: []const u8) !void {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
 
     const gpa = rt.gpa;
@@ -52,7 +52,7 @@ pub fn setOverride(name: []const u8, value: []const u8) !void {
 /// Read the override for `name`, or null if none. The returned slice borrows
 /// the map's storage and must not be freed or retained across a clearOverrides.
 pub fn getOverride(name: []const u8) ?[]const u8 {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
     return override_map.get(name);
 }
@@ -60,7 +60,7 @@ pub fn getOverride(name: []const u8) ?[]const u8 {
 /// Drop all overrides and free their storage. Tests call this to keep the
 /// process-global map from leaking across cases; production rarely needs it.
 pub fn clearOverrides() void {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
     const gpa = rt.gpa;
     var it = override_map.iterator();

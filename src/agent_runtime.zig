@@ -13413,7 +13413,7 @@ pub const AgentRuntime = struct {
     /// hands the next case a clean slate. `deinit` does the same thing
     /// inline, because it must also free the list itself.
     fn joinBackgroundThreadsForTest(self: *AgentRuntime) void {
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         for (self.background_threads.items) |t| {
             t.handle.join();
@@ -13776,7 +13776,7 @@ pub const AgentRuntime = struct {
         // of the session, at the cost of wedging any long session for good.
         // Reaping covers it without that cost: the list length stays within
         // one of the number of agents actually running.
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         self.reapFinishedBackgroundThreadsLocked();
 
@@ -13864,7 +13864,7 @@ pub const AgentRuntime = struct {
         // Accumulate the per-model breakdown under the same lock so /cost can
         // render "Usage by model:". Best-effort: an allocation failure here must
         // not derail the turn, so a failed dupe is silently dropped.
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         self.model_usage.addTokensWithCache(
             self.active_provider,
@@ -13885,7 +13885,7 @@ pub const AgentRuntime = struct {
     /// sent), and at the end of a turn (the response that produced the final
     /// text is the newest one). Zero when no response has come back at all.
     pub fn lastResponseUsage(self: *AgentRuntime) ResponseUsage {
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         if (self.token_status.responses == 0) return .{};
         return .{

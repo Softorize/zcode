@@ -63,14 +63,14 @@ var state_mutex: std.Io.Mutex = .init;
 /// run yet -- callers can decide whether to trigger `testOnce` or
 /// just report "not yet tested".
 pub fn snapshot() ?Status {
-    state_mutex.lock(rt.io) catch {};
+    state_mutex.lockUncancelable(rt.io);
     defer state_mutex.unlock(rt.io);
     return status_state;
 }
 
 /// True when `testOnce` has run (regardless of whether it passed).
 pub fn isTested() bool {
-    state_mutex.lock(rt.io) catch {};
+    state_mutex.lockUncancelable(rt.io);
     defer state_mutex.unlock(rt.io);
     return status_state != null;
 }
@@ -79,7 +79,7 @@ pub fn isTested() bool {
 /// code should never need this because the test only runs once
 /// per process.
 pub fn reset() void {
-    state_mutex.lock(rt.io) catch {};
+    state_mutex.lockUncancelable(rt.io);
     defer state_mutex.unlock(rt.io);
     status_state = null;
 }
@@ -95,7 +95,7 @@ pub fn reset() void {
 /// and /doctor will surface the cached failure cleanly.
 pub fn testOnce(allocator: std.mem.Allocator) void {
     {
-        state_mutex.lock(rt.io) catch {};
+        state_mutex.lockUncancelable(rt.io);
         defer state_mutex.unlock(rt.io);
         if (status_state != null) return;
     }
@@ -132,7 +132,7 @@ pub fn testOnce(allocator: std.mem.Allocator) void {
         }
     }
 
-    state_mutex.lock(rt.io) catch {};
+    state_mutex.lockUncancelable(rt.io);
     defer state_mutex.unlock(rt.io);
     status_state = status;
 }

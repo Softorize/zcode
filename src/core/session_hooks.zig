@@ -86,7 +86,7 @@ pub const Registry = struct {
     /// `removeOwner`) for anything whose lifetime is not the rest of the
     /// session and not a strictly nested scope.
     pub fn addOwned(self: *Registry, gpa: std.mem.Allocator, def: HookDef, owner: Owner) !void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         const a = self.ensureArena(gpa).allocator();
         const owned = try dupeDef(a, def);
@@ -102,7 +102,7 @@ pub const Registry = struct {
     /// Hand out the next agent-activation generation. Each activation gets a
     /// fresh one so its teardown removes only its own defs.
     pub fn nextAgentGeneration(self: *Registry) u32 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.agent_generation += 1;
         return self.agent_generation;
@@ -113,7 +113,7 @@ pub const Registry = struct {
     /// removed. The dropped defs' arena strings are not individually freed
     /// (the arena is reclaimed wholesale on `clearSession`).
     pub fn removeOwner(self: *Registry, owner: Owner) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         var write: usize = 0;
         for (self.defs.items, self.owners.items) |def, own| {
@@ -149,7 +149,7 @@ pub const Registry = struct {
     /// Removal is ORDERED: the surviving hooks keep their declaration order,
     /// which is the order they fire in.
     pub fn retire(self: *Registry, def: HookDef) bool {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         for (self.defs.items, 0..) |cand, i| {
             if (cand.event != def.event) continue;
@@ -169,7 +169,7 @@ pub const Registry = struct {
     /// the full set rather than a per-event allocation. Valid until the next
     /// `clearSession()` / `resetForTest()`.
     pub fn all(self: *Registry) []const HookDef {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.defs.items;
     }
@@ -179,7 +179,7 @@ pub const Registry = struct {
     /// `HookDef` strings still borrow from the registry arena (valid until
     /// `clearSession`). Convenience for callers that prefer a pre-filtered list.
     pub fn list(self: *Registry, out_allocator: std.mem.Allocator, event: hook_event.Event) ![]HookDef {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         var out: std.ArrayList(HookDef) = .empty;
         errdefer out.deinit(out_allocator);
@@ -199,7 +199,7 @@ pub const Registry = struct {
     /// `restoreCount` is a blunt truncation and would take the later
     /// registrations with it. Use `addOwned` / `removeOwner` for those.
     pub fn markCount(self: *Registry) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.defs.items.len;
     }
@@ -210,7 +210,7 @@ pub const Registry = struct {
     /// dispatched-set so a bounded-scope batch (a forked skill's hooks) stops
     /// firing once the scope ends. A mark past the current length is a no-op.
     pub fn restoreCount(self: *Registry, mark: usize) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (mark < self.defs.items.len) {
             self.defs.items.len = mark;
@@ -221,7 +221,7 @@ pub const Registry = struct {
     /// Drop every registered session hook and free the arena. Called at session
     /// teardown (and by `resetForTest`).
     pub fn clearSession(self: *Registry) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.defs = .empty;
         self.owners = .empty;

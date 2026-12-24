@@ -155,7 +155,7 @@ pub const Registry = struct {
         const cmd_copy = try allocator.dupe(u8, command);
         errdefer allocator.free(cmd_copy);
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         const id = self.next_id;
@@ -184,7 +184,7 @@ pub const Registry = struct {
 
     /// Number of hooks still in flight (test/observability aid).
     pub fn count(self: *Registry) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.pending.items.len;
     }
@@ -216,7 +216,7 @@ pub const Registry = struct {
         // stderr at exit. The session is over and `collect(.., true)` drained
         // everything, so hand the store back here; `clear` is the only other
         // path that does, and it is the hard-reset one.
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.pending.clearAndFree(allocator);
         return responses;
@@ -226,7 +226,7 @@ pub const Registry = struct {
     /// output. Used on a hard reset; CLAUDE.md: `kill` reaps internally, so do
     /// NOT `wait()` after.
     pub fn clear(self: *Registry, allocator: std.mem.Allocator) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         for (self.pending.items) |*p| {
             if (p.child.stdin) |f| {
@@ -286,7 +286,7 @@ pub const Registry = struct {
     }
 
     fn collect(self: *Registry, allocator: std.mem.Allocator, block_until_done: bool) ![]AsyncResponse {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         var out: std.ArrayList(AsyncResponse) = .empty;

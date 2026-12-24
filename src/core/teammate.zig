@@ -104,7 +104,7 @@ pub const Teammate = struct {
     /// Free the name, team, every pending message, and every transcript entry.
     /// Must run after all threads touching this teammate have joined.
     pub fn deinit(self: *Teammate) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         // No unlock: the teammate is being torn down.
         for (self.pending.items) |t| self.allocator.free(t);
         self.pending.deinit(self.allocator);
@@ -131,14 +131,14 @@ pub const Teammate = struct {
     pub fn injectUserMessage(self: *Teammate, text: []const u8) !void {
         const copy = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(copy);
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         try self.pending.append(self.allocator, copy);
     }
 
     /// True if there is at least one injected message awaiting drain.
     pub fn hasPending(self: *Teammate) bool {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.pending.items.len > 0;
     }
@@ -149,7 +149,7 @@ pub const Teammate = struct {
     /// nothing is queued. The run loop calls this at a tool-round boundary and
     /// injects the messages as new user turns.
     pub fn drainPending(self: *Teammate, allocator: std.mem.Allocator) ![][]u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.pending.items.len == 0) return allocator.alloc([]u8, 0);
 
@@ -173,7 +173,7 @@ pub const Teammate = struct {
     pub fn appendMessage(self: *Teammate, role: Role, text: []const u8) !void {
         const copy = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(copy);
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.transcript.add(.{ .role = role, .text = copy })) |evicted| {
             self.allocator.free(evicted.text);
@@ -182,7 +182,7 @@ pub const Teammate = struct {
 
     /// Number of entries currently in the transcript window.
     pub fn transcriptLen(self: *Teammate) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.transcript.length();
     }
@@ -191,7 +191,7 @@ pub const Teammate = struct {
     /// each entry's text in a freshly allocated slice; free with
     /// `freeTranscript`. The run loop uses this to seed a resume / summary.
     pub fn snapshotTranscript(self: *Teammate, allocator: std.mem.Allocator) ![]TranscriptEntry {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         const raw = try self.transcript.toArray(allocator);
         errdefer allocator.free(raw);
@@ -217,7 +217,7 @@ pub const Teammate = struct {
 
     /// Transition into the active state (the run loop is inside a turn).
     pub fn setActive(self: *Teammate) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.state = .active;
     }
@@ -233,14 +233,14 @@ pub const Teammate = struct {
     /// should fire `hooks.runEvent(alloc, .{.event = .teammate_idle, .cwd = ..., .teammate_name = self.name, .team_name = self.team})`
     /// immediately after calling this.
     pub fn setIdle(self: *Teammate) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.state = .idle;
     }
 
     /// Current lifecycle state.
     pub fn currentState(self: *Teammate) State {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.state;
     }
@@ -285,7 +285,7 @@ var live: std.StringHashMapUnmanaged(*Teammate) = .{};
 /// exits. The key is borrowed from `tm.name` (valid until `tm` is deinited,
 /// which the run loop only does after unregistering).
 pub fn registerLive(tm: *Teammate) void {
-    live_mutex.lock(rt.io) catch {};
+    live_mutex.lockUncancelable(rt.io);
     defer live_mutex.unlock(rt.io);
     live.put(rt.gpa, tm.name, tm) catch {};
 }
@@ -293,7 +293,7 @@ pub fn registerLive(tm: *Teammate) void {
 /// Drop a teammate from the live registry (called as the run loop exits,
 /// before `deinit`). Idempotent.
 pub fn unregisterLive(tm: *Teammate) void {
-    live_mutex.lock(rt.io) catch {};
+    live_mutex.lockUncancelable(rt.io);
     defer live_mutex.unlock(rt.io);
     _ = live.remove(tm.name);
 }
@@ -302,7 +302,7 @@ pub fn unregisterLive(tm: *Teammate) void {
 /// registered. Returns true when a teammate was found and signalled. Used by
 /// the SendMessage `shutdown_response.approve` handler.
 pub fn requestShutdownByName(name: []const u8) bool {
-    live_mutex.lock(rt.io) catch {};
+    live_mutex.lockUncancelable(rt.io);
     defer live_mutex.unlock(rt.io);
     if (live.get(name)) |tm| {
         tm.requestShutdown();

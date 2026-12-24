@@ -40,7 +40,7 @@ fn registryList() *std.array_list.Managed([]u8) {
 /// `registerTeamForSessionCleanup` (teamHelpers.ts:560). Idempotent: a name
 /// already present is not added twice. The stored copy is owned by `rt.gpa`.
 fn registerTeamForSessionCleanup(team_name: []const u8) !void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |existing| {
@@ -53,7 +53,7 @@ fn registerTeamForSessionCleanup(team_name: []const u8) !void {
 /// so shutdown does not try to delete it again). Mirrors
 /// `unregisterTeamForSessionCleanup` (teamHelpers.ts:568).
 fn unregisterTeamForSessionCleanup(team_name: []const u8) void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     var i: usize = 0;
@@ -82,7 +82,7 @@ pub fn cleanupRegisteredTeams(allocator: std.mem.Allocator, cwd: []const u8) voi
         names.deinit();
     }
     {
-        registry_mutex.lock(rt.io) catch {};
+        registry_mutex.lockUncancelable(rt.io);
         defer registry_mutex.unlock(rt.io);
         const list = registryList();
         for (list.items) |item| {
@@ -811,7 +811,7 @@ test "legacy key=value team file still parses with an empty member list" {
 // asserts on registry contents is not polluted by names registered by other
 // teamCreate tests running earlier in the same process.
 fn resetRegistryForTest() void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |item| rt.gpa.free(item);
@@ -819,7 +819,7 @@ fn resetRegistryForTest() void {
 }
 
 fn registryContains(team_name: []const u8) bool {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |item| {

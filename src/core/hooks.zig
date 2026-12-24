@@ -2024,7 +2024,7 @@ pub const StopLatch = struct {
     /// First writer wins: the reason the user is shown is the one that
     /// actually stopped the run, not a later hook's.
     fn note(self: *StopLatch, reason: []const u8) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (self.requested) return;
         self.requested = true;
@@ -2036,7 +2036,7 @@ pub const StopLatch = struct {
 
     /// Has a hook of THIS run asked it to stop?
     pub fn get(self: *StopLatch) ?StopRequest {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (!self.requested) return null;
         return .{ .reason = self.reason_buf[0..self.reason_len] };
@@ -2044,7 +2044,7 @@ pub const StopLatch = struct {
 
     /// Drop a recorded stop so the owner's next turn starts clean.
     pub fn clear(self: *StopLatch) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.requested = false;
         self.reason_len = 0;
@@ -2433,7 +2433,7 @@ var untrusted_hook_warned_lock: std.Io.Mutex = .init;
 fn warnUntrustedWorkspaceHooks(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, def_count: usize) void {
     if (def_count == 0) return;
 
-    untrusted_hook_warned_lock.lock(rt.io) catch {};
+    untrusted_hook_warned_lock.lockUncancelable(rt.io);
     defer untrusted_hook_warned_lock.unlock(rt.io);
     for (untrusted_hook_warned_lens[0..untrusted_hook_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, untrusted_hook_warned_bufs[i][0..len], path)) return;
@@ -2778,7 +2778,7 @@ var user_config_warned_lock: std.Io.Mutex = .init;
 /// tell that the guard they wrote never fired. The line names the plugin, the
 /// file and the fix (exec-form `args`, where no shell re-parses the value).
 fn warnUserConfigInShellForm(plugin_id: []const u8, hooks_path: []const u8) void {
-    user_config_warned_lock.lock(rt.io) catch {};
+    user_config_warned_lock.lockUncancelable(rt.io);
     defer user_config_warned_lock.unlock(rt.io);
     for (user_config_warned_lens[0..user_config_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, user_config_warned_bufs[i][0..len], hooks_path)) return;

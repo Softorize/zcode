@@ -571,7 +571,7 @@ pub fn forceKeepWindowCompaction(
 // --- Token tracking ---
 
 pub fn recordPromptStats(token_status: *agent_runtime.TokenStatus, lock: *std.Io.Mutex, prompt_tokens: usize, cache_hints: usize, budget_input: usize) void {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     token_status.last_prompt_tokens = prompt_tokens;
     token_status.last_cache_hints = cache_hints;
@@ -586,7 +586,7 @@ pub fn recordResponseUsage(
     cache_read_tokens: usize,
     cache_creation_tokens: usize,
 ) void {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     token_status.last_input_tokens = input_tokens;
     token_status.last_output_tokens = output_tokens;
@@ -615,7 +615,7 @@ pub fn statusMetrics(
     active_provider: []const u8,
     active_model: []const u8,
 ) repl.StatusMetrics {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     const session_cost_dollars = cost_mod.estimateCostWithCache(
         active_provider,

@@ -811,7 +811,7 @@ pub fn runHeadlessResult(
     var errors: []const []const u8 = sdk_headless.terminalReasonErrors(result.terminal_reason);
 
     const usage = blk: {
-        runtime.token_status_lock.lock(rt.io) catch {};
+        runtime.token_status_lock.lockUncancelable(rt.io);
         defer runtime.token_status_lock.unlock(rt.io);
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
@@ -994,7 +994,7 @@ pub fn runHeadlessResumeResult(
     errdefer if (prior_texts_out) |out| freeHeadlessPriorTexts(allocator, out);
 
     const usage = blk: {
-        runtime.token_status_lock.lock(rt.io) catch {};
+        runtime.token_status_lock.lockUncancelable(rt.io);
         defer runtime.token_status_lock.unlock(rt.io);
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
