@@ -36,6 +36,7 @@ const worktree_launch = @import("../cli/worktree_launch.zig");
 const detached_commands = @import("../core/detached_commands.zig");
 const bash_security = @import("bash_security.zig");
 const resource_limits = @import("../core/resource_limits.zig");
+const sandbox_mod = @import("../core/sandbox.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -153,6 +154,14 @@ pub const ToolExecutionRequest = struct {
     /// parallel read-only batch, the API server, a future caller) keeps the
     /// floor it has today.
     path_safety_approved: bool = false,
+    /// True when the caller's in-process authorizer (`core/sandbox.zig`'s
+    /// `authorizeToolBounds`) held THIS call's paths to the working
+    /// directories -- not yolo, not `danger-full-access`, no bare allow rule
+    /// widening the tool. The file tools then hold the write itself to those
+    /// directories at the moment it happens, whatever the path did after the
+    /// check (`file_tool.Containment`). False (unknown) still guards a write
+    /// whose path was inside the directories when the tool started on it.
+    workspace_contained: bool = false,
     /// Which tool names `ToolSearch` may answer with a schema. Null means
     /// "every tool in the registry", which is what a caller outside the tool
     /// gate gets. See `ToolVisibilityFilter`.
@@ -894,7 +903,7 @@ fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
         return missingArg(allocator, "path");
     const content = getArg(req.args, "content") orelse return missingArg(allocator, "content");
     const append_mode = parseBool(getArg(req.args, "append") orelse "false");
-    return file_tool.writeApproved(allocator, req.cwd, path, content, append_mode, req.path_safety_approved) catch |err| switch (err) {
+    return file_tool.writeApproved(allocator, req.cwd, path, content, append_mode, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
         error.WriteRequiresPriorRead => std.fmt.allocPrint(
             allocator,
             "write failed: file '{s}' already exists and has not been read yet in this session. Call Read('{s}') first so the tool can verify you're not clobbering external changes. Use append=true to add without reading, or set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
@@ -915,8 +924,25 @@ fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
             "write failed: content for '{s}' is {d} bytes, exceeding the {d}-byte Write cap. Split the content across multiple Write/Edit calls, or bump ZCODE_FILE_WRITE_MAX_BYTES if you genuinely need to emit a larger file.",
             .{ path, content.len, file_tool.WRITE_MAX_BYTES_DEFAULT },
         ),
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
         else => err,
     };
+}
+
+/// The roots a file write is held to while it happens (`file_tool
+/// .Containment`): the working directory and the session's added
+/// directories, unless the profile has no workspace boundary at all.
+fn writeContainment(req: ToolExecutionRequest) ?file_tool.Containment {
+    if (sandbox_mod.isDangerProfile(req.sandbox_profile)) return null;
+    return .{ .cwd = req.cwd, .extra_dirs = req.extra_dirs, .confirmed = req.workspace_contained };
+}
+
+fn pathChangedRefusal(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "write failed: a directory on the path to '{s}' changed after the path was checked and now leads outside the working directories, so nothing was written. Check for a symlink that a running command replaced, then try again.",
+        .{path},
+    );
 }
 
 fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -938,7 +964,10 @@ fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
             getArg(req.args, "replace_all") orelse
             "false",
     );
-    return file_tool.editApproved(allocator, req.cwd, path, find_text, replace_text, replace_all, req.path_safety_approved);
+    return file_tool.editApproved(allocator, req.cwd, path, find_text, replace_text, replace_all, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -950,7 +979,10 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
-    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved);
+    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 fn handleGitStatus(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -1137,7 +1169,10 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     const target = notebook_tool.CellTarget.parse(
         getArg(req.args, "cell_number") orelse getArg(req.args, "cell_id"),
     );
-    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, target, edit_mode);
+    return notebook_tool.notebookEditAtContained(allocator, req.cwd, path, source, cell_type, target, edit_mode, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 // --- Task handlers ---
@@ -6090,7 +6125,6 @@ test "bench-r18: a repeated Write to an unread file stays refused" {
 
 test "spawn audit: a TaskRun command runs inside the shell sandbox, like run_in_background" {
     const builtin = @import("builtin");
-    const sandbox_mod = @import("../core/sandbox.zig");
     const sandbox_settings = @import("../core/sandbox_settings.zig");
     if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
     sandbox_settings.installForTesting(.{ .native_profile_explicit = true });

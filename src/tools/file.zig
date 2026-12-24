@@ -14,6 +14,7 @@ const path_safety_mode = @import("../core/path_safety_mode.zig");
 const lsp_manager = @import("../core/lsp/manager.zig");
 const lsp_registry = @import("../core/lsp/registry.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
+const sandbox_mod = @import("../core/sandbox.zig");
 
 // ── Per-session "read before edit" tracker ───────────────────────
 //
@@ -2099,7 +2100,90 @@ fn checkPathSafetyResolved(path: []const u8, abs: []const u8) path_safety.Verdic
 }
 
 pub fn write(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, content: []const u8, append_mode: bool) ![]u8 {
-    return writeApproved(allocator, cwd, path, content, append_mode, false);
+    return writeApproved(allocator, cwd, path, content, append_mode, false, null);
+}
+
+/// The roots a write was judged against, so the write can be held to them at
+/// the moment it happens and not only when it was checked.
+///
+/// The containment check (`core/sandbox.zig`, run before the tool) and this
+/// module's own floor resolve a path STRING. Between that and the write, a
+/// command running in the background can swap a directory on the path for a
+/// symlink -- `sub` for `sub -> /outside` -- and a write that then follows the
+/// string lands outside the workspace. With a `Containment`, the parent
+/// directory is opened once, the kernel's own path for that handle is checked
+/// against the roots, and every later step (the temporary file, the rename,
+/// an append, each missing directory) goes through the handle, which a swap
+/// cannot redirect. A symlink inside the workspace that stays inside still
+/// works: the check is on where the handle really is.
+pub const Containment = struct {
+    cwd: []const u8,
+    extra_dirs: []const []const u8 = &.{},
+    /// The caller's authorizer already held this call to the roots
+    /// (`ToolExecutionRequest.workspace_contained`). Without it the roots are
+    /// enforced only when the path was inside them when this module started
+    /// on it: a write the user approved outside the workspace, or one under
+    /// yolo, must not be refused here.
+    confirmed: bool = false,
+};
+
+/// The containment to hold THIS write to, or null when none applies.
+pub fn writeGuard(containment: ?Containment, abs: []const u8) ?Containment {
+    const c = containment orelse return null;
+    if (c.confirmed) return c;
+    return if (sandbox_mod.resolvedPathWithinRoots(c.cwd, c.extra_dirs, abs)) c else null;
+}
+
+/// Is the directory `dir` really inside `guard`'s roots, by the kernel's own
+/// account of where the handle is?
+fn verifyHandleWithin(dir: std.Io.Dir, guard: Containment) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(rt.io, &buf) catch return error.WritePathChangedAfterCheck;
+    if (!sandbox_mod.resolvedPathWithinRoots(guard.cwd, guard.extra_dirs, buf[0..n])) {
+        return error.WritePathChangedAfterCheck;
+    }
+}
+
+/// Open the directory `abs` will be written into, creating any missing
+/// directories on the way, without letting a swapped path take it elsewhere.
+///
+/// The deepest directory that already exists is opened by path, which
+/// follows symlinks exactly as before, and then checked by handle. Each
+/// missing directory below it is created relative to that handle and opened
+/// without following a symlink, so one planted between the create and the
+/// open is refused rather than followed.
+fn openWriteParent(allocator: std.mem.Allocator, abs: []const u8, guard: ?Containment) !std.Io.Dir {
+    const parent = std.fs.path.dirname(abs) orelse return error.WriteTargetIsDirectory;
+    var missing: std.ArrayList([]const u8) = .empty;
+    defer missing.deinit(allocator);
+    var existing = parent;
+    var dir = while (true) {
+        if (std.Io.Dir.cwd().openDir(rt.io, existing, .{})) |d| break d else |err| switch (err) {
+            error.FileNotFound => {
+                try missing.append(allocator, std.fs.path.basename(existing));
+                existing = std.fs.path.dirname(existing) orelse return err;
+            },
+            else => return err,
+        }
+    };
+    errdefer dir.close(rt.io);
+    if (guard) |g| try verifyHandleWithin(dir, g);
+    var i = missing.items.len;
+    while (i > 0) {
+        i -= 1;
+        const component = missing.items[i];
+        dir.createDir(rt.io, component, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        const next = dir.openDir(rt.io, component, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.SymLinkLoop, error.NotDir => return error.WritePathChangedAfterCheck,
+            else => return err,
+        };
+        dir.close(rt.io);
+        dir = next;
+    }
+    return dir;
 }
 
 /// `write` plus the path-safety verdict a human already gave for this exact
@@ -2115,6 +2199,7 @@ pub fn writeApproved(
     content: []const u8,
     append_mode: bool,
     path_safety_approved: bool,
+    containment: ?Containment,
 ) ![]u8 {
     // Size guard BEFORE any filesystem work. Catches runaway
     // generations (a model accidentally writing its entire prompt
@@ -2144,6 +2229,7 @@ pub fn writeApproved(
 
     const abs = try normalizePath(allocator, cwd, path);
     defer allocator.free(abs);
+    const guard = writeGuard(containment, abs);
 
     // Same path-only check on the resolved absolute path so a relative
     // `dev/zero` from cwd `/` or a symlink pointing at /dev/null can't
@@ -2240,12 +2326,6 @@ pub fn writeApproved(
         return error.SecretScanBlocked;
     }
 
-    const dir_path = std.fs.path.dirname(abs) orelse cwd;
-    std.Io.Dir.cwd().createDirPath(rt.io, dir_path) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-
     // Count the existing file's lines before touching it so we can
     // report net add/remove to the metrics counter. A brand-new file
     // or an append with no prior content both degenerate to
@@ -2270,8 +2350,25 @@ pub fn writeApproved(
         // semantics for an append. Atomic tmp+rename would lose
         // whatever the file already contained, so we only use it
         // for full-rewrite mode below.
-        const file = try std.Io.Dir.cwd().createFile(rt.io, abs, .{ .truncate = false, .read = true });
+        //
+        // Through the verified parent handle (see `Containment`). An
+        // existing file is opened following a symlink, as before, and then
+        // checked by handle; a new one is created exclusively, which never
+        // follows a symlink, so a dangling link cannot create its target
+        // outside the workspace.
+        var parent = try openWriteParent(allocator, abs, guard);
+        defer parent.close(rt.io);
+        const leaf = std.fs.path.basename(abs);
+        const file = parent.openFile(rt.io, leaf, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => try parent.createFile(rt.io, leaf, .{ .truncate = false, .read = true, .exclusive = true }),
+            else => return err,
+        };
         defer file.close(rt.io);
+        if (guard) |g| {
+            var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const n = file.realPath(rt.io, &real_buf) catch return error.WritePathChangedAfterCheck;
+            if (!sandbox_mod.resolvedPathWithinRoots(g.cwd, g.extra_dirs, real_buf[0..n])) return error.WritePathChangedAfterCheck;
+        }
         // 0.16: no seek; positional write at end-of-file.
         const cur_len = file.length(rt.io) catch 0;
         try file.writePositionalAll(rt.io, content, cur_len);
@@ -2285,7 +2382,7 @@ pub fn writeApproved(
         );
     }
 
-    try writeFileAtomic(allocator, abs, content);
+    try writeFileAtomic(allocator, abs, content, guard);
 
     // lsp-04: tell any persistent LSP server the file changed + clear delivered
     // diagnostics for it (best-effort, no-op without a manager).
@@ -2374,20 +2471,28 @@ fn notifyLspAfterWrite(allocator: std.mem.Allocator, abs_path: []const u8, conte
 /// author a run-ready script with a single Write call instead of
 /// needing a separate `chmod +x`. Matches the reference FileWriteTool
 /// heuristic from claude-code-main/src/tools/FileWriteTool.
-fn writeFileAtomic(allocator: std.mem.Allocator, abs_path: []const u8, content: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ abs_path, clock.nowNanos() });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
+///
+/// Every step goes through one handle on the parent directory, opened and
+/// checked by `openWriteParent` (see `Containment`): the temporary file is
+/// created exclusively in it, so a symlink planted at the temporary name is
+/// refused rather than followed, and the rename stays inside it.
+pub fn writeFileAtomic(allocator: std.mem.Allocator, abs_path: []const u8, content: []const u8, guard: ?Containment) !void {
+    var parent = try openWriteParent(allocator, abs_path, guard);
+    defer parent.close(rt.io);
+    const leaf = std.fs.path.basename(abs_path);
+    const tmp_leaf = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ leaf, clock.nowNanos() });
+    defer allocator.free(tmp_leaf);
+    errdefer parent.deleteFile(rt.io, tmp_leaf) catch {};
 
     // Stat-up front so we can distinguish "existing file, preserve mode"
     // from "new file, apply shebang heuristic".
     const existing_mode: ?std.posix.mode_t = blk: {
-        const st = std.Io.Dir.cwd().statFile(rt.io, abs_path, .{}) catch break :blk null;
+        const st = parent.statFile(rt.io, leaf, .{}) catch break :blk null;
         break :blk @as(std.posix.mode_t, @intCast(st.permissions.toMode() & 0o7777));
     };
 
     {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true });
+        const file = try parent.createFile(rt.io, tmp_leaf, .{ .truncate = true, .exclusive = true });
         defer file.close(rt.io);
         try file.writeStreamingAll(rt.io, content);
         file.sync(rt.io) catch {};
@@ -2413,7 +2518,7 @@ fn writeFileAtomic(allocator: std.mem.Allocator, abs_path: []const u8, content: 
         }
     }
 
-    try std.Io.Dir.renameAbsolute(tmp_path, abs_path, rt.io);
+    try std.Io.Dir.rename(parent, tmp_leaf, parent, leaf, rt.io);
 }
 
 /// Return true if `content` begins with a `#!` shebang line. A single
@@ -2537,7 +2642,7 @@ fn readBeforeEditRefusal(
 }
 
 pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, find_text: []const u8, replace_text: []const u8, replace_all: bool) ![]u8 {
-    return editApproved(allocator, cwd, path, find_text, replace_text, replace_all, false);
+    return editApproved(allocator, cwd, path, find_text, replace_text, replace_all, false, null);
 }
 
 /// `edit` plus the path-safety verdict a human already gave for this exact
@@ -2550,6 +2655,7 @@ pub fn editApproved(
     replace_text: []const u8,
     replace_all: bool,
     path_safety_approved: bool,
+    containment: ?Containment,
 ) ![]u8 {
     if (hasBinaryExtension(path)) {
         return std.fmt.allocPrint(
@@ -2578,6 +2684,7 @@ pub fn editApproved(
 
     const abs = try normalizePath(allocator, cwd, path);
     defer allocator.free(abs);
+    const guard = writeGuard(containment, abs);
 
     if (isBlockedDevicePath(abs) or isStatBlockedSpecialFile(abs)) {
         return deviceBlockedWriteError(allocator, path);
@@ -2763,7 +2870,7 @@ pub fn editApproved(
         if (ch == '\n') start_line += 1;
     }
 
-    try writeFileAtomic(allocator, abs, out.items());
+    try writeFileAtomic(allocator, abs, out.items(), guard);
 
     // lsp-04: doc-sync + clear delivered diagnostics for the edited file.
     notifyLspAfterWrite(allocator, abs, out.items());
@@ -2838,7 +2945,7 @@ pub fn multiEdit(
     path: []const u8,
     edits_json: []const u8,
 ) ![]u8 {
-    return multiEditApproved(allocator, cwd, path, edits_json, false);
+    return multiEditApproved(allocator, cwd, path, edits_json, false, null);
 }
 
 /// `multiEdit` plus the path-safety verdict a human already gave for this
@@ -2849,6 +2956,7 @@ pub fn multiEditApproved(
     path: []const u8,
     edits_json: []const u8,
     path_safety_approved: bool,
+    containment: ?Containment,
 ) ![]u8 {
     if (hasBinaryExtension(path)) {
         return std.fmt.allocPrint(
@@ -2883,6 +2991,7 @@ pub fn multiEditApproved(
 
     const abs = try normalizePath(allocator, cwd, path);
     defer allocator.free(abs);
+    const guard = writeGuard(containment, abs);
 
     if (isBlockedDevicePath(abs) or isStatBlockedSpecialFile(abs)) {
         return deviceBlockedWriteError(allocator, path);
@@ -3084,7 +3193,7 @@ pub fn multiEditApproved(
         return error.SecretScanBlocked;
     }
 
-    try writeFileAtomic(allocator, abs, buffer);
+    try writeFileAtomic(allocator, abs, buffer, guard);
 
     // lsp-04: doc-sync + clear delivered diagnostics for the edited file.
     notifyLspAfterWrite(allocator, abs, buffer);
@@ -4816,7 +4925,7 @@ test "bench-r18 fixup: an approved sensitive path still gets the refusal's snaps
     try tmp.dir.createDirPath(rt.io, ".ssh");
     try tmp.dir.writeFile(rt.io, .{ .sub_path = ".ssh/config", .data = "Host old\n" });
 
-    const out = try editApproved(testing.allocator, cwd, ".ssh/config", "old", "new", false, true);
+    const out = try editApproved(testing.allocator, cwd, ".ssh/config", "old", "new", false, true, null);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.startsWith(u8, out, "edit failed:"));
     try testing.expect(std.mem.indexOf(u8, out, "recorded as read") != null);
@@ -7121,4 +7230,99 @@ test "allow_large is sized against the room left, not unlimited" {
     defer testing.allocator.free(allowed);
     try testing.expect(!std.mem.startsWith(u8, allowed, "error:"));
     try testing.expect(std.mem.indexOf(u8, allowed, "line 3999 padding") != null);
+}
+
+test "toctou: a directory swapped for a symlink after the check cannot carry a write outside" {
+    // The authorizer judged `sub/x.txt` while `sub` was a real directory in
+    // the workspace (`confirmed`); by the time the write happens a running
+    // command has replaced `sub` with a link to a directory outside. A write
+    // that followed the path string landed there.
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    var out_tmp = testing.tmpDir(.{});
+    defer out_tmp.cleanup();
+    const helpers_mod = @import("../core/test_helpers.zig");
+    const ws = try helpers_mod.tmpDirCwd(testing.allocator, &ws_tmp);
+    defer testing.allocator.free(ws);
+    const outside = try helpers_mod.tmpDirCwd(testing.allocator, &out_tmp);
+    defer testing.allocator.free(outside);
+    ws_tmp.dir.symLink(rt.io, outside, "sub", .{ .is_directory = true }) catch return error.SkipZigTest;
+
+    const contained: Containment = .{ .cwd = ws, .confirmed = true };
+
+    try testing.expectError(error.WritePathChangedAfterCheck, writeApproved(testing.allocator, ws, "sub/x.txt", "x\n", false, false, contained));
+    try testing.expectError(error.FileNotFound, out_tmp.dir.access(rt.io, "x.txt", .{}));
+
+    // Nor may a missing directory under it be created outside on the way.
+    try testing.expectError(error.WritePathChangedAfterCheck, writeApproved(testing.allocator, ws, "sub/new/deep/y.txt", "y\n", false, false, contained));
+    try testing.expectError(error.FileNotFound, out_tmp.dir.access(rt.io, "new", .{}));
+
+    // An append is held the same way.
+    try out_tmp.dir.writeFile(rt.io, .{ .sub_path = "log.txt", .data = "start\n" });
+    try testing.expectError(error.WritePathChangedAfterCheck, writeApproved(testing.allocator, ws, "sub/log.txt", "more\n", true, false, contained));
+    const log = try out_tmp.dir.readFileAlloc(rt.io, "log.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(log);
+    try testing.expectEqualStrings("start\n", log);
+
+    // And an Edit.
+    try ws_tmp.dir.writeFile(rt.io, .{ .sub_path = "real.txt", .data = "old\n" });
+    try out_tmp.dir.writeFile(rt.io, .{ .sub_path = "e.txt", .data = "old\n" });
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+    // The first call is refused for want of a Read and records one.
+    const first = try editApproved(testing.allocator, ws, "sub/e.txt", "old", "new", false, false, contained);
+    testing.allocator.free(first);
+    try testing.expectError(error.WritePathChangedAfterCheck, editApproved(testing.allocator, ws, "sub/e.txt", "old", "new", false, false, contained));
+    const e = try out_tmp.dir.readFileAlloc(rt.io, "e.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(e);
+    try testing.expectEqualStrings("old\n", e);
+}
+
+test "toctou: a symlink that stays inside the workspace still works for every write mode" {
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const ws = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &ws_tmp);
+    defer testing.allocator.free(ws);
+    try ws_tmp.dir.createDirPath(rt.io, "real");
+    const real = try std.fs.path.join(testing.allocator, &.{ ws, "real" });
+    defer testing.allocator.free(real);
+    ws_tmp.dir.symLink(rt.io, real, "link", .{ .is_directory = true }) catch return error.SkipZigTest;
+
+    const contained: Containment = .{ .cwd = ws, .confirmed = true };
+    const created = try writeApproved(testing.allocator, ws, "link/a.txt", "one\n", false, false, contained);
+    defer testing.allocator.free(created);
+    const appended = try writeApproved(testing.allocator, ws, "link/a.txt", "two\n", true, false, contained);
+    defer testing.allocator.free(appended);
+    const nested = try writeApproved(testing.allocator, ws, "link/n/b.txt", "b\n", false, false, contained);
+    defer testing.allocator.free(nested);
+
+    const a = try ws_tmp.dir.readFileAlloc(rt.io, "real/a.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("one\ntwo\n", a);
+    try ws_tmp.dir.access(rt.io, "real/n/b.txt", .{});
+}
+
+test "toctou: a write that was outside the workspace from the start is not the guard's business" {
+    // A bare `Write` allow rule, or yolo, lets the authorizer approve a path
+    // outside the working directories. Without `confirmed`, the roots bind
+    // only a write that was inside them when the tool started on it.
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    var out_tmp = testing.tmpDir(.{});
+    defer out_tmp.cleanup();
+    const helpers_mod = @import("../core/test_helpers.zig");
+    const ws = try helpers_mod.tmpDirCwd(testing.allocator, &ws_tmp);
+    defer testing.allocator.free(ws);
+    const outside = try helpers_mod.tmpDirCwd(testing.allocator, &out_tmp);
+    defer testing.allocator.free(outside);
+
+    const target = try std.fs.path.join(testing.allocator, &.{ outside, "approved.txt" });
+    defer testing.allocator.free(target);
+    const out = try writeApproved(testing.allocator, ws, target, "ok\n", false, false, .{ .cwd = ws });
+    defer testing.allocator.free(out);
+    try out_tmp.dir.access(rt.io, "approved.txt", .{});
 }

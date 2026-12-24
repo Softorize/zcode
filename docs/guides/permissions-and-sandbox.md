@@ -137,6 +137,14 @@ see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 | `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, `mcp_invoke` and every `mcp::*` tool |
 | `danger-full-access` | unrestricted | unrestricted |
 
+Workspace containment follows symlinks the way the kernel will, so a link
+inside the workspace that points inside it works and one that points out is
+blocked. `Write`, `Edit`, `MultiEdit` and `NotebookEdit` also hold the write
+itself to the workspace at the moment it happens: the target's directory is
+opened once and checked by handle, so a directory that a running command
+swaps for a symlink while the tool works cannot carry the write outside (the
+tool reports that the path changed and writes nothing).
+
 An unknown profile name is refused outright (`unknown sandbox profile`), not
 treated as permissive. `-y` / `--yolo` bypasses the sandbox entirely, which is
 equivalent to `danger-full-access`.
