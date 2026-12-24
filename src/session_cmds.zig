@@ -642,6 +642,7 @@ pub fn cmdSessionExport(
 
     var loaded = try store.load(session_id);
     defer loaded.deinit(allocator);
+    protectExportFile();
     // Records from 0.12.117 and earlier open, but were never bound to their
     // session and position: say so, once, without touching stdout.
     if (loaded.integrity.unbound > 0) {
@@ -793,6 +794,24 @@ pub fn cmdSessionShare(
         "note: the share bundle is a plaintext copy of the whole conversation (mode 0600, not encrypted).\n" ++
             "  Delete it when it is no longer needed; `zcode session delete <id>` removes it with the session.\n",
     ) catch {};
+}
+
+/// An export is a deliberate plaintext copy of the conversation. When it is
+/// being written to a file the shell just created (`> session.json`), make
+/// that file owner-only, and say so; a file being appended to is someone
+/// else's to protect, so it is only mentioned.
+fn protectExportFile() void {
+    if (@import("builtin").os.tag == .windows) return;
+    const out = std.Io.File.stdout();
+    const st = out.stat(rt.io) catch return;
+    if (st.kind != .file) return;
+    const stderr = std_io.stderrWriter();
+    if (st.size == 0) {
+        out.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+        stderr.writeAll("note: the export is a plaintext copy of the conversation; the file was made owner-only (0600).\n") catch {};
+    } else {
+        stderr.writeAll("note: the export is a plaintext copy of the conversation; protect or delete the file it is written to.\n") catch {};
+    }
 }
 
 /// `zcode session delete <id> | --all | --older-than <days>` -- erase a

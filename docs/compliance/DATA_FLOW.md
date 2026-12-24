@@ -86,7 +86,7 @@ applies whenever a session key exists.
 | Large tool output and Bash spill files | `~/.zcode/sessions/<id>.artifacts/` | **Plaintext**, 0600 in a 0700 directory. The model is given the path and reads the file back with its ordinary Read and Bash tools, which cannot open a sealed file. Kept as long as the session. Output spilled before any session turn was recorded goes to `~/.zcode/tool-results/` (0700 / 0600). | `session delete`, `project purge`, retention; `--no-session-persistence` runs |
 | Session-memory notes | `~/.zcode/sessions/session-memory/<id>.md` | **Plaintext**, 0600: the model edits this file with its file tools | `session delete`, retention |
 | Plans (plan mode) | `<workspace>/.zcode/plans/*.md` | Plaintext, inside the repository | `project purge` |
-| Exports | wherever `session export` output is redirected | Plaintext JSON: a deliberate copy for the data subject | the user |
+| Exports | wherever `session export` output is redirected | Plaintext JSON (or Markdown): a deliberate copy for the data subject. A file the shell has just created for it is made 0600, and the command says so on stderr. | the user |
 
 ### Logs, metadata and keys
 
