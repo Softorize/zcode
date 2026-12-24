@@ -3928,10 +3928,13 @@ fn dispatch(
             },
             else => return err,
         },
-        .review => session_mgmt.cmdReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
+        .review => session_mgmt.session_cmds.cmdReviewCli(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
             // Bogus review target already emitted its targeted stderr
             // line inside cmdReview; exit 2 silently.
             error.UsageErrorReported => std.process.exit(2),
+            // The model call failed; its "Model error: ..." text is already
+            // on stdout. Runtime error, exit 1 (docs/reference/cli.md).
+            error.ReviewModelFailed => std.process.exit(1),
             else => return err,
         },
         .update => {
@@ -3951,7 +3954,13 @@ fn dispatch(
                     }
                 }
             }
-            try update.cmdUpdateWithConfig(allocator, cfg, stdout);
+            // Every refusal has its own exit status (Outcome.exitCode,
+            // documented in docs/RELEASES.md). They all used to exit 0, so
+            // fleet automation could not tell a tampered or failed update
+            // from a successful one.
+            const outcome = try update.runUpdate(allocator, cfg, stdout);
+            const code = outcome.exitCode();
+            if (code != 0) std.process.exit(code);
         },
         .help => try cli.printUsage(stdout),
         .list_env => {

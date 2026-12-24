@@ -1447,6 +1447,126 @@ check "legacy --print refuses --permission-prompt-tool instead of ignoring it" \
   usage_err_has "error: --permission-prompt-tool requires an SDK transport" \
   env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" "$BIN" --provider mock --model mock-agent --print --permission-prompt-tool mcp__authz__check "hi"
 
+# --- 8b. zcode update: every refusal exits non-zero --------------------
+# Every abort path in the updater used to `return` and exit 0 -- a checksum
+# mismatch and a failed signature included -- so fleet automation could not
+# tell a tampered update from a successful one. Driven through stub `curl` and
+# `cosign` on PATH: curl serves $UPD_SERVE/<basename of url> and logs each URL;
+# cosign answers `version --json` as v3.1.7, logs its verify argv and exits
+# $UPD_COSIGN_RC. The binary under test is a COPY, because a successful update
+# renames the download over the running executable.
+upd_root="$tmp/update"
+mkdir -p "$upd_root/bin" "$upd_root/nocosign" "$upd_root/serve"
+cat > "$upd_root/bin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -H|--proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$UPD_LOG"
+src="$UPD_SERVE/${url##*/}"
+[ -f "$src" ] || exit 22
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
+CURLSH
+cp "$upd_root/bin/curl" "$upd_root/nocosign/curl"
+cat > "$upd_root/bin/cosign" <<'COSIGN'
+#!/usr/bin/env bash
+if [ "$1" = version ]; then printf '{\n  "gitVersion": "v3.1.7"\n}\n'; exit 0; fi
+printf '%s\n' "$*" >> "$UPD_COSIGN_LOG"
+if [ "${UPD_COSIGN_RC:-1}" != 0 ]; then
+  echo 'Error: failed to verify certificate identity: no matching CertificateIdentity found' >&2
+fi
+exit "${UPD_COSIGN_RC:-1}"
+COSIGN
+chmod +x "$upd_root/bin/curl" "$upd_root/nocosign/curl" "$upd_root/bin/cosign"
+upd_mirror="https://mirror.corp.example.com/zcode"
+printf '#!/bin/sh\necho "zcode 99.0.0-stub"\n' > "$upd_root/serve/$smoke_asset"
+printf '{}\n' > "$upd_root/serve/$smoke_asset.sigstore.json"
+upd_manifest() { # upd_manifest <version> <sha256>
+  printf '{"version":"%s","checksums_url":"%s/SHA256SUMS","assets":[{"name":"%s","url":"%s/%s","sha256":"%s"}]}\n' \
+    "$1" "$upd_mirror" "$smoke_asset" "$upd_mirror" "$smoke_asset" "$2" > "$upd_root/serve/update.json"
+}
+upd_good_sha="$(sha256_smoke "$upd_root/serve/$smoke_asset")"
+# run_update <name> <bin dir> [VAR=value ...]: exit status -> $upd_root/<name>.rc
+run_update() {
+  local name="$1" bindir="$2" rc=0
+  shift 2
+  rm -f "$upd_root/zcode" "$upd_root/zcode.update"
+  cp "$BIN" "$upd_root/zcode"
+  : > "$upd_root/$name.urls"; : > "$upd_root/$name.cosign"
+  run_timeout "$smoke_timeout" env PATH="$bindir:/usr/bin:/bin" \
+    UPD_SERVE="$upd_root/serve" UPD_LOG="$upd_root/$name.urls" UPD_COSIGN_LOG="$upd_root/$name.cosign" \
+    ZCODE_UPDATE_MANIFEST_URL="$upd_mirror/update.json" "$@" \
+    "$upd_root/zcode" update >"$upd_root/$name.out" 2>&1 || rc=$?
+  printf '%s\n' "$rc" > "$upd_root/$name.rc"
+}
+upd_rc_is() { [ "$(cat "$upd_root/$1.rc")" = "$2" ]; }
+upd_untouched() { cmp -s "$BIN" "$upd_root/zcode"; }
+
+run_update mirror-down "$upd_root/bin"
+check "update: an unreachable mirror exits 3" upd_rc_is mirror-down 3
+check "update: an unreachable mirror is not replaced by public GitHub" \
+  bash -c "grep -q 'mirror.corp.example.com' '$upd_root/mirror-down.urls' && ! grep -q 'github.com' '$upd_root/mirror-down.urls'"
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update plaintext "$upd_root/bin" ZCODE_UPDATE_MANIFEST_URL=http://mirror.corp.example.com/zcode/update.json
+check "update: a plaintext mirror is refused with exit 5" upd_rc_is plaintext 5
+check "update: a plaintext mirror is never fetched" bash -c "[ ! -s '$upd_root/plaintext.urls' ]"
+
+upd_manifest 1.0 "$upd_good_sha"
+run_update badversion "$upd_root/bin"
+check "update: a remote version that is not X.Y.Z exits 5" upd_rc_is badversion 5
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update pinned "$upd_root/bin" ZCODE_UPDATE_PINNED_VERSION=1.0.0
+check "update: a release above the pin exits 4" upd_rc_is pinned 4
+
+upd_manifest 99.0.0 0000000000000000000000000000000000000000000000000000000000000000
+run_update mismatch "$upd_root/bin"
+check "update: a checksum mismatch exits 7" upd_rc_is mismatch 7
+check "update: a checksum mismatch leaves the binary alone" upd_untouched
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update nocosign "$upd_root/nocosign"
+check "update: no cosign exits 8 while signatures are required" upd_rc_is nocosign 8
+check "update: no cosign says so" has_text "$upd_root/nocosign.out" "cosign is not installed"
+
+run_update badsig "$upd_root/bin" UPD_COSIGN_RC=1
+check "update: a signature that does not verify exits 7" upd_rc_is badsig 7
+check "update: a failed signature leaves the binary alone" upd_untouched
+check "update: cosign is asked for the exact identity of the announced tag" \
+  has_text "$upd_root/badsig.cosign" "--certificate-identity https://github.com/Softorize/zcode/.github/workflows/release.yml@refs/tags/v99.0.0"
+check "update: cosign is not given an identity pattern" \
+  bash -c "! grep -q 'certificate-identity-regexp' '$upd_root/badsig.cosign'"
+
+run_update verified "$upd_root/bin" UPD_COSIGN_RC=0
+check "update: a verified update exits 0" upd_rc_is verified 0
+check "update: a verified update replaces the binary" \
+  bash -c "'$upd_root/zcode' | grep -q 'zcode 99.0.0-stub'"
+
+upd_manifest 0.0.1 "$upd_good_sha"
+run_update older "$upd_root/bin" UPD_COSIGN_RC=0
+check "update: an older release is not installed without an explicit downgrade" \
+  bash -c "[ \"\$(cat '$upd_root/older.rc')\" = 0 ] && grep -q 'Not downgrading' '$upd_root/older.out' && ! grep -q '$smoke_asset\$' '$upd_root/older.urls' && cmp -s '$BIN' '$upd_root/zcode'"
+
+# --- 8c. zcode review exits 1 when the model call fails ----------------
+# `review` printed "Model error: MissingApiKey ..." and exited 0, so CI that
+# gated on it passed on a review that never ran.
+rev_repo="$tmp/review-repo"
+mkdir -p "$rev_repo"
+( cd "$rev_repo" && git init -q && printf 'a\n' > f.txt && git add f.txt \
+  && git -c user.name=smoke -c user.email=smoke@example.invalid commit -qm init && printf 'b\n' >> f.txt )
+rev_rc=0
+( cd "$rev_repo" && run_timeout "$smoke_timeout" env -u OPENAI_API_KEY -u ZCODE_OPENAI_API_KEY \
+    "$BIN" --provider openai review working >"$tmp/review.out" 2>"$tmp/review.err" ) || rev_rc=$?
+check "review: a failed model call exits 1" bash -c "[ '$rev_rc' = 1 ]"
+check "review: the failure still says why" has_text "$tmp/review.out" "Model error"
+
 # --- 9. --restricted is a lockdown, not just a tool filter -----------
 #
 # `--restricted` is what an evaluation harness or a grading CI image reaches
