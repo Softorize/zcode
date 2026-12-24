@@ -9,6 +9,7 @@ const oauth_loopback = @import("../core/oauth_loopback.zig");
 const ssrf_guard = @import("../core/ssrf_guard.zig");
 const private_net = @import("../core/private_net.zig");
 const redirects = @import("../providers/redirects.zig");
+const display_safe = @import("../core/display_safe.zig");
 
 const default_callback_port: u16 = oauth_loopback.default_callback_port;
 const default_timeout_seconds: i32 = oauth_loopback.default_timeout_seconds;
@@ -383,6 +384,10 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
 /// https, or plaintext only to loopback: an OAuth endpoint carries the code,
 /// the PKCE verifier, a refresh token or the client registration.
 fn requireSecureEndpoint(url: []const u8) !void {
+    // An endpoint is echoed into the authorization URL zcode prints and opens;
+    // no legitimate one carries a space or a control byte.
+    for (url) |c| if (c <= 0x20 or c == 0x7f) return error.McpOAuthInvalidEndpoint;
+    if (display_safe.hasTerminalControl(url)) return error.McpOAuthInvalidEndpoint;
     if (std.ascii.startsWithIgnoreCase(url, "https://")) return;
     if (std.ascii.startsWithIgnoreCase(url, "http://")) {
         const host = ssrf_guard.extractHost(url) orelse return error.McpOAuthInsecureEndpoint;
@@ -911,11 +916,21 @@ const requestQuery = oauth_loopback.requestQuery;
 
 const getQueryParam = oauth_loopback.getQueryParam;
 
+fn decodeForDisplay(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const decoded = try percentDecodeAlloc(allocator, raw);
+    defer allocator.free(decoded);
+    return display_safe.stripTerminalControls(allocator, decoded);
+}
+
 fn parseCallbackPayload(allocator: std.mem.Allocator, query: []const u8) !CallbackPayload {
     if (getQueryParam(query, "error")) |value| {
+        // Both fields are printed to the terminal by `mcp auth login`, and
+        // whoever sent the browser here wrote them: terminal controls go.
+        const code = try decodeForDisplay(allocator, value);
+        errdefer allocator.free(code);
         return .{ .provider_error = .{
-            .error_code = try percentDecodeAlloc(allocator, value),
-            .description = if (getQueryParam(query, "error_description")) |desc| try percentDecodeAlloc(allocator, desc) else null,
+            .error_code = code,
+            .description = if (getQueryParam(query, "error_description")) |desc| try decodeForDisplay(allocator, desc) else null,
         } };
     }
 
@@ -1153,4 +1168,12 @@ test "NET-06: discovery refuses a resource that is not this server, and an issue
         try testing.expect(info.iss_parameter_supported);
         try testing.expect(std.mem.endsWith(u8, info.token_endpoint, "/token"));
     }
+}
+
+test "NET-18: OAuth callback error fields reach the terminal without escape sequences" {
+    var payload = try parseCallbackPayload(testing.allocator, "error=access_denied%1B%5D0%3BPWNED%07&error_description=no%1B%5B2Jway");
+    defer payload.deinit(testing.allocator);
+    try testing.expectEqualStrings("access_denied", payload.provider_error.error_code);
+    try testing.expectEqualStrings("noway", payload.provider_error.description.?);
+    try testing.expectError(error.McpOAuthInvalidEndpoint, requireSecureEndpoint("https://as.example/authorize\x1b[2J"));
 }

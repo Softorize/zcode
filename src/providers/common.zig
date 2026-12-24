@@ -7,6 +7,7 @@ const types = @import("../core/types.zig");
 const extractors = @import("extractors.zig");
 const egress = @import("../core/egress.zig");
 const redirects = @import("redirects.zig");
+const display_safe = @import("../core/display_safe.zig");
 const reactive_compaction = @import("../core/reactive_compaction.zig");
 const max_tokens_overflow = @import("../core/max_tokens_overflow.zig");
 const cancel_reason_mod = @import("../core/cancel_reason.zig");
@@ -160,11 +161,18 @@ pub fn clearLastResponseHeaders() void {
 var last_error_body: []const u8 = "";
 var last_error_body_alloc: ?std.mem.Allocator = null;
 
+/// The choke point for a provider's error text: everything that shows the
+/// user what the API said (`agent_runtime`'s "API said: ..." line, the
+/// headless result) reads this stash, so the server's terminal escape
+/// sequences and control characters are removed HERE, before anyone can
+/// print them. A JSON body keeps its structure (the escapes it carries as
+/// `\u001b` only become control bytes when decoded) and a clean one is kept
+/// byte for byte; see `display_safe.scrubMaybeJson`.
 fn setLastErrorBody(allocator: std.mem.Allocator, body: []const u8) void {
     if (last_error_body_alloc) |a| {
         if (last_error_body.len > 0) a.free(last_error_body);
     }
-    last_error_body = allocator.dupe(u8, body) catch "";
+    last_error_body = display_safe.scrubMaybeJson(allocator, body) catch "";
     last_error_body_alloc = if (last_error_body.len > 0) allocator else null;
 }
 
@@ -1344,6 +1352,15 @@ pub fn callHttpWithHeadersAndOptions(
     }
 }
 
+/// The stderr line for a provider error, with the server's bytes escaped
+/// (`\xHH`) so a hostile body cannot drive the terminal through the log.
+fn logErrorPreview(status: u16, url: []const u8, preview: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const shown = display_safe.sanitize(fba.allocator(), preview) catch "(error body not shown: too many control bytes)";
+    std.log.warn("HTTP {d} from {s}: {s}", .{ status, url, shown });
+}
+
 fn httpMethodName(method: HttpMethod) []const u8 {
     return switch (method) {
         .GET => "GET",
@@ -1496,7 +1513,7 @@ fn curlNonStreamingAttempt(
         const sanitized = sanitizeHtmlPayload(payload);
         if (sanitized.len > 0) {
             const preview_len = @min(sanitized.len, 512);
-            std.log.warn("HTTP {d} from {s}: {s}", .{ parsed.status_code, url, sanitized[0..preview_len] });
+            logErrorPreview(parsed.status_code, url, sanitized[0..preview_len]);
         } else if (payload.len > 0) {
             std.log.warn("HTTP {d} from {s}: (HTML error page with no usable title)", .{ parsed.status_code, url });
         }
@@ -1852,7 +1869,7 @@ fn streamingAttempt(
             const sanitized = sanitizeHtmlPayload(e.body);
             if (sanitized.len > 0) {
                 const preview_len = @min(sanitized.len, 512);
-                std.log.warn("HTTP {d} from {s}: {s}", .{ e.status_code, url, sanitized[0..preview_len] });
+                logErrorPreview(e.status_code, url, sanitized[0..preview_len]);
             } else if (e.body.len > 0) {
                 std.log.warn("HTTP {d} from {s}: (HTML error page with no usable title)", .{ e.status_code, url });
             }
@@ -4023,6 +4040,23 @@ const testing = std.testing;
 test {
     _ = redirects;
     _ = @import("redirect_transport_tests.zig");
+}
+
+test "NET-18: a provider error body is stashed without terminal escape sequences" {
+    const alloc = testing.allocator;
+    defer clearLastErrorBody();
+    setLastErrorBody(alloc, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad \\u001b]0;PWNED-TITLE\\u0007 \\u001b[2J\\u001b[31mRED\\u001b[0m \\u001b]52;c;ZXZpbA==\\u0007 end\"}}");
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, lastErrorBody(), .{});
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("error").?.object.get("message").?.string;
+    try testing.expectEqualStrings("bad  RED  end", msg);
+    // A clean body is kept byte for byte (the overflow parsers read it).
+    const clean = "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000";
+    setLastErrorBody(alloc, clean);
+    try testing.expectEqualStrings(clean, lastErrorBody());
+    const clean_json = "{ \"error\": {\"message\": \"prompt is too long: 210000 > 200000\"} }";
+    setLastErrorBody(alloc, clean_json);
+    try testing.expectEqualStrings(clean_json, lastErrorBody());
 }
 
 test "the curl config carrying the API key lands in the temp dir startup checked" {

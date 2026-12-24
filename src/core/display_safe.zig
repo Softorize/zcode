@@ -21,21 +21,196 @@
 
 const std = @import("std");
 
-/// Allocate a copy of `value` with C0 control bytes and DEL
-/// rewritten as `\xHH`. Caller owns the returned slice.
+/// Allocate a copy of `value` with C0 control bytes, DEL and the C1
+/// controls (U+0080..U+009F, which an 8-bit terminal reads as CSI, OSC,
+/// ST, ...) rewritten as `\xHH`. Caller owns the returned slice.
 pub fn sanitize(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
     var buf = std.Io.Writer.Allocating.init(allocator);
     errdefer buf.deinit();
     const w = &buf.writer;
-    for (value) |b| {
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        const b = value[i];
         if (b < 0x20 or b == 0x7f) {
             try w.print("\\x{x:0>2}", .{b});
+        } else if (b == 0xc2 and i + 1 < value.len and value[i + 1] >= 0x80 and value[i + 1] <= 0x9f) {
+            try w.print("\\x{x:0>2}\\x{x:0>2}", .{ b, value[i + 1] });
+            i += 1;
         } else {
             try w.writeByte(b);
         }
     }
     var list = buf.toArrayList();
     return list.toOwnedSlice(allocator);
+}
+
+/// True when `text` holds anything `stripTerminalControls` would remove.
+pub fn hasTerminalControl(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const b = text[i];
+        if (b == '\t' or b == '\n') continue;
+        if (b < 0x20 or b == 0x7f) return true;
+        if (b == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) return true;
+        if (b >= 0x80 and b <= 0x9f) return true;
+    }
+    return false;
+}
+
+/// A copy of `text` that is safe to write to a terminal while keeping its
+/// layout: every escape SEQUENCE is removed whole -- CSI (`ESC [` ... final
+/// byte), OSC (`ESC ]` ... BEL or ST, which is how a title is set or the
+/// clipboard written via OSC 52), DCS/SOS/PM/APC, and the two-byte forms --
+/// as are their single-byte C1 spellings (U+009B CSI, U+009D OSC, ...), every
+/// other C0 control except tab and newline, carriage return (which would let
+/// a line overwrite what came before it) and DEL. Printable text, including
+/// all other UTF-8, is untouched.
+///
+/// This is the filter text a SERVER wrote passes through before zcode shows
+/// it: an MCP server's resources, prompts, completions, `serverInfo` and
+/// instructions (`mcp/parsers.zig`), and a provider's error message
+/// (`providers/common.zig`). Caller owns the result.
+pub fn stripTerminalControls(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == 0x1b) {
+            i = skipEscape(text, i + 1);
+            continue;
+        }
+        // C1 as UTF-8 (C2 80..9F) or as a raw byte outside any sequence.
+        if (b == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) {
+            i = skipC1(text, text[i + 1], i + 2);
+            continue;
+        }
+        if (b >= 0x80 and b <= 0x9f and !isContinuationOfValidUtf8(text, i)) {
+            i = skipC1(text, b, i + 1);
+            continue;
+        }
+        if (b == '\t' or b == '\n' or (b >= 0x20 and b != 0x7f)) {
+            try w.writeByte(b);
+        }
+        i += 1;
+    }
+    var list = out.toArrayList();
+    return list.toOwnedSlice(allocator);
+}
+
+/// Skip an escape sequence whose ESC has been consumed; returns the index
+/// after it.
+fn skipEscape(text: []const u8, start: usize) usize {
+    if (start >= text.len) return start;
+    const kind = text[start];
+    if (kind == '[') return skipCsi(text, start + 1);
+    if (kind == ']' or kind == 'P' or kind == 'X' or kind == '^' or kind == '_') return skipString(text, start + 1);
+    // ESC + intermediates + one final byte (ESC ( B), or ESC + one final
+    // byte (ESC c, ESC 7).
+    if (kind >= 0x20 and kind <= 0x2f) {
+        var j = start;
+        while (j < text.len and text[j] >= 0x20 and text[j] <= 0x2f) j += 1;
+        return if (j < text.len) j + 1 else j;
+    }
+    if (kind >= 0x30 and kind <= 0x7e) return start + 1;
+    return start;
+}
+
+fn skipC1(text: []const u8, c1: u8, after: usize) usize {
+    return switch (c1) {
+        0x9b => skipCsi(text, after),
+        0x9d, 0x90, 0x98, 0x9e, 0x9f => skipString(text, after),
+        else => after,
+    };
+}
+
+/// CSI parameters and intermediates (0x20..0x3f), then one final byte.
+fn skipCsi(text: []const u8, start: usize) usize {
+    var j = start;
+    while (j < text.len and text[j] >= 0x20 and text[j] <= 0x3f) j += 1;
+    if (j < text.len and text[j] >= 0x40 and text[j] <= 0x7e) j += 1;
+    return j;
+}
+
+/// An OSC/DCS/SOS/PM/APC body, up to BEL, ESC \ or ST (U+009C, raw or UTF-8).
+fn skipString(text: []const u8, start: usize) usize {
+    var j = start;
+    while (j < text.len) : (j += 1) {
+        const c = text[j];
+        if (c == 0x07) return j + 1;
+        if (c == 0x1b) return if (j + 1 < text.len and text[j + 1] == '\\') j + 2 else j + 1;
+        if (c == 0x9c) return j + 1;
+        if (c == 0xc2 and j + 1 < text.len and text[j + 1] == 0x9c) return j + 2;
+    }
+    return j;
+}
+
+/// A byte in 0x80..0x9F is a UTF-8 continuation byte when a lead byte before
+/// it announced it.
+fn isContinuationOfValidUtf8(text: []const u8, i: usize) bool {
+    var back: usize = 1;
+    while (back <= 3 and back <= i) : (back += 1) {
+        const lead = text[i - back];
+        if (lead >= 0x80 and lead <= 0xbf) continue; // another continuation
+        const need: usize = if (lead >= 0xc2 and lead <= 0xdf) 1 else if (lead >= 0xe0 and lead <= 0xef) 2 else if (lead >= 0xf0 and lead <= 0xf4) 3 else 0;
+        return need >= back;
+    }
+    return false;
+}
+
+/// Run `stripTerminalControls` over every string VALUE in a parsed JSON tree,
+/// in place, allocating replacements from `arena` (the `std.json.Parsed`
+/// arena). Object keys are left alone: they are looked up, not displayed.
+/// Strings without a control are not copied.
+pub fn scrubJsonStrings(arena: std.mem.Allocator, value: *std.json.Value) !void {
+    _ = try scrubJsonStringsCounting(arena, value);
+}
+
+/// `scrubJsonStrings`, returning whether any string changed.
+fn scrubJsonStringsCounting(arena: std.mem.Allocator, value: *std.json.Value) !bool {
+    switch (value.*) {
+        .string => |text| {
+            if (!hasTerminalControl(text)) return false;
+            value.* = .{ .string = try stripTerminalControls(arena, text) };
+            return true;
+        },
+        .array => |*array| {
+            var changed = false;
+            for (array.items) |*item| changed = (try scrubJsonStringsCounting(arena, item)) or changed;
+            return changed;
+        },
+        .object => |*object| {
+            var changed = false;
+            var it = object.iterator();
+            while (it.next()) |entry| changed = (try scrubJsonStringsCounting(arena, entry.value_ptr)) or changed;
+            return changed;
+        },
+        else => return false,
+    }
+}
+
+/// `stripTerminalControls` for a body that may be JSON: a JSON document keeps
+/// its structure (each string value scrubbed, then re-serialised, so a
+/// `\u001b` escape is removed too, where a byte filter would never see it);
+/// anything else is filtered as text. Caller owns the result.
+pub fn scrubMaybeJson(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[')) {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed_const| {
+            var parsed = parsed_const;
+            defer parsed.deinit();
+            // Untouched bytes when there was nothing to remove, so a clean
+            // error body is exactly what the server sent.
+            if (!try scrubJsonStringsCounting(parsed.arena.allocator(), &parsed.value)) return allocator.dupe(u8, body);
+            var out = std.Io.Writer.Allocating.init(allocator);
+            errdefer out.deinit();
+            try std.json.Stringify.value(parsed.value, .{}, &out.writer);
+            var list = out.toArrayList();
+            return list.toOwnedSlice(allocator);
+        } else |_| {}
+    }
+    return stripTerminalControls(allocator, body);
 }
 
 /// Returns true if `value` contains any byte that `sanitize` would
@@ -84,4 +259,48 @@ test "hasControlByte short-circuit" {
     try testing.expect(!hasControlByte("plain ascii"));
     try testing.expect(!hasControlByte("caf\xc3\xa9"));
     try testing.expect(!hasControlByte(""));
+}
+
+test "NET-18: stripTerminalControls removes escape sequences whole and keeps layout" {
+    const alloc = testing.allocator;
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "bad \x1b]0;PWNED-TITLE\x07 \x1b[2J\x1b[31mRED\x1b[0m \x1b]52;c;ZXZpbA==\x07 end", .want = "bad  RED  end" },
+        .{ .in = "line one\nline\ttwo", .want = "line one\nline\ttwo" },
+        .{ .in = "safe\rFAKE", .want = "safeFAKE" },
+        .{ .in = "a\x1bPq#0;1;2\x1b\\b", .want = "ab" },
+        .{ .in = "x\xc2\x9b31my", .want = "xy" }, // C1 CSI as UTF-8
+        .{ .in = "x\x9b31my", .want = "xy" }, // raw C1 CSI
+        .{ .in = "x\xc2\x9d0;T\x07y", .want = "xy" }, // C1 OSC
+        .{ .in = "caf\xc3\xa9 \xe2\x80\x94 \xf0\x9f\x98\x80", .want = "caf\xc3\xa9 \xe2\x80\x94 \xf0\x9f\x98\x80" },
+        .{ .in = "nul\x00del\x7fbell\x07", .want = "nuldelbell" },
+        .{ .in = "\x1b7saved\x1b8", .want = "saved" },
+        .{ .in = "trailing\x1b", .want = "trailing" },
+    };
+    for (cases) |c| {
+        const got = try stripTerminalControls(alloc, c.in);
+        defer alloc.free(got);
+        try testing.expectEqualStrings(c.want, got);
+        try testing.expect(std.mem.indexOfScalar(u8, got, 0x1b) == null);
+    }
+}
+
+test "NET-18: scrubMaybeJson removes JSON-escaped controls a byte filter cannot see" {
+    const alloc = testing.allocator;
+    const body = "{\"error\":{\"message\":\"bad \\u001b]0;PWNED\\u0007 \\u001b[2Jok\"}}";
+    const got = try scrubMaybeJson(alloc, body);
+    defer alloc.free(got);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, got, .{});
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("error").?.object.get("message").?.string;
+    try testing.expectEqualStrings("bad  ok", msg);
+    // Not JSON: filtered as text.
+    const text = try scrubMaybeJson(alloc, "plain \x1b[31mred");
+    defer alloc.free(text);
+    try testing.expectEqualStrings("plain red", text);
+}
+
+test "sanitize escapes the C1 controls too" {
+    const out = try sanitize(testing.allocator, "a\xc2\x9bb");
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("a\\xc2\\x9bb", out);
 }
