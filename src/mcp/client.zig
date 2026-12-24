@@ -22,6 +22,7 @@ const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
 const mcp_oauth = @import("oauth.zig");
 const websocket = @import("websocket.zig");
+const ws_transport = @import("ws_transport.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
@@ -694,17 +695,20 @@ const HttpSseReplyContext = struct {
 };
 
 const WebSocketConnection = struct {
-    http_client: *std.http.Client,
-    connection: *std.http.Client.Connection,
+    /// The socket (direct or through the proxy's tunnel), with TLS on top for
+    /// `wss://`; see `mcp/ws_transport.zig`.
+    connection: *ws_transport.Conn,
 
     fn deinit(self: *WebSocketConnection) void {
-        const allocator = self.http_client.allocator;
-        self.connection.closing = true;
-        self.http_client.connection_pool.release(self.connection, rt.io);
-        self.http_client.deinit();
-        allocator.destroy(self.http_client);
+        self.connection.destroy();
     }
 };
+
+/// The most one WebSocket MESSAGE may reassemble to. Each frame was already
+/// capped (`websocket.MAX_FRAME_PAYLOAD`), but continuation frames were
+/// appended with no total, so a server that never sent FIN grew the buffer
+/// until memory ran out. Same bound as the HTTP transport's response cap.
+const max_ws_message_bytes: usize = 16 * 1024 * 1024;
 
 const StdioSession = struct {
     child: std.process.Child,
@@ -4310,7 +4314,7 @@ pub const Client = struct {
         try websocket.writeClientTextFrame(ws.connection.writer(), request);
         try ws.connection.flush();
 
-        return readWebSocketResponseById(self, server_name, ws.connection, request_id);
+        return readWebSocketResponseById(self, server_name, ws.connection, request_id, self.rpcTimeoutMsFor(server_name, method), self.toolIdleTimeoutMsFor(server_name, method));
     }
 
     fn initializeWebSocketInfo(self: *Client, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !InitializeInfo {
@@ -4334,27 +4338,13 @@ pub const Client = struct {
         }
 
         const uri = try std.Uri.parse(transport);
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedMcpTransport;
+        // Direct or through the operator's proxy (CONNECT), TLS for wss://
+        // verified against CURL_CA_BUNDLE / SSL_CERT_FILE / the system store.
+        const connection = try ws_transport.connect(self.allocator, transport);
+        errdefer connection.destroy();
 
-        const http_client = try self.allocator.create(std.http.Client);
-        errdefer self.allocator.destroy(http_client);
-        http_client.* = .{ .allocator = self.allocator, .io = rt.io };
-        errdefer http_client.deinit();
-
-        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
-        const port = uri.port orelse defaultPortForScheme(uri.scheme);
-        const connection = try http_client.connectTcp(host, port, protocol);
-        errdefer {
-            connection.closing = true;
-            http_client.connection_pool.release(connection, rt.io);
-        }
-
-        try performWebSocketHandshake(self.allocator, connection, uri, auth_token);
-        return .{
-            .http_client = http_client,
-            .connection = connection,
-        };
+        try performWebSocketHandshakeTimeout(self.allocator, connection, uri, auth_token, connectionTimeoutMs());
+        return .{ .connection = connection };
     }
 
     fn sendWebSocketInitialize(self: *Client, server_name: []const u8, ws: *WebSocketConnection) !InitializeInfo {
@@ -4363,7 +4353,7 @@ pub const Client = struct {
         try websocket.writeClientTextFrame(ws.connection.writer(), init_req);
         try ws.connection.flush();
 
-        const init_resp = try readWebSocketResponseById(self, server_name, ws.connection, 1);
+        const init_resp = try readWebSocketResponseById(self, server_name, ws.connection, 1, connectionTimeoutMs(), null);
         defer self.allocator.free(init_resp);
 
         const info = try parseInitializeInfo(self.allocator, init_resp);
@@ -5184,11 +5174,13 @@ pub const Client = struct {
             try websocket.writeClientTextFrame(session.socket.connection.writer(), request);
             try session.socket.connection.flush();
 
-            const payload = readWebSocketResponseById(self, server_name, session.socket.connection, request_id) catch |err| {
+            const payload = readWebSocketResponseById(self, server_name, session.socket.connection, request_id, self.rpcTimeoutMsFor(server_name, method), self.toolIdleTimeoutMsFor(server_name, method)) catch |err| {
                 if (!isTerminalError(err)) return err;
                 const tripped = self.noteWebSocketTerminalError(server_name);
                 self.clearWebSocketSession(server_name);
-                if (tripped or attempt != 0) return err;
+                // An idle-aborted tool call is never re-sent: the server may
+                // still be running it.
+                if (tripped or attempt != 0 or err == error.McpToolIdleTimeout) return err;
                 continue;
             };
             self.resetTerminalErrorCounts(server_name);
@@ -5276,7 +5268,13 @@ pub const Client = struct {
 /// token is supplied. Public so the outbound IDE MCP client
 /// (`mcp/ide_client.zig`) can reuse the exact same handshake instead of
 /// duplicating it.
-pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: *std.http.Client.Connection, uri: std.Uri, auth_token: ?[]const u8) !void {
+pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: anytype, uri: std.Uri, auth_token: ?[]const u8) !void {
+    return performWebSocketHandshakeTimeout(allocator, connection, uri, auth_token, null);
+}
+
+/// The handshake, with the 101 response bounded by `timeout_ms` when the
+/// connection can wait on its socket (`ws_transport.Conn`).
+pub fn performWebSocketHandshakeTimeout(allocator: std.mem.Allocator, connection: anytype, uri: std.Uri, auth_token: ?[]const u8, timeout_ms: ?u32) !void {
     const host_header = try websocketHostHeaderAlloc(allocator, uri);
     defer allocator.free(host_header);
 
@@ -5302,6 +5300,11 @@ pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: *std.
     try connection.flush();
 
     const reader = connection.reader();
+    if (timeout_ms) |ms| {
+        if (comptime @hasDecl(@typeInfo(@TypeOf(connection)).pointer.child, "waitReadable")) {
+            if (!connection.waitReadable(@intCast(@min(ms, std.math.maxInt(i32))))) return error.McpResponseTimeout;
+        }
+    }
     const status_raw = (try reader.takeDelimiter('\n')) orelse return error.InvalidResponse;
     const status_line = std.mem.trim(u8, status_raw, " \t\r");
     const status_code = parseHttpStatusCode(status_line) orelse return error.InvalidResponse;
@@ -6196,11 +6199,17 @@ fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File
     return error.McpResponseTimeout;
 }
 
-fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection: *std.http.Client.Connection, expected_id: i64) ![]u8 {
+fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection: *ws_transport.Conn, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32) ![]u8 {
+    // One wall-clock budget for the whole RPC and, for a `tools/call`, the
+    // same idle window the stdio transport applies, both checked before every
+    // read: a server that completes the upgrade and then says nothing -- or
+    // stops halfway through a frame -- ends in `McpResponseTimeout` /
+    // `McpToolIdleTimeout` instead of holding the call.
+    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms, null);
     var attempts: usize = 0;
     while (attempts < 64) : (attempts += 1) {
         try http_common.checkCancelled();
-        const message = try readWebSocketTextMessage(self, connection);
+        const message = try readWebSocketTextMessage(self, connection, &budget);
         errdefer self.allocator.free(message);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
@@ -6245,13 +6254,38 @@ fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection:
     return error.McpResponseTimeout;
 }
 
-fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connection) ![]u8 {
+const WsWait = struct {
+    connection: *ws_transport.Conn,
+    budget: *RpcReadBudget,
+
+    fn wait(ctx: *anyopaque) anyerror!void {
+        const self: *WsWait = @ptrCast(@alignCast(ctx));
+        // Short slices so ESC stays responsive, as on the stdio transport.
+        while (true) {
+            try http_common.checkCancelled();
+            var remaining = remainingTimeoutMs(self.budget.wall_ns) orelse return error.McpResponseTimeout;
+            if (self.budget.idleDeadlineNs()) |idle_ns| {
+                const idle_remaining = remainingTimeoutMs(idle_ns) orelse return error.McpToolIdleTimeout;
+                if (idle_remaining < remaining) remaining = idle_remaining;
+            }
+            if (self.connection.waitReadable(@min(remaining, 200))) {
+                // Any byte from the server is progress.
+                self.budget.touch();
+                return;
+            }
+        }
+    }
+};
+
+fn readWebSocketTextMessage(self: *Client, connection: *ws_transport.Conn, budget: *RpcReadBudget) ![]u8 {
     var out = std_io.StringBuilder.init(self.allocator);
     errdefer out.deinit();
     var saw_text = false;
+    var waiter_state: WsWait = .{ .connection = connection, .budget = budget };
+    const waiter: websocket.ReadWaiter = .{ .ctx = &waiter_state, .wait = WsWait.wait };
 
     while (true) {
-        var frame = try websocket.readFrameReader(self.allocator, connection.reader(), .client);
+        var frame = try websocket.readFrameReaderWait(self.allocator, connection.reader(), .client, waiter);
         defer frame.deinit(self.allocator);
 
         switch (frame.opcode) {
@@ -6264,6 +6298,7 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
             .close => return error.ConnectionClosed,
             .text => {
                 saw_text = true;
+                if (out.items().len + frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
                 try out.appendSlice(frame.payload);
                 if (frame.fin) {
                     if (!std.unicode.utf8ValidateSlice(out.items())) return error.InvalidUtf8;
@@ -6272,6 +6307,7 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
             },
             .continuation => {
                 if (!saw_text) continue;
+                if (out.items().len + frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
                 try out.appendSlice(frame.payload);
                 if (frame.fin) {
                     if (!std.unicode.utf8ValidateSlice(out.items())) return error.InvalidUtf8;
@@ -6885,7 +6921,7 @@ test "websocket MCP transport handles roots requests and ping" {
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/ws_server.py", .data =
         \\import base64, hashlib, json, socket, struct, sys
-        \\GUID = "258EAFA5-E914-47DA-95CA-5AB5DC525C76"
+        \\GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         \\def recv_exact(conn, n):
         \\    data = b""
         \\    while len(data) < n:
@@ -10156,4 +10192,173 @@ test "bench-r13 provenance: a --mcp-config server's headersHelper is not trust-g
     const disk_headers = try headers_helper.getMcpServerHeaders(allocator, &disk_cfg, opts);
     defer headers_helper.freeHeaders(allocator, disk_headers);
     try testing.expectEqual(@as(usize, 0), disk_headers.len);
+}
+
+// --- NET-21: the ws:// transport against an RFC 6455-correct server ---------
+
+/// A WebSocket server on loopback that completes the upgrade with the RFC
+/// 6455 accept key (so it disagrees with any client using a wrong GUID) and
+/// then either answers `initialize`, says nothing, or streams a message that
+/// never ends.
+const WsTestServer = struct {
+    const Mode = enum { answer, stall, flood };
+
+    server: std.Io.net.Server,
+    port: u16,
+    mode: Mode,
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn init(self: *WsTestServer, mode: Mode) !void {
+        const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        self.* = .{ .server = try any.listen(rt.io, .{ .reuse_address = true }), .port = 0, .mode = mode };
+        self.port = self.server.socket.address.ip4.port;
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn deinit(self: *WsTestServer) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.server.deinit(rt.io);
+    }
+
+    fn serve(self: *WsTestServer) void {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (!self.stop.load(.acquire)) {
+            const ready = std.posix.poll(&fds, 50) catch return;
+            if (ready == 0) continue;
+            const conn = self.server.accept(rt.io) catch return;
+            defer conn.close(rt.io);
+            self.handle(conn) catch {};
+            return;
+        }
+    }
+
+    fn handle(self: *WsTestServer, conn: std.Io.net.Stream) !void {
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
+            const n = try std_io.streamReadTimeout(conn, buf[len..], 5_000);
+            if (n == 0) return;
+            len += n;
+        }
+        const key = websocket.parseUpgradeRequest(buf[0..len]) orelse return;
+        // The accept key computed here from the RFC's own GUID, NOT with
+        // zcode's `computeAcceptKey`, so a wrong GUID in zcode cannot agree
+        // with its own test server.
+        var sha = std.crypto.hash.Sha1.init(.{});
+        sha.update(key);
+        sha.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        var digest: [20]u8 = undefined;
+        sha.final(&digest);
+        var accept: [28]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&accept, &digest);
+        var resp_buf: [256]u8 = undefined;
+        const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&accept});
+        try std_io.streamWriteAll(conn, resp);
+        switch (self.mode) {
+            .stall => while (!self.stop.load(.acquire)) clock.sleepNanos(20 * std.time.ns_per_ms),
+            .answer => {
+                var frame = try websocket.readFrame(testing.allocator, conn, 5_000, .server);
+                frame.deinit(testing.allocator);
+                try websocket.writeTextFrame(conn, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"rfc-ws\",\"version\":\"1\"}}}");
+                // Keep the socket open until the client is done.
+                while (!self.stop.load(.acquire)) clock.sleepNanos(20 * std.time.ns_per_ms);
+            },
+            .flood => {
+                var frame = try websocket.readFrame(testing.allocator, conn, 5_000, .server);
+                frame.deinit(testing.allocator);
+                const chunk = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+                defer testing.allocator.free(chunk);
+                @memset(chunk, 'A');
+                // A text frame with FIN=0, then continuation frames, never FIN.
+                try writeServerFrame(conn, 0x1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"", false);
+                var sent: usize = 0;
+                while (!self.stop.load(.acquire) and sent < 64 * 1024 * 1024) : (sent += chunk.len) {
+                    writeServerFrame(conn, 0x0, chunk, false) catch return;
+                }
+            },
+        }
+    }
+
+    fn writeServerFrame(conn: std.Io.net.Stream, opcode: u8, payload: []const u8, fin: bool) !void {
+        var header: [10]u8 = undefined;
+        header[0] = (if (fin) @as(u8, 0x80) else 0) | opcode;
+        var hlen: usize = 2;
+        if (payload.len < 126) {
+            header[1] = @intCast(payload.len);
+        } else if (payload.len <= 0xffff) {
+            header[1] = 126;
+            std.mem.writeInt(u16, header[2..4], @intCast(payload.len), .big);
+            hlen = 4;
+        } else {
+            header[1] = 127;
+            std.mem.writeInt(u64, header[2..10], payload.len, .big);
+            hlen = 10;
+        }
+        try std_io.streamWriteAll(conn, header[0..hlen]);
+        try std_io.streamWriteAll(conn, payload);
+    }
+};
+
+fn wsTestClient(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) !struct { client: Client, registry: []u8 } {
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, tmp, "mcp/servers.json");
+    errdefer allocator.free(registry);
+    return .{ .client = try Client.init(allocator, registry), .registry = registry };
+}
+
+test "NET-21: the ws:// transport completes a handshake with an RFC 6455 server" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.answer);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    var info = try h.client.initializeWebSocketInfo("rfc", transport, null);
+    defer info.deinit(allocator);
+    try testing.expectEqualStrings("rfc-ws", info.server_name);
+}
+
+test "NET-21: a ws:// server that goes silent after the 101 ends at the deadline" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.stall);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    defer env.clearOverrides();
+    try env.setOverride("MCP_TIMEOUT", "800");
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    var timer = try clock.Timer.start();
+    try testing.expectError(error.McpResponseTimeout, h.client.initializeWebSocketInfo("stall", transport, null));
+    try testing.expect(timer.read() / std.time.ns_per_ms < 10_000);
+}
+
+test "NET-21: endless continuation frames stop at the message cap" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.flood);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    try testing.expectError(error.MessageTooLarge, h.client.initializeWebSocketInfo("flood", transport, null));
 }

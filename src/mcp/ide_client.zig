@@ -563,7 +563,7 @@ test "loopback IDE client connects, calls rpc, and surfaces a pushed notificatio
     // canned result for the next request id.
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "ide_ws.py", .data =
         \\import base64, hashlib, json, socket, struct
-        \\GUID = "258EAFA5-E914-47DA-95CA-5AB5DC525C76"
+        \\GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         \\def recv_exact(c, n):
         \\    d = b""
         \\    while len(d) < n:

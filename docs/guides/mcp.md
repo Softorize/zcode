@@ -37,6 +37,26 @@ zcode --mcp-config ./servers.json --strict-mcp-config --print "..."
 `--strict-mcp-config` uses *only* those servers, ignoring `.mcp.json` and
 managed config. `--safe-mode` disables scoped MCP config entirely for the run.
 
+## WebSocket servers
+
+A `ws://` / `wss://` server connects directly, or through an `HTTP_PROXY` /
+`HTTPS_PROXY` / `ALL_PROXY` proxy using an HTTP `CONNECT` tunnel (with
+`Proxy-Authorization: Basic` when the proxy URL carries `user:pass@`).
+`NO_PROXY` exempts a host by exact name or domain suffix, or `*` for all; port
+and CIDR entries are not interpreted on this transport. Only an `http://` proxy
+is supported here: an `https://` or `socks` proxy makes the connection fail
+with a message saying so.
+
+`wss://` verifies the server against `CURL_CA_BUNDLE`, else `SSL_CERT_FILE`
+(the named file replaces the trust store, as it does for curl), else the
+system store.
+
+Every read is bounded: the `101` upgrade and `initialize` must finish within
+`MCP_TIMEOUT` (30 s by default), any other request within its own wall clock,
+and a tool call also within the idle window described under
+[Time limits on a tool call](#time-limits-on-a-tool-call). One reassembled
+message is capped at 16 MiB.
+
 ## Inspecting a server
 
 ```bash
@@ -118,8 +138,8 @@ declared a long hard limit is never aborted for idleness before it.
 The abort ends the one tool call, not the turn: the model gets a `tool_result`
 with `is_error: true` naming the variable, and the session to that server is
 dropped so the next call reconnects. zcode applies the idle window on the stdio
-transport, where it reads the server's bytes itself; an HTTP, SSE or connector
-call is bounded by the per-request connection budget instead.
+and WebSocket transports, where it reads the server's bytes itself; an HTTP,
+SSE or connector call is bounded by the per-request connection budget instead.
 
 ## Sandbox interaction
 
