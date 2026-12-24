@@ -523,13 +523,13 @@ pub fn writeKeysScreen(writer: anytype, use_color: bool) !void {
 /// composes safely into the scrollable transcript or into pipes. Excludes
 /// `is_hidden` entries (commands-37); use `writeHelpScreenAll` to include them.
 /// repl-ux-06: zcode's own rendering of the reference's General tab body
-/// ("Claude understands your codebase, makes edits with your permission,
-/// and executes commands -- right from your terminal.", cc_strings.txt,
-/// immediately followed by a bold "Shortcuts" heading) -- reworded to say
-/// zcode instead of pasting the Anthropic-authored sentence verbatim.
-/// Provenance: that rewording still tracked the reference sentence
-/// clause by clause; on 2026-12-24 it was replaced with an original
-/// zcode sentence (see PROVENANCE.md).
+/// (cc_strings.txt: a one-sentence product summary immediately followed by
+/// a bold "Shortcuts" heading) -- reworded to say zcode instead of pasting
+/// the Anthropic-authored sentence verbatim.
+/// Provenance: that rewording still tracked the reference sentence clause by
+/// clause, and this comment quoted the reference sentence until 2026-12-24
+/// (see Git history). On 2026-12-24 it was replaced with an original zcode
+/// sentence (see PROVENANCE.md).
 const HELP_INTRO = "Describe a task and zcode does it in this project, with your approval for edits and commands.";
 
 /// repl-ux-06: mirrors the reference's closing "For more help:" + docs

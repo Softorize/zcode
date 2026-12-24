@@ -2043,10 +2043,11 @@ pub const AgentRuntime = struct {
     output_style: []u8,
     /// Per-session override for cfg.preferred_language -- set via
     /// /lang in the REPL. When non-empty the prompt engine pins
-    /// a "Always respond in <lang>" section at the tail of the
+    /// a `# Language` section (reply in <lang>) at the tail of the
     /// system prompt so the user doesn't have to repeat it every
-    /// turn. Ported from claude-code-main/src/constants/prompts.ts
-    /// getLanguageSection.
+    /// turn. Originally ported from claude-code-main/src/constants/
+    /// prompts.ts getLanguageSection; the section's wording was
+    /// replaced with original text on 2026-12-24 (see PROVENANCE.md).
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
     /// Per-run USD ceiling from `--max-budget-usd`, when the driver passed one.
@@ -7827,7 +7828,7 @@ pub const AgentRuntime = struct {
         }
 
         // Compute turn duration so we can emit a Claude-Code-style
-        // completion message ("Brewed for 12s") instead of a bland
+        // completion message ("Whittled for 12s") instead of a bland
         // "done". Uses the turn_start_ns sampled at function entry.
         const turn_elapsed_ns: i128 = clock.nowNanos() - turn_start_ns;
         const turn_elapsed_secs: u64 = blk: {

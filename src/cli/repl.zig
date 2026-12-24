@@ -7541,17 +7541,14 @@ fn emitTurnProgressClear(writer: anytype) void {
 /// `false` when the workspace is already trusted, the user accepted, or there
 /// was nothing to show. On accept, trust is persisted via `trust.allow` so a
 /// trusted repo never re-prompts.
-// repl-ux-08: reference-style trust-gate copy (cc_strings.txt: "Accessing
-// workspace:" title; "Quick safety check: Is this a project you created or
-// one you trust? (Like your own code, a well-known open source project, or
-// work from your team). If not, take a moment to review what's in this
-// folder first." opening sentence; "These will apply without asking. Only
-// proceed if you trust this configuration." closing caveat; "Yes, I trust
-// this folder" affirmative option) -- factored into named constants and a
-// pure body-line composer so the copy is unit-testable without driving the
-// interactive overlay loop.
+// repl-ux-08: reference-style trust-gate copy (cc_strings.txt: the
+// "Accessing workspace:" title, the opening safety-check sentences, the
+// closing caveat, and the "Yes, I trust this folder" affirmative option) --
+// factored into named constants and a pure body-line composer so the copy is
+// unit-testable without driving the interactive overlay loop.
 // Provenance: the intro and closing sentences were originally that
-// reference copy; on 2026-12-24 they were replaced with original zcode text
+// reference copy, and this comment quoted it in full until 2026-12-24 (see
+// Git history). On 2026-12-24 both were replaced with original zcode text
 // written from a functional description (see PROVENANCE.md). The short title
 // and the two choice labels are kept as they were.
 const TRUST_GATE_TITLE: []const u8 = "Accessing workspace:";
@@ -10731,10 +10728,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
 
         // ui-render-03: leading `#` memory-capture mode. The remainder of the
         // line is appended to the project instruction file (ZCODE.md/CLAUDE.md)
-        // and acknowledged with a randomized "Got it." / "Good to know." /
-        // "Noted." message. No model query is started -- memory is read back
-        // from the instruction file on the next session. Mirrors the `!`
-        // bash-input fast-path above (early `continue`, no dispatch).
+        // and acknowledged with a randomized short message from
+        // `memory_messages` ("Saved." and similar). No model query is
+        // started -- memory is read back from the instruction file on the
+        // next session. Mirrors the `!` bash-input fast-path above (early
+        // `continue`, no dispatch).
         if (memory_mod.isMemoryCapture(line)) {
             const mem_line = memory_mod.memoryCaptureLine(line);
 

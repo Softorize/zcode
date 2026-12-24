@@ -601,10 +601,11 @@ pub const Config = struct {
     /// BCP 47 language tag or plain language name ("fr", "ja",
     /// "Spanish", "Brazilian Portuguese") the user wants the
     /// model to respond in. Empty = English / no override.
-    /// Ported from claude-code-main/src/constants/prompts.ts
-    /// getLanguageSection -- the prompt engine injects a
-    /// "Always respond in <lang>" block so the user doesn't
-    /// have to repeat the instruction at the top of every turn.
+    /// Originally ported from claude-code-main/src/constants/prompts.ts
+    /// getLanguageSection -- the prompt engine injects a `# Language`
+    /// block (reply in <lang>) so the user doesn't have to repeat the
+    /// instruction at the top of every turn. Its wording was replaced
+    /// with original text on 2026-12-24 (see PROVENANCE.md).
     preferred_language: []u8,
 
     /// When true (the default), the audit log and OTel exporter strip
