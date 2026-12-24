@@ -1288,6 +1288,15 @@ fn readDcsOscResponse(fd: std.posix.fd_t, framing: u8) !?InputEvent {
             terminated = true;
             break;
         }
+        // An ESC followed by anything but `\` starts a NEW escape sequence,
+        // which no DCS/OSC reply contains: the `ESC P` / `ESC ]` was typed.
+        // Hand everything back now -- typically it is a bracketed paste
+        // (`ESC [200~ ...`) right behind a stray Escape, and running on to the
+        // 160-byte overflow below silently dropped the first 158 bytes of it.
+        if (len >= 4 and seq[len - 2] == 0x1b and ch != '\\') {
+            unreadBytes(seq[1..len]);
+            return null;
+        }
     }
 
     if (!terminated) {
@@ -2718,6 +2727,23 @@ test "an unterminated DCS run is handed back whole, not swallowed" {
     try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("]11;rgb", &buf, &cursor));
     try testing.expectEqualStrings("]11;rgb", pendingPushBack());
     try testing.expectEqualStrings("", buf.items());
+}
+
+test "a paste right behind a stray ESC ] is handed back, not dropped at the overflow" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // ESC ] typed, then a bracketed paste of 200 bytes (more than the
+    // 160-byte DCS/OSC buffer) with no BEL or ST anywhere in it.
+    const payload = "]" ++ "\x1b[200~" ++ @import("../core/comptime_str.zig").repeat("x", 200) ++ "\x1b[201~";
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe(payload, &buf, &cursor));
+    // The bytes taken so far go back, in order; the paste itself was never
+    // consumed, so the input loop reads all of it next. Before, the
+    // assembler kept reading to its 160-byte limit and dropped those bytes.
+    try testing.expectEqualStrings("]\x1b[", pendingPushBack());
 }
 
 test "a lone framing byte after Esc is a keystroke, not a framing" {
