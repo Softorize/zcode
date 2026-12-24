@@ -40,6 +40,7 @@ const std = @import("std");
 const std_io = @import("../core/std_io.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const rng = @import("../core/rng.zig");
+const managed_lock = @import("../core/managed_lock.zig");
 
 /// The `control_request` subtypes we support. `unsupported` is the
 /// fall-through for a well-formed control_request whose `subtype` is none of
@@ -697,6 +698,17 @@ pub fn dispatchLiveControl(
             const fnptr = mutator.setPermissionModeFn orelse
                 return encodeErrorResponse(allocator, req.request_id, "set_permission_mode not supported in this session", &.{});
             fnptr(mutator.ctx, mode) catch |err| {
+                // A managed `approval_mode` lock refused the mode. Name the
+                // key and its locked value, the same refusal every other route
+                // gives, rather than a bare error name the host cannot act on.
+                if (err == error.ApprovalModeLockedByManagedConfig) {
+                    const posture = managed_lock.current();
+                    const what = try std.fmt.allocPrint(allocator, "set_permission_mode {s}", .{mode});
+                    defer allocator.free(what);
+                    const text = try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+                    defer allocator.free(text);
+                    return encodeErrorResponse(allocator, req.request_id, text, &.{});
+                }
                 return errorResponseFromErr(allocator, req.request_id, err);
             };
             return encodeSuccessResponse(allocator, req.request_id, "");

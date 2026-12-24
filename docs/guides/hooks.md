@@ -407,7 +407,8 @@ drop into a repository:
 
 Every other event is `settings.json`-only.
 
-List what is actually configured on this machine and repository:
+List what is configured, including project hooks the trust store withholds here,
+each marked with whether a headless run would execute it:
 
 ```bash
 zcode hooks list
@@ -415,8 +416,11 @@ zcode hooks list
 
 ## Trust
 
-A workspace hook is code from the repository, so it runs only once the
-repository is trusted. zcode prompts interactively on first use and records the
+A workspace hook is code from the repository, so an interactive session runs it
+only once the repository is trusted. A headless run (`--print`, `exec`, SDK) on
+an unmanaged machine runs a project's `settings.json` hooks without trust, as
+documented for `-p`; set `ZCODE_WORKSPACE_TRUST=never`, or pin
+`workspace_trust = "store"` in managed config, to stop that. zcode prompts interactively on first use and records the
 decision by fingerprint:
 
 ```bash

@@ -66,6 +66,7 @@ Additional managed policy can be layered through sorted drop-ins:
 ```toml
 # files/managed.d/20-security.toml
 approval_mode = "strict"
+workspace_trust = "store"
 sandbox = "workspace-write"
 update_require_signature = true
 update_pinned_version = "0.10.337"

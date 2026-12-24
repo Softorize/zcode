@@ -19,6 +19,10 @@ const providers = @import("../providers/mod.zig");
 const sandbox = @import("sandbox.zig");
 const sandbox_settings = @import("sandbox_settings.zig");
 const ssrf_guard = @import("ssrf_guard.zig");
+const managed_lock = @import("managed_lock.zig");
+const settings_sources = @import("settings_sources.zig");
+const workspace_trust = @import("workspace_trust.zig");
+const workspace_dirs = @import("workspace_dirs.zig");
 
 const Status = enum {
     pass,
@@ -68,9 +72,14 @@ pub fn run(
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
 
+    // Every check here is about THIS machine. The two that looked for a zcode
+    // source checkout in cwd (`fleet_release`, `vscode_extension`) warned on
+    // every end-user host and are gone; release integrity is verified with
+    // the release assets (docs/security/VERIFY_RELEASE.md).
     try checkPlatform(allocator, &checks);
     try checkManagedConfig(allocator, cfg, &checks);
-    try checkApprovalPolicy(allocator, cfg, &checks);
+    try checkManagedBaseline(allocator, cfg, &checks);
+    try checkWideningSettings(allocator, cwd, cfg, &checks);
     try checkApiAuth(allocator, cfg, &checks);
     try checkSandbox(allocator, cfg, &checks);
     try checkEgress(allocator, cfg, &checks);
@@ -83,8 +92,6 @@ pub fn run(
     try checkPolicyBundle(allocator, &resolved, &checks);
     try checkControlPlaneSync(allocator, cfg, &checks);
     try checkPluginPolicy(allocator, cfg, &checks);
-    try checkFleetRelease(allocator, cwd, &checks);
-    try checkVsCodeExtension(allocator, cwd, &checks);
 
     var pass_count: usize = 0;
     var warn_count: usize = 0;
@@ -451,7 +458,7 @@ fn checkManagedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Confi
     try checkManagedPathOverrides(allocator, checks);
     const managed_path_opt = try config_parse.resolveManagedConfigPath(allocator);
     const managed_path = managed_path_opt orelse {
-        try add(checks, allocator, "managed_config", .warn, "no managed config path for this platform", .{});
+        try add(checks, allocator, "managed_config", .fail, "no managed config path for this platform, so nothing can be centrally enforced", .{});
         return;
     };
     defer allocator.free(managed_path);
@@ -471,7 +478,7 @@ fn checkManagedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Confi
 
     const base_exists = pathExists(managed_path);
     if (!base_exists and dropins.items.len == 0) {
-        try add(checks, allocator, "managed_config", .warn, "managed config not deployed at {s} or {s}", .{ managed_path, dropin_dir });
+        try add(checks, allocator, "managed_config", .fail, "this machine is not managed: no managed config at {s} or in {s}", .{ managed_path, dropin_dir });
         return;
     }
 
@@ -507,35 +514,49 @@ fn checkManagedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Confi
     if (cfg.managed_config_sources.len > 0) {
         try add(checks, allocator, "managed_sources", .pass, "loaded managed sources: {s}", .{cfg.managed_config_sources});
     } else {
-        try add(checks, allocator, "managed_sources", .warn, "managed path exists but no managed source was applied", .{});
+        try add(checks, allocator, "managed_sources", .fail, "managed path exists but no managed source was applied", .{});
     }
 
     if (cfg.managed_locked_keys.len > 0) {
         try add(checks, allocator, "managed_locks", .pass, "managed config locks: {s}", .{cfg.managed_locked_keys});
-        try checkManagedCriticalLocks(allocator, cfg, checks);
     } else {
-        try add(checks, allocator, "managed_locks", .warn, "managed config exists but does not set lockable enterprise keys", .{});
+        try add(checks, allocator, "managed_locks", .fail, "managed config exists but does not set lockable enterprise keys", .{});
     }
 }
 
-fn checkManagedCriticalLocks(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
-    const critical = [_][]const u8{
-        "approval_mode",
-        "sandbox",
-        "egress_allowlist",
-        "egress_allow_private_network_plaintext",
-        "privacy_redact_prompt_bodies",
-        "session_encryption_enabled",
-        "session_retention_days",
-        "audit_retention_days",
-        "update_require_signature",
-        "update_pinned_version",
-        "cloud_telemetry_opt_in",
-    };
+/// The keys docs/enterprise/READINESS.md requires a fleet to managed-lock.
+/// One list: the doctor, its tests and the document name the same set.
+pub const critical_locks = [_][]const u8{
+    "approval_mode",
+    "sandbox",
+    "workspace_trust",
+    "egress_allowlist",
+    "egress_allow_private_network_plaintext",
+    "privacy_redact_prompt_bodies",
+    "session_encryption_enabled",
+    "session_retention_days",
+    "audit_retention_days",
+    "update_require_signature",
+    "update_pinned_version",
+    "cloud_telemetry_opt_in",
+};
 
+/// The managed BASELINE: every critical key locked, each to a safe value,
+/// approval locked no wider than `strict`, and the headless trust pinned.
+/// Separate from `run` so the documented baseline can be tested on its own
+/// without the machine-dependent checks (sandbox backend, keychain, file
+/// modes) that `run` adds around it.
+pub fn checkManagedBaseline(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    try checkManagedCriticalLocks(allocator, cfg, checks);
+    try checkManagedLockedValues(allocator, cfg, checks);
+    try checkApprovalPolicy(allocator, cfg, checks);
+    try checkWorkspaceTrustPin(allocator, cfg, checks);
+}
+
+fn checkManagedCriticalLocks(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
     var missing = std_io.StringBuilder.init(allocator);
     defer missing.deinit();
-    for (critical) |key| {
+    for (critical_locks) |key| {
         if (cfg.isManagedLocked(key)) continue;
         if (missing.items().len > 0) try missing.append(',');
         try missing.appendSlice(key);
@@ -544,15 +565,188 @@ fn checkManagedCriticalLocks(allocator: std.mem.Allocator, cfg: *const config_mo
     if (missing.items().len == 0) {
         try add(checks, allocator, "managed_critical_locks", .pass, "all critical enterprise controls are managed-locked", .{});
     } else {
-        try add(checks, allocator, "managed_critical_locks", .warn, "critical enterprise controls not managed-locked: {s}", .{missing.items()});
+        try add(checks, allocator, "managed_critical_locks", .fail, "critical enterprise controls not managed-locked: {s}", .{missing.items()});
     }
 }
 
-fn checkApprovalPolicy(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
-    if (std.mem.eql(u8, cfg.approval_mode, "strict")) {
-        try add(checks, allocator, "approval_mode", .pass, "approval_mode=strict is locked down for enterprise review", .{});
+/// A key can be locked to a value that defeats it: `session_encryption_enabled
+/// = false`, `sandbox = "danger-full-access"`, an empty `egress_allowlist`.
+/// Each locked critical key is judged here; an unlocked one is
+/// `managed_critical_locks`' to report.
+fn checkManagedLockedValues(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    var unsafe = std_io.StringBuilder.init(allocator);
+    defer unsafe.deinit();
+    const w = unsafe.writer();
+    const sep = struct {
+        fn next(b: *std_io.StringBuilder) !void {
+            if (b.items().len > 0) try b.appendSlice("; ");
+        }
+    };
+
+    if (cfg.isManagedLocked("approval_mode") and !managed_lock.modeNoWiderThan(cfg.managed_approval_mode, "strict")) {
+        try sep.next(&unsafe);
+        try w.print("approval_mode={s} approves more than strict", .{cfg.managed_approval_mode});
+    }
+    if (cfg.isManagedLocked("sandbox") and !managed_lock.profileNoWiderThan(cfg.managed_sandbox, "workspace-write")) {
+        try sep.next(&unsafe);
+        try w.print("sandbox={s} reaches outside workspace-write", .{cfg.managed_sandbox});
+    }
+    if (cfg.isManagedLocked("workspace_trust") and !trustPinSafe(cfg.workspace_trust)) {
+        try sep.next(&unsafe);
+        try w.print("workspace_trust={s} lets a repository's hooks and .mcp.json run untrusted", .{cfg.workspace_trust});
+    }
+    if (cfg.isManagedLocked("egress_allowlist") and std.mem.trim(u8, cfg.egress_allowlist, " \t,").len == 0) {
+        try sep.next(&unsafe);
+        try w.writeAll("egress_allowlist is empty");
+    }
+    if (cfg.isManagedLocked("egress_allow_private_network_plaintext") and cfg.egress_allow_private_network_plaintext) {
+        try sep.next(&unsafe);
+        try w.writeAll("egress_allow_private_network_plaintext=true");
+    }
+    if (cfg.isManagedLocked("privacy_redact_prompt_bodies") and !cfg.privacy_redact_prompt_bodies) {
+        try sep.next(&unsafe);
+        try w.writeAll("privacy_redact_prompt_bodies=false");
+    }
+    if (cfg.isManagedLocked("session_encryption_enabled") and !cfg.session_encryption_enabled) {
+        try sep.next(&unsafe);
+        try w.writeAll("session_encryption_enabled=false");
+    }
+    if (cfg.isManagedLocked("session_retention_days") and cfg.session_retention_days == 0) {
+        try sep.next(&unsafe);
+        try w.writeAll("session_retention_days=0 (cleanup disabled)");
+    }
+    if (cfg.isManagedLocked("audit_retention_days") and cfg.audit_retention_days == 0) {
+        try sep.next(&unsafe);
+        try w.writeAll("audit_retention_days=0 (cleanup disabled)");
+    }
+    if (cfg.isManagedLocked("update_require_signature") and !cfg.update_require_signature) {
+        try sep.next(&unsafe);
+        try w.writeAll("update_require_signature=false");
+    }
+    if (cfg.isManagedLocked("cloud_telemetry_opt_in") and cfg.cloud_telemetry_opt_in and
+        !controlPlaneTransportAllowed(cfg.control_plane_url))
+    {
+        try sep.next(&unsafe);
+        try w.writeAll("cloud_telemetry_opt_in=true without an https:// or loopback control_plane_url");
+    }
+
+    if (unsafe.items().len == 0) {
+        try add(checks, allocator, "managed_locked_values", .pass, "every managed-locked critical control holds a safe value", .{});
     } else {
-        try add(checks, allocator, "approval_mode", .warn, "approval_mode={s}; enterprise fleets should lock approval_mode=strict for high-risk actions", .{cfg.approval_mode});
+        try add(checks, allocator, "managed_locked_values", .fail, "managed config locks unsafe values: {s}", .{unsafe.items()});
+    }
+}
+
+fn trustPinSafe(value: []const u8) bool {
+    const policy = workspace_trust.parsePolicyName(value) orelse return false;
+    return policy == .store_only or policy == .never;
+}
+
+/// The claim this check makes is "an operator cannot leave strict": it holds
+/// only when the key is managed-locked AND the locked mode approves nothing
+/// strict would not. The old check read the live value alone, so it reported
+/// "locked down" on a host whose lock any `-y` bypassed.
+fn checkApprovalPolicy(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    if (!cfg.isManagedLocked("approval_mode")) {
+        try add(checks, allocator, "approval_mode", .fail, "approval_mode={s} is not managed-locked, so any user, flag or setting can change it; lock approval_mode = \"strict\" in the managed config", .{cfg.approval_mode});
+        return;
+    }
+    if (!managed_lock.modeNoWiderThan(cfg.managed_approval_mode, "strict")) {
+        try add(checks, allocator, "approval_mode", .fail, "approval_mode is managed-locked to {s}, which approves calls strict would ask about", .{cfg.managed_approval_mode});
+        return;
+    }
+    try add(checks, allocator, "approval_mode", .pass, "approval_mode is managed-locked to {s}; -y, --approve-high, wider modes and non-managed allow rules are refused", .{cfg.managed_approval_mode});
+}
+
+/// The headless trust pin: without it a `--print`/SDK run executes a cloned
+/// repository's project hooks and `.mcp.json` servers before any model turn.
+/// The managed TOML `workspace_trust` or the administrator-owned
+/// managed-settings.json `workspaceTrust` must say `store` or `never`.
+fn checkWorkspaceTrustPin(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    if (cfg.isManagedLocked("workspace_trust") and trustPinSafe(cfg.workspace_trust)) {
+        try add(checks, allocator, "workspace_trust_pin", .pass, "headless workspace trust is pinned to '{s}' by the managed config", .{cfg.workspace_trust});
+        return;
+    }
+    if (settings_sources.policySourceIsAdminOwned()) {
+        var parsed = (settings_sources.readSourceIgnoringSelection(allocator, "", .policy, null) catch null);
+        if (parsed) |*doc| {
+            defer doc.deinit();
+            if (settings_sources.getString(doc.value, workspace_trust.SETTINGS_KEY)) |raw| {
+                if (trustPinSafe(raw)) {
+                    try add(checks, allocator, "workspace_trust_pin", .pass, "headless workspace trust is pinned to '{s}' by managed settings", .{raw});
+                    return;
+                }
+            }
+        }
+    }
+    try add(checks, allocator, "workspace_trust_pin", .fail, "headless workspace trust is not pinned to store or never; set workspace_trust = \"store\" in the managed config so a --print run does not execute an untrusted repository's hooks and .mcp.json servers", .{});
+}
+
+/// Settings the governed user (or a launcher) left in place that would WIDEN
+/// the managed posture. zcode ignores them under the matching lock -- and
+/// names each one on stderr when it does -- but their presence on a fleet
+/// host is itself a compliance finding: a user tried to widen, or a profile
+/// was copied from an unmanaged machine.
+fn checkWideningSettings(allocator: std.mem.Allocator, cwd: []const u8, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    var found = std_io.StringBuilder.init(allocator);
+    defer found.deinit();
+
+    for ([_]settings_sources.Source{ .user, .flag }) |source| {
+        var parsed = (settings_sources.readSourceIgnoringSelection(allocator, cwd, source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        try noteWideningKeys(&found, source.displayName(), parsed.value, cfg);
+    }
+
+    // The two persisted user grants zcode keeps outside settings.json.
+    {
+        var resolved = try paths.resolve(allocator);
+        defer resolved.deinit(allocator);
+        if (std.Io.Dir.cwd().readFileAlloc(rt.io, resolved.permission_rules_path, allocator, .limited(512 * 1024))) |body| {
+            defer allocator.free(body);
+            var it = std.mem.splitScalar(u8, body, '\n');
+            while (it.next()) |line| {
+                if (std.mem.startsWith(u8, std.mem.trim(u8, line, " \t\r"), "allow\t")) {
+                    try noteFound(&found, "permission rules file", "allow rule");
+                    break;
+                }
+            }
+        } else |_| {}
+    }
+    if (workspace_dirs.load(allocator)) |dirs| {
+        defer workspace_dirs.freeList(allocator, dirs);
+        if (dirs.len > 0) try noteFound(&found, "/add-dir list", "additional working directories");
+    } else |_| {}
+
+    if (found.items().len == 0) {
+        try add(checks, allocator, "widening_settings", .pass, "no user, --settings or persisted setting widens the managed posture", .{});
+    } else {
+        try add(checks, allocator, "widening_settings", .fail, "settings that widen the managed posture are present (ignored under the matching lock): {s}", .{found.items()});
+    }
+}
+
+fn noteFound(found: *std_io.StringBuilder, where: []const u8, what: []const u8) !void {
+    if (found.items().len > 0) try found.appendSlice("; ");
+    try found.writer().print("{s}: {s}", .{ where, what });
+}
+
+fn noteWideningKeys(found: *std_io.StringBuilder, where: []const u8, doc: std.json.Value, cfg: *const config_mod.Config) !void {
+    if (settings_sources.getObject(doc, "permissions")) |perms| {
+        if (settings_sources.getArray(perms, "allow")) |a| if (a.len > 0) try noteFound(found, where, "permissions.allow");
+        if (settings_sources.getString(perms, "defaultMode")) |mode| {
+            const limit = if (cfg.managed_approval_mode.len > 0) cfg.managed_approval_mode else "strict";
+            if (!managed_lock.modeNoWiderThan(mode, limit)) try noteFound(found, where, "permissions.defaultMode");
+        }
+        if (settings_sources.getArray(perms, "additionalDirectories")) |a| if (a.len > 0) try noteFound(found, where, "permissions.additionalDirectories");
+    }
+    if (settings_sources.getObject(doc, "sandbox")) |sb| {
+        if (settings_sources.getBool(sb, "enabled")) |v| if (!v) try noteFound(found, where, "sandbox.enabled=false");
+        if (settings_sources.getBool(sb, "autoAllowBashIfSandboxed") orelse false) try noteFound(found, where, "sandbox.autoAllowBashIfSandboxed");
+        if (settings_sources.getArray(sb, "excludedCommands")) |a| if (a.len > 0) try noteFound(found, where, "sandbox.excludedCommands");
+        if (settings_sources.getObject(sb, "filesystem")) |fs| {
+            if (settings_sources.getArray(fs, "allowWrite")) |a| if (a.len > 0) try noteFound(found, where, "sandbox.filesystem.allowWrite");
+            if (settings_sources.getArray(fs, "allowRead")) |a| if (a.len > 0) try noteFound(found, where, "sandbox.filesystem.allowRead");
+            if (settings_sources.getBool(fs, "disabled") orelse false) try noteFound(found, where, "sandbox.filesystem.disabled");
+        }
     }
 }
 
@@ -1029,28 +1223,6 @@ fn checkSha256SidecarPermissions(
     defer allocator.free(sidecar_path);
     if (!pathExists(sidecar_path)) return;
     try checkConfigFilePermissions(allocator, checks, id, sidecar_path, label);
-}
-
-fn checkFleetRelease(allocator: std.mem.Allocator, cwd: []const u8, checks: *std.array_list.Managed(Check)) !void {
-    const release_workflow = try std.fs.path.join(allocator, &.{ cwd, ".github", "workflows", "release.yml" });
-    defer allocator.free(release_workflow);
-    const audit_script = try std.fs.path.join(allocator, &.{ cwd, "scripts", "release", "audit_release_artifacts.sh" });
-    defer allocator.free(audit_script);
-    if (pathExists(release_workflow) and pathExists(audit_script)) {
-        try add(checks, allocator, "fleet_release", .pass, "release workflow and artifact-audit script are present", .{});
-    } else {
-        try add(checks, allocator, "fleet_release", .warn, "release workflow or artifact-audit script is missing from this checkout", .{});
-    }
-}
-
-fn checkVsCodeExtension(allocator: std.mem.Allocator, cwd: []const u8, checks: *std.array_list.Managed(Check)) !void {
-    const package_path = try std.fs.path.join(allocator, &.{ cwd, "extensions", "vscode", "package.json" });
-    defer allocator.free(package_path);
-    if (pathExists(package_path)) {
-        try add(checks, allocator, "vscode_extension", .pass, "VS Code extension manifest is present", .{});
-    } else {
-        try add(checks, allocator, "vscode_extension", .warn, "VS Code extension manifest is missing from this checkout", .{});
-    }
 }
 
 fn add(
@@ -1606,7 +1778,7 @@ test "enterprise doctor warns on full sandbox bypass" {
     try testing.expectEqualStrings("sandbox", checks.items[0].id);
 }
 
-test "enterprise doctor warns when approval mode is not strict" {
+test "enterprise doctor fails an approval mode that is not managed-locked" {
     var cfg = try config_mod.Config.init(testing.allocator);
     defer cfg.deinit(testing.allocator);
 
@@ -1616,23 +1788,43 @@ test "enterprise doctor warns when approval mode is not strict" {
     try checkApprovalPolicy(testing.allocator, &cfg, &checks);
 
     try testing.expectEqual(@as(usize, 1), checks.items.len);
-    try testing.expectEqual(Status.warn, checks.items[0].status);
+    try testing.expectEqual(Status.fail, checks.items[0].status);
     try testing.expectEqualStrings("approval_mode", checks.items[0].id);
 }
 
-test "enterprise doctor passes strict approval mode" {
+test "enterprise doctor does not certify an unlocked strict, and does certify a locked one" {
+    // POLICY-08: the check used to pass on the live value alone, so a host
+    // whose `strict` any `-y` bypassed was reported "locked down".
     var cfg = try config_mod.Config.init(testing.allocator);
     defer cfg.deinit(testing.allocator);
     try cfg.setOwnedString(testing.allocator, &cfg.approval_mode, "strict");
 
-    var checks = std.array_list.Managed(Check).init(testing.allocator);
-    defer deinitChecks(testing.allocator, &checks);
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkApprovalPolicy(testing.allocator, &cfg, &checks);
+        try testing.expectEqual(Status.fail, checks.items[0].status);
+    }
 
-    try checkApprovalPolicy(testing.allocator, &cfg, &checks);
+    try cfg.setOwnedString(testing.allocator, &cfg.managed_locked_keys, "approval_mode");
+    try cfg.setOwnedString(testing.allocator, &cfg.managed_approval_mode, "strict");
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkApprovalPolicy(testing.allocator, &cfg, &checks);
+        try testing.expectEqual(@as(usize, 1), checks.items.len);
+        try testing.expectEqual(Status.pass, checks.items[0].status);
+        try testing.expectEqualStrings("approval_mode", checks.items[0].id);
+    }
 
-    try testing.expectEqual(@as(usize, 1), checks.items.len);
-    try testing.expectEqual(Status.pass, checks.items[0].status);
-    try testing.expectEqualStrings("approval_mode", checks.items[0].id);
+    // Locked, but to a mode that approves more than strict.
+    try cfg.setOwnedString(testing.allocator, &cfg.managed_approval_mode, "acceptEdits");
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkApprovalPolicy(testing.allocator, &cfg, &checks);
+        try testing.expectEqual(Status.fail, checks.items[0].status);
+    }
 }
 
 test "enterprise doctor checks telemetry transport" {
@@ -1842,4 +2034,150 @@ test "OPS-10: doctor enterprise --json still prints JSON when the config cannot 
         }
     }
     try testing.expect(saw);
+}
+
+// ── POLICY-08 / DOCS-16: the documented baseline is the doctor's baseline ──
+
+/// The ```toml block under "## Required baseline" in
+/// docs/enterprise/READINESS.md, read from the repository the test runs in
+/// (found by walking up from the working directory). Reading the document
+/// itself, rather than restating its keys here, is what keeps the two from
+/// drifting: change the baseline in the doc and this test checks the new one.
+fn readinessBaseline(allocator: std.mem.Allocator) ![]u8 {
+    var rel = std_io.StringBuilder.init(allocator);
+    defer rel.deinit();
+    var depth: usize = 0;
+    const body = while (depth < 8) : (depth += 1) {
+        rel.clearRetainingCapacity();
+        for (0..depth) |_| try rel.appendSlice("../");
+        try rel.appendSlice("docs/enterprise/READINESS.md");
+        if (std.Io.Dir.cwd().readFileAlloc(rt.io, rel.items(), allocator, .limited(256 * 1024))) |data| break data else |_| {}
+    } else return error.ReadinessDocNotFound;
+    defer allocator.free(body);
+    const section = std.mem.indexOf(u8, body, "## Required baseline") orelse return error.ReadinessBaselineMissing;
+    const fence = "```toml\n";
+    const start = (std.mem.indexOfPos(u8, body, section, fence) orelse return error.ReadinessBaselineMissing) + fence.len;
+    const end = std.mem.indexOfPos(u8, body, start, "```") orelse return error.ReadinessBaselineMissing;
+    return allocator.dupe(u8, body[start..end]);
+}
+
+/// Load `managed_toml` as the managed tier of a throwaway HOME and run the
+/// baseline checks on the result. Returns the number of failing checks.
+fn baselineFailures(allocator: std.mem.Allocator, managed_toml: []const u8, out: *std_io.StringBuilder) !usize {
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "ws");
+    try tmp.dir.createDirPath(rt.io, "managed");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed/managed.toml", .data = managed_toml });
+    const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const ws = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws);
+    const managed = try test_helpers.tmpDirPath(allocator, &tmp, "managed/managed.toml");
+    defer allocator.free(managed);
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride("HOME", home);
+    try env.setOverride("ZCODE_MANAGED_CONFIG", managed);
+
+    var opts: @import("../cli/args.zig").CliOptions = .{};
+    var loaded = try config_parse.load(allocator, ws, &opts);
+    defer loaded.deinit(allocator);
+
+    var checks = std.array_list.Managed(Check).init(allocator);
+    defer deinitChecks(allocator, &checks);
+    try checkManagedBaseline(allocator, &loaded.config, &checks);
+    var fails: usize = 0;
+    for (checks.items) |check| {
+        if (check.status != .fail) continue;
+        fails += 1;
+        try out.writer().print("{s}: {s}\n", .{ check.id, check.message });
+    }
+    return fails;
+}
+
+test "the READINESS baseline passes the doctor's baseline checks, and removing any key fails them" {
+    const alloc = testing.allocator;
+    const baseline = try readinessBaseline(alloc);
+    defer alloc.free(baseline);
+
+    {
+        var out = std_io.StringBuilder.init(alloc);
+        defer out.deinit();
+        const fails = try baselineFailures(alloc, baseline, &out);
+        if (fails != 0) std.debug.print("documented baseline fails:\n{s}", .{out.items()});
+        try testing.expectEqual(@as(usize, 0), fails);
+    }
+
+    // Every critical key is in the documented baseline...
+    for (critical_locks) |key| {
+        var needle_buf: [96]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "\n{s} =", .{key});
+        const with_nl = try std.fmt.allocPrint(alloc, "\n{s}", .{baseline});
+        defer alloc.free(with_nl);
+        if (std.mem.indexOf(u8, with_nl, needle) == null) {
+            std.debug.print("critical key {s} is missing from the READINESS baseline\n", .{key});
+            return error.BaselineMissesCriticalKey;
+        }
+    }
+
+    // ...and dropping any one line of it fails the doctor.
+    var lines = std.mem.splitScalar(u8, baseline, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        const reduced = try std.mem.replaceOwned(u8, alloc, baseline, line, "");
+        defer alloc.free(reduced);
+        var out = std_io.StringBuilder.init(alloc);
+        defer out.deinit();
+        const fails = try baselineFailures(alloc, reduced, &out);
+        if (fails == 0) {
+            std.debug.print("removing `{s}` from the baseline still passes\n", .{line});
+            return error.BaselineKeyNotEnforced;
+        }
+    }
+}
+
+test "the doctor fails an unmanaged machine and a widening user setting, and passes neither as a warning" {
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data = "{\"permissions\":{\"allow\":[\"Bash\"],\"additionalDirectories\":[\"/\"]},\"sandbox\":{\"filesystem\":{\"allowWrite\":[\"/\"]}}}",
+    });
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride("HOME", home);
+    try env.setOverride("ZCODE_MANAGED_CONFIG", "/nonexistent/zcode-doctor-test/managed.toml");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try run(alloc, home, &cfg, true, out.writer());
+    try testing.expect(!ok);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items(), .{});
+    defer parsed.deinit();
+    try testing.expect(!parsed.value.object.get("ok").?.bool);
+    var saw_managed = false;
+    var saw_widening = false;
+    var saw_repo_only = false;
+    for (parsed.value.object.get("checks").?.array.items) |check| {
+        const id = check.object.get("id").?.string;
+        const status = check.object.get("status").?.string;
+        if (std.mem.eql(u8, id, "managed_config")) saw_managed = std.mem.eql(u8, status, "fail");
+        if (std.mem.eql(u8, id, "widening_settings")) saw_widening = std.mem.eql(u8, status, "fail");
+        if (std.mem.eql(u8, id, "fleet_release") or std.mem.eql(u8, id, "vscode_extension")) saw_repo_only = true;
+    }
+    try testing.expect(saw_managed);
+    try testing.expect(saw_widening);
+    try testing.expect(!saw_repo_only);
 }

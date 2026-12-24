@@ -68,6 +68,7 @@ const terminal_caps = @import("core/terminal_caps.zig");
 const heap_diag = @import("core/heap_diag.zig");
 const ctx_viz = @import("core/ctx_viz.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const permission_rule_validation_mod = @import("core/permission_rule_validation.zig");
 const permission_rule_string_mod = @import("core/permission_rule_string.zig");
 const permission_reason_mod = @import("core/permission_reason.zig");
@@ -157,14 +158,47 @@ pub const BYPASS_DISABLED_BY_RESTRICTED =
     "--restricted (or CLAUDE_CODE_RESTRICTED) is in effect for this session and " ++
     "cannot be switched off from inside it. Approvals stay on.";
 
+/// A managed config locked `approval_mode`, so no in-session route can widen
+/// it (`core/managed_lock.zig`). Names the key and where it comes from, which
+/// is all the operator can act on: the lock is not theirs to lift.
+pub const BYPASS_DISABLED_BY_MANAGED_LOCK =
+    "Permission bypass is refused: `approval_mode` is locked by this machine's managed " ++
+    "configuration. Ask whoever manages zcode on this machine. Approvals stay on.";
+
 /// The message for a refusal reason. One mapping, so every in-session route
 /// (`/yolo`, the auto-mode dialog, `/permissions mode`, the Shift+Tab cycle)
 /// names the same cause with the same words.
 pub fn bypassRefusalText(reason: permission_rules_mod.BypassBlock) []const u8 {
     return switch (reason) {
+        .managed_lock => BYPASS_DISABLED_BY_MANAGED_LOCK,
         .restricted_mode => BYPASS_DISABLED_BY_RESTRICTED,
         .settings_key => BYPASS_DISABLED_BY_SETTINGS,
     };
+}
+
+/// The refusal text for `/yolo` under a managed lock. Owned by the caller.
+fn managedYoloRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    const key: []const u8 = if (posture.approval_mode != null) "approval_mode" else "sandbox";
+    const value = posture.approval_mode orelse posture.sandbox orelse "";
+    return managed_lock.refusalText(allocator, "/yolo", key, value);
+}
+
+/// Under a managed `strict`/`manual` lock only the administrator's allow rules
+/// approve anything, so adding one here would be a rule that silently does
+/// nothing. Say so instead. Null when the lock does not apply.
+fn managedAllowRuleRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime, what: []const u8) !?[]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    if (!managed_lock.allowRulesMustBeManaged(posture)) return null;
+    return try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+}
+
+/// Under a managed `sandbox` lock the working directories are pinned to the
+/// managed tier. Null when the lock does not apply.
+fn managedAddDirRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime, what: []const u8) !?[]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    if (!managed_lock.sandboxWideningRefused(posture)) return null;
+    return try managed_lock.refusalText(allocator, what, "sandbox", posture.sandbox orelse "");
 }
 
 /// True when `arg` looks like a request for help: `help`, `-h`,
@@ -288,6 +322,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
     if (std.mem.eql(u8, command, "__plan_approve_on")) {
         runtime.plan_approved = true;
+        runtime.recordPermissionModeChange("plan", "plan approved", "ExitPlanMode");
         return null;
     }
     if (std.mem.eql(u8, command, "__plan_approve_off")) {
@@ -311,6 +346,15 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // yes to, and it reaches the chokepoint for the same argument: the
         // flag "refuses bypassPermissions", and `/yolo` is a route into that
         // posture that startup cannot see.
+        //
+        // A managed lock is the third: yolo approves every call AND skips the
+        // in-process sandbox containment, so it is refused under a managed
+        // `approval_mode` OR `sandbox` lock (`managed_lock.yoloRefused`).
+        if (managed_lock.yoloRefused(managed_lock.Posture.fromConfig(runtime.cfg))) {
+            runtime.yolo_mode = false;
+            runtime.auto_approve_high = runtime.original_auto_approve_high;
+            return @as(?[]u8, try managedYoloRefusal(allocator, runtime));
+        }
         if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
             runtime.yolo_mode = false;
             runtime.auto_approve_high = runtime.original_auto_approve_high;
@@ -318,9 +362,11 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
+        runtime.recordPermissionModeChange("", "yolo", "/yolo");
         return null;
     }
     if (std.mem.eql(u8, command, "__yolo_off")) {
+        if (runtime.yolo_mode) runtime.recordPermissionModeChange("yolo", "", "/yolo");
         runtime.yolo_mode = false;
         runtime.auto_approve_high = runtime.original_auto_approve_high;
         return null;
@@ -346,6 +392,12 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // dangerous Bash allow rules and leaving plan restores them.
     if (std.mem.startsWith(u8, command, "__set_permission_mode ")) {
         const name = std.mem.trim(u8, command["__set_permission_mode ".len..], " \t");
+        const mode_before = runtime.permission_mode_override;
+        defer if (runtime.permission_mode_override != mode_before) runtime.recordPermissionModeChange(
+            if (mode_before) |m| permission_decision_mod.modeToString(m) else "default",
+            if (runtime.permission_mode_override) |m| permission_decision_mod.modeToString(m) else "default",
+            "mode cycle",
+        );
         // The Shift+Tab cycle lands on `bypassPermissions` whenever bypass is
         // "available" (`core/permission_mode_cycle.zig`), and this wire wrote
         // `permission_mode_override` with no gate at all -- so the one route
@@ -356,6 +408,26 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (permission_rules_mod.isBypassModeName(name)) {
             if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
                 return @as(?[]u8, try allocator.dupe(u8, bypassRefusalText(reason)));
+            }
+        }
+        // A managed `approval_mode` lock: the cycle may move to a narrower
+        // mode, may not move to a wider one, and a mode that decides the same
+        // as the locked one lands back on the locked mode itself.
+        {
+            const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+            switch (managed_lock.checkApprovalMode(posture, name)) {
+                .refused => {
+                    const what = try std.fmt.allocPrint(allocator, "Switching to {s}", .{name});
+                    defer allocator.free(what);
+                    return @as(?[]u8, try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse ""));
+                },
+                .locked_equivalent => {
+                    if (posture.approval_mode != null) {
+                        try runtime.setApprovalMode(name);
+                        return null;
+                    }
+                },
+                .allowed => {},
             }
         }
         try applyPermissionModeCycle(
@@ -2618,6 +2690,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     if (std.mem.startsWith(u8, command, "/add-dir ")) {
         const arg = std.mem.trim(u8, command["/add-dir ".len..], " \t");
         if (arg.len == 0) return @as(?[]u8, try allocator.dupe(u8, "usage: /add-dir <path>"));
+        if (try managedAddDirRefusal(allocator, runtime, "/add-dir")) |text| return @as(?[]u8, text);
         const added = workspace_dirs_mod.add(allocator, arg) catch |err| switch (err) {
             error.DirectoryNotFound => return @as(?[]u8, try std.fmt.allocPrint(allocator, "directory does not exist: {s}", .{arg})),
             error.InvalidDirectory => return @as(?[]u8, try allocator.dupe(u8, "usage: /add-dir <path>")),
@@ -3670,6 +3743,9 @@ fn addPermissionRule(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
     const action_token = takeToken(rest) orelse return allocator.dupe(u8, "usage: /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]");
     const action = permission_rules_mod.Action.parse(action_token.value) orelse
         return std.fmt.allocPrint(allocator, "invalid permission action: {s}\nexpected one of: allow, deny, ask", .{action_token.value});
+    if (action == .allow) {
+        if (try managedAllowRuleRefusal(allocator, runtime, "/permissions add allow")) |text| return text;
+    }
     const tool_token = takeToken(action_token.rest) orelse return allocator.dupe(u8, "usage: /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]");
     const args_contains = std.mem.trim(u8, tool_token.rest, " \t");
     // hooks-permissions-11: reject the rule up front with a corrective
@@ -3741,6 +3817,9 @@ fn replacePermissionRules(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
         return allocator.dupe(u8, "usage: /permissions replace [--workspace] <allow|deny|ask> [tool[:args] ...]");
     const action = permission_rules_mod.Action.parse(action_token.value) orelse
         return std.fmt.allocPrint(allocator, "invalid permission action: {s}\nexpected one of: allow, deny, ask", .{action_token.value});
+    if (action == .allow) {
+        if (try managedAllowRuleRefusal(allocator, runtime, "/permissions replace allow")) |text| return text;
+    }
 
     const scope: permission_rules_mod.ScopeSpec = if (workspace_scope)
         .{ .workspace = runtime.cwd }
@@ -3818,6 +3897,31 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         }
     }
 
+    // A managed `approval_mode` lock: refuse what would widen it, and keep the
+    // session on the locked mode for what decides the same. Neither is
+    // persisted -- the managed value wins on the next start regardless.
+    {
+        const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+        switch (managed_lock.checkApprovalMode(posture, requested)) {
+            .refused => {
+                const what = try std.fmt.allocPrint(allocator, "/permissions mode {s}", .{requested});
+                defer allocator.free(what);
+                const text = try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+                defer allocator.free(text);
+                return std.fmt.allocPrint(allocator, "{s} The permission mode is unchanged.", .{text});
+            },
+            .locked_equivalent => if (posture.approval_mode) |locked| {
+                try runtime.setApprovalMode(locked);
+                return std.fmt.allocPrint(
+                    allocator,
+                    "`approval_mode` is locked to \"{s}\" by this machine's managed configuration; {s} decides the same, so the session stays on {s} (not saved).",
+                    .{ locked, requested, locked },
+                );
+            },
+            .allowed => {},
+        }
+    }
+
     // Canonicalize to lowercase to match the config_parse normalization for
     // approval_mode (it stores lowercase, e.g. `tiered-auto`).
     const lowered = try std.ascii.allocLowerString(allocator, requested);
@@ -3842,6 +3946,7 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
 /// with sandbox authorization (Task 7).
 fn addPermissionDir(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_args: []const u8) ![]u8 {
     if (raw_args.len == 0) return allocator.dupe(u8, "usage: /permissions add-dir <path>");
+    if (try managedAddDirRefusal(allocator, runtime, "/permissions add-dir")) |text| return text;
     const added = workspace_dirs_mod.add(allocator, raw_args) catch |err| switch (err) {
         error.DirectoryNotFound => return std.fmt.allocPrint(allocator, "/permissions add-dir: no such directory: {s}", .{raw_args}),
         error.InvalidDirectory => return allocator.dupe(u8, "usage: /permissions add-dir <path>"),
@@ -9048,11 +9153,33 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
         if (ht.tail.len == 0) {
             return @as(?[]u8, try std.fmt.allocPrint(allocator, "usage: /config set {s} <value>", .{ht.head}));
         }
+        // A managed lock holds for the session, not only at load: `/config
+        // set approval_mode tiered-auto` or `/config set sandbox
+        // danger-full-access` used to drop the fleet's posture with one line
+        // (POLICY-03). `managed_lock.keyWriteRefusal` is the one judge --
+        // approval mode and sandbox by what they decide, so a tightening still
+        // goes through, and every other locked key only to its current value.
+        {
+            const what = try std.fmt.allocPrint(allocator, "/config set {s}", .{ht.head});
+            defer allocator.free(what);
+            if (try managed_lock.keyWriteRefusal(allocator, runtime.cfg, what, ht.head, ht.tail)) |text| {
+                return @as(?[]u8, text);
+            }
+        }
+        // An approval mode that decides the same as the locked one keeps the
+        // session on the locked mode itself, as every other route does.
+        var config_value: []const u8 = ht.tail;
+        if (std.mem.eql(u8, ht.head, "approval_mode")) {
+            const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+            if (posture.approval_mode) |locked| {
+                if (managed_lock.checkApprovalMode(posture, ht.tail) == .locked_equivalent) config_value = locked;
+            }
+        }
         // Mutate the live config. Note: cfg is *const Config in the runtime,
         // but we cast to mutable for interactive overrides -- same pattern
         // used by /lang which directly mutates runtime.preferred_language.
         const mutable_cfg: *config_mod.Config = @constCast(runtime.cfg);
-        config_parse.applyKeyValue(allocator, mutable_cfg, ht.head, ht.tail) catch |err| switch (err) {
+        config_parse.applyKeyValue(allocator, mutable_cfg, ht.head, config_value) catch |err| switch (err) {
             error.UnknownConfigKey => return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
                 "unknown config key: {s}\n\nRun /config to see all available keys.",
@@ -9079,7 +9206,7 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
         return @as(?[]u8, try std.fmt.allocPrint(
             allocator,
             "{s} = {s}\n(session-only; add to ~/.zcode/config.toml to persist)",
-            .{ ht.head, ht.tail },
+            .{ ht.head, config_value },
         ));
     }
 
@@ -13100,5 +13227,72 @@ test "the /command and /security-review bodies abort with a reason when an injec
             defer allocator.free(p);
             try testing.expect(std.mem.indexOf(u8, p, "GOOD-BODY-REPL") != null);
         },
+    }
+}
+
+test "POLICY-02/03: under managed locks every interactive route refuses a widening and names the key" {
+    // `/config set approval_mode tiered-auto` and `/config set sandbox
+    // danger-full-access` each dropped a fleet's posture with one line, and
+    // `/permissions mode`, the Shift+Tab wire, `/yolo` and `/add-dir` never
+    // asked about the lock at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    defer managed_lock.resetForTest();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_locked_keys, "approval_mode,sandbox,update_require_signature");
+    try h.cfg.setOwnedString(allocator, &h.cfg.approval_mode, "strict");
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_approval_mode, "strict");
+    try h.cfg.setOwnedString(allocator, &h.cfg.sandbox, "workspace-write");
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_sandbox, "workspace-write");
+    h.cfg.update_require_signature = true;
+    managed_lock.install(managed_lock.Posture.fromConfig(&h.cfg));
+
+    const refused = [_]struct { command: []const u8, key: []const u8 }{
+        .{ .command = "/config set approval_mode tiered-auto", .key = "`approval_mode`" },
+        .{ .command = "/config set sandbox danger-full-access", .key = "`sandbox`" },
+        .{ .command = "/config set update_require_signature false", .key = "`update_require_signature`" },
+        .{ .command = "/permissions mode acceptEdits", .key = "`approval_mode`" },
+        .{ .command = "/permissions mode bypassPermissions", .key = "`approval_mode`" },
+        .{ .command = "__set_permission_mode acceptEdits", .key = "`approval_mode`" },
+        .{ .command = "__yolo_on", .key = "`approval_mode`" },
+        .{ .command = "/add-dir /", .key = "`sandbox`" },
+        .{ .command = "/permissions add-dir /", .key = "`sandbox`" },
+    };
+    for (refused) |case| {
+        const reply = (try replCommandCallback(runtime, allocator, case.command)) orelse {
+            std.debug.print("{s}: no refusal\n", .{case.command});
+            return error.NotRefused;
+        };
+        defer allocator.free(reply);
+        if (std.mem.indexOf(u8, reply, case.key) == null) {
+            std.debug.print("{s}: refusal does not name {s}: {s}\n", .{ case.command, case.key, reply });
+            return error.RefusalDoesNotNameKey;
+        }
+    }
+    try testing.expectEqualStrings("strict", h.cfg.approval_mode);
+    try testing.expectEqualStrings("workspace-write", h.cfg.sandbox);
+    try testing.expect(h.cfg.update_require_signature);
+    try testing.expect(!runtime.yolo_mode);
+    try testing.expect(runtime.permission_mode_override == null);
+
+    // A tightening still goes through, and so does an unlocked key.
+    {
+        const reply = (try replCommandCallback(runtime, allocator, "/config set sandbox read-only")).?;
+        defer allocator.free(reply);
+        try testing.expectEqualStrings("read-only", h.cfg.sandbox);
+    }
+    {
+        const reply = (try replCommandCallback(runtime, allocator, "/config set default_model some-model")).?;
+        defer allocator.free(reply);
+        try testing.expectEqualStrings("some-model", h.cfg.default_model);
     }
 }

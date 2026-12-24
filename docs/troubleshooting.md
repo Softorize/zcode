@@ -23,7 +23,10 @@ Inside a session: `/doctor`, `/status`, `/config`, `/context`,
    (`/Library/Application Support/zcode/managed.toml` on macOS, plus
    `managed.d/*.toml`) is **strict and highest precedence** - a key set there
    cannot be overridden by user config, workspace config, a flag, or an
-   environment variable. `zcode doctor enterprise` reports managed-lock state.
+   environment variable. This holds for the whole session: a flag that would
+   widen a locked `approval_mode` or `sandbox` exits 2 and names the key, and
+   `/config set` refuses the same change. `zcode doctor enterprise` reports
+   managed-lock state.
 4. For `permissions` / `hooks` / `env` / `availableModels`, the layer is
    `settings.json`, not `config.toml`. See
    [Configuration](reference/configuration.md).

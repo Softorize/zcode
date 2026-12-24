@@ -30,7 +30,14 @@ silently.
 | managed | `/Library/Application Support/zcode/managed.toml` (macOS) or the platform equivalent, then `managed.d/*.toml` sorted, later files winning |
 
 The managed layer is strict and highest precedence: a key set there cannot be
-overridden by a user, a workspace, a flag, or an environment variable. That is
+overridden by a user, a workspace, a flag, or an environment variable, at
+startup or later in the session. A flag that would widen a locked
+`approval_mode` or `sandbox` (`-y`, `--approve-high`, `--allowedTools`,
+`--add-dir`, a wider `--permission-mode` or `--sandbox`, a `--settings` value
+with a widening key) exits with code 2 and names the key; `/config set`,
+`/permissions`, `/yolo`, the `Config` tool and the SDK refuse the same change in
+a session. A narrower value, such as `--permission-mode plan` under `strict`, is
+allowed. That is
 the mechanism behind "managed-lock the critical fleet controls" in
 [enterprise readiness](../enterprise/READINESS.md).
 
@@ -112,7 +119,8 @@ or a user can override them.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
+| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: anything above the read-only tier needs approval, which an interactive session asks for and a headless run refuses. A refused call does not fail the run; add `--strict` for a non-zero exit. Under the lock, `-y`, `--approve-high`, wider modes and non-managed `allow` rules are refused. |
+| `workspace_trust` | unset (`store` on a managed machine) | Managed only. `store` keeps a headless run from executing an untrusted repository's project hooks and `.mcp.json` servers; `never` runs none, trust store or not. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
 | `privacy_redact_prompt_bodies` | `true` | Keeps prompt, response, tool-argument and tool-output bodies out of audit records; they keep lengths and SHA-256 digests. Set `false` to log bodies (in plaintext). |
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |

@@ -39,6 +39,17 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 /// user instead of zcode's own execution/planning session-mode toggle.
 pub const default_approval_mode = "default";
 
+/// Every provider name `default_provider` accepts. The one list: config
+/// validation reads it, and `config_parse.isPrivilegedEnvName` derives the
+/// env-var families a repository may not set from it (each provider's
+/// base-URL and API-key variables), so a provider added here is covered there
+/// without anyone remembering to.
+pub const known_providers = [_][]const u8{
+    "openai",            "anthropic", "gemini",       "deepseek", "groq",
+    "openrouter",        "azure",     "azure-openai", "local",    "ollama",
+    "openai-compatible", "mock",
+};
+
 /// settings.json `skillListingBudgetFraction`'s documented default: "`0.01`,
 /// which reserves 1% of the context window". Named because three places need
 /// to agree on it -- the `Config` field's own default, the settings.json
@@ -546,6 +557,21 @@ pub const Config = struct {
     update_pinned_version: []u8,
     managed_locked_keys: []u8,
     managed_config_sources: []u8,
+    /// The value the managed config set for `approval_mode`, captured the
+    /// moment the managed tier is merged. `approval_mode` itself is the
+    /// session's live value and may be NARROWER than this (a `--permission-mode
+    /// plan` under a `strict` lock is a tightening and is honoured), so the
+    /// lock is never read off the live field. Empty when no managed file set
+    /// the key. See `core/managed_lock.zig`.
+    managed_approval_mode: []u8,
+    /// The same capture for `sandbox`.
+    managed_sandbox: []u8,
+    /// `workspace_trust` from the managed config: the headless trust pin
+    /// (`store`, `never`, `headless`, `always`). Only meaningful in a managed
+    /// file -- it is a restricted key everywhere else -- and read before the
+    /// load by `config_parse.peekManagedTrustPin`, because workspace trust is
+    /// decided before the config exists. Empty when unset.
+    workspace_trust: []u8,
     session_encryption_enabled: bool,
     /// Days to keep session JSONL files in the sessions dir before
     /// the startup cleanup pass deletes them. 0 disables the pass
@@ -1036,6 +1062,9 @@ pub const Config = struct {
             .update_pinned_version = try allocator.dupe(u8, ""),
             .managed_locked_keys = try allocator.dupe(u8, ""),
             .managed_config_sources = try allocator.dupe(u8, ""),
+            .managed_approval_mode = try allocator.dupe(u8, ""),
+            .managed_sandbox = try allocator.dupe(u8, ""),
+            .workspace_trust = try allocator.dupe(u8, ""),
             .session_encryption_enabled = true,
             .session_retention_days = 0,
             .audit_retention_days = 90,
@@ -1142,6 +1171,9 @@ pub const Config = struct {
         allocator.free(self.update_pinned_version);
         allocator.free(self.managed_locked_keys);
         allocator.free(self.managed_config_sources);
+        allocator.free(self.managed_approval_mode);
+        allocator.free(self.managed_sandbox);
+        allocator.free(self.workspace_trust);
         allocator.free(self.auto_memory_directory);
         allocator.free(self.spinner_tips_custom);
         allocator.free(self.reasoning_effort);
@@ -1389,18 +1421,13 @@ pub const Config = struct {
     }
 
     fn isKnownProvider(name: []const u8) bool {
-        const known = [_][]const u8{
-            "openai",            "anthropic", "gemini",       "deepseek", "groq",
-            "openrouter",        "azure",     "azure-openai", "local",    "ollama",
-            "openai-compatible", "mock",
-        };
-        for (known) |k| {
+        for (known_providers) |k| {
             if (std.mem.eql(u8, name, k)) return true;
         }
         return false;
     }
 
-    fn isKnownSandboxProfile(name: []const u8) bool {
+    pub fn isKnownSandboxProfile(name: []const u8) bool {
         const known = [_][]const u8{
             "workspace-write", "read-only", "no-network", "danger-full-access", "none",
         };
@@ -1415,7 +1442,7 @@ pub const Config = struct {
         return false;
     }
 
-    fn isKnownApprovalMode(name: []const u8) bool {
+    pub fn isKnownApprovalMode(name: []const u8) bool {
         // `default` is the reference's BASELINE mode name ("Manual mode ...
         // appears as `default` in SDK options and settings"), which
         // `permission_decision.isReferenceModeName` deliberately excludes so

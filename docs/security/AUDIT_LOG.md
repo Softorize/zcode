@@ -124,11 +124,12 @@ place), `head_missing`, `head_seal_broken`, `head_rolled_back`,
 | `model_response` | Each model round | `response_sha256`, `chars`, `response` |
 | `tool_start` | Immediately before an approved tool runs, once every gate has let it through | `call_id`, `tool_name`, `args_sha256`, `args_chars`, `risk_tier`, `approval_state`, `approval_reason`, `start_ts` |
 | `tool_invocation` | After a tool ran, or was refused | see "Tool records" |
-| `permission_mode_change` | The permission mode changed mid-session through the SDK `set_permission_mode` control or a hook's `setMode` | `from`, `to`, `source`, `bypass_permissions` |
+| `permission_mode_change` | The permission mode changed mid-session: Shift+Tab, `/yolo`, an approved plan, the SDK `set_permission_mode` control or a hook's `setMode` | `from`, `to`, `source`, `bypass_permissions` |
 | `permission_update` | A `PermissionRequest` hook's `updatedPermissions` were applied | `rules`, `mode_changes`, `directories`, `skipped` |
 | `permission_grant` | A person chose "always allow" at a permission prompt | `tool_name`, `scope` (`local_settings` when the rule is written to `.claude/settings.local.json`, else `session`), `file`, `cwd` |
 | `credential_change` | `zcode keychain set` / `keychain delete`, `zcode login`, `providers login` / `logout` | `command`, `subject` (the provider or account name; never the secret) |
 | `trust_change` | `zcode trust allow` / `revoke`, `trust hook-allow` / `hook-revoke`, `trust marketplace allow` / `block` / `unblock` | `command`, `subject` (the path or prefix) |
+| `config_write` | `/config set` or the `Config` tool wrote a key to the user config file | `key`, `file` (never the value) |
 | `key_rotation` | `zcode session rotate-key` | `command` |
 | `policy_sync` | A policy bundle or managed settings were fetched from the control plane and applied | `kind`, `path` of the verified cache, `sha256` of the payload, `version`, `signature_verified` |
 | `api.auth.denied` | The local API refused a request | `protocol`, `method`, `profile`, `role`, `reason` |

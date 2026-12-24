@@ -49,10 +49,16 @@ pub fn cmdMcpList(allocator: std.mem.Allocator, mcp: *mcp_client.Client, writer:
     const blocked = mcp.blockedServers();
     if (blocked.len > 0) {
         const stderr = std_io.stderrWriter();
+        const headless_connects = @import("core/workspace_trust.zig").verdictForRunKind(allocator, mcp.cwd, .print).trusted;
         for (blocked) |b| {
             const safe = try display_safe.sanitize(allocator, b.name);
             defer allocator.free(safe);
-            try stderr.print("not connected: {s} ({s})\n", .{ safe, b.reason.describe() });
+            // A person sees "pending"; a `-p` run in the same folder may not
+            // wait for one, so say which it is.
+            const headless = if (b.reason != .pending_approval)
+                ""
+            else if (headless_connects) "; a headless run would connect it" else "; a headless run would not connect it";
+            try stderr.print("not connected: {s} ({s}{s})\n", .{ safe, b.reason.describe(), headless });
         }
     }
 

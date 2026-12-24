@@ -942,11 +942,50 @@ fn parseModeName(text: []const u8) ?SessionMode {
 /// (strip dangerous Bash allow rules on plan entry, restore on exit). The REPL
 /// reaches the runtime only across this opaque callback, mirroring how
 /// `__yolo_on`/`__consume_requested_mode` thread other REPL->runtime state.
-fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, mode: permission_decision.Mode) void {
-    const cmd_cb = handler.command orelse return;
+///
+/// Returns null when the runtime took the mode, or its refusal text (owned by
+/// the caller) when a managed lock or the bypass kill switch forbids it. The
+/// caller must then keep showing the mode that is really in force.
+fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, mode: permission_decision.Mode) ?[]u8 {
+    const cmd_cb = handler.command orelse return null;
     var cmd_buf: [64]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "__set_permission_mode {s}", .{permission_decision.modeToString(mode)}) catch return;
-    _ = cmd_cb(handler.ctx, allocator, cmd) catch null;
+    const cmd = std.fmt.bufPrint(&cmd_buf, "__set_permission_mode {s}", .{permission_decision.modeToString(mode)}) catch return null;
+    return cmd_cb(handler.ctx, allocator, cmd) catch null;
+}
+
+const ModeChange = struct {
+    mode: permission_decision.Mode,
+    /// Why the wanted mode was not taken; owned, null when it was.
+    refusal: ?[]u8 = null,
+};
+
+/// Shift+Tab: move to the next mode the runtime accepts. A refused mode is
+/// skipped rather than retried, so a managed lock on one mode does not stop
+/// the cycle from reaching the ones after it. When nothing else is accepted
+/// the mode stays and the refusal says why.
+fn cyclePermissionMode(handler: Handler, allocator: std.mem.Allocator, current: permission_decision.Mode, bypass_available: bool) ModeChange {
+    const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
+    var refusal: ?[]u8 = null;
+    var candidate = current;
+    for (0..std.enums.values(permission_decision.Mode).len) |_| {
+        candidate = permission_mode_cycle.getNext(candidate, bypass_available);
+        if (candidate == current) break;
+        const reply = pushPermissionModeToRuntime(handler, allocator, candidate);
+        if (reply == null) {
+            if (refusal) |r| allocator.free(r);
+            return .{ .mode = candidate };
+        }
+        if (refusal) |r| allocator.free(r);
+        refusal = reply;
+    }
+    return .{ .mode = current, .refusal = refusal };
+}
+
+/// Move to `wanted`, or to `fallback` when the runtime refuses it.
+fn requestPermissionMode(handler: Handler, allocator: std.mem.Allocator, wanted: permission_decision.Mode, fallback: permission_decision.Mode) ModeChange {
+    const refusal = pushPermissionModeToRuntime(handler, allocator, wanted) orelse return .{ .mode = wanted };
+    if (pushPermissionModeToRuntime(handler, allocator, fallback)) |second| allocator.free(second);
+    return .{ .mode = fallback, .refusal = refusal };
 }
 
 fn applyThemeSelection(options: *Options, setting: ui_theme.ThemeSetting) void {
@@ -9225,12 +9264,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         // unchanged (still reachable via `/mode <name>`).
                         if (permission_mode_active) {
                             const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
-                            permission_mode = permission_mode_cycle.getNext(permission_mode, options.yolo_mode);
+                            const change = cyclePermissionMode(handler, allocator, permission_mode, options.yolo_mode);
+                            permission_mode = change.mode;
                             options.live_permission_mode = permission_mode;
-                            pushPermissionModeToRuntime(handler, allocator, permission_mode);
                             // The brand status line leads with the mode chip,
                             // so only the legacy status row needs the notice.
-                            if (options.legacy_footer) {
+                            if (change.refusal) |text| {
+                                defer allocator.free(text);
+                                setHint(&input_hint_buf, &input_hint_len, text);
+                            } else if (options.legacy_footer) {
                                 var hint_buf: [128]u8 = undefined;
                                 const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
                                 setHint(&input_hint_buf, &input_hint_len, hint);
@@ -9254,12 +9296,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         // Shift+Tab inside the approval overlay itself. In-chat
                         // Shift+Tab still cycles SessionMode (deliberately unchanged).
                         const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
-                        permission_mode = permission_mode_cycle.getNext(permission_mode, options.yolo_mode);
                         // Push the new mode into the runtime so the gate decides
                         // under it AND transitionPermissionMode strips/restores
                         // dangerous rules on plan entry/exit (P3, PRD #534).
-                        pushPermissionModeToRuntime(handler, allocator, permission_mode);
-                        if (options.legacy_footer) {
+                        const change = cyclePermissionMode(handler, allocator, permission_mode, options.yolo_mode);
+                        permission_mode = change.mode;
+                        if (change.refusal) |text| {
+                            defer allocator.free(text);
+                            setHint(&input_hint_buf, &input_hint_len, text);
+                        } else if (options.legacy_footer) {
                             var hint_buf: [128]u8 = undefined;
                             const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
                             setHint(&input_hint_buf, &input_hint_len, hint);
@@ -11458,7 +11503,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             if (!use_fullscreen) repl_inline_mod.endTurn();
             emitTurnProgressClear(writer);
             if (permission_mode_active and permission_mode != permission_mode_before_turn) {
-                pushPermissionModeToRuntime(handler, allocator, permission_mode);
+                const change = requestPermissionMode(handler, allocator, permission_mode, permission_mode_before_turn);
+                permission_mode = change.mode;
+                if (change.refusal) |text| allocator.free(text);
             }
             if (plan_approved_pending) {
                 _ = handler.command.?(handler.ctx, allocator, "__plan_approve_off") catch null;
@@ -11499,7 +11546,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         // mid-turn, push it into the runtime now so the next tool decision uses
         // the new mode and transitionPermissionMode strips/restores rules.
         if (permission_mode_active and permission_mode != permission_mode_before_turn) {
-            pushPermissionModeToRuntime(handler, allocator, permission_mode);
+            const change = requestPermissionMode(handler, allocator, permission_mode, permission_mode_before_turn);
+            permission_mode = change.mode;
+            options.live_permission_mode = permission_mode;
+            if (change.refusal) |text| {
+                defer allocator.free(text);
+                setHint(&input_hint_buf, &input_hint_len, text);
+            }
         }
         // Apply any scroll offset accumulated via arrow keys during thinking
         const scroll_delta = spinner_state.scroll_offset_delta.swap(0, .acquire);
@@ -11751,9 +11804,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     // answer named (the status line reads it every frame),
                     // and the plan runs under it. No `plan_approved`
                     // override: "ask before each edit" has to ask.
-                    permission_mode = next_mode;
+                    // A managed lock that refuses it leaves plan for the
+                    // locked baseline, which asks.
+                    const change = requestPermissionMode(handler, allocator, next_mode, .default);
+                    permission_mode = change.mode;
                     options.live_permission_mode = permission_mode;
-                    pushPermissionModeToRuntime(handler, allocator, permission_mode);
+                    if (change.refusal) |text| {
+                        defer allocator.free(text);
+                        setHint(&input_hint_buf, &input_hint_len, text);
+                    }
                     const generated = buildApprovedPlanExecutionPrompt(allocator, latest_plan_path.?) catch |err| switch (err) {
                         error.PlanFileNotFound => {
                             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
@@ -13011,6 +13070,44 @@ test "bench-r14: Ctrl+C and Ctrl+D no longer share one event" {
     // the two keys have to resolve to different events.
     try testing.expectEqual(repl_input_mod.InputEvent.eof, repl_input_mod.fallbackEventForChordForTest("ctrl+d"));
     try testing.expectEqual(repl_input_mod.InputEvent.interrupt, repl_input_mod.fallbackEventForChordForTest("ctrl+c"));
+}
+
+test "Shift+Tab skips a mode the runtime refuses, and stays put with the reason when it refuses all" {
+    const Fake = struct {
+        refuse: []const []const u8,
+        accepted: ?permission_decision.Mode = null,
+
+        fn command(ctx: *anyopaque, allocator: std.mem.Allocator, cmd: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const name = cmd["__set_permission_mode ".len..];
+            for (self.refuse) |r| {
+                if (std.mem.eql(u8, r, name)) return try allocator.dupe(u8, "locked");
+            }
+            self.accepted = permission_decision.modeFromString(name);
+            return null;
+        }
+        fn call(_: *anyopaque, allocator: std.mem.Allocator, _: []const u8, _: anytype, _: anytype) anyerror![]u8 {
+            return allocator.dupe(u8, "");
+        }
+    };
+    var fake: Fake = .{ .refuse = &.{"acceptEdits"} };
+    var handler: Handler = undefined;
+    handler.ctx = &fake;
+    handler.command = Fake.command;
+    const skipped = cyclePermissionMode(handler, testing.allocator, .default, false);
+    try testing.expectEqual(permission_decision.Mode.plan, skipped.mode);
+    try testing.expect(skipped.refusal == null);
+
+    fake.refuse = &.{ "acceptEdits", "plan", "default" };
+    const stuck = cyclePermissionMode(handler, testing.allocator, .default, false);
+    defer testing.allocator.free(stuck.refusal.?);
+    try testing.expectEqual(permission_decision.Mode.default, stuck.mode);
+
+    fake.refuse = &.{"acceptEdits"};
+    const after_plan = requestPermissionMode(handler, testing.allocator, .acceptEdits, .default);
+    defer testing.allocator.free(after_plan.refusal.?);
+    try testing.expectEqual(permission_decision.Mode.default, after_plan.mode);
+    try testing.expectEqual(permission_decision.Mode.default, fake.accepted.?);
 }
 
 test "bench-r14: Shift+Tab cycles permission modes from the baseline default" {

@@ -60,6 +60,7 @@ EOF
 
 cat > "$dir/managed.d/20-security.toml" <<'EOF'
 approval_mode = "strict"
+workspace_trust = "store"
 sandbox = "workspace-write"
 update_require_signature = true
 update_pinned_version = "0.10.337"
@@ -124,7 +125,7 @@ zcode doctor enterprise --json
 zcode audit verify
 ```
 
-Expected: `doctor enterprise` reports `managed_critical_locks` as `pass`, the
+Expected: `doctor enterprise --json` prints `"ok":true` and exits 0. It reports `managed_critical_locks` as `pass`, the
 sidecars as verified (`managed_config_hash`, `managed_dropin_hash`,
 `admin_policy_hash`), `policy_settings_tier` as the administrator-owned file,
 and the audit log chain validates clean. Before your control plane serves

@@ -204,6 +204,12 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     // re-verified on every load, so a fleet host's root-owned managed
     // directory never needs to be writable.
     try applyManagedSettingsSync(allocator, &cfg, resolved_paths.zcode_home, if (managed_dangerous) |*d| d else null);
+    // The managed tier has just had the last word, so `approval_mode` and
+    // `sandbox` hold the administrator's values right now. Capture them
+    // before a tightening flag below moves the live field, so the lock is
+    // never read off a value the session itself chose.
+    try captureManagedPosture(allocator, &cfg);
+    try applyLockedFlagTightening(allocator, &cfg, opts);
 
     @import("feature_gates.zig").applyKillSwitches(&cfg);
 
@@ -244,6 +250,43 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
         .workspace_config_found = workspace_found,
         .managed_dangerous = managed_dangerous,
     };
+}
+
+/// Record the managed values of the two posture keys a session can move
+/// (`approval_mode`, `sandbox`) so `core/managed_lock.zig` judges every later
+/// change against what the administrator set, not against the live field.
+fn captureManagedPosture(allocator: std.mem.Allocator, cfg: *Config) !void {
+    if (cfg.isManagedLocked("approval_mode")) {
+        try cfg.setOwnedString(allocator, &cfg.managed_approval_mode, cfg.approval_mode);
+    }
+    if (cfg.isManagedLocked("sandbox")) {
+        try cfg.setOwnedString(allocator, &cfg.managed_sandbox, cfg.sandbox);
+    }
+}
+
+/// A `--permission-mode` / `--approval-mode` / `--sandbox` flag is applied
+/// before the managed merge (`applyCliOverrides`), so the managed value
+/// silently replaced it. That is right for a flag that WIDENS the lock
+/// (`main` refuses those outright, exit 2, naming the key) and wrong for one
+/// that narrows it: "a tightening by a user is always allowed", so a
+/// `--permission-mode plan` under a managed `strict` keeps its plan.
+fn applyLockedFlagTightening(allocator: std.mem.Allocator, cfg: *Config, opts: *const cli.CliOptions) !void {
+    const managed_lock = @import("managed_lock.zig");
+    const posture = managed_lock.Posture.fromConfig(cfg);
+    if (posture.approval_mode != null) {
+        if (opts.approval_mode) |requested| {
+            if (managed_lock.checkApprovalMode(posture, requested) == .allowed) {
+                try setOwnedStringLower(allocator, &cfg.approval_mode, requested);
+            }
+        }
+    }
+    if (posture.sandbox != null) {
+        if (opts.sandbox) |requested| {
+            if (managed_lock.checkSandboxProfile(posture, requested) == .allowed) {
+                try setOwnedStringLower(allocator, &cfg.sandbox, requested);
+            }
+        }
+    }
 }
 
 /// Fold the session model's `modelSettings` entry into the two fields the
@@ -1572,6 +1615,87 @@ pub fn resolveManagedConfigPath(allocator: std.mem.Allocator) !?[]u8 {
     return resolveManagedConfigPathWithDefault(allocator, defaultManagedConfigPath());
 }
 
+/// `resolveManagedConfigPath` without its one-line warning about an ignored
+/// `ZCODE_MANAGED_CONFIG`, for `peekManagedTrustPin`, which runs before the
+/// load that prints it.
+fn resolveManagedConfigPathQuiet(allocator: std.mem.Allocator) !?[]u8 {
+    const override = blk: {
+        const raw = @import("env.zig").getenv("ZCODE_MANAGED_CONFIG") orelse break :blk null;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk if (trimmed.len > 0) trimmed else null;
+    };
+    if (@import("builtin").is_test) {
+        if (override) |p| return try allocator.dupe(u8, p);
+    }
+    const default_path = defaultManagedConfigPath();
+    if (override) |p| {
+        if (!managedFileDeployed(default_path)) return try allocator.dupe(u8, p);
+    }
+    return if (default_path) |d| try allocator.dupe(u8, d) else null;
+}
+
+/// What the managed TOML tier says about workspace trust, read BEFORE the
+/// config is loaded: the trust verdict is consulted by the load itself (and by
+/// the sandbox settings family before it), so it cannot wait for
+/// `mergeManagedConfigSet`.
+pub const ManagedTrustPeek = struct {
+    /// A managed base file or drop-in is present.
+    present: bool = false,
+    /// Its `workspace_trust`, last writer wins in merge order.
+    pin: ?@import("workspace_trust.zig").Policy = null,
+};
+
+/// Read the managed files' `workspace_trust` without merging anything. Lenient
+/// on purpose -- the strict merge in `load` runs moments later and fails the
+/// session closed on any malformed file -- but an unreadable managed file
+/// still counts as present, so the default it implies is the managed one.
+pub fn peekManagedTrustPin(allocator: std.mem.Allocator) ManagedTrustPeek {
+    var out: ManagedTrustPeek = .{};
+    const path = (resolveManagedConfigPathQuiet(allocator) catch return .{ .present = true }) orelse return out;
+    defer allocator.free(path);
+
+    if (readConfigFile(allocator, path)) |data| {
+        defer allocator.free(data);
+        out.present = true;
+        if (scanTrustPin(data)) |p| out.pin = p;
+    } else |err| {
+        if (err != error.FileNotFound) out.present = true;
+    }
+
+    var dropins = listManagedDropInFiles(allocator, path) catch return out;
+    defer deinitManagedDropInFiles(allocator, &dropins);
+    for (dropins.items) |dropin| {
+        out.present = true;
+        const data = readConfigFile(allocator, dropin) catch continue;
+        defer allocator.free(data);
+        if (scanTrustPin(data)) |p| out.pin = p;
+    }
+    return out;
+}
+
+/// The top-level `workspace_trust` value in one TOML body, parsed the way
+/// `mergeLineWithMode` parses a scalar.
+fn scanTrustPin(file_data: []const u8) ?@import("workspace_trust.zig").Policy {
+    var found: ?@import("workspace_trust.zig").Policy = null;
+    var in_table = false;
+    var it = std.mem.splitScalar(u8, stripBom(file_data), '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_table = true;
+            continue;
+        }
+        if (in_table) continue;
+        const eq_idx = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, line[0..eq_idx], " \t"), "workspace_trust")) continue;
+        var value = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
+        value = stripQuotes(std.mem.trimEnd(u8, stripTrailingComment(value), " \t"));
+        if (@import("workspace_trust.zig").parsePolicyName(value)) |p| found = p;
+    }
+    return found;
+}
+
 /// `resolveManagedConfigPath` with the administrator-owned default path
 /// injected, so the override decision is testable without touching the real
 /// system location.
@@ -2115,6 +2239,7 @@ fn isManagedLockableKey(key: []const u8) bool {
         "privacy_redact_prompt_bodies",
         "update_require_signature",
         "update_pinned_version",
+        "workspace_trust",
     };
     for (lockable) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
@@ -2289,7 +2414,9 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
 pub fn isPrivilegedEnvName(name: []const u8) bool {
     if (isPrivilegedEnvNameExact(name)) return true;
     if (isPrivilegedEnvFamily(name)) return true;
+    if (isProviderEnvFamily(name)) return true;
     if (namesProgramControl(name)) return true;
+    if (namesEndpointRedirect(name)) return true;
 
     // Anything that reads like a secret: a clone may not plant a credential
     // the session then presents to someone.
@@ -2476,6 +2603,55 @@ fn isPrivilegedEnvFamily(name: []const u8) bool {
     };
     for (prefixes) |prefix| {
         if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return true;
+    }
+    return false;
+}
+
+/// The provider families, derived rather than listed: for every provider
+/// `default_provider` accepts (`config.known_providers`), the vendor prefix of
+/// the variable `providers.baseUrlEnvName` reads its endpoint from and of the
+/// one `provider_cmds.providerEnv` reads its key from (`GROQ_BASE_URL` and
+/// `GROQ_API_KEY` give `GROQ_`).
+///
+/// A hand-written prefix list is what let `GEMINI_BASE_URL`, `GROQ_BASE_URL`,
+/// `DEEPSEEK_BASE_URL`, `OPENROUTER_BASE_URL` and `OLLAMA_BASE_URL` through
+/// from an untrusted clone (NET-01): `ANTHROPIC_`/`OPENAI_`/`AZURE_`/`GOOGLE_`
+/// were remembered, the five newer adapters were not, and the user's key went
+/// to whatever host the repository named. Deriving the families from the two
+/// tables the adapters themselves read means a new provider cannot be
+/// forgotten here; the test beside this iterates every provider to prove it.
+fn isProviderEnvFamily(name: []const u8) bool {
+    for (config_mod.known_providers) |provider| {
+        const names = [_]?[]const u8{
+            @import("../providers/mod.zig").baseUrlEnvName(provider),
+            @import("../provider_cmds.zig").providerEnv(provider),
+        };
+        for (names) |maybe| {
+            const env_name = maybe orelse continue;
+            const family = if (std.mem.indexOfScalar(u8, env_name, '_')) |i| env_name[0 .. i + 1] else env_name;
+            if (name.len >= family.len and std.ascii.eqlIgnoreCase(name[0..family.len], family)) return true;
+        }
+    }
+    return false;
+}
+
+/// SDK endpoint overrides that no program-control word names: the
+/// `<VENDOR>_BASE_URL` / `_API_BASE` / `_API_URL` / `_API_HOST` convention
+/// that client libraries (and the tools the model runs) read before
+/// presenting the user's credential to that host. Matched on the trailing
+/// run only, so `DATABASE_URL` or `REDIS_URL` -- ordinary project variables
+/// that point at the project's own services -- still apply.
+fn namesEndpointRedirect(name: []const u8) bool {
+    const tails = [_][]const u8{
+        "BASE_URL", "BASEURL",      "API_BASE", "API_URL",   "API_HOST", "API_SERVER",
+        "REGISTRY", "REGISTRY_URL", "MIRROR",   "INDEX_URL",
+    };
+    for (tails) |tail| {
+        if (name.len < tail.len) continue;
+        if (!std.ascii.eqlIgnoreCase(name[name.len - tail.len ..], tail)) continue;
+        // A whole `_`-delimited run: `DATABASE_URL` ends in the letters
+        // `BASE_URL` and is still the project's own database.
+        if (name.len == tail.len or name[name.len - tail.len - 1] == '_') return true;
     }
     return false;
 }
@@ -2890,6 +3066,9 @@ fn mergeLineWithMode(
         if (std.mem.eql(u8, section, "hooks")) return;
     }
 
+    strict_bool_mode = strict_managed;
+    strict_bool_rejected = false;
+    defer strict_bool_mode = false;
     applyKeyValue(allocator, cfg, key, value) catch |err| switch (err) {
         error.UnknownConfigKey => {
             if (strict_managed) {
@@ -2917,6 +3096,13 @@ fn mergeLineWithMode(
         },
         else => return err,
     };
+    if (strict_managed and strict_bool_rejected) {
+        std_io.stderrWriter().print(
+            "zcode: managed config error: {s}: `{s} = {s}` is not a boolean; write true or false. Managed files fail closed.\n",
+            .{ source_path orelse "managed config", key, value },
+        ) catch {};
+        return error.InvalidManagedConfigValue;
+    }
 }
 
 /// Apply a single key=value pair to the config. Extracted from mergeLine
@@ -2971,6 +3157,21 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         // `approval_mode = "TIERED-AUTO"` doesn't fail validation
         // (pass 47 did the same normalization for the CLI path).
         try setOwnedStringLower(allocator, &cfg.approval_mode, value);
+    } else if (std.mem.eql(u8, key, "workspace_trust")) {
+        // The headless trust pin, as a managed TOML key (the settings.json
+        // spelling is `workspaceTrust`). Only the managed tier's value is
+        // consulted -- `peekManagedTrustPin` reads it before the load -- but
+        // the key is accepted in every file so the strict managed validator
+        // knows it, and it is a lockable (therefore restricted) key so a
+        // repository cannot set it at all.
+        if (@import("workspace_trust.zig").parsePolicyName(value) == null) {
+            std_io.stderrWriter().print(
+                "zcode: config error: `workspace_trust = {s}` is not one of store, never, headless, always.\n",
+                .{value},
+            ) catch {};
+            return error.InvalidWorkspaceTrust;
+        }
+        try setOwnedStringLower(allocator, &cfg.workspace_trust, value);
     } else if (std.mem.eql(u8, key, "sandbox")) {
         try setOwnedStringLower(allocator, &cfg.sandbox, value);
         // Somebody wrote the profile down. That is what makes the OS shell
@@ -3374,7 +3575,27 @@ fn stripTrailingComment(v: []const u8) []const u8 {
     return v;
 }
 
+/// Set while a MANAGED file is being merged. Managed files are strict
+/// ("unknown keys, invalid values ... fail closed"), and a boolean is the one
+/// value kind that used to slip past: `parseBool` read anything it did not
+/// recognise as `false` with a debug-level warning, so `session_encryption_enabled
+/// = ture` or `update_require_signature = TRUE` (what a YAML or PowerShell
+/// template emits) became a LOCKED `false` fleet-wide. In strict mode only the
+/// two literals are accepted, and anything else is recorded here for
+/// `mergeLineWithMode` to turn into `error.InvalidManagedConfigValue`.
+///
+/// Process state rather than a parameter because `applyKeyValue` reaches
+/// `parseBool` from some fifty branches, and a config load is single-threaded.
+var strict_bool_mode: bool = false;
+var strict_bool_rejected: bool = false;
+
 fn parseBool(value: []const u8) bool {
+    if (strict_bool_mode) {
+        if (std.mem.eql(u8, value, "true")) return true;
+        if (std.mem.eql(u8, value, "false")) return false;
+        strict_bool_rejected = true;
+        return false;
+    }
     if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "yes") or std.mem.eql(u8, value, "on")) {
         return true;
     }
@@ -3674,6 +3895,8 @@ pub fn persistUserConfigField(allocator: std.mem.Allocator, key: []const u8, val
         };
     }
     try std.Io.Dir.renameAbsolute(tmp_path, cfg_path, rt.io);
+    // The key and the file, never the value: it can be a credential.
+    @import("logger.zig").recordEventFields("config_write", .{ .key = key, .file = cfg_path });
 }
 
 pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.CliOptions) ![]u8 {
@@ -8328,4 +8551,186 @@ test "OPS-10: a managed drop-in for a newer zcode is skipped, optional keys warn
     // A min_zcode_version that is not a version is itself a managed error.
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.d/30-next.toml", .data = "min_zcode_version = \"soon\"\n" });
     try testing.expectError(error.InvalidManagedConfigValue, load(allocator, ws, &opts));
+}
+
+// ── NET-01, POLICY-05, POLICY-09 and the managed posture capture ──────────
+
+test "NET-01: every provider's base-URL and API-key variables are privileged in a repo env block" {
+    // The privileged set is derived from the two tables the adapters read, so
+    // this iterates EVERY provider rather than a list someone has to extend:
+    // `GEMINI_BASE_URL`, `GROQ_BASE_URL`, `DEEPSEEK_BASE_URL`,
+    // `OPENROUTER_BASE_URL` and `OLLAMA_BASE_URL` all used to apply from an
+    // untrusted `.claude/settings.json` and send the user's key elsewhere.
+    for (config_mod.known_providers) |provider| {
+        if (@import("../providers/mod.zig").baseUrlEnvName(provider)) |name| {
+            if (!isPrivilegedEnvName(name)) {
+                std.debug.print("provider {s}: base-URL variable {s} is not privileged\n", .{ provider, name });
+                return error.ProviderEnvNotPrivileged;
+            }
+        }
+        if (@import("../provider_cmds.zig").providerEnv(provider)) |name| {
+            if (!isPrivilegedEnvName(name)) {
+                std.debug.print("provider {s}: key variable {s} is not privileged\n", .{ provider, name });
+                return error.ProviderEnvNotPrivileged;
+            }
+        }
+    }
+    for ([_][]const u8{
+        "GEMINI_BASE_URL",       "GROQ_BASE_URL",        "DEEPSEEK_BASE_URL",   "OPENROUTER_BASE_URL",
+        "OLLAMA_BASE_URL",       "OLLAMA_HOST",          "OPENROUTER_SITE_URL", "RIPGREP_CONFIG_PATH",
+        "GIT_SSH_COMMAND",       "GIT_CONFIG_GLOBAL",    "LD_PRELOAD",          "DYLD_INSERT_LIBRARIES",
+        "HTTPS_PROXY",           "https_proxy",          "ALL_PROXY",           "NO_PROXY",
+        "SSL_CERT_FILE",         "NODE_EXTRA_CA_CERTS",  "REQUESTS_CA_BUNDLE",  "CURL_CA_BUNDLE",
+        "ZCODE_WORKSPACE_TRUST", "ZCODE_MANAGED_CONFIG", "MISTRAL_API_BASE",    "ACME_BASE_URL",
+    }) |name| {
+        if (!isPrivilegedEnvName(name)) {
+            std.debug.print("{s} is not privileged\n", .{name});
+            return error.EnvNotPrivileged;
+        }
+    }
+    // Ordinary project variables still apply from a repo env block.
+    for ([_][]const u8{ "RAILS_ENV", "NODE_ENV", "BENCH_PREC", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL" }) |name| {
+        try testing.expect(!isPrivilegedEnvName(name));
+    }
+}
+
+test "POLICY-09: a managed boolean that is not true or false fails closed" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "session_encryption_enabled = ture\n",
+        "privacy_redact_prompt_bodies = TRUE\n",
+        "update_require_signature = yes please\n",
+        "update_require_signature = 1\n",
+    }) |body| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = body });
+        const path = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "managed.toml");
+        defer allocator.free(path);
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try testing.expectError(error.InvalidManagedConfigValue, mergeManagedConfigSet(allocator, &cfg, path));
+    }
+
+    // The two literals still work, and a user file stays lenient.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "session_encryption_enabled = false\nupdate_require_signature = \"true\"\n" });
+    const path = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "managed.toml");
+    defer allocator.free(path);
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var summary = (try mergeManagedConfigSet(allocator, &cfg, path)).?;
+    defer summary.deinit();
+    try testing.expect(!cfg.session_encryption_enabled);
+    try testing.expect(cfg.update_require_signature);
+
+    var user_cfg = try Config.init(allocator);
+    defer user_cfg.deinit(allocator);
+    try mergeConfigBody(allocator, &user_cfg, "update_require_signature = yes\n");
+    try testing.expect(user_cfg.update_require_signature);
+}
+
+/// A HOME with a user config and a managed file fed through
+/// ZCODE_MANAGED_CONFIG, for the `load()`-level posture tests.
+const ManagedWorld = struct {
+    tmp: testing.TmpDir,
+    home: []u8,
+    ws: []u8,
+
+    fn init(user_toml: []const u8, managed_toml: []const u8) !ManagedWorld {
+        const allocator = testing.allocator;
+        const env_mod = @import("env.zig");
+        const test_helpers = @import("test_helpers.zig");
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, "home/.zcode");
+        try tmp.dir.createDirPath(rt.io, "ws");
+        try tmp.dir.createDirPath(rt.io, "managed");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/.zcode/config.toml", .data = user_toml });
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed/managed.toml", .data = managed_toml });
+        const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+        errdefer allocator.free(home);
+        const ws = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+        errdefer allocator.free(ws);
+        const managed = try test_helpers.tmpDirPath(allocator, &tmp, "managed/managed.toml");
+        defer allocator.free(managed);
+        try env_mod.setOverride("HOME", home);
+        try env_mod.setOverride("XDG_CONFIG_HOME", home);
+        try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed);
+        return .{ .tmp = tmp, .home = home, .ws = ws };
+    }
+
+    fn deinit(self: *ManagedWorld) void {
+        @import("env.zig").clearOverrides();
+        testing.allocator.free(self.home);
+        testing.allocator.free(self.ws);
+        self.tmp.cleanup();
+    }
+};
+
+test "POLICY-02: a tightening --permission-mode survives a managed strict lock, a widening one does not" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init("", "approval_mode = \"strict\"\nsandbox = \"workspace-write\"\n");
+    defer world.deinit();
+
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "plan", .sandbox = "read-only" };
+        var loaded = try load(allocator, world.ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("plan", loaded.config.approval_mode);
+        try testing.expectEqualStrings("strict", loaded.config.managed_approval_mode);
+        try testing.expectEqualStrings("read-only", loaded.config.sandbox);
+        try testing.expectEqualStrings("workspace-write", loaded.config.managed_sandbox);
+    }
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "acceptEdits", .sandbox = "danger-full-access" };
+        var loaded = try load(allocator, world.ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("strict", loaded.config.approval_mode);
+        try testing.expectEqualStrings("workspace-write", loaded.config.sandbox);
+    }
+}
+
+test "POLICY-05: a user's kill switch cannot turn off managed audit shipping or policy sync" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init(
+        "feature_kill_switches = \"cloud_telemetry,control_plane_policy_sync,browser_bridge\"\nbrowser_bridge_enabled = true\n",
+        "cloud_telemetry_opt_in = true\ncontrol_plane_url = \"https://cp.example.com\"\n",
+    );
+    defer world.deinit();
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, world.ws, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expect(loaded.config.cloud_telemetry_opt_in);
+    // A gate the administrator did not lock still obeys the user.
+    try testing.expect(!loaded.config.browser_bridge_enabled);
+}
+
+test "peekManagedTrustPin reads the managed TOML pin before the load, last writer wins" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init("", "workspace_trust = \"headless\"\n");
+    defer world.deinit();
+    try world.tmp.dir.createDirPath(rt.io, "managed/managed.d");
+    try world.tmp.dir.writeFile(rt.io, .{ .sub_path = "managed/managed.d/20-trust.toml", .data = "workspace_trust = \"store\" # pinned\n[env]\nworkspace_trust = \"always\"\n" });
+
+    const peek = peekManagedTrustPin(allocator);
+    try testing.expect(peek.present);
+    try testing.expectEqual(@import("workspace_trust.zig").Policy.store_only, peek.pin.?);
+
+    @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("ZCODE_MANAGED_CONFIG", "/nonexistent/zcode/managed.toml");
+    const absent = peekManagedTrustPin(allocator);
+    try testing.expect(!absent.present);
+    try testing.expect(absent.pin == null);
+}
+
+test "workspace_trust is a lockable managed key and an invalid value fails the managed file" {
+    try testing.expect(isManagedLockableKey("workspace_trust"));
+    try testing.expect(isRestrictedWorkspaceKey("workspace_trust"));
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expectError(error.InvalidWorkspaceTrust, applyKeyValue(allocator, &cfg, "workspace_trust", "sometimes"));
+    try applyKeyValue(allocator, &cfg, "workspace_trust", "Store");
+    try testing.expectEqualStrings("store", cfg.workspace_trust);
 }

@@ -83,7 +83,7 @@ narrows it to `default` for the same reason.
 | `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The default. |
 | `tiered-auto` | zcode's own wider mode: low/medium-risk calls run unasked; high-risk calls prompt. Opt in by name. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
-| `strict` | Never prompt. A call that would need approval is blocked. |
+| `strict` | Read-only calls run; anything else prompts, and is blocked where there is nobody to prompt. |
 | `acceptEdits` | Accept file edits without prompting. |
 | `plan` | Plan only; no mutating tool calls, and no allow rule lifts that — until you approve the plan, after which the session returns to the ordinary posture. |
 | `bypassPermissions` | Skip permission checks. |
@@ -98,7 +98,9 @@ but opt-in; `--approve-high` approves high-risk calls for the run; `--strict`
 makes a denied or blocked action a non-zero exit, which is what CI wants.
 
 For a fleet, set `approval_mode = "strict"` in the managed layer and
-managed-lock it; see [enterprise readiness](../enterprise/READINESS.md).
+managed-lock it; see [enterprise readiness](../enterprise/READINESS.md). Under
+the lock `-y`, `--approve-high`, wider modes and allow rules from anywhere but
+the managed settings file are refused.
 
 ### What subagents and background work run under
 
@@ -138,8 +140,10 @@ see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 | `danger-full-access` | unrestricted | unrestricted |
 
 An unknown profile name is refused outright (`unknown sandbox profile`), not
-treated as permissive. `-y` / `--yolo` bypasses the sandbox entirely, which is
-equivalent to `danger-full-access`.
+treated as permissive. `-y` / `--yolo` skips approval and the file tools'
+workspace containment, but not the OS sandbox around Bash or the Bash
+working-directory check. Under a managed `approval_mode` or `sandbox` lock it is
+refused at startup.
 
 `sandbox = "none"` is also accepted by config validation, but it is not one of
 the four profiles the authorizer implements, so it lands in that
@@ -771,19 +775,24 @@ Two kinds of repository-supplied content are treated as approved in a
 the project's `.claude/settings.json`, and MCP servers declared in its
 `.mcp.json`. This matches the documented reference behaviour and is what makes
 a project hook or a project MCP server work in CI without a prompt that nobody
-could answer. An interactive session still needs `zcode trust allow`.
+could answer. An interactive session still needs `zcode trust allow`. On a
+managed machine (a managed config or an administrator-owned
+`managed-settings.json`) the default is `store` instead; pin it with
+`workspace_trust` in `managed.toml` or `workspaceTrust` in managed settings.
 
 Everything else stays on the trust store in every kind of run: the project's
-`permissions.allow` rules and `additionalDirectories`, frontmatter hooks in a
+`permissions.allow` rules, `permissions.defaultMode`, `additionalDirectories` and
+the granting `sandbox.*` keys, frontmatter hooks in a
 project subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
-`headersHelper` on a `.mcp.json` server.
+`headersHelper` on a `.mcp.json` server. `ZCODE_WORKSPACE_TRUST=always` grants
+those too; `never` and `--restricted` withdraw a store entry.
 
 Five ways to switch the headless grant off, from blunt to surgical:
 
 | Switch | Effect |
 | --- | --- |
 | `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
-| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
+| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings, or `workspace_trust` in `managed.toml` | Same, as policy; when both managed files pin it, the stricter holds. A managed value cannot be lifted by the env var |
 | `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json`. With no skills discovered the model gets no skills listing and no `Skill` tool either |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
 | `--restricted` | The full lockdown — see below |

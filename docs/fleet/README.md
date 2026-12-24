@@ -70,7 +70,7 @@ sidecar as a warning.
 
 ### Strict parsing
 
-Managed files fail closed: an unknown key, a control byte, a bad value, an
+Managed files fail closed: an unknown key, a boolean other than `true`/`false`, a control byte, a bad value, an
 unreadable file, or a bad `.sha256` sidecar stops zcode with a message naming
 the file, instead of falling back to user config. A `policy_plugins.json` that
 is present but not valid JSON loads every plugin disabled and refuses installs
@@ -85,6 +85,7 @@ can appear in any managed file and in a signed managed-settings bundle:
 <!-- fleet-check: README-rollout managed.toml -->
 ```toml
 approval_mode = "strict"
+workspace_trust = "store"
 sandbox = "workspace-write"
 egress_allowlist = "api.anthropic.com"
 egress_allow_private_network_plaintext = false
@@ -146,6 +147,7 @@ real parser by `scripts/ci/check_fleet_docs.sh`.
 ```toml
 # Require explicit approval for high-risk actions.
 approval_mode = "strict"
+workspace_trust = "store"
 
 # Keep tool execution inside the workspace by default. Use
 # "no-network" for higher-security teams that do not need networked tools.
@@ -262,12 +264,14 @@ Inspect the effective gate state locally with `/features`.
 Inspect fleet posture with `zcode doctor enterprise --json`.
 
 The enterprise doctor expects managed deployments to lock the critical
-fleet controls in managed config: `approval_mode`, `sandbox`,
+fleet controls in managed config: `approval_mode`, `sandbox`, `workspace_trust`,
 `egress_allowlist`, `egress_allow_private_network_plaintext`,
 `privacy_redact_prompt_bodies`, `session_encryption_enabled`,
 `session_retention_days`, `audit_retention_days`,
 `update_require_signature`, `update_pinned_version`, and
-`cloud_telemetry_opt_in`.
+`cloud_telemetry_opt_in`. `doctor enterprise --json` exits 1 when one is missing
+or unsafe, on an unmanaged machine, or when user settings would widen the
+posture.
 
 ## Control plane
 

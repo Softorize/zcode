@@ -54,6 +54,7 @@ EOF
 
 cat > "$dir/managed.d/20-security.toml" <<'EOF'
 approval_mode = "strict"
+workspace_trust = "store"
 sandbox = "workspace-write"
 update_require_signature = true
 update_pinned_version = "0.10.337"
@@ -122,6 +123,7 @@ EOF
 
 cat > "$dir/managed.d/20-security.toml" <<'EOF'
 approval_mode = "strict"
+workspace_trust = "store"
 sandbox = "workspace-write"
 update_require_signature = true
 update_pinned_version = "0.10.337"

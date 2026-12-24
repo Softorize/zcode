@@ -100,7 +100,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - Marketplace allow/block policy for plugin sources, which managed config can lock (`plugin_marketplace_allowlist`, `_blocklist`, `_managed_only`)
 - A repository's own plugin catalog is used only once that repository is trusted
 - SHA-256 integrity verification for marketplace downloads
-- User-scope hooks are auto-trusted; workspace hooks require explicit trust
+- User-scope hooks are auto-trusted. Project hooks need `zcode trust allow` in an interactive session and, by default, on a managed machine. On an unmanaged machine a headless run (`--print`, `exec`, SDK) runs a never-trusted project's settings.json hooks and `.mcp.json` servers unless `ZCODE_WORKSPACE_TRUST=never`, `workspaceTrust`, `--bare`, `--setting-sources user` or `--restricted` says otherwise. `zcode hooks list` shows them and whether a headless run would execute them
 
 **Residual risk:** Once a hook is trusted, it runs with full CLI privileges. A compromised marketplace source could serve malicious updates between trust checks.
 
