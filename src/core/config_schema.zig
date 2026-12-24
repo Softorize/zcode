@@ -213,6 +213,11 @@ pub const keys = [_]KeySpec{
     .{ .name = "privacy_redact_prompt_bodies", .kind = .boolean },
     .{ .name = "session_retention_days", .kind = .integer },
     .{ .name = "audit_retention_days", .kind = .integer },
+    // Opt-in caps on model-run commands (core/resource_limits.zig)
+    .{ .name = "tool_limit_cpu_seconds", .kind = .integer },
+    .{ .name = "tool_limit_memory_mb", .kind = .integer },
+    .{ .name = "tool_limit_processes", .kind = .integer },
+    .{ .name = "tool_limit_open_files", .kind = .integer },
     // Preprocessor
     .{ .name = "preprocessor_enabled", .kind = .boolean },
     .{ .name = "preprocessor_provider", .kind = .string },

@@ -1812,6 +1812,10 @@ fn isManagedLockableKey(key: []const u8) bool {
         "privacy_redact_prompt_bodies",
         "update_require_signature",
         "update_pinned_version",
+        "tool_limit_cpu_seconds",
+        "tool_limit_memory_mb",
+        "tool_limit_processes",
+        "tool_limit_open_files",
     };
     for (lockable) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
@@ -2853,6 +2857,14 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
     } else if (std.mem.eql(u8, key, "audit_retention_days")) {
         const parsed = try parseConfigInt(u32, key, value);
         cfg.audit_retention_days = @min(parsed, 3650);
+    } else if (std.mem.eql(u8, key, "tool_limit_cpu_seconds")) {
+        cfg.tool_limit_cpu_seconds = try parseConfigInt(u64, key, value);
+    } else if (std.mem.eql(u8, key, "tool_limit_memory_mb")) {
+        cfg.tool_limit_memory_mb = try parseConfigInt(u64, key, value);
+    } else if (std.mem.eql(u8, key, "tool_limit_processes")) {
+        cfg.tool_limit_processes = try parseConfigInt(u64, key, value);
+    } else if (std.mem.eql(u8, key, "tool_limit_open_files")) {
+        cfg.tool_limit_open_files = try parseConfigInt(u64, key, value);
     } else if (std.mem.eql(u8, key, "preprocessor_enabled")) {
         cfg.preprocessor_enabled = parseBool(value);
     } else if (std.mem.eql(u8, key, "preprocessor_provider")) {
@@ -4254,6 +4266,34 @@ test "managed drop-in sha256 mismatch fails closed" {
     defer cfg.deinit(testing.allocator);
 
     try testing.expectError(error.Sha256SidecarMismatch, mergeManagedConfigSet(testing.allocator, &cfg, managed_path));
+}
+
+test "exec-04: the tool_limit caps parse, lock under managed config, and an untrusted repo cannot set them" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "tool_limit_cpu_seconds = 600\ntool_limit_processes = 2000\n" });
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const managed_path = try std.fs.path.join(testing.allocator, &.{ root, "managed.toml" });
+    defer testing.allocator.free(managed_path);
+
+    var cfg = try Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    try mergeLine(testing.allocator, &cfg, "tool_limit_memory_mb = 8192");
+    try mergeLine(testing.allocator, &cfg, "tool_limit_open_files = 65536");
+    var summary = (try mergeManagedConfigSet(testing.allocator, &cfg, managed_path)).?;
+    defer summary.deinit();
+
+    try testing.expectEqual(@as(u64, 600), cfg.tool_limit_cpu_seconds);
+    try testing.expectEqual(@as(u64, 2000), cfg.tool_limit_processes);
+    try testing.expectEqual(@as(u64, 8192), cfg.tool_limit_memory_mb);
+    try testing.expectEqual(@as(u64, 65536), cfg.tool_limit_open_files);
+    try testing.expect(cfg.isManagedLocked("tool_limit_cpu_seconds"));
+    try testing.expect(cfg.isManagedLocked("tool_limit_processes"));
+    // A cloned repository's own config may not lift a cap the user set.
+    for ([_][]const u8{ "tool_limit_cpu_seconds", "tool_limit_memory_mb", "tool_limit_processes", "tool_limit_open_files" }) |key| {
+        try testing.expect(isRestrictedWorkspaceKey(key));
+    }
 }
 
 test "session_retention_days clamps absurd values" {

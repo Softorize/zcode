@@ -23,6 +23,7 @@ const config_mod = @import("../core/config.zig");
 const tmux_socket = @import("../core/tmux_socket.zig");
 const trace_context = @import("../core/trace_context.zig");
 const streaming_child = @import("../core/streaming_child.zig");
+const resource_limits = @import("../core/resource_limits.zig");
 
 /// reliability-06: the cancel probe handed to `streaming_child`. Reads the
 /// same `cancel_requested` flag the spinner thread sets on Esc-Esc / Ctrl+C,
@@ -2094,7 +2095,15 @@ fn buildExecutionPlan(
     // so whatever is not inside `$1` never runs at all -- the env file and the
     // snapshot have to travel with the command, in the shell the wrapper
     // starts.
-    const exec_command = try wrapWithShellPrefix(allocator, sourced_command);
+    const prefixed_command = try wrapWithShellPrefix(allocator, sourced_command);
+    defer allocator.free(prefixed_command);
+
+    // The opt-in `tool_limit_*` caps go on outermost of all, so the shell
+    // zcode starts sets them before the prefix wrapper, the sourced files or
+    // the command can run, and everything after inherits them. Inside the OS
+    // sandbox when there is one: they are part of the command line it runs.
+    // See `core/resource_limits.zig`.
+    const exec_command = try resource_limits.prefixCommand(allocator, prefixed_command, resource_limits.toolLimits());
     defer allocator.free(exec_command);
 
     // `shellSandboxActive`, not `requiresEnforcedShellSandbox`: the profile
@@ -9251,4 +9260,37 @@ test "exec-03: a sandboxed command cannot plant a .git or .claude where none exi
     }
     try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".claude", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".git", .{}));
+}
+
+test "exec-04: a configured tool_limit cap reaches the Bash child, sandboxed or not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    resource_limits.installToolLimits(.{ .cpu_seconds = 777, .open_files = 333 });
+    defer resource_limits.installToolLimits(.{});
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const command = "echo cpu=$(ulimit -H -t) nofile=$(ulimit -n); ulimit -t 9999 2>/dev/null && echo RAISED";
+    {
+        const out = try run(testing.allocator, cwd, command, 10, "danger-full-access");
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "cpu=777 nofile=333") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "RAISED") == null);
+    }
+    if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
+        sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+        defer sandbox_settings.resetForTesting();
+        const out = try run(testing.allocator, cwd, command, 10, "workspace-write");
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"sandbox_status\":\"enforced\"") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "cpu=777 nofile=333") != null);
+    }
+
+    // No cap configured: the command line is exactly what it was.
+    resource_limits.installToolLimits(.{});
+    const plain = try run(testing.allocator, cwd, "echo cpu=$(ulimit -H -t)", 10, "danger-full-access");
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "cpu=777") == null);
 }

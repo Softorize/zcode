@@ -458,6 +458,12 @@ pub const Config = struct {
     /// Consumed by `tools/shell.zig`'s `maxOutputLength`, reached via
     /// `tool_dispatch`'s `config_ctx`.
     bash_output_max_chars: u32 = 0,
+    /// Opt-in caps on every command the model runs (Bash, Monitor), each 0 =
+    /// off, each lockable by managed config. See `core/resource_limits.zig`.
+    tool_limit_cpu_seconds: u64 = 0,
+    tool_limit_memory_mb: u64 = 0,
+    tool_limit_processes: u64 = 0,
+    tool_limit_open_files: u64 = 0,
     /// settings.json `promptCacheTtl` (TOML `prompt_cache_ttl`): how long the
     /// prompt cache holds the main conversation, `"5m"` or `"1h"`. `""` (the
     /// default) is "unset", which leaves the lifetime to the environment arms

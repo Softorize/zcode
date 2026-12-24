@@ -49,9 +49,20 @@ looks like.
 5. **Egress chokepoint** (`src/core/egress.zig`). Central policy
    decision combining scheme checks, SSRF defense, managed-config
    allowlists, and private-LAN plaintext opt-in.
-6. **Resource caps** (`src/core/resource_limits.zig`). `setrlimit`
-   wrapper that caps memory, CPU seconds, file descriptors, and
-   child process count for spawned tools on macOS/Linux.
+6. **Resource limits** (`src/core/resource_limits.zig`). On by
+   default: core dumps disabled for zcode and every child, and a
+   foreground command's wall-clock timeout, after which its whole
+   process group is killed. **No memory, CPU-seconds, process-count or open-file
+   cap is applied by default**: each of those breaks ordinary
+   developer work at any value low enough to matter (see the module
+   header). They are opt-in `config.toml` keys, lockable by managed
+   config: `tool_limit_cpu_seconds`, `tool_limit_memory_mb` (Linux
+   only; macOS refuses the limit, and a configured cap there stops
+   every command), `tool_limit_processes` (counts all of the user's
+   processes) and `tool_limit_open_files`. They apply to the
+   commands the model runs (`Bash`, `Monitor`, `TaskCreate`,
+   `TaskRun`) as hard limits set by the shell zcode starts, inside
+   the OS sandbox when it is on.
 
 ## Known gaps (D14 roadmap)
 

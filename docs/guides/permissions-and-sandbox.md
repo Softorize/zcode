@@ -702,8 +702,25 @@ Beyond rules, modes and profiles, every tool call also passes:
 - the **egress chokepoint**, which combines scheme checks, the SSRF guard, the
   managed `egress_allowlist` / `egress_denylist`, and the
   `egress_allow_private_network_plaintext` opt-in;
-- **resource caps** (`setrlimit`) on memory, CPU seconds, file descriptors and
-  child process count.
+- **resource limits**: core dumps are off for zcode and everything it starts,
+  and a foreground command is bounded by its wall-clock timeout, after which
+  its whole process group is killed (a background command runs until it ends
+  or `TaskStop` stops it). Caps on CPU seconds, memory, process count
+  and open files are **off by default** and switched on per key in
+  `config.toml` (each lockable by managed config):
+
+  | Key | Limit, per process | Why it is not on by default |
+  |---|---|---|
+  | `tool_limit_cpu_seconds` | `RLIMIT_CPU` | CPU time is cumulative, so a Gradle or Bazel daemon started from a Bash call and kept all day reaches any cap a runaway loop would |
+  | `tool_limit_memory_mb` | `RLIMIT_DATA`, in MiB | Linux only. `RLIMIT_AS` would break Go, the JVM and Node, which reserve far more address space than they use, so this counts memory actually made writable. **macOS refuses both**, so on a Mac a configured memory cap stops every command with a message naming the key: set it only on Linux machines |
+  | `tool_limit_processes` | `RLIMIT_NPROC` | it counts every process the user owns, not the command's own tree, so a busy desktop fails a parallel build at any value a fork bomb would notice |
+  | `tool_limit_open_files` | `RLIMIT_NOFILE` | a low value breaks file watchers and package managers |
+
+  They apply to every `Bash` command (foreground and `run_in_background`),
+  `Monitor`, `TaskCreate` and `TaskRun`, inside the OS sandbox when it is on,
+  hard and soft limit together so the command cannot raise them back. A
+  configured cap the system cannot apply stops the command before it runs. A
+  repository's own config cannot set these keys while it is untrusted.
 
 `docs/security/SANDBOXING.md` documents these layers and the known gaps
 (no seccomp-bpf or Landlock filtering on Linux yet).

@@ -35,6 +35,7 @@ const session_worktree = @import("../core/session_worktree.zig");
 const worktree_launch = @import("../cli/worktree_launch.zig");
 const detached_commands = @import("../core/detached_commands.zig");
 const bash_security = @import("bash_security.zig");
+const resource_limits = @import("../core/resource_limits.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -413,6 +414,16 @@ pub fn dispatchDetailed(
     // the task the model was told to poll. Costs one `poll` syscall per
     // detached session, and nothing at all when there are none.
     if (mcp) |client| deliverMovedMcpCallAnswers(allocator, client, req.cwd);
+
+    // The opt-in `tool_limit_*` caps, from the loaded config, for every command
+    // this call may start. A call with no config (the API server, tests) keeps
+    // whatever was installed last; the default is no cap.
+    if (req.config_ctx) |cfg| resource_limits.installToolLimits(.{
+        .cpu_seconds = cfg.tool_limit_cpu_seconds,
+        .memory_mb = cfg.tool_limit_memory_mb,
+        .processes = cfg.tool_limit_processes,
+        .open_files = cfg.tool_limit_open_files,
+    });
 
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
