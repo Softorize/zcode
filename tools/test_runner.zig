@@ -98,30 +98,29 @@ fn getenv(name: [*:0]const u8) ?[]const u8 {
 const Sandbox = struct {
     root: [:0]const u8,
     home: [:0]const u8,
-    state: [:0]const u8,
-    data: [:0]const u8,
-    cache: [:0]const u8,
 
     /// Variables set to a sandbox value before every test.
-    fn setList(s: *const Sandbox) [6][2][*:0]const u8 {
+    fn setList(s: *const Sandbox) [3][2][*:0]const u8 {
         return .{
             .{ "HOME", s.home.ptr },
             // Windows resolves the profile from USERPROFILE; harmless on POSIX.
             .{ "USERPROFILE", s.home.ptr },
-            .{ "XDG_STATE_HOME", s.state.ptr },
-            .{ "XDG_DATA_HOME", s.data.ptr },
-            .{ "XDG_CACHE_HOME", s.cache.ptr },
             // Never the login keychain / Secret Service / DPAPI from a test.
             .{ "ZCODE_KEYCHAIN_BACKEND", "file" },
         };
     }
 
-    /// Variables removed before every test. `XDG_CONFIG_HOME` is cleared
-    /// rather than pointed into the sandbox so `paths.resolve` lands on
-    /// `$HOME/.zcode`, the layout `test_helpers.HomeOverride` (and the tests
-    /// built on it) expect. The rest relocate user state away from HOME.
+    /// Variables removed before every test. The XDG base directories are
+    /// cleared rather than pointed into the sandbox: unset, every one of them
+    /// falls back under `$HOME` (`~/.zcode`, `~/.local/state`, ...), which is
+    /// both inside the sandbox and the layout tests that override only HOME
+    /// (`test_helpers.HomeOverride`, an `env.setOverride("HOME", ...)`)
+    /// expect. The rest relocate user state away from HOME.
     const unset_list = [_][*:0]const u8{
         "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
         "CLAUDE_CONFIG_DIR",
         "ZCODE_SESSIONS_DIR",
         "ZCODE_MANAGED_CONFIG",
@@ -177,9 +176,6 @@ fn createSandbox() Sandbox {
     const sandbox: Sandbox = .{
         .root = root,
         .home = sandboxSubdir(root, "home"),
-        .state = sandboxSubdir(root, "xdg-state"),
-        .data = sandboxSubdir(root, "xdg-data"),
-        .cache = sandboxSubdir(root, "xdg-cache"),
     };
     sandbox.apply();
 
