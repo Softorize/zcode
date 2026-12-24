@@ -3,7 +3,12 @@ const rng = @import("../core/rng.zig");
 const rt = @import("zcode_runtime");
 
 pub fn status(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const argv = [_][]const u8{ "git", "-C", cwd, "status", "--short", "--branch" };
+    // `core.fsmonitor` off: it names a program, this runs outside the shell
+    // sandbox, and `status` recurses into every submodule -- including one a
+    // sandboxed command planted (a gitlink in the index plus a `.git` file
+    // naming a config of its choosing), whose fsmonitor git would otherwise
+    // run. The override reaches the submodule's git too. See `git_extra.zig`.
+    const argv = [_][]const u8{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "status", "--short", "--branch" };
     const result = try std.process.run(allocator, rt.io, .{
         .argv = &argv,
         .stdout_limit = .limited(128 * 1024),
@@ -121,4 +126,50 @@ test "applyPatch applies diff and cleans up temp file" {
     while (try it.next(rt.io)) |entry| {
         try testing.expect(!(std.mem.startsWith(u8, entry.name, ".zcode_tmp_patch-") and std.mem.endsWith(u8, entry.name, ".diff")));
     }
+}
+
+test "spawn audit: GitStatus does not run the fsmonitor of a submodule a command planted" {
+    // A gitlink in the index plus `x/.git` naming a config with a
+    // `core.fsmonitor` program: `git status` recurses into the submodule and
+    // used to run it, outside the shell sandbox.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(repo);
+    const run = struct {
+        fn git(cwd: []const u8, argv: []const []const u8) !bool {
+            var full: [12][]const u8 = undefined;
+            full[0] = "git";
+            full[1] = "-C";
+            full[2] = cwd;
+            @memcpy(full[3..][0..argv.len], argv);
+            const r = std.process.run(testing.allocator, rt.io, .{ .argv = full[0 .. 3 + argv.len] }) catch return false;
+            testing.allocator.free(r.stdout);
+            testing.allocator.free(r.stderr);
+            return r.term == .exited and r.term.exited == 0;
+        }
+    };
+    if (!try run.git(repo, &.{ "init", "-q" })) return error.SkipZigTest;
+    if (!try run.git(repo, &.{ "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "i" })) return error.SkipZigTest;
+    if (!try run.git(repo, &.{ "init", "-q", "--bare", "_evil" })) return error.SkipZigTest;
+    try tmp.dir.createDirPath(rt.io, "x");
+    const marker = try std.fs.path.join(testing.allocator, &.{ repo, "SUBMOD_RAN" });
+    defer testing.allocator.free(marker);
+    const sub_wt = try std.fs.path.join(testing.allocator, &.{ repo, "x" });
+    defer testing.allocator.free(sub_wt);
+    const config = try std.fmt.allocPrint(testing.allocator, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {s}\n\tfsmonitor = \"touch {s}; false\"\n", .{ sub_wt, marker });
+    defer testing.allocator.free(config);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "_evil/config", .data = config });
+    const evil = try std.fs.path.join(testing.allocator, &.{ repo, "_evil" });
+    defer testing.allocator.free(evil);
+    const gitfile = try std.fmt.allocPrint(testing.allocator, "gitdir: {s}\n", .{evil});
+    defer testing.allocator.free(gitfile);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "x/.git", .data = gitfile });
+    const head = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"; // any object id
+    const cacheinfo = "160000," ++ head ++ ",x";
+    if (!try run.git(repo, &.{ "update-index", "--add", "--cacheinfo", cacheinfo })) return error.SkipZigTest;
+
+    const out = try status(testing.allocator, repo);
+    defer testing.allocator.free(out);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "SUBMOD_RAN", .{}));
 }

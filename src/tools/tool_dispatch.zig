@@ -1937,11 +1937,33 @@ const WorktreeWork = enum {
 /// in the program writes it.
 var worktree_status_capture_limit: usize = 4 * 1024 * 1024;
 
+/// Is `abs_path` a worktree `git worktree list` shows for the repository at
+/// `cwd`? Compared canonically, as `canonicalDirPath` resolves both.
+fn registeredWorktree(allocator: std.mem.Allocator, cwd: []const u8, abs_path: []const u8) enum { yes, no, unknown } {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "worktree", "list", "--porcelain" },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return .unknown;
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        const listed = if (std.mem.startsWith(u8, line, "worktree ")) line["worktree ".len..] else continue;
+        const canonical = canonicalDirPath(allocator, cwd, listed) catch continue;
+        defer allocator.free(canonical);
+        if (std.mem.eql(u8, canonical, abs_path)) return .yes;
+    }
+    return .no;
+}
+
 fn worktreeWork(allocator: std.mem.Allocator, path: []const u8) WorktreeWork {
     // "changed or untracked files" -- the porcelain format is empty when
-    // there are none and non-empty when there are.
+    // there are none and non-empty when there are. `core.fsmonitor` off: it
+    // names a program, and this runs outside the shell sandbox.
     const status = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "-C", path, "status", "--porcelain" },
+        .argv = &.{ "git", "-C", path, "-c", "core.fsmonitor=false", "status", "--porcelain" },
         .stdout_limit = .limited(worktree_status_capture_limit),
         .stderr_limit = .limited(16 * 1024),
     }) catch return .unknown;
@@ -2106,6 +2128,28 @@ fn handleExitWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     // is the point: the work is only in the worktree, and removal "deletes
     // the worktree directory and its branch, along with all the work in
     // them".
+    // An explicit `path` that is not the session's own worktree must be one
+    // this repository registered before git is run INSIDE it. The probes
+    // below run there unsandboxed and read that directory's own config, so a
+    // directory a sandboxed command made into a repository -- with a
+    // `core.fsmonitor` or a clean filter of its choosing -- ran that program
+    // outside the sandbox. `git worktree list` runs in the session's own
+    // repository instead, and `git worktree remove` could only ever remove a
+    // registered worktree anyway.
+    if (!is_session_worktree) switch (registeredWorktree(allocator, req.cwd, abs_path)) {
+        .yes => {},
+        .no => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: {s} is not a worktree of this repository (`git worktree list` does not show it), so nothing was touched.",
+            .{path},
+        ),
+        .unknown => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: could not list this repository's worktrees to confirm {s} is one of them (git did not answer), so nothing was touched.",
+            .{path},
+        ),
+    };
+
     const discard_changes = if (getArg(req.args, "discard_changes")) |v| parseBool(v) else false;
     if (!discard_changes) switch (worktreeWork(allocator, abs_path)) {
         .some => return std.fmt.allocPrint(
@@ -2202,17 +2246,21 @@ fn removeWorktreeWithGit(
     force: bool,
     notify_hook: bool,
 ) ![]u8 {
-    var argv_buf: [5][]const u8 = undefined;
-    var argv: [][]const u8 = argv_buf[0..4];
+    // `--` before the path: it is the model's `path` argument as given, and
+    // must not be read as an option.
+    var argv_buf: [6][]const u8 = undefined;
+    var argv: [][]const u8 = argv_buf[0..5];
     argv_buf[0] = "git";
     argv_buf[1] = "worktree";
     argv_buf[2] = "remove";
     if (force) {
         argv_buf[3] = "--force";
-        argv_buf[4] = path;
-        argv = argv_buf[0..5];
+        argv_buf[4] = "--";
+        argv_buf[5] = path;
+        argv = argv_buf[0..6];
     } else {
-        argv_buf[3] = path;
+        argv_buf[3] = "--";
+        argv_buf[4] = path;
     }
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv,
@@ -6161,4 +6209,36 @@ test "spawn audit: a TaskRun command runs inside the shell sandbox, like run_in_
     };
     // And it could not write outside the workspace.
     try testing.expectError(error.FileNotFound, out_tmp.dir.access(rt.io, "TASK_ESCAPED", .{}));
+}
+
+test "spawn audit: ExitWorktree runs no git inside a directory this repository never registered" {
+    // The probes run unsandboxed and read the target's own config, so a
+    // repository a sandboxed command made with a `core.fsmonitor` of its own
+    // choosing ran that program outside the sandbox.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(rt.io, "repo/planted");
+    const repo = try std.fs.path.join(testing.allocator, &.{ root, "repo" });
+    defer testing.allocator.free(repo);
+    const planted = try std.fs.path.join(testing.allocator, &.{ repo, "planted" });
+    defer testing.allocator.free(planted);
+    for ([_][]const u8{ repo, planted }) |dir| {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q", dir } }) catch return error.SkipZigTest;
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+    }
+    const marker = try std.fs.path.join(testing.allocator, &.{ root, "FSMONITOR_RAN" });
+    defer testing.allocator.free(marker);
+    const config = try std.fmt.allocPrint(testing.allocator, "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = \"touch {s}; false\"\n", .{marker});
+    defer testing.allocator.free(config);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/planted/.git/config", .data = config });
+
+    const out = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\"planted\",\"action\":\"remove\"", .cwd = repo });
+    defer testing.allocator.free(out);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "FSMONITOR_RAN", .{}));
+    try testing.expect(std.mem.indexOf(u8, out, "not a worktree of this repository") != null);
+    try tmp.dir.access(rt.io, "repo/planted/.git", .{});
 }
