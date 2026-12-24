@@ -125,6 +125,28 @@ fleet controls in managed config: `approval_mode`, `sandbox`,
 `update_require_signature`, `update_pinned_version`, and
 `cloud_telemetry_opt_in`.
 
+## Upgrades and downgrades
+
+zcode's on-disk state (session transcripts, the trust store, the MCP server
+registry, the prompt history, `state.json`, the file keychain) has no format
+version, apart from encrypted session records (`encrypted_v1`). A newer build
+reads what older builds wrote. Going back is not supported: an older build can
+misread state a newer one wrote, for example transcripts in the current
+Claude Code record shape load as empty in builds that predate it, and a
+project whose path has non-ASCII characters keeps its newer sessions in a
+bucket older builds do not look in. Stage rollouts with
+`update_pinned_version` and move rings forward; if a ring must go back,
+restore the user state saved before the upgrade rather than running an older
+binary over newer state.
+
+Concurrent zcode processes on one machine are expected (several terminals,
+an IDE and a CLI, parallel CI jobs). The MCP server registry, the trust store,
+settings saved to `config.toml`, `state.json`, the prompt history and the
+saved output style are updated under a per-file lock (`<file>.lock`, released
+by the kernel if a process dies), so parallel `zcode mcp add` or
+`zcode trust allow` runs keep every entry; a lock held for more than 10
+seconds fails the command with a message naming the file.
+
 ## Remote managed settings
 
 When `control_plane_managed_settings_sync = true`, startup fetches
