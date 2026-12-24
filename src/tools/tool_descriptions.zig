@@ -42,15 +42,15 @@
 // The trailing "Parameters: ..." line is gone: it restated the JSON schema
 // shipped alongside this description in the same request object.
 pub const SHELL =
-    "Runs one bash command and hands back what it printed.\n" ++
+    "Runs one bash command and returns what it printed.\n" ++
     "\n" ++
-    "- The working directory carries over from one call to the next. Environment variables and shell functions do not: every call gets a fresh shell set up from the user's profile. Use absolute paths, since a `cd` inside a compound command may need a permission prompt.\n" ++
+    "- The working directory carries over between calls; env vars and shell functions do not, as each call starts a fresh shell from the user's profile. Use absolute paths: a `cd` inside a compound command can need a permission prompt.\n" ++
     // bench-r8 (r2): this bullet used to open with "Command output", and
     // `Command` is also the name of a (deferred) tool -- the one ambiguity a
     // tool description cannot afford, since the model has no way to tell a
     // capitalised noun from a tool it is being pointed at.
-    "- What the command prints comes back to you. Do not assume the user saw it.\n" ++
-    "- `timeout` counts milliseconds. It defaults to 120000 and cannot exceed 600000.\n" ++
+    "- Its output comes back to you; do not assume the user saw it.\n" ++
+    "- `timeout` counts milliseconds: 120000 by default, 600000 at most.\n" ++
     // bench-r9 (b): "Its output is written to that file" left room for the
     // model to arrange that itself, and it did -- adding `> build.out 2>&1`
     // to the command while the runtime was already writing the same log, so
@@ -120,10 +120,10 @@ pub const SHELL =
     "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read: `Read` the output file and report what the command actually did, or say plainly that it is still running and what is in the log so far. The start result for each command tells you whether this run will give you a further turn with its outcome. Do NOT test whether it is still running with the reported pid: that pid is the wrapper shell, kept for stopping the command rather than for liveness, and if this session runs under an OS sandbox profile a `ps`/`kill -0` on it is refused outright and reads as \"already exited\" even while the command runs. The output file is the check that works either way. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
     "\n" ++
     "# Git\n" ++
-    "- Make a commit or a push only when the user asks for one. Create a branch first if you are on the default branch.\n" ++
-    "- Reach GitHub (pull requests, issues, the API) through the `gh` CLI.\n" ++
-    "- Git commands that open an editor or prompt, such as `git rebase -i` or `git add -i`, cannot run here.\n" ++
-    "- The last line of every commit message is this trailer:\n" ++
+    "- Make commits and pushes only when the user asks. On the default branch, start a new branch first.\n" ++
+    "- GitHub (PRs, issues, API) is reached through the `gh` CLI.\n" ++
+    "- `-i` modes such as `git rebase -i` and `git add -i` cannot run here.\n" ++
+    "- The last line of every commit message is:\n" ++
     "Co-Authored-By: <model name> <noreply@anthropic.com>\n" ++
     "- The last line of every pull request body is:\n" ++
     "Generated with zcode";
@@ -262,11 +262,11 @@ pub const FILE_EDIT_USAGE =
 // description of the passage; see PROVENANCE.md. The two bench-r13
 // output_mode bullets are zcode's own and are unchanged.
 pub const GREP =
-    "Searches file contents with ripgrep regular expressions.\n" ++
+    "Searches file contents with ripgrep.\n" ++
     "\n" ++
     "Usage:\n" ++
-    " - Content searches go through this tool, not through `grep` or `rg` in Bash: it carries the right permissions and returns results in the shape you expect.\n" ++
-    " - The pattern is a full regular expression, e.g. \"log.*Error\" or \"function\\\\s+\\\\w+\".\n" ++
+    " - Do content searches here, not with `grep`/`rg` in Bash: permissions and result format are set up for this tool.\n" ++
+    " - Patterns are full regex: \"log.*Error\", \"function\\\\s+\\\\w+\".\n" ++
     " - Narrow the files with `glob` (\"*.zig\", \"**/*.tsx\") or with `type` (\"zig\", \"py\", \"rust\"). For a standard language `type` is the quicker of the two.\n" ++
     // bench-r13 (b): this bullet used to call `content` "the default for
     // line-level work" while the JSON schema shipped beside it said
@@ -283,7 +283,7 @@ pub const GREP =
     // one call, and saying so is the difference between 1 call and 12.
     " - `output_mode` picks the shape of the result and DEFAULTS to `files_with_matches` when omitted: `files_with_matches` returns only the paths that matched, `content` returns the matching lines themselves (`path:line:text`) from every file that matched, and `count` returns per-file match counts.\n" ++
     " - `output_mode: \"content\"` extracts values, it does not just locate files: ONE call returns every matching line from every matching file, so a value that occurs once in each of N files comes back in one call instead of N Reads. Add `-A`/`-B`/`-C` when the value you want sits on a neighbouring line. Reach for Read only when you need a whole file rather than the lines that matched.\n" ++
-    " - A pattern meant to span lines, such as `struct \\\\{[\\\\s\\\\S]*?field`, only works with `multiline: true`.\n" ++
+    " - Cross-line patterns (`struct \\\\{[\\\\s\\\\S]*?field`) need `multiline: true`.\n" ++
     " - Braces are repetition syntax to ripgrep. Escape literal ones: Go's `interface{}` is searched as `interface\\\\{\\\\}`. A pattern that should match but finds nothing often has an unescaped brace.";
 
 pub const GREP_USAGE =
