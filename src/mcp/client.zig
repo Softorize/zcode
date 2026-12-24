@@ -2015,16 +2015,22 @@ pub const Client = struct {
         // within the user scope (concatServerConfigs keeps `b`'s entries
         // last; mergeScopes's within-scope merge keeps the last occurrence
         // of a given name).
-        var claude_json_user: mcp_config.ParseResult = if (skip_discovered)
-            .{ .servers = &.{}, .errors = &.{} }
-        else
-            try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
-        errdefer claude_json_user.deinit(self.allocator);
-        user_result.servers = try mcp_config.concatServerConfigs(self.allocator, claude_json_user.servers, user_result.servers);
-        claude_json_user.servers = &.{};
-        user_result.errors = try concatValidationErrors(self.allocator, &.{ user_result.errors, claude_json_user.errors });
-        claude_json_user.errors = &.{};
-        claude_json_user.deinit(self.allocator);
+        {
+            // A block of its own so the errdefer ends with it: the explicit
+            // deinit below leaves the struct `undefined`, and with the
+            // errdefer still armed, any later failure in this function (a
+            // `.mcp.json` that is a directory, say) deinit-ed it again.
+            var claude_json_user: mcp_config.ParseResult = if (skip_discovered)
+                .{ .servers = &.{}, .errors = &.{} }
+            else
+                try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
+            errdefer claude_json_user.deinit(self.allocator);
+            user_result.servers = try mcp_config.concatServerConfigs(self.allocator, claude_json_user.servers, user_result.servers);
+            claude_json_user.servers = &.{};
+            user_result.errors = try concatValidationErrors(self.allocator, &.{ user_result.errors, claude_json_user.errors });
+            claude_json_user.errors = &.{};
+            claude_json_user.deinit(self.allocator);
+        }
 
         // project scope: `.mcp.json` parent traversal, closest-wins, with
         // `${VAR}` expansion against the live environment.
@@ -10197,4 +10203,23 @@ test "OPS-05: concurrent mcp add never drops a server" {
     const after = try readServers(testing.allocator, registry);
     defer freeServers(testing.allocator, after);
     try testing.expectEqual(@as(usize, n - 1), after.len);
+}
+
+test "OPS-17 sweep: a .mcp.json that is a directory fails the scoped load cleanly" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(rt.io, "proj/.mcp.json");
+    const proj = try std.fs.path.join(allocator, &.{ root, "proj" });
+    defer allocator.free(proj);
+    const registry = try std.fs.path.join(allocator, &.{ root, "mcp", "servers.json" });
+    defer allocator.free(registry);
+
+    var client = try Client.init(allocator, registry);
+    defer client.deinit();
+    // The load fails (the project file cannot be read); the claude.json user
+    // scope it had already merged must not be torn down a second time.
+    if (client.loadScopedConfigForTest(proj)) |_| {} else |_| {}
 }

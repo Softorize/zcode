@@ -1791,7 +1791,11 @@ fn addInstructionFile(
     const maybe_content = try readCappedFile(allocator, canonical, read_cap);
     if (maybe_content == null) return;
     var content = maybe_content.?;
-    errdefer allocator.free(content.bytes);
+    // Owned here until it is moved into `out` below; after that the entry
+    // owns it and `discover`'s cleanup frees it. An unconditional errdefer
+    // freed it a second time when a later import failed.
+    var content_owned = true;
+    errdefer if (content_owned) allocator.free(content.bytes);
 
     // Remove the rule's YAML frontmatter before anything else looks at the
     // content: `paths` has already been parsed out of it by the caller, and
@@ -1886,6 +1890,7 @@ fn addInstructionFile(
         .order = sequence.*,
         .globs = globs,
     });
+    content_owned = false;
     globs_stored = true;
     sequence.* +%= 1;
     total_used.* += content.bytes.len;
@@ -2014,15 +2019,26 @@ fn readCappedFile(allocator: std.mem.Allocator, path: []const u8, cap: usize) !?
         error.FileNotFound => return null,
         error.NotDir => return null,
         error.AccessDenied => return null,
+        error.IsDir => return null,
         else => return err,
     };
     defer file.close(rt.io);
 
     const stat = try file.stat(rt.io);
+    // `@./docs/` in a CLAUDE.md names a directory: there is nothing to read,
+    // and reading it failed with IsDir and aborted instruction discovery.
+    if (stat.kind == .directory) return null;
     const to_read_u64 = @min(stat.size, @as(u64, @intCast(cap)));
     const to_read: usize = @intCast(to_read_u64);
     var bytes = try allocator.alloc(u8, to_read);
-    const read_len = try file.readPositionalAll(rt.io, bytes, 0);
+    errdefer allocator.free(bytes);
+    const read_len = file.readPositionalAll(rt.io, bytes, 0) catch |err| switch (err) {
+        error.IsDir => {
+            allocator.free(bytes);
+            return null;
+        },
+        else => return err,
+    };
     if (read_len < to_read) {
         bytes = try allocator.realloc(bytes, read_len);
     }
@@ -5359,4 +5375,33 @@ test "bench-r16: omit_hierarchy is part of the discovery cache key" {
     const entries = try discover(testing.allocator, cwd, opts);
     defer freeEntries(testing.allocator, entries);
     try testing.expect(!entriesContainContent(entries, "OMIT-CACHE-MARKER"));
+}
+
+test "OPS-17 sweep: an @import that names a directory is skipped, not a double free" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "docs");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "docs/a.md", .data = "inside\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.md", .data = "Imported notes body.\n" });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "# Project\n\nSee @./docs/ and @./notes.md\n",
+    });
+
+    // Used to fail with IsDir and free CLAUDE.md's content twice (once by
+    // addInstructionFile's errdefer, once by discover's cleanup).
+    const entries = try discover(allocator, cwd, .{ .per_file_cap = 10_000, .total_cap = 100_000 });
+    defer freeEntries(allocator, entries);
+    var saw_root = false;
+    var saw_import = false;
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.content, "# Project") != null) saw_root = true;
+        if (std.mem.indexOf(u8, e.content, "Imported notes body.") != null) saw_import = true;
+    }
+    try testing.expect(saw_root);
+    try testing.expect(saw_import);
 }
