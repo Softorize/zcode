@@ -1,6 +1,7 @@
 # zcode VS Code Extension
 
-This extension is the first-party VS Code surface for `zcode`.
+This extension is the first-party VS Code surface for `zcode`. zcode is an
+independent project, not affiliated with or endorsed by Anthropic or Microsoft.
 
 Current commands:
 

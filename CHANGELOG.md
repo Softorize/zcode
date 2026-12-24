@@ -4,6 +4,120 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Enterprise readiness (0.12.118)
+
+A security and compliance audit of the whole tree, and the fixes for what it
+found. Several defaults changed; read "What behaves differently" first.
+
+#### What behaves differently
+
+- A repository's own settings no longer grant permissions, extra directories
+  or a default mode until the folder is trusted (`zcode trust allow`).
+- The audit log no longer stores prompt, response, argument or output text by
+  default (`privacy_redact_prompt_bodies` is now `true`).
+- `zcode session rotate-key` needs `--yes`, and keeps the old keys instead of
+  making older sessions unreadable.
+- A missing or locked session key is an error with instructions. zcode used to
+  create a new key in its place, which orphaned every existing session.
+- `zcode keychain set` and `keychain get` exit 1 when they fail.
+- A run started with a flag that conflicts with a managed lock exits 2 and
+  names the key.
+- Redirects are followed one checked hop at a time. Provider, hook, telemetry
+  and MCP requests follow one only within the same origin.
+- `zcode update` refuses a release whose signature does not verify, and
+  refuses to downgrade without `ZCODE_UPDATE_ALLOW_DOWNGRADE=1`.
+- Inside the macOS sandbox a command can no longer create `.claude` or `.git`
+  at a workspace root.
+
+#### Code execution and files
+
+- Fixed (critical): `Grep` and `Glob` arguments could be read as ripgrep
+  options, `--pre` among them, which runs a program without approval.
+- Fixed (critical): git subcommands and options that run a program were
+  classed as read-only and ran without approval.
+- Fixed: `TaskCreate` and `TaskRun` ran the model's command outside the
+  sandbox.
+- Fixed: zcode's own git calls ran `core.fsmonitor` programs planted in a
+  repository or submodule.
+- Fixed: a sandboxed command could rename `.git` or `.claude` away and put its
+  own in place.
+- Fixed: a directory swapped for a symlink after the permission check could
+  carry a write outside the workspace.
+- Fixed: protected names are compared the way the disk compares them, so
+  Unicode look-alikes such as `.zſhrc` ask for approval.
+- Added: opt-in `tool_limit_cpu_seconds`, `tool_limit_memory_mb`,
+  `tool_limit_processes` and `tool_limit_open_files`.
+
+#### Administration
+
+- Added: managed locks hold for the whole session, whatever route tries to
+  change them; an administrator `policy.toml` floor; ed25519-signed
+  control-plane bundles; managed plugin sources and `workspace_trust`.
+- Added: audit entries for every approval route, mode, trust, credential, key,
+  configuration and erasure change; a sealed chain head that detects a
+  truncated log; `audit_fail_closed`; exit codes for `zcode audit verify`.
+- Fixed: the daemon did not start. It now needs a token, checks `Host` and
+  `Origin`, and binds to loopback only.
+
+#### Data
+
+- Added: prompt history, titles and checkpoints are encrypted at rest along
+  with transcripts. Records are bound to their session and position, so an
+  altered or moved record is reported.
+- Added: `zcode session delete <id> | --all | --older-than <days>`. It, project
+  purge and retention cover every trace of a session.
+- Added: `keychain_require_os_backend`. Falling back to zcode's file store now
+  warns.
+
+#### Network
+
+- Fixed: numeric, IPv6-embedded and trailing-dot spellings of blocked
+  addresses passed the address checks. Resolved addresses are pinned.
+- Fixed: a repository's settings could redirect the API endpoint.
+- Fixed: MCP sign-in checks the resource, the issuer and that endpoints use
+  https.
+- Fixed: WebSocket connections (remote MCP servers and the Chrome bridge)
+  never completed their handshake.
+- Fixed: `/pr-comments`, `/pr-status` and `OpenPR` ran `gh` past the managed
+  network lists.
+
+#### Supply chain
+
+- Fixed: the updater never verified a signature, because its test for
+  `cosign` always failed.
+- Added: checksums, signatures, SBOMs and build provenance in the release
+  workflow; third-party actions pinned to commits.
+
+@@OPS@@
+
+### Terminal interface (0.12.110 to 0.12.117)
+
+- Added: the zcode brand look for the whole session: banner, composer, status
+  line, tool rows, approval and question dialogs, menus, slash-command screens,
+  markdown replies and a working indicator, in six themes and in a
+  colour-less form for `NO_COLOR`.
+- Added: wheel scrolling while a turn runs, and drag to select and copy.
+- Added: `--continue` and `--resume` show the earlier conversation.
+- Changed: approval dialogs open on Yes.
+- Fixed: Bash calls failed at once when the captured shell environment could
+  not be read by `/bin/sh`.
+- Fixed: typing while a turn runs lagged, and the cursor sat in the wrong
+  place.
+- Fixed: background processes survived exit, or were frozen by it.
+
+### Parity benchmark, round 27 (0.12.110 to 0.12.117)
+
+Scripted suite 840/840 against a reference that passes 840/840.
+
+- Added: `subagent_type: "fork"` is a real fork, and inherits the output style
+  the session switched to.
+- Added: a long MCP tool call moves to a background task at its deadline, and
+  its answer is delivered.
+- Added: `/output-style` works non-interactively and is remembered.
+- Added: the backoff after an overloaded (529) reply can be lengthened.
+- Fixed: `Glob` honours the documented 100-file cap.
+- Fixed: a wildcard deny covers its whole subtree on the Linux sandbox.
+
 ### Parity benchmark, round 26 (0.12.109)
 
 Round 26 of the parity loop, six lanes, all merged. Every item below is a
