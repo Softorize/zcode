@@ -12,10 +12,30 @@ pub const RiskTier = enum {
     BLOCKED,
 };
 
+/// Who or what let a tool call run (or stopped it). The audit log records
+/// this verbatim, so each distinct authority has its own state: a SIEM has to
+/// be able to tell a person approving a HIGH-risk call from a run with every
+/// prompt switched off.
 pub const ApprovalState = enum {
+    /// The permission mode or risk tier allowed it with nobody asked
+    /// (a LOW-tier read, acceptEdits on an edit, the sandbox standing in
+    /// for the prompt).
     auto_approved,
+    /// A person answered the permission prompt (or the host's
+    /// `--permission-prompt-tool` / SDK approver answered for one).
     user_approved,
+    /// Covered by an "always allow" a person gave earlier in this session.
     session_approved,
+    /// A settings / `--allowedTools` allow rule matched.
+    rule_approved,
+    /// A `PreToolUse` or `PermissionRequest` hook allowed it.
+    hook_approved,
+    /// `--auto-approve-high` (or an approved plan) allowed a call that
+    /// would otherwise have prompted.
+    flag_approved,
+    /// Permission prompts were bypassed: `--dangerously-skip-permissions`
+    /// (yolo) or `bypassPermissions` mode.
+    bypass_approved,
     denied,
     blocked,
 };

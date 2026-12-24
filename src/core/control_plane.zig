@@ -140,6 +140,19 @@ fn buildAuditEventBody(allocator: std.mem.Allocator, entry: *const logger_mod.En
             .version = entry.actor.version,
             .session = entry.actor.session_id,
         },
+        // Where the entry sits in the endpoint's chain, and the sealed head
+        // right after it. `seq` gaps are dropped deliveries; `prev_hash`
+        // not equal to the previous event's `hash` is a re-chained or
+        // inserted line; and a later local log that ends before the last
+        // `seq` the collector holds was cut on the endpoint.
+        .chain = .{
+            .day = entry.chain.day,
+            .line = entry.chain.line,
+            .seq = entry.chain.seq,
+            .prev_hash = entry.chain.prev_hash,
+            .hash = entry.chain.hash,
+            .anchor_mac = entry.chain.anchor_mac,
+        },
     }, .{})});
     return allocator.dupe(u8, body_buf.items());
 }
@@ -216,6 +229,7 @@ pub fn syncPolicyBundle(
     // hiccup into a security-control regression. Same discipline as
     // src/core/keychain.zig (pass 64) and src/core/logger.zig (pass 65).
     try writePolicyFileAtomic(allocator, policy_path, policy_text);
+    logger_mod.recordEventFields("policy_sync", .{ .kind = "policy_bundle", .path = policy_path, .sha256 = logger_mod.sha256Hex(policy_text), .hash_verified = verify_hash });
     return true;
 }
 
@@ -292,6 +306,7 @@ fn applyManagedSettingsBundle(
     };
 
     try writePolicyFileAtomic(allocator, managed_config_path, settings_text);
+    logger_mod.recordEventFields("policy_sync", .{ .kind = "managed_settings", .path = managed_config_path, .sha256 = digest.?, .hash_verified = verify_hash });
 
     const meta_path = try std.fmt.allocPrint(allocator, "{s}.meta.json", .{managed_config_path});
     defer allocator.free(meta_path);
@@ -391,6 +406,135 @@ test "shipped audit record carries the hmac, the local ts and the redacted paylo
     try testing.expectEqualStrings(entry.payload, obj.get("payload").?.string);
     try testing.expect(std.mem.indexOf(u8, body, "ghp_") == null);
     try testing.expectEqualStrings("sess-body", obj.get("actor").?.object.get("session").?.string);
+    // The chain position and the sealed head travel with it.
+    const chain = obj.get("chain").?.object;
+    try testing.expectEqual(@as(i64, @intCast(entry.chain.seq)), chain.get("seq").?.integer);
+    try testing.expectEqualStrings(&entry.chain.hash, chain.get("hash").?.string);
+    try testing.expectEqualStrings(&entry.chain.prev_hash, chain.get("prev_hash").?.string);
+    try testing.expectEqual(@as(usize, 64), chain.get("anchor_mac").?.string.len);
+}
+
+/// A loopback audit collector: answers every POST with 200 and keeps the
+/// bodies. Woken by a connection on stop (see providers/retry_policy_tests).
+const AuditCollector = struct {
+    server: std.Io.net.Server = undefined,
+    port: u16 = 0,
+    thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    bodies: std.ArrayList([]u8) = .empty,
+
+    fn start(self: *AuditCollector) !void {
+        const any_port: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        self.server = try any_port.listen(rt.io, .{ .reuse_address = true });
+        self.port = self.server.socket.address.ip4.port;
+        if (self.port == 0) return error.EphemeralPortNotResolved;
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn stop(self: *AuditCollector) void {
+        self.stopping.store(true, .release);
+        const here: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port } };
+        if (here.connect(rt.io, .{ .mode = .stream })) |poke| poke.close(rt.io) else |_| {}
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.server.deinit(rt.io);
+        for (self.bodies.items) |b| testing.allocator.free(b);
+        self.bodies.deinit(testing.allocator);
+    }
+
+    fn serve(self: *AuditCollector) void {
+        while (true) {
+            const conn = self.server.accept(rt.io) catch return;
+            defer conn.close(rt.io);
+            if (self.stopping.load(.acquire)) return;
+            var buf: [256 * 1024]u8 = undefined;
+            var len: usize = 0;
+            var body_start: ?usize = null;
+            var content_length: usize = 0;
+            while (len < buf.len) {
+                if (body_start) |bs| {
+                    if (len - bs >= content_length) break;
+                } else if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |at| {
+                    body_start = at + 4;
+                    content_length = contentLength(buf[0..at]) orelse 0;
+                    if (len - (at + 4) >= content_length) break;
+                }
+                var into: [1][]u8 = .{buf[len..]};
+                const n = conn.read(rt.io, &into) catch break;
+                if (n == 0) break;
+                len += n;
+            }
+            if (body_start) |bs| {
+                const copy = testing.allocator.dupe(u8, buf[bs..@min(len, bs + content_length)]) catch return;
+                self.mutex.lockUncancelable(rt.io);
+                self.bodies.append(testing.allocator, copy) catch testing.allocator.free(copy);
+                self.mutex.unlock(rt.io);
+            }
+            var unbuffered: [0]u8 = undefined;
+            var sw = conn.writer(rt.io, &unbuffered);
+            sw.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}") catch {};
+        }
+    }
+
+    fn contentLength(headers: []const u8) ?usize {
+        var it = std.mem.splitSequence(u8, headers, "\r\n");
+        while (it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length")) continue;
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch null;
+        }
+        return null;
+    }
+};
+
+test "DATA-06: every audit line, session and chain records included, reaches the collector" {
+    // Regression: `session_start`/`session_resume`, `api.auth.denied` and
+    // `permission_update` were written with `audit.log` only and never
+    // shipped, so the collector's chain started at line 2 and could never be
+    // re-verified. Every event now goes through the logger, which ships what
+    // it writes -- chain records too.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var collector: AuditCollector = .{};
+    try collector.start();
+    defer collector.stop();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{collector.port});
+    defer testing.allocator.free(url);
+
+    var audit = try logger_mod.AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+    try audit.setRemote(url, "");
+    try audit.log("session_start", "{\"session\":\"s1\"}");
+    try audit.log("api.auth.denied", "{\"method\":\"run\"}");
+    try audit.log("permission_update", "{\"rules\":1}");
+    try audit.log("tool_invocation", "{\"tool_name\":\"shell\"}");
+
+    const bucket = @divFloor(clock.nowSeconds(), 86_400);
+    const log_path = try logger_mod.dayFilePath(testing.allocator, log_dir, bucket);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(1024 * 1024));
+    defer testing.allocator.free(raw);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |l| {
+        if (l.len > 0) lines += 1;
+    }
+    try testing.expectEqual(@as(usize, 5), lines); // the day's link + 4 events
+
+    collector.mutex.lockUncancelable(rt.io);
+    defer collector.mutex.unlock(rt.io);
+    try testing.expectEqual(lines, collector.bodies.items.len);
+    // In order, with consecutive sequence numbers: nothing dropped.
+    for (collector.bodies.items, 0..) |body, k| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const seq = parsed.value.object.get("chain").?.object.get("seq").?.integer;
+        try testing.expectEqual(@as(i64, @intCast(k + 1)), seq);
+    }
 }
 
 test "control plane token transport requires https or loopback" {

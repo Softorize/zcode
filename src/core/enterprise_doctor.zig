@@ -9,6 +9,7 @@ const env = @import("env.zig");
 const file_integrity = @import("file_integrity.zig");
 const jwks_cache = @import("jwks_cache.zig");
 const keychain = @import("keychain.zig");
+const logger_mod = @import("logger.zig");
 const paths = @import("paths.zig");
 const private_net = @import("private_net.zig");
 const providers = @import("../providers/mod.zig");
@@ -126,6 +127,7 @@ pub fn runGeneral(
     try checkProviderConfigured(allocator, cfg, &checks);
     try checkProviderBaseUrl(allocator, cfg, &checks);
     try checkKeychain(allocator, &checks);
+    try checkAuditWritable(allocator, &checks);
     try checkWorkspaceSettingsFiles(allocator, cwd, &checks);
 
     var pass_count: usize = 0;
@@ -665,8 +667,24 @@ fn controlPlaneHost(rest: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
+/// Can this process write the audit log? The doctor has to run, and say
+/// so, on exactly the machines where it cannot (OPS-07): `main` keeps going
+/// on a logger that records nothing rather than exiting.
+fn checkAuditWritable(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    const state = logger_mod.processLoggerHealth() orelse return;
+    switch (state.health) {
+        .ok => try add(checks, allocator, "audit_log", .pass, "audit log in {s} is writable", .{state.log_dir}),
+        .failing => |reason| try add(checks, allocator, "audit_log", .fail, "audit log in {s} cannot be written ({s}): nothing is being recorded{s}", .{
+            state.log_dir,
+            reason,
+            if (state.fail_closed) "; tools refuse to run (audit_fail_closed = true)" else "",
+        }),
+    }
+}
+
 fn checkAudit(allocator: std.mem.Allocator, cfg: *const config_mod.Config, resolved: *const paths.PathSet, checks: *std.array_list.Managed(Check)) !void {
     try checkSessionRetention(allocator, cfg, checks);
+    try checkAuditWritable(allocator, checks);
 
     if (cfg.audit_retention_days > 0) {
         try add(checks, allocator, "audit_retention", .pass, "audit retention is {d} days", .{cfg.audit_retention_days});

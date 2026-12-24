@@ -19,7 +19,6 @@ const env_mod = @import("core/env.zig");
 const types = @import("core/types.zig");
 const config_mod = @import("core/config.zig");
 const logger_mod = @import("core/logger.zig");
-const control_plane = @import("core/control_plane.zig");
 const compaction = @import("core/compaction.zig");
 const keep_window_compact = @import("core/keep_window_compact.zig");
 const tokenizer = @import("core/tokenizer.zig");
@@ -1919,15 +1918,21 @@ pub fn providerAdapterOverrides(cfg: *const config_mod.Config, provider_name: []
 // --- Audit helper ---
 
 pub fn syncAudit(audit: *logger_mod.AuditLogger, cfg: *const config_mod.Config, allocator: std.mem.Allocator, event: []const u8, payload: []const u8) !void {
-    // Ship the entry the logger actually wrote (redacted payload, its
-    // ts, its hmac) rather than the raw payload: see syncAuditEntry.
-    var entry = try audit.logEntry(event, payload);
-    defer entry.deinit();
-    if (cfg.cloud_telemetry_opt_in and cfg.control_plane_url.len > 0) {
-        control_plane.syncAuditEntry(allocator, cfg.control_plane_url, cfg.control_plane_token, &entry) catch |err| {
-            std.log.warn("audit sync failed: {s}", .{@errorName(err)});
-        };
-    }
+    _ = allocator;
+    // The logger writes, redacts, chains and ships the entry in one call,
+    // so the control-plane copy is what the local line holds.
+    const remote: ?logger_mod.Remote = if (cfg.cloud_telemetry_opt_in and cfg.control_plane_url.len > 0)
+        .{ .url = cfg.control_plane_url, .token = cfg.control_plane_token }
+    else
+        null;
+    var entry = audit.logEntryVia(event, payload, remote) catch |err| {
+        // The logger has already warned (once) and will record the gap at
+        // its next successful write. Only `audit_fail_closed` turns a lost
+        // record into a failed turn.
+        if (audit.fail_closed) return err;
+        return;
+    };
+    entry.deinit();
 }
 
 // --- Progress helpers ---

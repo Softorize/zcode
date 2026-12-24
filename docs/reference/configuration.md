@@ -118,6 +118,7 @@ or a user can override them.
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
+| `audit_fail_closed` | `false` | Refuse to run tools while the audit log cannot be written, instead of warning once and recording the gap later. |
 | `update_require_signature` | `false` | Refuse an update whose signature cannot be verified. |
 | `update_pinned_version` | empty | Pin the fleet to one version during a staged rollout. |
 | `egress_allowlist` | empty | Approved hosts for provider, update, marketplace, MCP and control-plane traffic. |

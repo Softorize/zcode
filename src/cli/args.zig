@@ -299,6 +299,9 @@ pub const CliOptions = struct {
     /// `--print`/headless mode) skips writing this run's session file to
     /// disk. Threaded into sdk_headless.RunCaps.no_session_persistence.
     no_session_persistence: bool = false,
+    /// `audit verify --key <file>`: the HMAC key to verify with, for a log
+    /// whose key is kept apart from it. Default: `hmac.key` next to the log.
+    audit_key_path: ?[]const u8 = null,
     /// sdk-headless-14: `--thinking` / `--max-thinking-tokens N` sets the
     /// reserved reasoning-token budget for a headless run. `--thinking` with
     /// no value is a sentinel "on"; `--max-thinking-tokens N` (or
@@ -2311,6 +2314,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.brief = true;
             } else if (std.mem.eql(u8, arg, "--restricted")) {
                 options.restricted = true;
+            } else if (std.mem.eql(u8, arg, "--key") or std.mem.startsWith(u8, arg, "--key=")) {
+                options.audit_key_path = try parseFlagValue(argv, &i, arg, "--key");
             } else if (std.mem.eql(u8, arg, "--dry-run")) {
                 options.dry_run = true;
             } else if (std.mem.eql(u8, arg, "--yes")) {
@@ -3559,14 +3564,21 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\zcode audit - Inspect and verify the tamper-evident audit log.
                 \\
                 \\Subcommands:
-                \\  verify [path]   Walk the HMAC chain of an audit log file and report the
-                \\                  offending line on break. Default path is today's log in
-                \\                  ~/.zcode/logs/. Exit 0 when intact, 1 when broken, 2 when
-                \\                  the HMAC key is missing.
+                \\  verify [path] [--key <file>]
+                \\                  Check the HMAC chain of every retained day in ~/.zcode/logs
+                \\                  (or of the audit-NNNNN.jsonl file or directory given), the
+                \\                  links between days and the sealed head. Read-only. The key
+                \\                  is hmac.key next to the log unless --key names another.
+                \\                  Exit 0 intact; 1 an entry, the chain or the head was
+                \\                  altered; 2 could not verify (no log, no key, bad path);
+                \\                  3 verified, but part of it predates anchoring (zcode
+                \\                  0.12.117 or earlier); 4 entries, days or the head are
+                \\                  missing (cut, deleted, or the chain was reset).
                 \\
                 \\Examples:
                 \\  zcode audit verify
                 \\  zcode audit verify ~/.zcode/logs/audit-20566.jsonl
+                \\  zcode audit verify /evidence/host1/logs --key /evidence/host1/hmac.key
                 \\
                 \\See `docs/security/AUDIT_LOG.md` for the chain model.
                 \\

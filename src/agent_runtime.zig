@@ -2391,6 +2391,11 @@ pub const AgentRuntime = struct {
     /// its tool set and its context are its own.
     disclosed_tools: tool_registry.DisclosedToolSet = .{},
 
+    /// Where the previous round's rendered prompt ended, so `model_prompt`
+    /// records only what each round adds (see the audit block in the turn
+    /// loop). Per runtime: a sub-agent's prompt is its own.
+    audit_prompt_delta: logger_mod.PromptDelta = .{},
+
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
     /// write must not stop a session from starting, and the logger has
@@ -2403,6 +2408,7 @@ pub const AgentRuntime = struct {
         cwd: []const u8,
         cfg: *const config_mod.Config,
         interactive: bool,
+        posture: SessionPosture,
     ) void {
         if (std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
             .session = session_id,
@@ -2410,10 +2416,40 @@ pub const AgentRuntime = struct {
             .provider = cfg.default_provider,
             .model = cfg.default_model,
             .interactive = interactive,
+            // The posture the session's tool calls run under: without it a
+            // SIEM could not tell a supervised session from one with every
+            // prompt switched off.
+            .permission_mode = posture.permission_mode,
+            .bypass_permissions = posture.bypass_permissions,
+            .auto_approve_high = posture.auto_approve_high,
+            .strict = posture.strict,
+            .sandbox = posture.sandbox,
+            .persist_session = !cfg.no_session_persistence,
+            .bodies_redacted = audit.redactsPromptBodies(),
         }, .{})})) |payload| {
             defer allocator.free(payload);
             audit.log(event, payload) catch {};
         } else |_| {}
+    }
+
+    /// What `session_start` / `session_resume` record about permissions.
+    const SessionPosture = struct {
+        permission_mode: []const u8,
+        bypass_permissions: bool,
+        auto_approve_high: bool,
+        strict: bool,
+        sandbox: []const u8,
+    };
+
+    fn sessionPosture(cfg: *const config_mod.Config, mode: ?permission_decision_mod.Mode, yolo_mode: bool, auto_approve_high: bool, strict: bool) SessionPosture {
+        return .{
+            .permission_mode = if (mode) |m| permission_decision_mod.modeToString(m) else cfg.approval_mode,
+            .bypass_permissions = yolo_mode or (mode != null and mode.? == .bypassPermissions) or
+                permission_rules_mod.isBypassModeName(cfg.approval_mode),
+            .auto_approve_high = auto_approve_high,
+            .strict = strict,
+            .sandbox = cfg.sandbox,
+        };
     }
 
     /// bench-r17: has the startup context-window probe already run in this
@@ -2695,8 +2731,18 @@ pub const AgentRuntime = struct {
         //
         // Suppressed on the resume path, which emits `session_resume`
         // for the resumed id instead; see `initInternal`'s doc comment.
+        // Hoisted out of the struct literal below because THREE things need
+        // it: the live permission mode starts here, `bypass_available`
+        // latches whether that start was the bypass posture, and the
+        // session-start record names it. See `.permission_mode_override`
+        // below for the precedence itself.
+        const initial_permission_mode = resolveInitialPermissionMode(
+            cfg.approval_mode,
+            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
+        );
+
         if (emit_session_start) {
-            logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive);
+            logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive, sessionPosture(cfg, initial_permission_mode, yolo_mode, auto_approve_high, strict));
         }
 
         // The documented startup wait, done ONCE here at session start rather
@@ -2713,15 +2759,6 @@ pub const AgentRuntime = struct {
         // whole phase; a server that never came up is simply absent from the
         // tool set. Idempotent, so a sub-agent's runtime costs nothing.
         if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
-
-        // Hoisted out of the struct literal below because TWO fields need it:
-        // the live permission mode starts here, and `bypass_available` latches
-        // whether that start was the bypass posture. See
-        // `.permission_mode_override` below for the precedence itself.
-        const initial_permission_mode = resolveInitialPermissionMode(
-            cfg.approval_mode,
-            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
-        );
 
         return .{
             .allocator = allocator,
@@ -2858,7 +2895,7 @@ pub const AgentRuntime = struct {
         // `session_start` so a SIEM can treat the two uniformly, under a
         // distinct event name so "opened fresh" and "reopened" stay
         // distinguishable.
-        logSessionLifecycleEvent(allocator, audit, "session_resume", sid, cwd, cfg, interactive);
+        logSessionLifecycleEvent(allocator, audit, "session_resume", sid, cwd, cfg, interactive, sessionPosture(cfg, rt.permission_mode_override, yolo_mode, auto_approve_high, strict));
 
         // cost-limits-03: restore the accumulated input/output token totals for
         // this resumed session so /cost reflects the whole session, not just the
@@ -2896,6 +2933,7 @@ pub const AgentRuntime = struct {
         // inspect the transcript). Best-effort and is_test-gated inside.
         self.fireSessionEnd();
         self.finalizeAsyncHooks();
+        self.audit_prompt_delta.deinit(self.allocator);
         // An `initialUserMessage` nobody claimed: the interactive REPL never
         // does, because the documented field is scoped to `-p` runs.
         if (self.pending_initial_user_message) |m| {
@@ -3531,6 +3569,25 @@ pub const AgentRuntime = struct {
             old_mode,
             new_mode,
         );
+        // The SDK `set_permission_mode` control and a hook's `setMode` land
+        // here, so this is their record of "the posture changed at this point".
+        if (old_mode != new_mode) {
+            self.recordPermissionModeChange(permission_decision_mod.modeToString(old_mode), permission_decision_mod.modeToString(new_mode), "set_permission_mode");
+        }
+    }
+
+    /// One `permission_mode_change` audit record. Public so every route that
+    /// changes the posture without `setApprovalMode` (the REPL's mode cycle,
+    /// `/yolo`, an approved plan) records it the same way.
+    pub fn recordPermissionModeChange(self: *AgentRuntime, from: []const u8, to: []const u8, source: []const u8) void {
+        const payload = std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+            .from = from,
+            .to = to,
+            .source = source,
+            .bypass_permissions = std.mem.eql(u8, to, "bypassPermissions") or std.mem.eql(u8, to, "yolo"),
+        }, .{})}) catch return;
+        defer self.allocator.free(payload);
+        self.syncAudit("permission_mode_change", payload) catch {};
     }
 
     // --- `updatedPermissions`: a PermissionRequest hook's session updates ---
@@ -5693,21 +5750,37 @@ pub const AgentRuntime = struct {
                 // logger.sanitizeUtf8Alloc). `chars` stays the length of
                 // the real body, so the metadata does not lie about what
                 // was sent.
+                //
+                // The rendered prompt is the whole conversation, so logging it
+                // every round made the log grow with the square of the
+                // conversation. A round records the prompt's digest and length,
+                // and -- only when bodies are logged at all -- the part that
+                // changed since the previous round (`prompt_offset` /
+                // `prompt_tail` bytes are kept from its head and tail). With
+                // bodies redacted, the default, nothing of the text is
+                // serialised.
                 {
-                    const prompt_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, rendered_prompt.full);
+                    const bodies = !self.audit.redactsPromptBodies();
+                    const full = rendered_prompt.full;
+                    const step = self.audit_prompt_delta.advance(self.allocator, full, bodies);
+                    const prompt_text = if (bodies) try logger_mod.sanitizeUtf8Alloc(self.allocator, step.delta(full)) else try self.allocator.dupe(u8, "");
                     defer self.allocator.free(prompt_text);
                     const prompt_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
                         .prompt = prompt_text,
-                        .chars = rendered_prompt.full.len,
+                        .prompt_offset = step.offset,
+                        .prompt_tail = step.tail,
+                        .chars = full.len,
+                        .prompt_sha256 = std.fmt.bytesToHex(step.sha256, .lower),
                     }, .{})});
                     defer self.allocator.free(prompt_payload);
                     try self.syncAudit("model_prompt", prompt_payload);
 
-                    const response_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, response.text);
+                    const response_text = if (bodies) try logger_mod.sanitizeUtf8Alloc(self.allocator, response.text) else try self.allocator.dupe(u8, "");
                     defer self.allocator.free(response_text);
                     const response_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
                         .response = response_text,
                         .chars = response.text.len,
+                        .response_sha256 = logger_mod.sha256Hex(response.text),
                     }, .{})});
                     defer self.allocator.free(response_payload);
                     try self.syncAudit("model_response", response_payload);
@@ -6724,7 +6797,10 @@ pub const AgentRuntime = struct {
                 const round_results = try round_alloc.alloc(?RoundResult, parsed.tool_calls.len);
                 @memset(round_results, null);
 
-                if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round) {
+                // Under `audit_fail_closed` every call takes the sequential
+                // path, where a call whose `tool_start` cannot be recorded is
+                // refused on its own; the batch has no per-call refusal.
+                if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round and !self.audit.fail_closed) {
                     const concurrent = @import("tools/concurrent_executor.zig");
                     var ro_calls = std.array_list.Managed(concurrent.ToolCall).init(self.allocator);
                     defer ro_calls.deinit();
@@ -6835,6 +6911,10 @@ pub const AgentRuntime = struct {
                             // schema of a tool this session does not have.
                             // Read-only on the workers; this frame owns it.
                             const batch_visibility = self.toolVisibility(read_only_tools);
+                            // Each call's `tool_start`, before any of them runs.
+                            for (approved.items, 0..) |c, i| {
+                                if (agent_tools.recordToolStart(self.audit, self.allocator, c.name, c.args, approved_risk.items[i], approved_state.items[i])) |refusal| self.allocator.free(refusal);
+                            }
                             var batch = try concurrent.executeParallel(
                                 self.allocator,
                                 approved.items,
