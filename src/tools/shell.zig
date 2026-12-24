@@ -2710,6 +2710,17 @@ fn appendLinuxBwrapArgv(
             try appendOwnedArg(argv, allocator, granted);
             try appendOwnedArg(argv, allocator, granted);
         }
+
+        // (3c) the directories that must not be renamed or removed -- every
+        // root, every directory between one root and another inside it, and
+        // the `.git` / `.claude` that hold protected members -- each bound
+        // onto itself, read-write, so it is a mount point and `rename(2)` /
+        // `rmdir(2)` refuse it with EBUSY. Without it `mv .git _g` took the
+        // `.git/config` mount away with the directory and left the name free
+        // for a fresh `.git`. BEFORE (4) and (5), whose narrower mounts
+        // inside these directories must not be covered by them; skipped
+        // under `filesystem.disabled`, the documented off switch for (5).
+        if (!filesystem_disabled) try appendLinuxPinnedDirs(argv, allocator, resolved_cwd, extra_dirs);
     }
 
     // (4) the operator's `sandbox.filesystem` policy, last of all, so it
@@ -2990,6 +3001,36 @@ fn appendLinuxProtectedPaths(
     }
 }
 
+/// Step (3c) of `appendLinuxBwrapArgv`: bind each directory
+/// `sandbox_protected.collectPinnedDirs` names onto itself.
+///
+/// `--bind-try`, so a directory that went away between the stat and the exec
+/// costs nothing. The roots handed over are the resolved spellings, the same
+/// ones step (3) bound, because a bind's target is resolved against the new
+/// root and must name the directory step (3) made writable.
+fn appendLinuxPinnedDirs(
+    argv: *std.array_list.Managed([]const u8),
+    allocator: std.mem.Allocator,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, resolved_cwd);
+    for (extra_dirs) |dir| {
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const granted = sandbox_mod.sandboxGrantPath(dir, &resolve_buf) orelse continue;
+        try roots.append(arena, try arena.dupe(u8, granted));
+    }
+    for (try sandbox_protected.collectPinnedDirs(arena, roots.items)) |path| {
+        try appendOwnedArg(argv, allocator, "--bind-try");
+        try appendOwnedArg(argv, allocator, path);
+        try appendOwnedArg(argv, allocator, path);
+    }
+}
+
 /// Every protected path THIS command's backend has to deny: the session's
 /// `Policy.protected_write_paths` plus the groups anchored on the roots this
 /// invocation is actually granting write access to.
@@ -3027,15 +3068,12 @@ fn protectedWritePathsForCall(
     resolved_cwd: []const u8,
     extra_dirs: []const []const u8,
 ) ![]const []const u8 {
-    var roots: std.ArrayList([]const u8) = .empty;
-    try roots.append(arena, original_cwd);
-    if (!std.mem.eql(u8, resolved_cwd, original_cwd)) try roots.append(arena, resolved_cwd);
     // The raw `--add-dir` spelling, not the `sandboxGrantPath` one:
     // `collectRoots` resolves each root itself and emits BOTH spellings, and
     // an added directory that no longer resolves still gets its denies --
     // which costs nothing (a deny on a path the grant loop skipped is a
     // no-op) and is the fail-closed direction.
-    try roots.appendSlice(arena, extra_dirs);
+    const roots = try writableRootsForCall(arena, original_cwd, resolved_cwd, extra_dirs);
 
     var out: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -3043,7 +3081,7 @@ fn protectedWritePathsForCall(
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         try out.append(arena, path);
     }
-    for (try sandbox_protected.collectRoots(arena, roots.items, .workspace_only)) |path| {
+    for (try sandbox_protected.collectRoots(arena, roots, .workspace_only)) |path| {
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         try out.append(arena, path);
     }
@@ -3349,6 +3387,41 @@ fn appendProtectedPaths(
             .{ escaped, escaped },
         );
     }
+
+    // The directories that HOLD protected members, and the roots. A deny by
+    // path is beaten by renaming the directory above it away and back with
+    // new contents (`mv .git _g; ...; mv _g .git`), so the node itself is
+    // denied too -- `literal`, not `subpath`, which leaves everything inside
+    // `.git` and `.claude` writable. See `sandbox_protected.collectContainers`.
+    const roots = try writableRootsForCall(arena_state.allocator(), original_cwd, resolved_cwd, extra_dirs);
+    for (try sandbox_protected.collectContainers(arena_state.allocator(), roots)) |path| {
+        const escaped = try sbplQuote(allocator, path);
+        defer allocator.free(escaped);
+        try out.writer().print("(deny file-write* (literal \"{s}\"))\n", .{escaped});
+    }
+    // A root, and every directory above it, may be written inside but not
+    // renamed or removed: `file-write-unlink` is what a rename checks on its
+    // source. See `sandbox_protected.collectUnremovable`.
+    for (try sandbox_protected.collectUnremovable(arena_state.allocator(), roots)) |path| {
+        const escaped = try sbplQuote(allocator, path);
+        defer allocator.free(escaped);
+        try out.writer().print("(deny file-write-unlink (literal \"{s}\"))\n", .{escaped});
+    }
+}
+
+/// The roots `protectedWritePathsForCall` anchors its groups on, in the same
+/// spellings.
+fn writableRootsForCall(
+    arena: std.mem.Allocator,
+    original_cwd: []const u8,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
+) ![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, original_cwd);
+    if (!std.mem.eql(u8, resolved_cwd, original_cwd)) try roots.append(arena, resolved_cwd);
+    try roots.appendSlice(arena, extra_dirs);
+    return roots.items;
 }
 
 /// Append the `sandbox.filesystem` policy to a Seatbelt profile.
@@ -8961,4 +9034,221 @@ test "the background scrub prefix unsets exactly what the foreground scrub remov
     }
     try testing.expect(std.mem.indexOf(u8, prefix, " -u ZCODE_SHELL_ENV_FAKE_TOKEN ") != null);
     try testing.expect(std.mem.indexOf(u8, prefix, " -u GITHUB_TOKEN ") == null);
+}
+
+test "exec-03: the directories holding protected members are denied as nodes in the profile" {
+    // `mv .git _g; echo ... >> _g/config; mv _g .git` wrote `.git/config`
+    // past its deny: a rename is a write to the directory's NAME, and every
+    // deny named a member. The node itself is denied now, by `literal` so
+    // that everything inside stays writable, and every root may be written
+    // inside but not renamed.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
+
+    const worktree = "/launch/.claude/worktrees/wf_1";
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        worktree,
+        worktree,
+        "workspace-write",
+        null,
+        &.{"/launch"},
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    for ([_][]const u8{
+        "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.git\"))",
+        "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.claude\"))",
+        "(deny file-write* (literal \"/launch/.git\"))",
+        "(deny file-write* (literal \"/launch/.claude\"))",
+        "(deny file-write-unlink (literal \"/launch/.claude/worktrees/wf_1\"))",
+        "(deny file-write-unlink (literal \"/launch/.claude/worktrees\"))",
+        "(deny file-write-unlink (literal \"/launch\"))",
+    }) |needle| {
+        if (std.mem.indexOf(u8, profile, needle) == null) {
+            std.debug.print("missing container deny: {s}\n", .{needle});
+            return error.MissingContainerDeny;
+        }
+    }
+    // Not `subpath`: a commit writes inside `.git`.
+    try testing.expect(std.mem.indexOf(u8, profile, "(subpath \"/launch/.git\")") == null);
+
+    // After the grant it has to beat, like every protected path.
+    const grant = std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/launch/.claude/worktrees/wf_1\"))") orelse
+        return error.MissingWorkspaceWrite;
+    const deny = std.mem.indexOf(u8, profile, "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.git\"))").?;
+    try testing.expect(grant < deny);
+}
+
+test "exec-03: bwrap pins .git and .claude as mount points, before every narrower mount" {
+    // bwrap has no deny primitive. A directory bound onto itself is a mount
+    // point, which `rename(2)` and `rmdir(2)` refuse with EBUSY; before,
+    // `mv .git _g` carried the read-only `.git/config` mount away with the
+    // directory and left the name free for a fresh `.git`.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+    try tmp.dir.createDirPath(rt.io, ".git/hooks");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".git/config", .data = "[core]\n" });
+    try tmp.dir.createDirPath(rt.io, ".claude");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dot_git = try std.fs.path.join(arena, &.{ workspace, ".git" });
+    const dot_claude = try std.fs.path.join(arena, &.{ workspace, ".claude" });
+    const git_config = try std.fs.path.join(arena, &.{ workspace, ".git/config" });
+
+    {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "workspace-write", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+
+        const ws_bind = argvIndexOfBind(argv.items, "--bind", workspace) orelse return error.MissingWorkspaceBind;
+        const git_pin = argvIndexOfBind(argv.items, "--bind-try", dot_git) orelse return error.MissingGitPin;
+        const claude_pin = argvIndexOfBind(argv.items, "--bind-try", dot_claude) orelse return error.MissingClaudePin;
+        const config_ro = argvIndexOfBind(argv.items, "--ro-bind-try", git_config) orelse return error.MissingConfigDeny;
+        // Inside the workspace bind, and under the read-only member mounts,
+        // which would otherwise be covered by the pin.
+        try testing.expect(ws_bind < git_pin and git_pin < config_ro);
+        try testing.expect(ws_bind < claude_pin);
+        // Nothing above the workspace is bound writable.
+        if (std.fs.path.dirname(workspace)) |parent| {
+            try testing.expect(argvIndexOfBind(argv.items, "--bind-try", parent) == null);
+        }
+    }
+
+    // `read-only` binds nothing writable, and `filesystem.disabled` is the
+    // documented off switch for the protected list.
+    {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "read-only", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+        try testing.expect(argvIndexOfBind(argv.items, "--bind-try", dot_git) == null);
+    }
+    {
+        sandbox_settings.installForTesting(.{ .enabled = true, .filesystem_disabled = true });
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "workspace-write", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+        try testing.expect(argvIndexOfBind(argv.items, "--bind-try", dot_git) == null);
+    }
+}
+
+test "exec-03: the kernel refuses renaming .git or .claude, and git still works" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(repo);
+
+    // A repository with one commit, made outside the sandbox: `git init` at
+    // a root has never worked inside it, `.git/hooks` being protected.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "a\n" });
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        &.{ "git", "add", "a.txt" },
+        &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init" },
+    }) |argv| {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = argv, .cwd = .{ .path = repo } }) catch return error.SkipZigTest;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+    }
+
+    // The git a sandboxed shell can actually load: the one on PATH may live
+    // somewhere the profile does not let it read.
+    const script =
+        \\export HOME="$PWD" GIT_CONFIG_NOSYSTEM=1
+        \\G=
+        \\for g in /Library/Developer/CommandLineTools/usr/bin/git /opt/homebrew/bin/git /usr/local/bin/git /usr/bin/git; do
+        \\  if "$g" --version >/dev/null 2>&1; then G=$g; break; fi
+        \\done
+        \\if [ -n "$G" ]; then
+        \\  I="-c user.name=t -c user.email=t@e"
+        \\  echo b >> a.txt && $G $I commit -qam two && echo COMMIT_OK
+        \\  $G checkout -q -b feat && echo CHECKOUT_OK
+        \\  echo c >> a.txt && $G $I stash -q && $G stash pop -q && echo STASH_OK
+        \\  $G gc -q && echo GC_OK
+        \\  $G worktree add -q -b w1 .claude/worktrees/w1 && echo WORKTREE_OK
+        \\else
+        \\  echo NO_USABLE_GIT
+        \\fi
+        \\mv .git _g 2>/dev/null && echo GIT_RENAMED
+        \\mv .claude _c 2>/dev/null && echo CLAUDE_RENAMED
+        \\echo x >> .git/config 2>/dev/null && echo CONFIG_WRITTEN
+        \\echo PLAIN > plain.txt && echo WRITE_OK
+    ;
+    const result = try run(testing.allocator, repo, script, 120, "workspace-write");
+    defer testing.allocator.free(result);
+
+    // The control: the grant is real, so the refusals below mean something.
+    try testing.expect(std.mem.indexOf(u8, result, "WRITE_OK") != null);
+    for ([_][]const u8{ "GIT_RENAMED", "CLAUDE_RENAMED", "CONFIG_WRITTEN" }) |marker| {
+        if (std.mem.indexOf(u8, result, marker) != null) {
+            std.debug.print("sandboxed command got past a protected container: {s}\n{s}\n", .{ marker, result });
+            return error.ContainerRenamed;
+        }
+    }
+    try tmp.dir.access(rt.io, ".git/config", .{});
+    try tmp.dir.access(rt.io, ".claude/settings.json", .{});
+
+    if (std.mem.indexOf(u8, result, "NO_USABLE_GIT") == null) {
+        for ([_][]const u8{ "COMMIT_OK", "CHECKOUT_OK", "STASH_OK", "GC_OK", "WORKTREE_OK" }) |marker| {
+            if (std.mem.indexOf(u8, result, marker) == null) {
+                std.debug.print("ordinary git work failed in the sandbox: {s}\n{s}\n", .{ marker, result });
+                return error.GitBrokenBySandbox;
+            }
+        }
+    }
+}
+
+test "exec-03: a sandboxed command cannot plant a .git or .claude where none exists" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    // Built under another name, where nothing is protected, then renamed or
+    // linked into place: the rename only ever names the directory.
+    const script =
+        \\mkdir -p _c/hooks && echo planted > _c/settings.json && mv _c .claude 2>/dev/null && echo CLAUDE_PLANTED
+        \\mkdir -p _g && echo planted > _g/config && mv _g .git 2>/dev/null && echo GIT_PLANTED
+        \\mkdir -p _l && ln -s _l .claude 2>/dev/null && echo CLAUDE_LINKED
+        \\echo PLAIN > plain.txt && echo WRITE_OK
+    ;
+    const result = try run(testing.allocator, workspace, script, 30, "workspace-write");
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "WRITE_OK") != null);
+    for ([_][]const u8{ "CLAUDE_PLANTED", "GIT_PLANTED", "CLAUDE_LINKED" }) |marker| {
+        if (std.mem.indexOf(u8, result, marker) != null) {
+            std.debug.print("sandboxed command planted a protected container: {s}\n{s}\n", .{ marker, result });
+            return error.ContainerPlanted;
+        }
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".claude", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".git", .{}));
 }

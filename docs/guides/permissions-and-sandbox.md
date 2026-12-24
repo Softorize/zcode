@@ -514,8 +514,11 @@ already running, and has no prompt behind it. Four groups:
   `.mcp.json`, and zcode's own workspace config home `.zcode`;
 - **the working directory only** — the shell startup family (`.bashrc`,
   `.bash_profile`, `.bash_login`, `.zshrc`, `.zshenv`, `.zprofile`, `.profile`
-  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks` and `config`
-  inside `.git`;
+  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks`, `config` and
+  `commondir` inside `.git` (git takes its config from whatever directory a
+  `commondir` file names, in any repository). In a linked worktree, where
+  `.git` is a file naming the git directory, that file and the `commondir`
+  in the directory it names;
 - **the files that would turn the working directory into a bare repository** —
   `HEAD`, `objects` and `refs` at the top level, plus a top-level `config` or
   `hooks` when a `HEAD` sits beside them. A top-level `config` that is a plain
@@ -524,8 +527,21 @@ already running, and has no prompt behind it. Four groups:
 - **the config homes** — zcode's own (`~/.zcode` or `$XDG_CONFIG_HOME/zcode`),
   `~/.claude`, `~/.claude.json`, and `$CLAUDE_CONFIG_DIR` when it is set.
 
-Two properties make the list worth having:
+Three properties make the list worth having:
 
+- **The directories that hold it cannot be swapped out.** A deny by path is
+  beaten by renaming the directory above it away and back with new contents
+  (`mv .git _g`, edit `_g/config`, `mv _g .git`), so the sandbox also refuses
+  to rename, remove, replace or create `.git` and `.claude` themselves at each
+  writable root (`.claude` at every directory above it too), the git directory
+  a linked worktree names, and the writable roots and every directory above
+  them. What is inside `.git` and `.claude` stays writable: `git commit`,
+  `checkout -b`, `stash`, `gc` and `worktree add` work as before. The one cost
+  is on a root where `.git` or `.claude` does not exist yet: a sandboxed
+  command cannot create it (`git init` at a root already failed, since
+  `.git/hooks` is protected), so `git worktree add .claude/worktrees/<name>`
+  needs an existing `.claude`; zcode's own `EnterWorktree` creates it outside
+  the sandbox.
 - **An `allowWrite` entry does not stand it down.** The denies are emitted
   after the whole `sandbox.filesystem` policy on both backends, so position
   rather than breadth decides — a protected path is usually *narrower* than the
@@ -543,7 +559,9 @@ mechanism rather than being chosen: Seatbelt denies by path pattern, so a
 protected path that does not exist yet cannot be created either, while bwrap
 expresses a write deny as `--ro-bind-try`, which is a silent no-op for a path
 that is not there. On Linux and WSL2 a sandboxed command can therefore still
-create a protected file that was absent.
+create a protected file that was absent, and the same holds for a `.git` or
+`.claude` that was absent. An existing one is held there by binding it onto
+itself, which makes it a mount point that `rename(2)` and `rmdir(2)` refuse.
 
 ### Repository settings under an admin-required sandbox
 
