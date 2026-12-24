@@ -901,6 +901,10 @@ test "finalizeAll enforces timeout_ns on a hook that never exits" {
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     // A 200 ms budget stands in for the real per-hook timeout.
     _ = try reg.register(alloc, child, .post_tool_use, true, "sleep", 200 * std.time.ns_per_ms, null, null);
@@ -937,6 +941,10 @@ test "checkResponses does not block on a running but silent hook" {
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     _ = try reg.register(alloc, child, .post_tool_use, false, "sleep", 60 * std.time.ns_per_s, null, null);
     child = undefined;
@@ -985,6 +993,10 @@ test "checkResponses does not block on a hook that ran away and then went silent
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     // A 20 s budget stands in for the 600 s default: long enough that burning
     // it is unmistakable, short enough that a regression fails rather than
