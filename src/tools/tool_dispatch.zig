@@ -1204,7 +1204,11 @@ fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) !Dispatch
     // unchanged for the record to validate + store opaquely (swarm-tasks-03/04).
     const active_form = getArg(req.args, "activeForm") orelse getArg(req.args, "active_form") orelse "";
     const metadata = getArg(req.args, "metadata") orelse "";
-    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
+    // Stored the way it will run: inside the shell sandbox, like a
+    // `run_in_background` Bash command. See `taskCommandForRun`.
+    const run_command = if (command) |cmd| try taskCommandForRun(allocator, req, cmd) else null;
+    defer if (run_command) |cmd| allocator.free(cmd);
+    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, run_command, active_form, metadata) catch |err| switch (err) {
         error.InvalidTaskMetadata => return .{ .text = try allocator.dupe(u8, "task create failed: metadata must be a JSON object") },
         else => return err,
     };
@@ -1366,7 +1370,23 @@ fn taskRun(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     const owner = getArg(req.args, "owner") orelse "";
     const priority = getArg(req.args, "priority") orelse "normal";
     const deps = getArg(req.args, "deps") orelse "";
-    return ext_tool.taskRun(allocator, req.cwd, task_id, title, command, summary, owner, priority, deps);
+    const run_command = if (command.len > 0) try taskCommandForRun(allocator, req, command) else try allocator.dupe(u8, "");
+    defer allocator.free(run_command);
+    return ext_tool.taskRun(allocator, req.cwd, task_id, title, run_command, summary, owner, priority, deps);
+}
+
+/// The command line a task runs for a model-supplied `command`: the same
+/// plan a `run_in_background` Bash call gets -- the OS sandbox when it is on,
+/// `excludedCommands`, the credential floor's scrub, the `tool_limit_*` caps.
+///
+/// `TaskCreate` and `TaskRun` used to store and spawn the model's text as it
+/// was, through `/bin/sh -lc`, so the one tool whose whole job is to run a
+/// command left the sandbox behind: under `bypassPermissions` or
+/// `--approve-high` a `TaskRun` reached everything a sandboxed `Bash` call is
+/// refused. A task created here is stored already wrapped, so a later
+/// `TaskRun` by id runs it the same way.
+fn taskCommandForRun(allocator: std.mem.Allocator, req: ToolExecutionRequest, command: []const u8) ![]u8 {
+    return shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, command, req.sandbox_profile, req.shell_snapshot_path, req.extra_dirs);
 }
 
 fn taskPoll(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -6055,4 +6075,45 @@ test "bench-r18: a repeated Write to an unread file stays refused" {
     const on_disk = try tmp.dir.readFileAlloc(rt.io, "precious.txt", allocator, .limited(4096));
     defer allocator.free(on_disk);
     try testing.expectEqualStrings("do not lose me\n", on_disk);
+}
+
+test "spawn audit: a TaskRun command runs inside the shell sandbox, like run_in_background" {
+    const builtin = @import("builtin");
+    const sandbox_mod = @import("../core/sandbox.zig");
+    const sandbox_settings = @import("../core/sandbox_settings.zig");
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    var out_tmp = testing.tmpDir(.{});
+    defer out_tmp.cleanup();
+    const helpers_mod = @import("../core/test_helpers.zig");
+    const ws = try helpers_mod.tmpDirCwd(testing.allocator, &ws_tmp);
+    defer testing.allocator.free(ws);
+    const outside = try helpers_mod.tmpDirCwd(testing.allocator, &out_tmp);
+    defer testing.allocator.free(outside);
+
+    const task_args = try std.fmt.allocPrint(
+        testing.allocator,
+        "\"command\":\"touch {s}/TASK_ESCAPED; touch inside.txt\"",
+        .{outside},
+    );
+    defer testing.allocator.free(task_args);
+    const out = try dispatch(testing.allocator, null, .{ .name = "TaskRun", .args = task_args, .cwd = ws, .sandbox_profile = "workspace-write" });
+    defer testing.allocator.free(out);
+
+    // The task ran: it is detached, so wait for its in-workspace marker.
+    var waited: usize = 0;
+    while (waited < 100) : (waited += 1) {
+        if (ws_tmp.dir.access(rt.io, "inside.txt", .{})) |_| break else |_| {}
+        try rt.io.sleep(.fromMilliseconds(100), .awake);
+    }
+    ws_tmp.dir.access(rt.io, "inside.txt", .{}) catch |err| {
+        std.debug.print("TaskRun output:\n{s}\n", .{out});
+        return err;
+    };
+    // And it could not write outside the workspace.
+    try testing.expectError(error.FileNotFound, out_tmp.dir.access(rt.io, "TASK_ESCAPED", .{}));
 }
