@@ -539,6 +539,11 @@ pub const Config = struct {
     /// Days to keep HMAC-chained audit JSONL files. 0 disables audit
     /// cleanup. Defaults to 90 days for enterprise evidence retention.
     audit_retention_days: u32,
+    /// When the audit log cannot be written (disk full, permissions),
+    /// refuse to run tools instead of running them unrecorded. Off by
+    /// default: a write failure then warns once and the next successful
+    /// write records the gap. Managed-lockable.
+    audit_fail_closed: bool,
     preprocessor_enabled: bool,
     preprocessor_provider: []u8,
     preprocessor_model: []u8,
@@ -554,13 +559,12 @@ pub const Config = struct {
     /// have to repeat the instruction at the top of every turn.
     preferred_language: []u8,
 
-    /// When true, the audit log and OTel exporter strip prompt and
-    /// response bodies before writing, keeping only metadata like
-    /// tool name, latency, and token counts. Intended for enterprise
-    /// environments where prompt contents may contain customer data
-    /// that must not be shipped off-host. Secrets are always redacted
-    /// regardless of this flag; this widens the redaction to cover
-    /// prompt bodies as a class.
+    /// When true (the default), the audit log and OTel exporter strip
+    /// prompt, response, tool-argument and tool-output bodies before
+    /// writing, keeping only metadata like tool name, risk, decision,
+    /// exit status, lengths and SHA-256 digests. Secrets are always
+    /// redacted regardless of this flag; this widens the redaction to
+    /// cover bodies as a class. `--no-session-persistence` forces it on.
     privacy_redact_prompt_bodies: bool,
 
     /// Per-attribute telemetry INCLUDE allowlist (analytics-10). null =
@@ -1011,6 +1015,7 @@ pub const Config = struct {
             .session_encryption_enabled = true,
             .session_retention_days = 0,
             .audit_retention_days = 90,
+            .audit_fail_closed = false,
             .preprocessor_enabled = false,
             .preprocessor_provider = try allocator.dupe(u8, ""),
             .preprocessor_model = try allocator.dupe(u8, ""),
@@ -1018,7 +1023,10 @@ pub const Config = struct {
             .preprocessor_max_output_tokens = 300,
             .preprocessor_api_key = try allocator.dupe(u8, ""),
             .preferred_language = try allocator.dupe(u8, ""),
-            .privacy_redact_prompt_bodies = false,
+            // Bodies stay out of the audit log unless an operator opts in:
+            // the session transcript is encrypted at rest, and a plaintext
+            // copy of every prompt next to it would undo that.
+            .privacy_redact_prompt_bodies = true,
             .auto_memory_enabled = null,
             .emoji_completion_enabled = null,
             .respond_to_bash_commands = null,

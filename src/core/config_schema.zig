@@ -211,6 +211,7 @@ pub const keys = [_]KeySpec{
     // Session / privacy
     .{ .name = "session_encryption_enabled", .kind = .boolean },
     .{ .name = "privacy_redact_prompt_bodies", .kind = .boolean },
+    .{ .name = "audit_fail_closed", .kind = .boolean },
     .{ .name = "session_retention_days", .kind = .integer },
     .{ .name = "audit_retention_days", .kind = .integer },
     // Preprocessor

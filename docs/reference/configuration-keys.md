@@ -114,6 +114,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `update_pinned_version` | string | any |
 | `session_encryption_enabled` | boolean | any |
 | `privacy_redact_prompt_bodies` | boolean | any |
+| `audit_fail_closed` | boolean | any |
 | `session_retention_days` | integer | any |
 | `audit_retention_days` | integer | any |
 | `preprocessor_enabled` | boolean | any |

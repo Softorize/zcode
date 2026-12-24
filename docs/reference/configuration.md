@@ -114,7 +114,7 @@ or a user can override them.
 | --- | --- | --- |
 | `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
-| `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
+| `privacy_redact_prompt_bodies` | `true` | Keeps prompt, response, tool-argument and tool-output bodies out of audit records; they keep lengths and SHA-256 digests. Set `false` to log bodies (in plaintext). |
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
