@@ -1422,10 +1422,12 @@ const HeadlessCapsHarness = struct {
         // Point the runtime at the deterministic mock provider/model so the
         // turn runs offline. The default config uses anthropic, which needs a
         // key and network.
+        const reassigned_1 = try allocator.dupe(u8, "mock");
         allocator.free(self.cfg.default_provider);
-        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.cfg.default_provider = reassigned_1;
+        const reassigned_2 = try allocator.dupe(u8, "mock-agent");
         allocator.free(self.cfg.default_model);
-        self.cfg.default_model = try allocator.dupe(u8, "mock-agent");
+        self.cfg.default_model = reassigned_2;
 
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();

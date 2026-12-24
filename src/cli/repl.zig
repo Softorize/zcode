@@ -9781,9 +9781,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             }
                         } else {
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            // Dupe before dropping the old stash: the `defer`
+                            // on `stashed_prompt` deinit-ed it again if this
+                            // allocation failed after the deinit.
+                            const stash_text = try allocator.dupe(u8, input_buf.items());
                             if (stashed_prompt) |*stash| stash.deinit(allocator);
                             stashed_prompt = .{
-                                .text = try allocator.dupe(u8, input_buf.items()),
+                                .text = stash_text,
                                 .cursor = input_cursor,
                             };
                             input_buf.clearRetainingCapacity();

@@ -3626,8 +3626,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = 'n';
                         query_len += 1;
+                        const new_matches_1 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_1;
                         current_match = 0;
                         if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     }
@@ -3645,8 +3646,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = 'N';
                         query_len += 1;
+                        const new_matches_2 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_2;
                         current_match = 0;
                         if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     }
@@ -3676,8 +3678,9 @@ pub fn runTranscriptOverlayLoop(
                 if (search_open) {
                     @memcpy(query_buf[0..previous_query_len], previous_query_buf[0..previous_query_len]);
                     query_len = previous_query_len;
+                    const new_matches_3 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_3;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     search_open = false;
@@ -3693,8 +3696,9 @@ pub fn runTranscriptOverlayLoop(
             .backspace => {
                 if (search_open and query_len > 0) {
                     query_len -= 1;
+                    const new_matches_4 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_4;
                     current_match = 0;
                     if (matches.len > 0) {
                         scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
@@ -3713,8 +3717,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = '/';
                     query_len += 1;
+                    const new_matches_5 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_5;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3731,8 +3736,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = key.char;
                     query_len += 1;
+                    const new_matches_6 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_6;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3746,8 +3752,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = '[';
                     query_len += 1;
+                    const new_matches_7 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_7;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3757,8 +3764,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = key.char;
                         query_len += 1;
+                        const new_matches_8 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_8;
                         current_match = 0;
                         if (matches.len > 0) {
                             scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);

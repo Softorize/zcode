@@ -3074,8 +3074,9 @@ pub fn multiEditApproved(
             );
         }
 
+        const next_buffer_1 = try out.toOwnedSlice();
         allocator.free(buffer);
-        buffer = try out.toOwnedSlice();
+        buffer = next_buffer_1;
         total_replacements += replaced;
     }
 

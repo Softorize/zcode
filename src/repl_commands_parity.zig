@@ -1059,10 +1059,12 @@ const DispatchTestHarness = struct {
         // that reaches a provider-calling command (e.g. /subtask's
         // background agent spawn) never touches the network. The default
         // config's "anthropic" needs a real key.
+        const reassigned_1 = try allocator.dupe(u8, "mock");
         allocator.free(self.cfg.default_provider);
-        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.cfg.default_provider = reassigned_1;
+        const reassigned_2 = try allocator.dupe(u8, "mock-agent");
         allocator.free(self.cfg.default_model);
-        self.cfg.default_model = try allocator.dupe(u8, "mock-agent");
+        self.cfg.default_model = reassigned_2;
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();
         self.audit = try logger_mod.AuditLogger.init(allocator, self.logs_dir);

@@ -423,8 +423,9 @@ fn parseJsonTeamFile(allocator: std.mem.Allocator, data: []const u8, fallback_na
                 const member = try parseMember(allocator, &item.object);
                 try list.append(member);
             }
+            const reassigned_1 = try list.toOwnedSlice();
             allocator.free(team_file.members);
-            team_file.members = try list.toOwnedSlice();
+            team_file.members = reassigned_1;
         }
     }
 
@@ -455,8 +456,9 @@ fn parseMember(allocator: std.mem.Allocator, obj: *const std.json.ObjectMap) !Te
     if (jsonGetInt(obj, "joined_ts")) |n| member.joined_ts = n;
 
     if (obj.get("subscriptions")) |subs_val| {
+        const reassigned_2 = try jsonStringArray(allocator, subs_val);
         allocator.free(member.subscriptions);
-        member.subscriptions = try jsonStringArray(allocator, subs_val);
+        member.subscriptions = reassigned_2;
     }
 
     return member;

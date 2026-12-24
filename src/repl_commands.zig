@@ -1096,12 +1096,18 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             try allocator.dupe(u8, expanded)
         else
             try std.fs.path.join(allocator, &.{ runtime.shell_cwd, expanded });
-        errdefer allocator.free(abs);
+        // Owned here until it becomes `runtime.shell_cwd`. The errdefer used
+        // to stay armed after the explicit frees below and after the hand-off,
+        // so a failing message allocation freed it twice, or freed the live
+        // shell cwd.
+        var abs_owned = true;
+        errdefer if (abs_owned) allocator.free(abs);
 
         // Validate that the target exists and is a directory before
         // we mutate shell_cwd -- a bad /cd should leave the previous
         // cwd intact.
         const stat = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch |err| {
+            abs_owned = false;
             allocator.free(abs);
             return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
@@ -1110,6 +1116,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             ));
         };
         if (stat.kind != .directory) {
+            abs_owned = false;
             allocator.free(abs);
             return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
@@ -1120,6 +1127,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
         const old_cwd = runtime.shell_cwd;
         runtime.shell_cwd = abs;
+        abs_owned = false;
         // hooks-permissions-03: fire CwdChanged for the /cd command itself
         // (agent_runtime.updateShellCwd covers the other real trigger, a
         // Bash `cd`). Fired before freeing old_cwd since it is passed by
@@ -2824,8 +2832,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return @as(?[]u8, try allocator.dupe(u8, "language: (none; model will default to English)"));
     }
     if (std.mem.eql(u8, command, "/lang clear") or std.mem.eql(u8, command, "/lang none") or std.mem.eql(u8, command, "/lang off")) {
+        const reassigned_1 = try allocator.dupe(u8, "");
         allocator.free(runtime.preferred_language);
-        runtime.preferred_language = try allocator.dupe(u8, "");
+        runtime.preferred_language = reassigned_1;
         return @as(?[]u8, try allocator.dupe(u8, "language cleared; model will default to English"));
     }
     if (std.mem.startsWith(u8, command, "/lang ")) {
@@ -2838,8 +2847,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         }
         const unquoted = if (lang.len >= 2 and ((lang[0] == '"' and lang[lang.len - 1] == '"') or
             (lang[0] == '\'' and lang[lang.len - 1] == '\''))) lang[1 .. lang.len - 1] else lang;
+        const reassigned_2 = try allocator.dupe(u8, unquoted);
         allocator.free(runtime.preferred_language);
-        runtime.preferred_language = try allocator.dupe(u8, unquoted);
+        runtime.preferred_language = reassigned_2;
         return @as(?[]u8, try std.fmt.allocPrint(
             allocator,
             "language set to: {s}\n(takes effect on the next turn; persists for this session. To keep across sessions set `preferred_language = \"{s}\"` in ~/.zcode/config.toml.)",
@@ -5299,10 +5309,9 @@ fn appendCrossProviderModels(
             continue;
         }
 
-        catalog.ensureUnusedCapacity(1) catch {
-            allocator.free(prefixed);
-            return error.OutOfMemory;
-        };
+        // The errdefer above frees `prefixed` on this error; freeing it here
+        // as well was a double free.
+        try catalog.ensureUnusedCapacity(1);
         catalog.appendAssumeCapacity(.{
             .id = prefixed,
             .context_window = model.context_window,
@@ -7274,8 +7283,9 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
     for (runtime.snapshot.recent_tool_outcomes) |outcome| {
         runtime.allocator.free(outcome);
     }
+    const reassigned_3 = try runtime.allocator.alloc([]const u8, 0);
     runtime.allocator.free(runtime.snapshot.recent_tool_outcomes);
-    runtime.snapshot.recent_tool_outcomes = try runtime.allocator.alloc([]const u8, 0);
+    runtime.snapshot.recent_tool_outcomes = reassigned_3;
 
     // Also wipe the terminal scrollback so the old conversation
     // text disappears from the user's view. Matches Claude Code's
@@ -8569,12 +8579,14 @@ fn setReplPreprocessorEnabled(allocator: std.mem.Allocator, runtime: *AgentRunti
     runtime.preprocessor_enabled = enabled;
     if (enabled) {
         if (runtime.preprocessor_provider.len == 0) {
+            const reassigned_4 = try allocator.dupe(u8, runtime.active_provider);
             allocator.free(runtime.preprocessor_provider);
-            runtime.preprocessor_provider = try allocator.dupe(u8, runtime.active_provider);
+            runtime.preprocessor_provider = reassigned_4;
         }
         if (runtime.preprocessor_model.len == 0) {
+            const reassigned_5 = try allocator.dupe(u8, runtime.active_model);
             allocator.free(runtime.preprocessor_model);
-            runtime.preprocessor_model = try allocator.dupe(u8, runtime.active_model);
+            runtime.preprocessor_model = reassigned_5;
         }
     }
 
@@ -8640,12 +8652,14 @@ fn switchReplPreprocessor(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
     runtime.preprocessor_enabled = true;
 
     if (cleared_api_key_override) {
+        const reassigned_6 = try allocator.dupe(u8, "");
         allocator.free(runtime.preprocessor_api_key);
-        runtime.preprocessor_api_key = try allocator.dupe(u8, "");
+        runtime.preprocessor_api_key = reassigned_6;
     }
     if (cleared_base_url_override) {
+        const reassigned_7 = try allocator.dupe(u8, "");
         allocator.free(runtime.preprocessor_base_url);
-        runtime.preprocessor_base_url = try allocator.dupe(u8, "");
+        runtime.preprocessor_base_url = reassigned_7;
     }
 
     return std.fmt.allocPrint(
@@ -8894,16 +8908,18 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         // Switch to fast model for the current provider
         const fast_model = fastModelForProvider(runtime.active_provider);
         const ctx_win = contextWindowForModel(runtime.active_provider, fast_model);
+        const reassigned_8 = try allocator.dupe(u8, fast_model);
         allocator.free(runtime.active_model);
-        runtime.active_model = try allocator.dupe(u8, fast_model);
+        runtime.active_model = reassigned_8;
         @constCast(runtime.cfg).model_context_window = ctx_win;
         return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode on", fast_model, ctx_win, "/fast off goes back to the quality model"));
     } else if (!should_enable and is_fast) {
         // Switch to quality model for the current provider
         const quality_model = qualityModelForProvider(runtime.active_provider);
         const ctx_win = contextWindowForModel(runtime.active_provider, quality_model);
+        const reassigned_9 = try allocator.dupe(u8, quality_model);
         allocator.free(runtime.active_model);
-        runtime.active_model = try allocator.dupe(u8, quality_model);
+        runtime.active_model = reassigned_9;
         @constCast(runtime.cfg).model_context_window = ctx_win;
         return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode off", quality_model, ctx_win, "/fast on switches to the faster model"));
     }
@@ -10448,10 +10464,12 @@ const RewindTestHarness = struct {
     /// read_only_tools gate -- without any network. `intent_reprompt_enabled`
     /// is disabled so a plain no-tool-call answer ends the loop cleanly.
     fn useMockProvider(self: *RewindTestHarness) !void {
+        const reassigned_10 = try self.allocator.dupe(u8, "mock");
         self.allocator.free(self.runtime.active_provider);
-        self.runtime.active_provider = try self.allocator.dupe(u8, "mock");
+        self.runtime.active_provider = reassigned_10;
+        const reassigned_11 = try self.allocator.dupe(u8, "mock-agent");
         self.allocator.free(self.runtime.active_model);
-        self.runtime.active_model = try self.allocator.dupe(u8, "mock-agent");
+        self.runtime.active_model = reassigned_11;
         self.cfg.intent_reprompt_enabled = false;
     }
 

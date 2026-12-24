@@ -120,8 +120,9 @@ pub fn parseCandidateJson(allocator: std.mem.Allocator, candidate: []const u8, f
     // the original text as the reply instead.
     const has_text_key = obj.get("assistant") != null or obj.get("text") != null;
     if (!has_text_key and tool_calls.len == 0 and assistant_text.len == 0) {
+        const reassigned_1 = try allocator.dupe(u8, fallback_text);
         allocator.free(assistant_text);
-        assistant_text = try allocator.dupe(u8, fallback_text);
+        assistant_text = reassigned_1;
     }
 
     return .{

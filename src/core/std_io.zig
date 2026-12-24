@@ -288,6 +288,10 @@ pub const StringBuilder = struct {
 
     pub fn toOwnedSlice(self: *StringBuilder) ![]u8 {
         var list = self.inner.toArrayList();
+        // `toArrayList` has already emptied the builder, so if the final
+        // shrink-to-fit fails the buffer would belong to nobody: free it
+        // here (the builder stays empty and its own deinit stays harmless).
+        errdefer list.deinit(self.allocator);
         return list.toOwnedSlice(self.allocator);
     }
 };

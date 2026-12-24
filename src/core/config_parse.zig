@@ -1593,10 +1593,12 @@ fn mergeManagedConfigSet(allocator: std.mem.Allocator, cfg: *Config, path: []con
         return null;
     }
 
+    const reassigned_1 = try locked_keys.toOwnedSlice();
     allocator.free(cfg.managed_locked_keys);
-    cfg.managed_locked_keys = try locked_keys.toOwnedSlice();
+    cfg.managed_locked_keys = reassigned_1;
+    const reassigned_2 = try sources.toOwnedSlice();
     allocator.free(cfg.managed_config_sources);
-    cfg.managed_config_sources = try sources.toOwnedSlice();
+    cfg.managed_config_sources = reassigned_2;
     return dangerous;
 }
 

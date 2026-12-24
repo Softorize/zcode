@@ -2351,8 +2351,11 @@ fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         defer plugin_res.deinit(allocator);
         if (plugin_res.ran) {
             ran = true;
+            // Allocate, then free: an errdefer frees `last_output`, so a failed
+            // allocation after the free freed it twice.
+            const next_output_1 = try allocator.dupe(u8, plugin_res.output);
             allocator.free(last_output);
-            last_output = try allocator.dupe(u8, plugin_res.output);
+            last_output = next_output_1;
             if (plugin_res.blocked) {
                 return .{ .ran = true, .blocked = true, .output = last_output };
             }
@@ -3240,8 +3243,11 @@ fn processDef(
             // continues to the next hook.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_2 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_2;
                 // hooks-permissions-08: `continueOnBlock` (prompt hooks only)
                 // says what an `ok: false` COSTS. See `promptBlockDelivery` for
                 // the documented table and for why "continue" is not the same
@@ -3332,8 +3338,11 @@ fn processDef(
             }
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_3 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_3;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3343,8 +3352,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_4 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_4;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3393,8 +3405,11 @@ fn processDef(
             // additionalContext (or a non-blocking error) just continues.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_5 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_5;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3404,8 +3419,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_6 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_6;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3637,8 +3655,11 @@ fn processDef(
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
         (if (plain_stdout.len > 0 or run_res.exit_code == 0) plain_stdout else stderr_text);
+    // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+    // allocation after the free freed it twice.
+    const next_output_7 = try allocator.dupe(u8, text);
     allocator.free(last_output.*);
-    last_output.* = try allocator.dupe(u8, text);
+    last_output.* = next_output_7;
 
     // hooks-04: honor the full sync contract. `decision == "block"`
     // blocks even at exit 0 (the reference treats it independent of exit

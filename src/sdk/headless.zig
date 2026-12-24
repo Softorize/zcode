@@ -1616,8 +1616,9 @@ fn runTurn(
     // uses (initFromLoaded, ~line 1007-1009: free the old owned session_id,
     // dupe the new one in).
     if (rc.caps.session_id_override) |sid| {
+        const override_id_1 = try allocator.dupe(u8, sid);
         allocator.free(runtime.session_id);
-        runtime.session_id = try allocator.dupe(u8, sid);
+        runtime.session_id = override_id_1;
     }
 
     if (rc.caps.max_turns) |mt| runtime.max_tool_rounds_override = mt;
@@ -3261,8 +3262,9 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // headless-sdk-02: --session-id overrides whatever
             // store.createSessionId() minted.
             if (self.rc.caps.session_id_override) |sid| {
+                const override_id_2 = try allocator.dupe(u8, sid);
                 allocator.free(runtime.session_id);
-                runtime.session_id = try allocator.dupe(u8, sid);
+                runtime.session_id = override_id_2;
             }
             if (self.rc.caps.max_turns) |mt| runtime.max_tool_rounds_override = mt;
             if (self.rc.caps.max_thinking_tokens) |tk| runtime.setReasoningTokens(@intCast(tk));
@@ -4386,10 +4388,12 @@ const LiveHarness = struct {
 
         self.cfg = try config_mod.Config.init(allocator);
         errdefer self.cfg.deinit(allocator);
+        const reassigned_1 = try allocator.dupe(u8, "mock");
         allocator.free(self.cfg.default_provider);
-        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.cfg.default_provider = reassigned_1;
+        const reassigned_2 = try allocator.dupe(u8, "mock-agent");
         allocator.free(self.cfg.default_model);
-        self.cfg.default_model = try allocator.dupe(u8, "mock-agent");
+        self.cfg.default_model = reassigned_2;
 
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();

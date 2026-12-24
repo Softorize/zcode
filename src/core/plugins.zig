@@ -604,11 +604,14 @@ pub fn run(allocator: std.mem.Allocator, ctx: PluginContext) !PluginRunResult {
         var result = try runSingle(allocator, plugin, ctx);
         defer result.deinit(allocator);
 
-        allocator.free(last_output);
-        last_output = if (result.output.len > 0)
+        // Allocate, then free: the errdefer above frees `last_output`, so a
+        // failed allocation after the free freed it twice.
+        const next_output = if (result.output.len > 0)
             try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ plugin.name, result.output })
         else
             try allocator.dupe(u8, "");
+        allocator.free(last_output);
+        last_output = next_output;
 
         if (result.blocked) {
             return .{

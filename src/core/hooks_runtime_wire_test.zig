@@ -183,10 +183,12 @@ const Harness = struct {
     /// the non-native (mock) no-tool-call path ends the inner loop cleanly on a
     /// plain answer rather than nudging for tool calls.
     fn useMockProvider(self: *Harness) !void {
+        const reassigned_1 = try self.allocator.dupe(u8, "mock");
         self.allocator.free(self.runtime.active_provider);
-        self.runtime.active_provider = try self.allocator.dupe(u8, "mock");
+        self.runtime.active_provider = reassigned_1;
+        const reassigned_2 = try self.allocator.dupe(u8, "mock-agent");
         self.allocator.free(self.runtime.active_model);
-        self.runtime.active_model = try self.allocator.dupe(u8, "mock-agent");
+        self.runtime.active_model = reassigned_2;
         self.cfg.intent_reprompt_enabled = false;
     }
 };

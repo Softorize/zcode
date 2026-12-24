@@ -4633,8 +4633,11 @@ pub const AgentRuntime = struct {
                 strict_violation_any = true;
                 const msg = "Strict mode violation: direct shell command was denied or blocked.";
                 try self.appendHistoryTurn(.assistant, msg);
+                // Allocate before freeing: the errdefer on `final_text` would free
+                // the old value again if this failed after the free.
+                const replacement = try self.allocator.dupe(u8, msg);
                 self.allocator.free(final_text);
-                final_text = try self.allocator.dupe(u8, msg);
+                final_text = replacement;
                 skip_model_loop = true;
             } else {
                 try self.appendHistoryTurn(
@@ -4813,8 +4816,11 @@ pub const AgentRuntime = struct {
                     self.clearInterrupt();
                     terminal_reason = .aborted;
                     try self.appendHistoryTurn(.assistant, "Interrupted by host.");
+                    // Allocate before freeing: the errdefer on `final_text` would free
+                    // the old value again if this failed after the free.
+                    const replacement = try self.allocator.dupe(u8, "Interrupted by host.");
                     self.allocator.free(final_text);
-                    final_text = try self.allocator.dupe(u8, "Interrupted by host.");
+                    final_text = replacement;
                     break;
                 }
                 // A hook returned `continue: false`: "Claude stops processing
@@ -4853,8 +4859,11 @@ pub const AgentRuntime = struct {
                             // context. A hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -5073,8 +5082,9 @@ pub const AgentRuntime = struct {
                                 try sb.writer().print(" {s}={d}", .{ cs.block_id, cs.relevance });
                             }
                         }
+                        const summary = try sb.toOwnedSlice();
                         self.allocator.free(pp_summary);
-                        pp_summary = try sb.toOwnedSlice();
+                        pp_summary = summary;
                     }
                 }
 
@@ -5751,8 +5761,11 @@ pub const AgentRuntime = struct {
                             // a hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -6036,8 +6049,11 @@ pub const AgentRuntime = struct {
                         // answer, so the turn must not report success.
                         if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                         try self.appendHistoryTurn(.assistant, EMPTY_FINAL_MSG);
+                        // Allocate before freeing: the errdefer on `final_text` would free
+                        // the old value again if this failed after the free.
+                        const replacement = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
                         self.allocator.free(final_text);
-                        final_text = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
+                        final_text = replacement;
                         emitProgress(reporter, "preparing final response");
                         break;
                     }

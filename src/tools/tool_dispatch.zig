@@ -2781,7 +2781,9 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
     if (std.mem.startsWith(u8, query, "select:")) {
         const names_csv = query["select:".len..];
         var out = std_io.StringBuilder.init(allocator);
-        errdefer out.deinit();
+        // `defer` (safe after `toOwnedSlice`): errdefer plus the explicit
+        // deinit on the no-match path deinit-ed it twice if allocPrint failed.
+        defer out.deinit();
         const w = out.writer();
         try w.writeAll("<functions>\n");
         var found: usize = 0;
@@ -2798,7 +2800,6 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
         }
         try w.writeAll("</functions>\n");
         if (found == 0) {
-            out.deinit();
             return std.fmt.allocPrint(allocator, "No tools matched the query: {s}", .{query});
         }
         return out.toOwnedSlice();

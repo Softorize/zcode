@@ -698,12 +698,15 @@ fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_j
     // more cell than we started with -- the caller renames this payload over
     // the user's notebook, so it must be a notebook we actually appended to.
     if (!hasCellCount(allocator, spliced, cells.items.len + 1)) {
-        allocator.free(spliced);
-        return editFailure(
+        // Build the failure first: freeing `spliced` and then failing to
+        // allocate the message let the errdefer above free it again.
+        const failure = try editFailure(
             allocator,
             "notebook edit failed: internal consistency check failed (the new cell did not land in the `cells` array). Nothing was written.",
             .{},
         );
+        allocator.free(spliced);
+        return failure;
     }
     return .{ .ok = spliced };
 }

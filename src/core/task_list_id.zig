@@ -117,8 +117,11 @@ pub fn sanitizeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     const slice = buf[0..n];
     // A bare "." or ".." would escape the tasks dir; reject and fall back.
     if (n == 0 or std.mem.eql(u8, slice, ".") or std.mem.eql(u8, slice, "..")) {
+        // Allocate the fallback BEFORE freeing `buf`: with the errdefer
+        // still armed, a failed dupe after the free freed `buf` twice.
+        const fallback = try allocator.dupe(u8, DEFAULT_LIST_ID);
         allocator.free(buf);
-        return allocator.dupe(u8, DEFAULT_LIST_ID);
+        return fallback;
     }
     return allocator.realloc(buf, n) catch slice;
 }
@@ -173,4 +176,13 @@ test "sanitizeAlloc rejects traversal forms and replaces separators" {
         defer testing.allocator.free(s);
         try testing.expectEqualStrings("ok-name_1.2", s);
     }
+}
+
+fn sanitizeNoLeak(allocator: std.mem.Allocator, raw: []const u8) !void {
+    const out = try sanitizeAlloc(allocator, raw);
+    allocator.free(out);
+}
+
+test "OPS-17 sweep: sanitizeAlloc's '..' fallback frees exactly once whichever allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sanitizeNoLeak, .{".."});
 }
