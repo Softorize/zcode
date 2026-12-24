@@ -8,6 +8,7 @@ const ssrf_guard = @import("ssrf_guard.zig");
 const url_host = @import("url_host.zig");
 const logger_mod = @import("logger.zig");
 const http_common = @import("../providers/common.zig");
+const config_mod = @import("config.zig");
 
 /// True when a bearer token may be attached to a request for this URL.
 ///
@@ -144,168 +145,438 @@ fn buildAuditEventBody(allocator: std.mem.Allocator, entry: *const logger_mod.En
     return allocator.dupe(u8, body_buf.items());
 }
 
-pub fn syncPolicyBundle(
-    allocator: std.mem.Allocator,
-    control_plane_url: []const u8,
+/// The two things a control plane hands out. Each has its own endpoint, its
+/// own payload key, its own cache file and -- because the kind is part of the
+/// signed message -- its own signatures: a signed policy bundle cannot be
+/// replayed as a managed-settings bundle or the other way round.
+pub const BundleKind = enum {
+    policy,
+    managed_settings,
+
+    pub fn label(self: BundleKind) []const u8 {
+        return switch (self) {
+            .policy => "policy",
+            .managed_settings => "managed-settings",
+        };
+    }
+
+    fn endpointPath(self: BundleKind) []const u8 {
+        return switch (self) {
+            .policy => "/v1/policy/bundle",
+            .managed_settings => "/v1/settings/managed",
+        };
+    }
+
+    /// File name of this kind's cache under `cacheDirFor`.
+    pub fn cacheFileName(self: BundleKind) []const u8 {
+        return switch (self) {
+            .policy => "policy-bundle.json",
+            .managed_settings => "managed-settings-bundle.json",
+        };
+    }
+
+    fn payloadKeys(self: BundleKind) []const []const u8 {
+        return switch (self) {
+            .policy => &.{ "policy_toml", "policy" },
+            .managed_settings => &.{ "managed_toml", "settings_toml", "config_toml" },
+        };
+    }
+};
+
+/// What a verified bundle is allowed to do.
+///
+///   - `.signed`: the bundle carries an ed25519 signature that verifies against
+///     the `control_plane_bundle_pubkey` pinned in MANAGED config, and it has
+///     not expired. It speaks with managed authority.
+///   - `.unsigned`: no key is pinned. The `sha256` field, when checked, only
+///     proves the payload was not truncated in transit -- it comes from the same
+///     response it vouches for, so it says nothing about who wrote it. Such a
+///     bundle may only add restrictions.
+pub const Authority = enum { signed, unsigned };
+
+/// Inputs for one sync. `pubkey` must come from the managed layer only; the
+/// caller decides that (see `policy_load.zig` and `config_parse.load`).
+pub const Settings = struct {
+    url: []const u8,
     token: []const u8,
-    policy_path: []const u8,
     verify_hash: bool,
-) !bool {
-    if (control_plane_url.len == 0) return false;
+    pubkey: ?[32]u8 = null,
+    /// Unix seconds. Injected so expiry is testable.
+    now: i64,
+};
 
-    const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/policy/bundle", .{control_plane_url});
-    defer allocator.free(endpoint);
-    try ensureEgressAllowed(allocator, endpoint);
-
-    var headers = std.array_list.Managed([]const u8).init(allocator);
-    defer headers.deinit();
-
-    if (token.len > 0) {
-        if (!tokenTransportAllowed(control_plane_url)) {
-            return error.InsecureControlPlaneTokenTransport;
-        }
-        const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{token});
-        try headers.append(auth);
-    }
-    defer {
-        for (headers.items) |h| allocator.free(h);
-    }
-
-    const raw = try http_common.callHttp(allocator, .GET, endpoint, headers.items, null, 5_000);
-    defer allocator.free(raw);
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidPolicyBundle;
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidPolicyBundle;
-    const obj = parsed.value.object;
-
-    const policy_val = obj.get("policy_toml") orelse obj.get("policy") orelse return error.MissingPolicyText;
-    if (policy_val != .string) return error.InvalidPolicyBundle;
-    const policy_text = policy_val.string;
-
-    if (verify_hash) {
-        const hash_val = obj.get("sha256") orelse return error.MissingPolicyHash;
-        if (hash_val != .string) return error.InvalidPolicyBundle;
-        const expected = std.mem.trim(u8, hash_val.string, " \t\r\n");
-
-        const digest = sha256Hex(allocator, policy_text) catch return error.PolicyHashMismatch;
-        defer allocator.free(digest);
-
-        // Constant-time, case-insensitive compare. The previous
-        // std.ascii.eqlIgnoreCase call short-circuits on the first
-        // byte mismatch, which is a timing side-channel for an
-        // attacker who can measure server response times and forge
-        // policy bundles byte-by-byte.
-        if (!constantTimeHexEqlIgnoreCase(digest, expected)) {
-            return error.PolicyHashMismatch;
-        }
-    }
-
-    const dir = std.fs.path.dirname(policy_path) orelse return error.InvalidPolicyPath;
-    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
+/// The sync inputs from a merged `Config`. The pinned key counts only when it
+/// came from managed config: a key the governed user or a repository could
+/// write would let them vouch for their own bundle.
+pub fn settingsFromConfig(cfg: *const config_mod.Config, verify_hash: bool) Settings {
+    const pubkey: ?[32]u8 = if (cfg.control_plane_bundle_pubkey.len > 0 and cfg.isManagedLocked("control_plane_bundle_pubkey"))
+        decodePublicKey(cfg.control_plane_bundle_pubkey) catch null
+    else
+        null;
+    return .{
+        .url = cfg.control_plane_url,
+        .token = cfg.control_plane_token,
+        .verify_hash = verify_hash,
+        .pubkey = pubkey,
+        .now = clock.nowSeconds(),
     };
-
-    // Atomic write: a SIGINT/crash between createFile (which
-    // truncates to 0 bytes) and writeAll would discard the
-    // SHA256-verified trusted policy we just authenticated, leaving
-    // an empty policy file. Next start would fail to parse it (or
-    // read as empty -> no policies enforced), turning a network
-    // hiccup into a security-control regression. Same discipline as
-    // src/core/keychain.zig (pass 64) and src/core/logger.zig (pass 65).
-    try writePolicyFileAtomic(allocator, policy_path, policy_text);
-    return true;
 }
 
-pub fn syncManagedSettings(
-    allocator: std.mem.Allocator,
-    control_plane_url: []const u8,
-    token: []const u8,
-    managed_config_path: []const u8,
-    verify_hash: bool,
-) !bool {
-    if (control_plane_url.len == 0) return false;
+pub const Bundle = struct {
+    /// The response exactly as received; this is what the cache stores, so the
+    /// signature can be checked again on every later load.
+    raw: []u8,
+    /// The TOML payload (policy or managed settings).
+    payload: []u8,
+    version: ?u64 = null,
+    expires_at: ?i64 = null,
+    authority: Authority,
 
-    const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/settings/managed", .{control_plane_url});
-    defer allocator.free(endpoint);
-    try ensureEgressAllowed(allocator, endpoint);
-
-    var headers = std.array_list.Managed([]const u8).init(allocator);
-    defer headers.deinit();
-
-    if (token.len > 0) {
-        if (!tokenTransportAllowed(control_plane_url)) {
-            return error.InsecureControlPlaneTokenTransport;
-        }
-        const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{token});
-        try headers.append(auth);
+    pub fn deinit(self: *Bundle, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw);
+        allocator.free(self.payload);
+        self.* = undefined;
     }
-    defer {
-        for (headers.items) |h| allocator.free(h);
-    }
+};
 
-    const raw = try http_common.callHttp(allocator, .GET, endpoint, headers.items, null, 5_000);
-    defer allocator.free(raw);
+pub const max_bundle_bytes: usize = 1024 * 1024;
 
-    try applyManagedSettingsBundle(allocator, raw, managed_config_path, verify_hash);
-    return true;
+/// Directory holding the control-plane caches: `<zcode_home>/policy/control-plane`.
+/// Caller owns the result.
+pub fn cacheDirFor(allocator: std.mem.Allocator, zcode_home: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ zcode_home, "policy", "control-plane" });
 }
 
-fn applyManagedSettingsBundle(
-    allocator: std.mem.Allocator,
-    raw: []const u8,
-    managed_config_path: []const u8,
-    verify_hash: bool,
-) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidManagedSettingsBundle;
-    defer parsed.deinit();
+/// `<cacheDirFor(zcode_home)>/<kind.cacheFileName()>`. Caller owns the result.
+pub fn cachePathFor(allocator: std.mem.Allocator, zcode_home: []const u8, kind: BundleKind) ![]u8 {
+    return std.fs.path.join(allocator, &.{ zcode_home, "policy", "control-plane", kind.cacheFileName() });
+}
 
-    if (parsed.value != .object) return error.InvalidManagedSettingsBundle;
-    const obj = parsed.value.object;
+/// Decode a pinned ed25519 public key: 32 raw bytes as standard base64 (what
+/// `openssl pkey -pubout -outform DER | tail -c 32 | base64` prints) or as 64
+/// hex digits.
+pub fn decodePublicKey(text: []const u8) ![32]u8 {
+    var out: [32]u8 = undefined;
+    try decodeFixed(&out, std.mem.trim(u8, text, " \t\r\n"));
+    // Reject a key that is not a valid curve point now, at the configuration
+    // boundary, rather than on the first verification.
+    _ = std.crypto.sign.Ed25519.PublicKey.fromBytes(out) catch return error.InvalidBundlePublicKey;
+    return out;
+}
 
-    const settings_val = obj.get("managed_toml") orelse obj.get("settings_toml") orelse obj.get("config_toml") orelse return error.MissingManagedSettingsText;
-    if (settings_val != .string) return error.InvalidManagedSettingsBundle;
-    const settings_text = settings_val.string;
-
-    var digest: ?[]u8 = null;
-    defer if (digest) |d| allocator.free(d);
-
-    if (verify_hash) {
-        const hash_val = obj.get("sha256") orelse return error.MissingManagedSettingsHash;
-        if (hash_val != .string) return error.InvalidManagedSettingsBundle;
-        const expected = std.mem.trim(u8, hash_val.string, " \t\r\n");
-
-        digest = sha256Hex(allocator, settings_text) catch return error.ManagedSettingsHashMismatch;
-        if (!constantTimeHexEqlIgnoreCase(digest.?, expected)) {
-            return error.ManagedSettingsHashMismatch;
-        }
-    } else {
-        digest = try sha256Hex(allocator, settings_text);
+fn decodeFixed(out: []u8, text: []const u8) !void {
+    if (text.len == out.len * 2) {
+        _ = std.fmt.hexToBytes(out, text) catch return error.InvalidBundleEncoding;
+        return;
     }
+    const decoder = std.base64.standard.Decoder;
+    const n = decoder.calcSizeForSlice(text) catch return error.InvalidBundleEncoding;
+    if (n != out.len) return error.InvalidBundleEncoding;
+    decoder.decode(out, text) catch return error.InvalidBundleEncoding;
+}
 
-    const dir = std.fs.path.dirname(managed_config_path) orelse return error.InvalidManagedSettingsPath;
-    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-
-    try writePolicyFileAtomic(allocator, managed_config_path, settings_text);
-
-    const meta_path = try std.fmt.allocPrint(allocator, "{s}.meta.json", .{managed_config_path});
-    defer allocator.free(meta_path);
-    const meta = try std.fmt.allocPrint(
+/// The exact bytes an operator signs. Line-oriented so a shell script can
+/// produce it with `printf` (docs/fleet/sign-control-plane-bundle.sh):
+///
+///     zcode-control-plane-bundle-v1
+///     kind=<policy|managed-settings>
+///     version=<decimal u64>
+///     expires_at=<decimal unix seconds>
+///     sha256=<lowercase hex of the payload>
+///
+/// each line ending in `\n`. Signing the payload's hash rather than the
+/// payload keeps the message small and unambiguous; the kind line stops a
+/// signature for one endpoint being replayed on the other.
+pub fn signingMessage(allocator: std.mem.Allocator, kind: BundleKind, version: u64, expires_at: i64, payload_sha256_hex: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
         allocator,
-        "{f}\n",
-        .{std.json.fmt(.{
-            .schema_version = @as(u8, 1),
-            .fetched_at = clock.nowSeconds(),
-            .sha256 = digest orelse "",
-        }, .{})},
+        "zcode-control-plane-bundle-v1\nkind={s}\nversion={d}\nexpires_at={d}\nsha256={s}\n",
+        .{ kind.label(), version, expires_at, payload_sha256_hex },
     );
-    defer allocator.free(meta);
-    try writePolicyFileAtomic(allocator, meta_path, meta);
+}
+
+/// Check a raw bundle response and extract its payload.
+///
+/// With a pinned key the bundle must carry `version`, `expires_at` and a
+/// `signature` (base64 or hex of the 64-byte ed25519 signature over
+/// `signingMessage`), and must not have expired. Without one, `sha256` is
+/// required when `verify_hash` is set -- the legacy integrity check -- and the
+/// result is `.unsigned`. A `sha256` that is present is always checked.
+pub fn verifyBundle(allocator: std.mem.Allocator, kind: BundleKind, raw: []const u8, settings: Settings) !Bundle {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidControlPlaneBundle;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidControlPlaneBundle;
+    const obj = parsed.value.object;
+
+    const payload_text = blk: {
+        for (kind.payloadKeys()) |key| {
+            if (obj.get(key)) |v| {
+                if (v != .string) return error.InvalidControlPlaneBundle;
+                break :blk v.string;
+            }
+        }
+        return error.MissingBundlePayload;
+    };
+
+    const digest = try sha256Hex(allocator, payload_text);
+    defer allocator.free(digest);
+
+    if (obj.get("sha256")) |hash_val| {
+        if (hash_val != .string) return error.InvalidControlPlaneBundle;
+        // Constant-time, case-insensitive: see `constantTimeHexEqlIgnoreCase`.
+        if (!constantTimeHexEqlIgnoreCase(digest, std.mem.trim(u8, hash_val.string, " \t\r\n"))) {
+            return error.BundleHashMismatch;
+        }
+    } else if (settings.verify_hash and settings.pubkey == null) {
+        return error.MissingBundleHash;
+    }
+
+    const version: ?u64 = if (obj.get("version")) |v| switch (v) {
+        .integer => |i| if (i < 0) return error.InvalidControlPlaneBundle else @as(u64, @intCast(i)),
+        else => return error.InvalidControlPlaneBundle,
+    } else null;
+    const expires_at: ?i64 = if (obj.get("expires_at")) |v| switch (v) {
+        .integer => |i| i,
+        else => return error.InvalidControlPlaneBundle,
+    } else null;
+
+    var authority: Authority = .unsigned;
+    if (settings.pubkey) |key_bytes| {
+        const sig_val = obj.get("signature") orelse return error.MissingBundleSignature;
+        if (sig_val != .string) return error.InvalidControlPlaneBundle;
+        const ver = version orelse return error.MissingBundleVersion;
+        const exp = expires_at orelse return error.MissingBundleExpiry;
+
+        var sig_bytes: [std.crypto.sign.Ed25519.Signature.encoded_length]u8 = undefined;
+        decodeFixed(&sig_bytes, std.mem.trim(u8, sig_val.string, " \t\r\n")) catch return error.BundleSignatureInvalid;
+        const message = try signingMessage(allocator, kind, ver, exp, digest);
+        defer allocator.free(message);
+
+        const public_key = std.crypto.sign.Ed25519.PublicKey.fromBytes(key_bytes) catch return error.InvalidBundlePublicKey;
+        const signature = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes);
+        signature.verify(message, public_key) catch return error.BundleSignatureInvalid;
+
+        if (exp <= settings.now) return error.BundleExpired;
+        authority = .signed;
+    }
+
+    const raw_copy = try allocator.dupe(u8, raw);
+    errdefer allocator.free(raw_copy);
+    return .{
+        .raw = raw_copy,
+        .payload = try allocator.dupe(u8, payload_text),
+        .version = version,
+        .expires_at = expires_at,
+        .authority = authority,
+    };
+}
+
+/// GET the bundle from the control plane. Network, egress and transport
+/// failures all surface as errors; the caller decides what an outage means.
+pub fn fetchBundle(allocator: std.mem.Allocator, kind: BundleKind, settings: Settings) ![]u8 {
+    if (settings.url.len == 0) return error.ControlPlaneUrlMissing;
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}{s}", .{ settings.url, kind.endpointPath() });
+    defer allocator.free(endpoint);
+    try ensureEgressAllowed(allocator, endpoint);
+
+    var headers = std.array_list.Managed([]const u8).init(allocator);
+    defer headers.deinit();
+    defer for (headers.items) |h| allocator.free(h);
+
+    if (settings.token.len > 0) {
+        if (!tokenTransportAllowed(settings.url)) return error.InsecureControlPlaneTokenTransport;
+        try headers.append(try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{settings.token}));
+    }
+
+    const raw = try http_common.callHttp(allocator, .GET, endpoint, headers.items, null, 5_000);
+    if (raw.len > max_bundle_bytes) {
+        allocator.free(raw);
+        return error.ControlPlaneBundleTooLarge;
+    }
+    return raw;
+}
+
+/// Reads and re-verifies the cached bundle. Null when there is no cache.
+pub fn loadCachedBundle(allocator: std.mem.Allocator, kind: BundleKind, settings: Settings, cache_path: []const u8) !?Bundle {
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, cache_path, allocator, .limited(max_bundle_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(raw);
+    return try verifyBundle(allocator, kind, raw, settings);
+}
+
+/// Checks a bundle payload before it is cached (a strict parse of the TOML).
+/// Returning false rejects the bundle and keeps the previous cache.
+pub const PayloadValidator = *const fn (allocator: std.mem.Allocator, payload: []const u8) bool;
+
+pub const SyncOutcome = struct {
+    /// The bundle to apply this run: the fresh one when the sync succeeded,
+    /// otherwise the last cached bundle that still verifies. Null when there
+    /// is neither.
+    bundle: ?Bundle = null,
+    /// True when this run fetched, verified and accepted a new bundle.
+    synced: bool = false,
+    /// True when `bundle` came from the cache because the sync did not succeed.
+    from_cache: bool = false,
+    /// Human-readable description of what went wrong, or null when nothing did.
+    problem: ?[]u8 = null,
+
+    pub fn deinit(self: *SyncOutcome, allocator: std.mem.Allocator) void {
+        if (self.bundle) |*b| b.deinit(allocator);
+        if (self.problem) |p| allocator.free(p);
+        self.* = undefined;
+    }
+
+    fn note(self: *SyncOutcome, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+        const line = std.fmt.allocPrint(allocator, fmt, args) catch return;
+        if (self.problem) |prev| {
+            defer allocator.free(prev);
+            defer allocator.free(line);
+            self.problem = std.fmt.allocPrint(allocator, "{s}; {s}", .{ prev, line }) catch null;
+        } else {
+            self.problem = line;
+        }
+    }
+};
+
+/// Fetch, verify and cache one bundle, falling back to the last cached bundle
+/// that still verifies when anything about the fetch fails.
+///
+/// Never returns a network error: an outage is a `problem`, and the caller
+/// decides whether that is a warning or (with `control_plane_policy_sync_required`)
+/// a refusal to run. Rules:
+///
+///   - a fresh bundle is written to the cache only after it verified and
+///     passed `validator`, so a bad response never replaces a good cache;
+///   - with a pinned key, a fresh bundle whose `version` is below the cached
+///     signed bundle's is a rollback and is refused;
+///   - the cache is re-verified on every load, so an edit to it is noticed:
+///     it stops verifying and is not used.
+pub fn syncBundle(
+    allocator: std.mem.Allocator,
+    kind: BundleKind,
+    settings: Settings,
+    cache_path: []const u8,
+    validator: ?PayloadValidator,
+) SyncOutcome {
+    return syncBundleFrom(allocator, kind, settings, cache_path, validator, fetchBundle(allocator, kind, settings));
+}
+
+/// `syncBundle` with the fetch already done, so the accept/fallback rules are
+/// testable without a server. Takes ownership of a successful `fetched`.
+fn syncBundleFrom(
+    allocator: std.mem.Allocator,
+    kind: BundleKind,
+    settings: Settings,
+    cache_path: []const u8,
+    validator: ?PayloadValidator,
+    fetched: anyerror![]u8,
+) SyncOutcome {
+    var outcome = SyncOutcome{};
+
+    var cached: ?Bundle = loadCachedBundle(allocator, kind, settings, cache_path) catch |err| blk: {
+        outcome.note(allocator, "the cached bundle at {s} was not used ({s})", .{ cache_path, @errorName(err) });
+        break :blk null;
+    };
+
+    const fresh: ?Bundle = blk: {
+        const raw = fetched catch |err| {
+            outcome.note(allocator, "could not fetch {s}{s} ({s})", .{ settings.url, kind.endpointPath(), @errorName(err) });
+            break :blk null;
+        };
+        defer allocator.free(raw);
+        var candidate = verifyBundle(allocator, kind, raw, settings) catch |err| {
+            outcome.note(allocator, "the bundle from {s} was rejected ({s})", .{ settings.url, @errorName(err) });
+            break :blk null;
+        };
+        if (cached) |c| {
+            if (c.authority == .signed and candidate.authority == .signed) {
+                if ((candidate.version orelse 0) < (c.version orelse 0)) {
+                    outcome.note(allocator, "the bundle from {s} is version {d}, older than the cached version {d} (rollback refused)", .{ settings.url, candidate.version orelse 0, c.version orelse 0 });
+                    candidate.deinit(allocator);
+                    break :blk null;
+                }
+            }
+        }
+        if (validator) |v| {
+            if (!v(allocator, candidate.payload)) {
+                outcome.note(allocator, "the bundle from {s} does not parse as a valid {s} file", .{ settings.url, kind.label() });
+                candidate.deinit(allocator);
+                break :blk null;
+            }
+        }
+        writeCacheAtomic(allocator, cache_path, candidate.raw) catch |err| {
+            outcome.note(allocator, "could not write the cache at {s} ({s})", .{ cache_path, @errorName(err) });
+        };
+        break :blk candidate;
+    };
+
+    if (fresh) |f| {
+        if (cached) |*c| c.deinit(allocator);
+        outcome.bundle = f;
+        outcome.synced = true;
+    } else if (cached) |c| {
+        outcome.bundle = c;
+        outcome.from_cache = true;
+    }
+    return outcome;
+}
+
+/// A short status a later reader (`zcode doctor enterprise`) can report
+/// without redoing the sync. Fixed storage: it outlives every allocator in
+/// the run and is written at most once per kind per process.
+pub const SyncReport = struct {
+    attempted: bool = false,
+    synced: bool = false,
+    from_cache: bool = false,
+    have_bundle: bool = false,
+    authority: Authority = .unsigned,
+    version: ?u64 = null,
+    expires_at: ?i64 = null,
+    /// True when sync was turned on by a layer that is not managed config and
+    /// was therefore ignored.
+    ignored_unmanaged: bool = false,
+    problem_buf: [480]u8 = undefined,
+    problem_len: usize = 0,
+
+    pub fn problem(self: *const SyncReport) ?[]const u8 {
+        return if (self.problem_len == 0) null else self.problem_buf[0..self.problem_len];
+    }
+
+    pub fn setProblem(self: *SyncReport, text: []const u8) void {
+        const n = @min(text.len, self.problem_buf.len);
+        @memcpy(self.problem_buf[0..n], text[0..n]);
+        self.problem_len = n;
+    }
+
+    pub fn record(self: *SyncReport, outcome: *const SyncOutcome) void {
+        self.attempted = true;
+        self.synced = outcome.synced;
+        self.from_cache = outcome.from_cache;
+        self.have_bundle = outcome.bundle != null;
+        if (outcome.bundle) |b| {
+            self.authority = b.authority;
+            self.version = b.version;
+            self.expires_at = b.expires_at;
+        }
+        if (outcome.problem) |p| self.setProblem(p);
+    }
+};
+
+pub var policy_report: SyncReport = .{};
+pub var managed_settings_report: SyncReport = .{};
+
+pub fn writeCacheAtomic(allocator: std.mem.Allocator, cache_path: []const u8, bytes: []const u8) !void {
+    const dir = std.fs.path.dirname(cache_path) orelse return error.InvalidPolicyPath;
+    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    // Atomic write: a SIGINT/crash between createFile (which truncates to 0
+    // bytes) and writeAll would discard the verified bundle we just accepted.
+    // Same discipline as src/core/keychain.zig and src/core/logger.zig.
+    try writePolicyFileAtomic(allocator, cache_path, bytes);
 }
 
 fn writePolicyFileAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
@@ -431,25 +702,25 @@ test "control plane egress gate denies SSRF targets and allows https" {
     try ensureEgressAllowed(testing.allocator, "http://127.0.0.1:8080/v1/policy/bundle");
 }
 
-test "syncPolicyBundle refuses an SSRF control-plane URL before fetching" {
+test "syncBundle refuses an SSRF control-plane URL before fetching and writes nothing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const dir_path = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir_path);
-    const policy_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "policy.toml" });
-    defer testing.allocator.free(policy_path);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "policy-bundle.json" });
+    defer testing.allocator.free(cache_path);
 
-    try testing.expectError(
-        error.ControlPlaneEgressDenied,
-        syncPolicyBundle(testing.allocator, "http://169.254.169.254", "", policy_path, true),
-    );
-    try testing.expectError(
-        error.ControlPlaneEgressDenied,
-        syncManagedSettings(testing.allocator, "http://localhost.evil.com", "", policy_path, true),
-    );
+    for ([_][]const u8{ "http://169.254.169.254", "http://localhost.evil.com" }) |url| {
+        try testing.expectError(error.ControlPlaneEgressDenied, fetchBundle(testing.allocator, .policy, .{ .url = url, .token = "", .verify_hash = true, .now = 0 }));
+        var outcome = syncBundle(testing.allocator, .managed_settings, .{ .url = url, .token = "", .verify_hash = true, .now = 0 }, cache_path, null);
+        defer outcome.deinit(testing.allocator);
+        try testing.expect(outcome.bundle == null);
+        try testing.expect(!outcome.synced);
+        try testing.expect(std.mem.indexOf(u8, outcome.problem.?, "ControlPlaneEgressDenied") != null);
+    }
     // Nothing was written: the bundle never reached the filesystem.
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, policy_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, cache_path, .{}));
 }
 
 test "sha256 hex helper stable" {
@@ -467,34 +738,181 @@ test "constantTimeHexEqlIgnoreCase handles case and mismatch" {
     try testing.expect(constantTimeHexEqlIgnoreCase("", ""));
 }
 
-test "applyManagedSettingsBundle verifies hash and writes metadata" {
+const TestKey = struct {
+    kp: std.crypto.sign.Ed25519.KeyPair,
+
+    fn init(seed_byte: u8) !TestKey {
+        return .{ .kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(seed_byte)) };
+    }
+
+    fn pub_bytes(self: TestKey) [32]u8 {
+        return self.kp.public_key.toBytes();
+    }
+
+    /// A bundle JSON for `kind`, signed over `signed_payload` (normally the
+    /// same as `payload`; a test passes a different one to forge).
+    fn bundle(self: TestKey, kind: BundleKind, payload: []const u8, signed_payload: []const u8, version: u64, expires_at: i64) ![]u8 {
+        const a = testing.allocator;
+        const digest = try sha256Hex(a, signed_payload);
+        defer a.free(digest);
+        const msg = try signingMessage(a, kind, version, expires_at, digest);
+        defer a.free(msg);
+        const sig = try self.kp.sign(msg, null);
+        var b64: [88]u8 = undefined;
+        const sig_b64 = std.base64.standard.Encoder.encode(&b64, &sig.toBytes());
+        const self_hash = try sha256Hex(a, payload);
+        defer a.free(self_hash);
+        return switch (kind) {
+            .policy => std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .policy_toml = payload, .sha256 = self_hash, .version = version, .expires_at = expires_at, .signature = sig_b64 }, .{})}),
+            .managed_settings => std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .managed_toml = payload, .sha256 = self_hash, .version = version, .expires_at = expires_at, .signature = sig_b64 }, .{})}),
+        };
+    }
+};
+
+test "a signed bundle verifies against the pinned key and gets managed authority" {
+    const key = try TestKey.init(7);
+    const raw = try key.bundle(.policy, "blocked_tool = \"WebFetch\"\n", "blocked_tool = \"WebFetch\"\n", 3, 2_000);
+    defer testing.allocator.free(raw);
+
+    var b = try verifyBundle(testing.allocator, .policy, raw, .{ .url = "", .token = "", .verify_hash = true, .pubkey = key.pub_bytes(), .now = 1_000 });
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(Authority.signed, b.authority);
+    try testing.expectEqual(@as(?u64, 3), b.version);
+    try testing.expectEqualStrings("blocked_tool = \"WebFetch\"\n", b.payload);
+
+    // Without a pinned key the same bundle is only integrity-checked.
+    var u = try verifyBundle(testing.allocator, .policy, raw, .{ .url = "", .token = "", .verify_hash = true, .now = 1_000 });
+    defer u.deinit(testing.allocator);
+    try testing.expectEqual(Authority.unsigned, u.authority);
+}
+
+test "NET-12: a bundle whose self-hash matches but whose signature is bad is rejected" {
+    // The old check compared sha256(payload) with a `sha256` field taken from
+    // the same response, so anyone who could write the response could also
+    // write a matching hash. A forged payload with a correct self-hash must
+    // now fail on the signature.
+    const key = try TestKey.init(7);
+    const evil = "block_destructive_shell = false\n";
+    const raw = try key.bundle(.policy, evil, "blocked_tool = \"WebFetch\"\n", 3, 2_000);
+    defer testing.allocator.free(raw);
+    const settings: Settings = .{ .url = "", .token = "", .verify_hash = true, .pubkey = key.pub_bytes(), .now = 1_000 };
+    try testing.expectError(error.BundleSignatureInvalid, verifyBundle(testing.allocator, .policy, raw, settings));
+
+    // A different key's signature is rejected too.
+    const other = try TestKey.init(9);
+    const raw_other = try other.bundle(.policy, evil, evil, 3, 2_000);
+    defer testing.allocator.free(raw_other);
+    try testing.expectError(error.BundleSignatureInvalid, verifyBundle(testing.allocator, .policy, raw_other, settings));
+
+    // A policy signature cannot be replayed as managed settings.
+    const raw_policy = try key.bundle(.policy, evil, evil, 3, 2_000);
+    defer testing.allocator.free(raw_policy);
+    const as_managed = try std.mem.replaceOwned(u8, testing.allocator, raw_policy, "\"policy_toml\"", "\"managed_toml\"");
+    defer testing.allocator.free(as_managed);
+    try testing.expectError(error.BundleSignatureInvalid, verifyBundle(testing.allocator, .managed_settings, as_managed, settings));
+
+    // With a key pinned, an unsigned bundle is not acceptable at all.
+    const digest = try sha256Hex(testing.allocator, evil);
+    defer testing.allocator.free(digest);
+    const unsigned = try std.fmt.allocPrint(testing.allocator, "{f}", .{std.json.fmt(.{ .policy_toml = evil, .sha256 = digest }, .{})});
+    defer testing.allocator.free(unsigned);
+    try testing.expectError(error.MissingBundleSignature, verifyBundle(testing.allocator, .policy, unsigned, settings));
+}
+
+test "a signed bundle past expires_at is refused" {
+    const key = try TestKey.init(7);
+    const raw = try key.bundle(.managed_settings, "approval_mode = \"strict\"\n", "approval_mode = \"strict\"\n", 1, 1_000);
+    defer testing.allocator.free(raw);
+    try testing.expectError(error.BundleExpired, verifyBundle(testing.allocator, .managed_settings, raw, .{ .url = "", .token = "", .verify_hash = true, .pubkey = key.pub_bytes(), .now = 1_000 }));
+}
+
+test "an unsigned bundle still needs its sha256 when verify_hash is on" {
+    const raw = "{\"policy_toml\":\"blocked_tool = \\\"WebFetch\\\"\\n\"}";
+    try testing.expectError(error.MissingBundleHash, verifyBundle(testing.allocator, .policy, raw, .{ .url = "", .token = "", .verify_hash = true, .now = 0 }));
+    var b = try verifyBundle(testing.allocator, .policy, raw, .{ .url = "", .token = "", .verify_hash = false, .now = 0 });
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(Authority.unsigned, b.authority);
+    const bad = "{\"policy_toml\":\"x = 1\\n\",\"sha256\":\"00\"}";
+    try testing.expectError(error.BundleHashMismatch, verifyBundle(testing.allocator, .policy, bad, .{ .url = "", .token = "", .verify_hash = false, .now = 0 }));
+}
+
+test "decodePublicKey takes base64 or hex and rejects anything else" {
+    const key = try TestKey.init(7);
+    const bytes = key.pub_bytes();
+    var b64: [44]u8 = undefined;
+    const as_b64 = std.base64.standard.Encoder.encode(&b64, &bytes);
+    try testing.expectEqualSlices(u8, &bytes, &(try decodePublicKey(as_b64)));
+    const as_hex = std.fmt.bytesToHex(bytes, .lower);
+    try testing.expectEqualSlices(u8, &bytes, &(try decodePublicKey(&as_hex)));
+    try testing.expectError(error.InvalidBundleEncoding, decodePublicKey("not a key"));
+    try testing.expectError(error.InvalidBundleEncoding, decodePublicKey(as_b64[0..40]));
+}
+
+test "NET-10: an unreachable control plane falls back to the last verified bundle" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-
     const dir_path = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir_path);
-    const managed_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "managed.toml" });
-    defer testing.allocator.free(managed_path);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "cp", "policy-bundle.json" });
+    defer testing.allocator.free(cache_path);
 
-    const body = "default_provider = \"openai\"\n";
-    const digest = try sha256Hex(testing.allocator, body);
-    defer testing.allocator.free(digest);
-    const bundle = try std.fmt.allocPrint(
-        testing.allocator,
-        "{{\"managed_toml\":\"default_provider = \\\"openai\\\"\\n\",\"sha256\":\"{s}\"}}",
-        .{digest},
-    );
-    defer testing.allocator.free(bundle);
+    const key = try TestKey.init(7);
+    const settings: Settings = .{ .url = "https://cp.example", .token = "", .verify_hash = true, .pubkey = key.pub_bytes(), .now = 1_000 };
 
-    try applyManagedSettingsBundle(testing.allocator, bundle, managed_path, true);
+    // First run: the fetch succeeds and the bundle is cached.
+    const v2 = try key.bundle(.policy, "blocked_tool = \"WebFetch\"\n", "blocked_tool = \"WebFetch\"\n", 2, 5_000);
+    {
+        var outcome = syncBundleFrom(testing.allocator, .policy, settings, cache_path, null, v2);
+        defer outcome.deinit(testing.allocator);
+        try testing.expect(outcome.synced);
+        try testing.expect(outcome.problem == null);
+        try testing.expectEqual(@as(?u64, 2), outcome.bundle.?.version);
+    }
 
-    const loaded = try std.Io.Dir.cwd().readFileAlloc(rt.io, managed_path, testing.allocator, .limited(1024));
-    defer testing.allocator.free(loaded);
-    try testing.expectEqualStrings(body, loaded);
+    // Second run: the control plane is down. The run gets the cached bundle and
+    // a problem to warn about, instead of an error that stops zcode.
+    {
+        var outcome = syncBundleFrom(testing.allocator, .policy, settings, cache_path, null, error.ConnectionRefused);
+        defer outcome.deinit(testing.allocator);
+        try testing.expect(!outcome.synced);
+        try testing.expect(outcome.from_cache);
+        try testing.expectEqual(@as(?u64, 2), outcome.bundle.?.version);
+        try testing.expect(std.mem.indexOf(u8, outcome.problem.?, "ConnectionRefused") != null);
+    }
 
-    const meta_path = try std.fmt.allocPrint(testing.allocator, "{s}.meta.json", .{managed_path});
-    defer testing.allocator.free(meta_path);
-    const meta = try std.Io.Dir.cwd().readFileAlloc(rt.io, meta_path, testing.allocator, .limited(1024));
-    defer testing.allocator.free(meta);
-    try testing.expect(std.mem.indexOf(u8, meta, digest) != null);
+    // A replayed older signed bundle is a rollback: refused, cache kept.
+    {
+        const v1 = try key.bundle(.policy, "", "", 1, 5_000);
+        var outcome = syncBundleFrom(testing.allocator, .policy, settings, cache_path, null, v1);
+        defer outcome.deinit(testing.allocator);
+        try testing.expect(!outcome.synced);
+        try testing.expectEqual(@as(?u64, 2), outcome.bundle.?.version);
+        try testing.expect(std.mem.indexOf(u8, outcome.problem.?, "rollback") != null);
+    }
+
+    // A payload the validator refuses never replaces the cache.
+    {
+        const v3 = try key.bundle(.policy, "nonsense\n", "nonsense\n", 3, 5_000);
+        const refuse = struct {
+            fn f(_: std.mem.Allocator, _: []const u8) bool {
+                return false;
+            }
+        }.f;
+        var outcome = syncBundleFrom(testing.allocator, .policy, settings, cache_path, refuse, v3);
+        defer outcome.deinit(testing.allocator);
+        try testing.expectEqual(@as(?u64, 2), outcome.bundle.?.version);
+    }
+
+    // Editing the cache is noticed: it stops verifying and is not used.
+    {
+        const cached = try std.Io.Dir.cwd().readFileAlloc(rt.io, cache_path, testing.allocator, .limited(max_bundle_bytes));
+        defer testing.allocator.free(cached);
+        const edited = try std.mem.replaceOwned(u8, testing.allocator, cached, "WebFetch", "WebSerch");
+        defer testing.allocator.free(edited);
+        try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = cache_path, .data = edited });
+        var outcome = syncBundleFrom(testing.allocator, .policy, settings, cache_path, null, error.ConnectionRefused);
+        defer outcome.deinit(testing.allocator);
+        try testing.expect(outcome.bundle == null);
+        try testing.expect(std.mem.indexOf(u8, outcome.problem.?, "was not used") != null);
+    }
 }

@@ -9,6 +9,7 @@ const plugin_settings = @import("plugin_settings.zig");
 const hook_event = @import("hook_event.zig");
 const plugin_deps = @import("plugin_deps.zig");
 const plugin_policy = @import("plugin_policy.zig");
+const security = @import("security.zig");
 const plugin_version = @import("plugin_version.zig");
 const lsp_config = @import("lsp/config.zig");
 const bare_mode = @import("bare_mode.zig");
@@ -1034,22 +1035,49 @@ fn parseManifestFile(
         null;
     defer if (legacy_id) |lid| allocator.free(lid);
 
+    // Where the plugin came from, as recorded when zcode installed it (NET-11).
+    // A `--plugin-dir` plugin's source is its directory. Null when nothing was
+    // recorded (copied in by hand, installed by another tool, shipped inside a
+    // checkout).
+    var record = readInstallRecord(allocator, root_path);
+    defer record.deinit(allocator);
+    const recorded_source: ?[]const u8 = if (origin == .inline_dir) root_path else record.source;
+    const catalog_id: ?[]u8 = if (record.catalog) |c|
+        (plugin_settings.pluginId(allocator, name, c) catch null)
+    else
+        null;
+    defer if (catalog_id) |c| allocator.free(c);
+
     // Built in a named local rather than as `&.{ id, lid }` inside an `if`
     // arm: the lifetime of a pointer to a literal is its enclosing BLOCK, so
     // an address taken in a branch and used after it would dangle.
-    var policy_id_buf: [2][]const u8 = .{ id, id };
+    var policy_id_buf: [3][]const u8 = .{ id, id, id };
     var policy_id_count: usize = 1;
     if (legacy_id) |lid| {
-        policy_id_buf[1] = lid;
-        policy_id_count = 2;
+        policy_id_buf[policy_id_count] = lid;
+        policy_id_count += 1;
+    }
+    // `name@<catalog>` as well, so an administrator can block one catalog's
+    // copy of a name without touching another's.
+    if (catalog_id) |cid| {
+        policy_id_buf[policy_id_count] = cid;
+        policy_id_count += 1;
     }
     const policy_ids: []const []const u8 = policy_id_buf[0..policy_id_count];
+
+    // Managed source policy (`plugin_marketplace_*`): enforced for plugins that
+    // were installed before it was set, and for `--plugin-dir`, not only at the
+    // next install. A plugin whose source is unknown does not pass an
+    // allowlist.
+    const source_allowed = security.pluginSourceAllowed(allocator, recorded_source);
+    if (!source_allowed) noteSourceRefused(name, recorded_source);
 
     // Org policy (plugins-07) is the strongest authority: a force-disabled
     // plugin (`policySettings.enabledPlugins[id] === false`) is `enabled == false`
     // regardless of the user/workspace `enabledPlugins` map or trust. A policy
-    // read failure degrades to "no policy" so a broken admin file cannot brick
-    // `plugins list`.
+    // file that is deployed but unusable disables EVERY plugin (fail closed,
+    // NET-22) while `plugins list` keeps working; `plugin_policy.readPolicy`
+    // names the file once on stderr.
     //
     // `enabled` is the ONLY gate on everything a plugin contributes that
     // executes -- its manifest `hooks` matchers, its `hooks/hooks.json`, its
@@ -1057,7 +1085,7 @@ fn parseManifestFile(
     // plugin (one that ships inside the checkout) `trust_default` is a CEILING
     // inside `effectiveEnabled`, not a default: a committed `enabledPlugins`
     // entry may only disable it. See `plugin_settings.workspaceTrustIsACeiling`.
-    const effective_enabled = if (plugin_policy.isAnyBlockedByPolicy(allocator, policy_ids) catch false)
+    const effective_enabled = if (!source_allowed or (plugin_policy.isAnyBlockedByPolicy(allocator, policy_ids) catch true))
         false
     else
         try plugin_settings.effectiveEnabledWithLegacyId(allocator, cwd, id, legacy_id, scope, trust_default);
@@ -1958,6 +1986,40 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = obj.get(key) orelse return null;
     if (value != .string) return null;
     return value.string;
+}
+
+/// The provenance `marketplace.installEntryFiles` writes into an installed
+/// plugin (`marketplace.install_record_name`). Best-effort: a missing or
+/// unreadable record is "unknown source".
+const InstallRecord = struct {
+    source: ?[]u8 = null,
+    catalog: ?[]u8 = null,
+
+    fn deinit(self: *InstallRecord, allocator: std.mem.Allocator) void {
+        if (self.source) |v| allocator.free(v);
+        if (self.catalog) |v| allocator.free(v);
+    }
+};
+
+fn readInstallRecord(allocator: std.mem.Allocator, root_path: []const u8) InstallRecord {
+    const path = std.fs.path.join(allocator, &.{ root_path, @import("marketplace.zig").install_record_name }) catch return .{};
+    defer allocator.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024)) catch return .{};
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    var out: InstallRecord = .{};
+    if (getString(parsed.value.object, "source")) |v| out.source = allocator.dupe(u8, v) catch null;
+    if (getString(parsed.value.object, "catalog")) |v| out.catalog = allocator.dupe(u8, v) catch null;
+    return out;
+}
+
+fn noteSourceRefused(name: []const u8, source: ?[]const u8) void {
+    std_io.stderrWriter().print(
+        "plugins: '{s}' is disabled: its source ({s}) is not allowed by the managed plugin source policy (plugin_marketplace_allowlist / _blocklist / _managed_only).\n",
+        .{ name, source orelse "not recorded" },
+    ) catch {};
 }
 
 fn fileExists(path: []const u8) bool {
@@ -3223,4 +3285,108 @@ test "bench-r10-r2: stampPluginContributedServers consumes an empty input" {
     const stamped = try stampPluginContributedServers(allocator, &.{}, "demo");
     defer mcp_config.freeServerConfigs(allocator, stamped);
     try testing.expectEqual(@as(usize, 0), stamped.len);
+}
+
+test "NET-11: the managed source policy also governs installed plugins and --plugin-dir" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    // Installed by hand (no install record), and installed by zcode from the
+    // approved registry (record says so).
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/handmade");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/plugins/handmade/plugin.json", .data = "{\"name\":\"handmade\"}" });
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/approved");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/plugins/approved/plugin.json", .data = "{\"name\":\"approved\"}" });
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/approved/" ++ @import("marketplace.zig").install_record_name,
+        .data = "{\"source\":\"https://plugins.corp.example/approved.tgz\",\"catalog\":\"corp\"}",
+    });
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{ .sub_path = "plugin.json", .data = "{\"name\":\"sideloaded\"}" });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+    defer security.configureManagedSourcePolicy("", "", false) catch {};
+
+    const Expect = struct { handmade: bool, approved: bool, sideloaded: bool };
+    const check = struct {
+        fn f(a: std.mem.Allocator, c: []const u8, want: Expect) !void {
+            const loaded = try list(a, c);
+            defer freeList(a, loaded);
+            var seen: usize = 0;
+            for (loaded) |p| {
+                if (std.mem.eql(u8, p.name, "handmade")) {
+                    try testing.expectEqual(want.handmade, p.enabled);
+                    seen += 1;
+                } else if (std.mem.eql(u8, p.name, "approved")) {
+                    try testing.expectEqual(want.approved, p.enabled);
+                    seen += 1;
+                } else if (std.mem.eql(u8, p.name, "sideloaded")) {
+                    try testing.expectEqual(want.sideloaded, p.enabled);
+                    seen += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, 3), seen);
+        }
+    }.f;
+
+    // No managed policy: everything loads as before.
+    try check(allocator, cwd, .{ .handmade = true, .approved = true, .sideloaded = true });
+    // Registry-only: the hand-copied plugin and the sideloaded directory are
+    // off; the one installed from the approved registry stays on.
+    try security.configureManagedSourcePolicy("https://plugins.corp.example", "", true);
+    try check(allocator, cwd, .{ .handmade = false, .approved = true, .sideloaded = false });
+    // An approved local directory lets that --plugin-dir through.
+    const both = try std.fmt.allocPrint(allocator, "https://plugins.corp.example,{s}", .{plug_dir});
+    defer allocator.free(both);
+    try security.configureManagedSourcePolicy(both, "", true);
+    try check(allocator, cwd, .{ .handmade = false, .approved = true, .sideloaded = true });
+}
+
+test "NET-22: a broken managed plugin policy loads every plugin disabled" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/corp-lint");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/plugins/corp-lint/plugin.json", .data = "{\"name\":\"corp-lint\"}" });
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var managed_tmp = testing.tmpDir(.{});
+    defer managed_tmp.cleanup();
+    try managed_tmp.dir.writeFile(rt.io, .{ .sub_path = "policy_plugins.json", .data = "{\"enabledPlugins\":{\"other@local\":false,}}" });
+    const managed_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &managed_tmp);
+    defer allocator.free(managed_dir);
+    const managed_cfg = try std.fs.path.join(allocator, &.{ managed_dir, "managed.toml" });
+    defer allocator.free(managed_cfg);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_cfg);
+
+    const loaded = try list(allocator, cwd);
+    defer freeList(allocator, loaded);
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expect(!loaded[0].enabled);
 }

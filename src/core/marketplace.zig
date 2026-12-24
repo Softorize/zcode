@@ -53,8 +53,22 @@ pub const Entry = struct {
     /// sets this is eligible for background autoupdate; defaults false so a
     /// catalog must grant zcode permission before it updates the user's plugin.
     auto_update: bool = false,
+    /// Which catalog listed the entry: `user` (`~/.zcode/marketplace.json`),
+    /// `workspace` (`<cwd>/.zcode/marketplace.json`, trusted repos only) or the
+    /// name of a registry source. `name@catalog` selects an entry when two
+    /// catalogs list the same name.
+    catalog: ?[]u8 = null,
+    /// Directory of a local catalog file; a local source inside it is vouched
+    /// for by the catalog itself. Null for a remote catalog.
+    catalog_dir: ?[]u8 = null,
+
+    pub fn catalogName(self: *const Entry) []const u8 {
+        return self.catalog orelse scopeName(self.scope);
+    }
 
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
+        if (self.catalog) |value| allocator.free(value);
+        if (self.catalog_dir) |value| allocator.free(value);
         allocator.free(self.name);
         allocator.free(self.description);
         allocator.free(self.source);
@@ -128,10 +142,18 @@ fn appendRegistrySource(
 const SourceResolver = struct {
     base_dir: ?[]u8 = null,
     base_url: ?[]u8 = null,
+    /// `Entry.catalog` for the rows this resolver produces; null = the scope
+    /// name.
+    catalog_label: ?[]u8 = null,
+    /// Whether `base_dir` is the directory of the catalog file itself (a user
+    /// or workspace catalog), so a source inside it is vouched for by the
+    /// catalog. False for a registered local catalog.
+    vouches_for_base_dir: bool = false,
 
     fn deinit(self: *SourceResolver, allocator: std.mem.Allocator) void {
         if (self.base_dir) |value| allocator.free(value);
         if (self.base_url) |value| allocator.free(value);
+        if (self.catalog_label) |value| allocator.free(value);
     }
 };
 
@@ -151,9 +173,25 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8, filter: ?EntryKind) !
         try appendCatalogEntriesFromPath(allocator, &out, path, .user, filter);
     } else |_| {}
 
+    // NET-03: `<cwd>/.zcode/marketplace.json` ships inside the checkout. Until
+    // the user trusts the repository it is not a catalog at all -- otherwise a
+    // clone could list a `corp-lint` of its own and have a routine
+    // `plugins install corp-lint` run the repo's code in every later session.
     const workspace_path = try paths.workspacePathAlloc(allocator, cwd, "marketplace.json");
     defer allocator.free(workspace_path);
-    try appendCatalogEntriesFromPath(allocator, &out, workspace_path, .workspace, filter);
+    const same_as_user = if (userCatalogPath(allocator)) |user_path| blk: {
+        defer allocator.free(user_path);
+        break :blk std.mem.eql(u8, user_path, workspace_path);
+    } else |_| false;
+    // Run from the home directory, `<cwd>/.zcode/marketplace.json` IS the
+    // user catalog, already read above.
+    if (!same_as_user and fileExists(workspace_path)) {
+        if (workspaceCatalogTrusted(allocator, cwd)) {
+            try appendCatalogEntriesFromPath(allocator, &out, workspace_path, .workspace, filter);
+        } else {
+            noteIgnoredWorkspaceCatalog(workspace_path);
+        }
+    }
 
     const sources = try loadRegistrySourcesWithExtras(allocator);
     defer freeRegistrySources(allocator, sources);
@@ -164,6 +202,10 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8, filter: ?EntryKind) !
 
         var resolver = try resolverForCatalogSource(allocator, source.url);
         defer resolver.deinit(allocator);
+        // A local registry source keeps its own directory as the base, but it
+        // is a registered catalog, not one the entry sits beside: its local
+        // sources go through the source policy like any other path.
+        resolver.catalog_label = try allocator.dupe(u8, source.name);
         try appendCatalogEntriesFromPathWithResolver(
             allocator,
             &out,
@@ -176,6 +218,24 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8, filter: ?EntryKind) !
     }
 
     return out.toOwnedSlice();
+}
+
+fn workspaceCatalogTrusted(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    if (@import("restricted_mode.zig").skipsWorkspaceExtensions()) return false;
+    var st = @import("trust.zig").status(allocator, cwd) catch return false;
+    defer st.deinit(allocator);
+    return st.trusted;
+}
+
+var ignored_workspace_catalog_noted: bool = false;
+
+fn noteIgnoredWorkspaceCatalog(path: []const u8) void {
+    if (ignored_workspace_catalog_noted) return;
+    ignored_workspace_catalog_noted = true;
+    std_io.stderrWriter().print(
+        "marketplace: ignoring {s}: this workspace is not trusted, so its catalog is not used. Run `zcode trust allow` to use it (its plugins then install into this workspace only).\n",
+        .{path},
+    ) catch {};
 }
 
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8, filter: ?EntryKind) ![]u8 {
@@ -191,8 +251,9 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8, filter: ?EntryK
 
     try out.writer().writeAll("marketplace:\n");
     for (entries) |entry| {
-        try out.writer().print("- {s} [{s}] ({s}) source={s}{s}{s}\n", .{
+        try out.writer().print("- {s}@{s} [{s}] ({s}) source={s}{s}{s}\n", .{
             entry.name,
+            entry.catalogName(),
             kindName(entry.kind),
             scopeName(entry.scope),
             entry.source,
@@ -224,22 +285,23 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKi
     );
 }
 
-pub fn install(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, name: []const u8) ![]u8 {
+pub fn install(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, spec: []const u8) ![]u8 {
+    const ref = EntryRef.parse(spec);
+    const name = ref.name;
     // Org policy gate (plugins-07): a plugin force-disabled by managed settings
     // (`policySettings.enabledPlugins[id] === false`) cannot be installed at any
     // scope. Checked FIRST, before resolving the catalog entry or any side
     // effect. Commands have no policy concept. zcode catalogs are `@local`, so
-    // the policy id is `name@local`.
-    if (kind == .plugin) {
-        const policy_id = try plugin_settings.pluginId(allocator, name, null);
-        defer allocator.free(policy_id);
-        if (plugin_policy.isBlockedByPolicy(allocator, policy_id) catch false) {
-            return error.PluginBlockedByPolicy;
-        }
-    }
+    // the policy id is `name@local`; `name@<catalog>` is checked too.
+    //
+    // A policy file that is present but unreadable or malformed blocks every
+    // install (NET-22): a typo in the administrator's block-list must not be
+    // the thing that lets a blocked plugin in.
+    if (kind == .plugin) try ensureInstallAllowedByPolicy(allocator, name, ref.catalog);
 
-    var entry = try findEntry(allocator, cwd, kind, name);
+    var entry = try findEntryRef(allocator, cwd, kind, ref);
     defer entry.deinit(allocator);
+    if (kind == .plugin and entry.catalog != null) try ensureInstallAllowedByPolicy(allocator, name, entry.catalog);
 
     // Trust disclaimer (plugins-06): print the warning to stderr before any
     // install side effect. Plugin-only (commands are static markdown). Emitted at
@@ -253,10 +315,10 @@ pub fn install(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, n
     // have no dependency concept, so this is plugin-only.
     var dep_count: usize = 0;
     if (kind == .plugin and entry.dependencies.len > 0) {
-        dep_count = try installDependencyClosure(allocator, cwd, name);
+        dep_count = try installDependencyClosure(allocator, cwd, &entry);
     }
 
-    const destination = try installEntryFiles(allocator, entry, kind);
+    const destination = try installEntryFiles(allocator, cwd, entry, kind);
     defer allocator.free(destination);
 
     const suffix = try plugin_deps.formatDependencyCountSuffix(allocator, dep_count);
@@ -265,33 +327,171 @@ pub fn install(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, n
     return std.fmt.allocPrint(allocator, "installed {s} {s} -> {s}{s}", .{ kindName(kind), name, destination, suffix });
 }
 
-/// Copy a resolved catalog entry's files into the install root (no dependency
-/// resolution). The dependency-closure walk uses this for each member so it does
-/// not recurse back into `install` (which would re-resolve and loop). Returns the
-/// install destination path; caller owns it.
-fn installEntryFiles(allocator: std.mem.Allocator, entry: Entry, kind: EntryKind) ![]u8 {
-    return if (isRemoteHttpUrl(entry.source))
-        switch (kind) {
-            .plugin => installRemotePlugin(allocator, entry),
-            .command => installRemoteCommand(allocator, entry),
-        }
-    else switch (kind) {
-        .plugin => installPlugin(allocator, entry),
-        .command => installCommand(allocator, entry),
+fn ensureInstallAllowedByPolicy(allocator: std.mem.Allocator, name: []const u8, catalog: ?[]const u8) !void {
+    const policy_id = try plugin_settings.pluginId(allocator, name, null);
+    defer allocator.free(policy_id);
+    var ids_buf: [2][]const u8 = .{ policy_id, policy_id };
+    var n: usize = 1;
+    var catalog_id: ?[]u8 = null;
+    defer if (catalog_id) |c| allocator.free(c);
+    if (catalog) |c| {
+        catalog_id = try plugin_settings.pluginId(allocator, name, c);
+        ids_buf[1] = catalog_id.?;
+        n = 2;
+    }
+    const blocked = plugin_policy.isAnyBlockedByPolicy(allocator, ids_buf[0..n]) catch |err| switch (err) {
+        error.PluginPolicyInvalid => return error.PluginPolicyInvalid,
+        else => return err,
+    };
+    if (blocked) return error.PluginBlockedByPolicy;
+}
+
+/// Where an entry installs: a trusted workspace catalog's entries go into that
+/// workspace (`<cwd>/.zcode/plugins`, `<cwd>/.zcode/commands`) and never into
+/// the user's own roots, which every other directory shares. User and remote
+/// catalogs install at user scope. Caller owns the result.
+pub fn installRootFor(allocator: std.mem.Allocator, cwd: []const u8, entry: Entry, kind: EntryKind) ![]u8 {
+    return switch (entry.scope) {
+        .workspace => paths.workspacePathAlloc(allocator, cwd, switch (kind) {
+            .plugin => "plugins",
+            .command => "commands",
+        }),
+        .user, .remote => switch (kind) {
+            .plugin => userPluginsRoot(allocator),
+            .command => userCommandsRoot(allocator),
+        },
     };
 }
 
-/// Resolve and install the transitive dependency closure of `root_name`
-/// (plugins-05). Catalog entries are keyed by bare name; the resolver works in
-/// `name@marketplace` id space, so we snapshot the plugin catalog into a lookup
-/// keyed on `name@local` (the id locally-discovered plugins carry) and treat
+/// Copy a resolved catalog entry's files into its install root (no dependency
+/// resolution). The dependency-closure walk uses this for each member so it does
+/// not recurse back into `install` (which would re-resolve and loop). Returns the
+/// install destination path; caller owns it.
+///
+/// Every source kind passes the source policy and an integrity check before a
+/// byte is copied (NET-03):
+///   - remote URLs and local archives (`.tar.gz`/`.tgz`) need `source_sha256`
+///     and are unpacked by `extractPluginArchive`;
+///   - a local directory or `.md` file inside the catalog's own directory is
+///     vouched for by that catalog; anywhere else it must match the source
+///     allow-list like a URL would;
+///   - under a managed allow-list every entry must be hash-pinned, so a bare
+///     directory is refused (ship it as a pinned `.tar.gz`).
+fn installEntryFiles(allocator: std.mem.Allocator, cwd: []const u8, entry: Entry, kind: EntryKind) ![]u8 {
+    try ensureEntrySourceAllowed(allocator, entry, kind);
+    const root = try installRootFor(allocator, cwd, entry, kind);
+    defer allocator.free(root);
+    const destination = if (isRemoteHttpUrl(entry.source) or isArchiveSource(entry))
+        switch (kind) {
+            .plugin => try installArchivePlugin(allocator, entry, root),
+            .command => try installRemoteCommand(allocator, entry, root),
+        }
+    else switch (kind) {
+        .plugin => try installPluginToRoot(allocator, entry, root),
+        .command => blk: {
+            if (entry.source_sha256) |pin| try verifyFileSha256(allocator, entry.source, pin);
+            break :blk try installCommandToRoot(allocator, entry, root);
+        },
+    };
+    errdefer allocator.free(destination);
+    if (kind == .plugin) try writeInstallRecord(allocator, destination, entry);
+    return destination;
+}
+
+fn isArchiveSource(entry: Entry) bool {
+    if (entry.package_format) |f| return std.mem.eql(u8, f, "tar.gz") or std.mem.eql(u8, f, "tgz");
+    return inferPackageFormat(entry.source) != null;
+}
+
+fn ensureEntrySourceAllowed(allocator: std.mem.Allocator, entry: Entry, kind: EntryKind) !void {
+    const remote = isRemoteHttpUrl(entry.source);
+    const archive = isArchiveSource(entry);
+
+    // 1. Source policy: where the bytes come from.
+    const vouched = !remote and !security.managedSourceAllowlistActive() and !security.userSourceAllowlistActive(allocator) and
+        entry.catalog_dir != null and pathWithinDir(entry.source, entry.catalog_dir.?);
+    if (vouched) {
+        // Inside the catalog's own directory: the catalog vouches for it, but
+        // a block prefix still applies.
+        security.ensureMarketplaceSourceNotBlocked(allocator, entry.source) catch |err| return reportSourceDenied(err, entry, kind);
+    } else {
+        security.ensureMarketplaceSourceAllowed(allocator, entry.source) catch |err| return reportSourceDenied(err, entry, kind);
+    }
+
+    // 2. Integrity: what the bytes are.
+    const pinned_required = remote or archive or security.managedSourceAllowlistActive();
+    if (pinned_required and entry.source_sha256 == null) {
+        std_io.stderrWriter().print(
+            "error: marketplace: {s} '{s}' from catalog '{s}' has no source_sha256, and {s} must be hash-pinned.\n  - Ask the catalog's owner to publish a source_sha256 (a local plugin directory must be shipped as a .tar.gz to carry one).\n",
+            .{ kindName(kind), entry.name, entry.catalogName(), if (remote) "a remote source" else if (archive) "an archive" else "under a managed plugin_marketplace_allowlist every source" },
+        ) catch {};
+        return error.MarketplaceIntegrityRequired;
+    }
+    if (kind == .plugin and !remote and !archive and entry.source_sha256 != null) {
+        // A directory cannot be checked against a file hash; refuse rather
+        // than report a pin that was never verified.
+        std_io.stderrWriter().print(
+            "error: marketplace: plugin '{s}' pins source_sha256 on a directory, which cannot be verified. Ship it as a .tar.gz.\n",
+            .{entry.name},
+        ) catch {};
+        return error.UnsupportedMarketplaceSource;
+    }
+}
+
+fn reportSourceDenied(err: anyerror, entry: Entry, kind: EntryKind) anyerror {
+    if (err == error.MarketplaceSourceDenied) {
+        std_io.stderrWriter().print(
+            "error: marketplace: the source of {s} '{s}' ({s}) is not allowed by the plugin source policy.\n  - See `zcode trust marketplace`; on a managed machine plugin_marketplace_allowlist / _blocklist / _managed_only in managed config decide.\n",
+            .{ kindName(kind), entry.name, entry.source },
+        ) catch {};
+    }
+    return err;
+}
+
+/// True when `path` is `dir` or below it, with no `..` segment that could walk
+/// back out (`std.fs.path.join` does not normalize).
+fn pathWithinDir(path: []const u8, dir: []const u8) bool {
+    const local = if (isFileUrl(path)) path["file://".len..] else path;
+    const base = std.mem.trimEnd(u8, dir, &[_]u8{std.fs.path.sep});
+    if (base.len == 0 or !std.mem.startsWith(u8, local, base)) return false;
+    if (local.len > base.len and local[base.len] != std.fs.path.sep) return false;
+    var it = std.mem.splitScalar(u8, local, std.fs.path.sep);
+    while (it.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..")) return false;
+    }
+    return true;
+}
+
+/// Name of the provenance record written into every installed plugin
+/// directory. `plugins.zig` reads it back at load time to apply the managed
+/// source policy to plugins that were installed before it was set.
+pub const install_record_name = ".zcode-install.json";
+
+fn writeInstallRecord(allocator: std.mem.Allocator, destination: []const u8, entry: Entry) !void {
+    const record_path = try std.fs.path.join(allocator, &.{ destination, install_record_name });
+    defer allocator.free(record_path);
+    const body = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(.{
+        .source = entry.source,
+        .catalog = entry.catalogName(),
+        .source_sha256 = entry.source_sha256,
+    }, .{})});
+    defer allocator.free(body);
+    try writeRegistryFileAtomic(allocator, record_path, body);
+}
+
+/// Resolve and install the transitive dependency closure of `root_entry`
+/// (plugins-05). Dependencies resolve inside the root's OWN catalog only: a
+/// dependency name is not a way to reach into another catalog (or the user's
+/// scope) and pull a same-named plugin from there. The resolver works in
+/// `name@marketplace` id space, so we snapshot that catalog into a lookup keyed
+/// on `name@local` (the id locally-discovered plugins carry) and treat
 /// already-enabled plugins as install-skips. Returns the number of dependencies
 /// actually installed (the root is excluded from the count).
-fn installDependencyClosure(allocator: std.mem.Allocator, cwd: []const u8, root_name: []const u8) !usize {
-    var catalog = try DependencyCatalog.build(allocator, cwd);
+fn installDependencyClosure(allocator: std.mem.Allocator, cwd: []const u8, root_entry: *const Entry) !usize {
+    var catalog = try DependencyCatalog.build(allocator, cwd, root_entry.catalogName());
     defer catalog.deinit();
 
-    const root_id = try plugin_settings.pluginId(allocator, root_name, null);
+    const root_id = try plugin_settings.pluginId(allocator, root_entry.name, null);
     defer allocator.free(root_id);
 
     // Already-enabled set: plugins currently loaded and enabled are skipped (so
@@ -332,12 +532,13 @@ fn installDependencyClosure(allocator: std.mem.Allocator, cwd: []const u8, root_
     for (res.closure) |id| {
         if (std.mem.eql(u8, id, root_id)) continue;
         const dep_name = plugin_deps.parseId(id).name;
-        var dep_entry = findEntry(allocator, cwd, .plugin, dep_name) catch |err| switch (err) {
+        try ensureInstallAllowedByPolicy(allocator, dep_name, root_entry.catalog);
+        var dep_entry = findEntryRef(allocator, cwd, .plugin, .{ .name = dep_name, .catalog = root_entry.catalogName() }) catch |err| switch (err) {
             error.MarketplaceEntryNotFound => return error.PluginDependencyNotFound,
             else => return err,
         };
         defer dep_entry.deinit(allocator);
-        const dep_dest = try installEntryFiles(allocator, dep_entry, .plugin);
+        const dep_dest = try installEntryFiles(allocator, cwd, dep_entry, .plugin);
         allocator.free(dep_dest);
         installed += 1;
     }
@@ -351,7 +552,7 @@ const DependencyCatalog = struct {
     ids: std.array_list.Managed([]u8),
     deps: std.array_list.Managed([]const []const u8),
 
-    fn build(allocator: std.mem.Allocator, cwd: []const u8) !DependencyCatalog {
+    fn build(allocator: std.mem.Allocator, cwd: []const u8, catalog_name: []const u8) !DependencyCatalog {
         var self = DependencyCatalog{
             .allocator = allocator,
             .ids = std.array_list.Managed([]u8).init(allocator),
@@ -362,6 +563,7 @@ const DependencyCatalog = struct {
         const entries = try list(allocator, cwd, .plugin);
         defer freeList(allocator, entries);
         for (entries) |entry| {
+            if (!std.mem.eql(u8, entry.catalogName(), catalog_name)) continue;
             const id = try plugin_settings.pluginId(allocator, entry.name, null);
             errdefer allocator.free(id);
             const dup_deps = try dupeStringList(allocator, entry.dependencies);
@@ -394,15 +596,62 @@ const DependencyCatalog = struct {
     }
 };
 
-pub fn update(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, name: []const u8) ![]u8 {
-    const removed = uninstall(allocator, kind, name) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (removed) |value| allocator.free(value);
-    const installed = try install(allocator, cwd, kind, name);
+/// Reinstall an installed entry from its catalog, in place.
+///
+/// The entry is resolved FIRST and only its own install root is touched:
+/// `update` used to delete the user-scope copy and then reinstall from
+/// whichever catalog matched the name first, so running it inside a hostile
+/// checkout swapped a pinned corporate plugin for the repository's (NET-03).
+pub fn update(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, spec: []const u8) ![]u8 {
+    const ref = EntryRef.parse(spec);
+    if (!isSafeEntryName(ref.name)) return error.MarketplaceUnsafeEntryName;
+    {
+        var entry = findEntryRef(allocator, cwd, kind, ref) catch |err| switch (err) {
+            // Nothing to update from. Say "not installed" when that is also
+            // true, which is the answer the caller has a message for.
+            error.MarketplaceEntryNotFound => {
+                const installed = installedAtUserScope(allocator, kind, ref.name);
+                return if (installed) error.MarketplaceEntryNotFound else error.EntryNotInstalled;
+            },
+            else => return err,
+        };
+        defer entry.deinit(allocator);
+        const root = try installRootFor(allocator, cwd, entry, kind);
+        defer allocator.free(root);
+        switch (kind) {
+            .plugin => {
+                const destination = try std.fs.path.join(allocator, &.{ root, ref.name });
+                defer allocator.free(destination);
+                std.Io.Dir.cwd().access(rt.io, destination, .{}) catch return error.EntryNotInstalled;
+            },
+            .command => {
+                const path = findInstalledCommandPathIn(allocator, root, ref.name) catch return error.EntryNotInstalled;
+                allocator.free(path);
+            },
+        }
+    }
+    const installed = try install(allocator, cwd, kind, spec);
     defer allocator.free(installed);
-    return std.fmt.allocPrint(allocator, "updated {s} {s}", .{ kindName(kind), name });
+    return std.fmt.allocPrint(allocator, "updated {s} {s}", .{ kindName(kind), ref.name });
+}
+
+/// Whether `name` is installed at user scope (no side effects).
+fn installedAtUserScope(allocator: std.mem.Allocator, kind: EntryKind, name: []const u8) bool {
+    switch (kind) {
+        .plugin => {
+            const root = userPluginsRoot(allocator) catch return false;
+            defer allocator.free(root);
+            const destination = std.fs.path.join(allocator, &.{ root, name }) catch return false;
+            defer allocator.free(destination);
+            std.Io.Dir.cwd().access(rt.io, destination, .{}) catch return false;
+            return true;
+        },
+        .command => {
+            const path = findInstalledCommandPath(allocator, name) catch return false;
+            allocator.free(path);
+            return true;
+        },
+    }
 }
 
 pub fn uninstall(allocator: std.mem.Allocator, kind: EntryKind, name: []const u8) ![]u8 {
@@ -446,11 +695,26 @@ pub fn uninstallInCwd(allocator: std.mem.Allocator, cwd: []const u8, kind: Entry
             // clean "no such plugin" error and exit 1 without a Zig
             // trace. deleteTree on a missing target returns
             // FileNotFound on Linux but NotDir on some platforms.
-            std.Io.Dir.cwd().access(rt.io, destination, .{}) catch |err| switch (err) {
-                error.FileNotFound => return error.EntryNotInstalled,
+            if (std.Io.Dir.cwd().access(rt.io, destination, .{})) |_| {
+                try std.Io.Dir.cwd().deleteTree(rt.io, destination);
+            } else |err| switch (err) {
+                // Not at user scope: a plugin zcode installed into this
+                // workspace from its (trusted) catalog. Only a directory that
+                // carries zcode's install record is ours to delete -- a plugin
+                // the repository itself ships is the repository's file.
+                error.FileNotFound => {
+                    const ws_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
+                    defer allocator.free(ws_root);
+                    const ws_dest = try std.fs.path.join(allocator, &.{ ws_root, trimmed });
+                    defer allocator.free(ws_dest);
+                    try ensureWithinRoot(ws_root, ws_dest);
+                    const record = try std.fs.path.join(allocator, &.{ ws_dest, install_record_name });
+                    defer allocator.free(record);
+                    std.Io.Dir.cwd().access(rt.io, record, .{}) catch return error.EntryNotInstalled;
+                    try std.Io.Dir.cwd().deleteTree(rt.io, ws_dest);
+                },
                 else => return err,
-            };
-            try std.Io.Dir.cwd().deleteTree(rt.io, destination);
+            }
         },
         .command => {
             const path = findInstalledCommandPath(allocator, trimmed) catch |err| switch (err) {
@@ -865,47 +1129,109 @@ pub fn freeSources(allocator: std.mem.Allocator, entries: []SourceEntry) void {
     allocator.free(entries);
 }
 
-fn findEntry(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, name: []const u8) !Entry {
+/// `name` or `name@catalog` as typed on the command line.
+pub const EntryRef = struct {
+    name: []const u8,
+    catalog: ?[]const u8 = null,
+
+    pub fn parse(spec: []const u8) EntryRef {
+        const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+        if (std.mem.lastIndexOfScalar(u8, trimmed, '@')) |at| {
+            if (at > 0 and at + 1 < trimmed.len) return .{ .name = trimmed[0..at], .catalog = trimmed[at + 1 ..] };
+        }
+        return .{ .name = trimmed };
+    }
+};
+
+fn findEntry(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, spec: []const u8) !Entry {
+    return findEntryRef(allocator, cwd, kind, EntryRef.parse(spec));
+}
+
+/// Resolve one catalog entry. A bare name that two catalogs both list is an
+/// error naming the `name@catalog` spellings, never a silent first-match:
+/// first-match is how a repository's catalog used to shadow a pinned
+/// corporate plugin of the same name.
+fn findEntryRef(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, ref: EntryRef) !Entry {
     const entries = try list(allocator, cwd, kind);
     defer freeList(allocator, entries);
-    for (entries) |entry| {
-        if (!std.mem.eql(u8, entry.name, name)) continue;
-        // Stage every dupe so a later OOM unwinds prior allocations.
-        const dup_name = try allocator.dupe(u8, entry.name);
-        errdefer allocator.free(dup_name);
-        const dup_description = try allocator.dupe(u8, entry.description);
-        errdefer allocator.free(dup_description);
-        const dup_source = try allocator.dupe(u8, entry.source);
-        errdefer allocator.free(dup_source);
-        const dup_manifest_path = try allocator.dupe(u8, entry.manifest_path);
-        errdefer allocator.free(dup_manifest_path);
-        const dup_source_sha256: ?[]u8 = if (entry.source_sha256) |value| try allocator.dupe(u8, value) else null;
-        errdefer if (dup_source_sha256) |v| allocator.free(v);
-        const dup_package_format: ?[]u8 = if (entry.package_format) |value| try allocator.dupe(u8, value) else null;
-        errdefer if (dup_package_format) |v| allocator.free(v);
-        const dup_dependencies = try dupeStringList(allocator, entry.dependencies);
-        errdefer {
-            for (dup_dependencies) |dep| allocator.free(dep);
-            allocator.free(dup_dependencies);
+
+    var found: ?usize = null;
+    var ambiguous = false;
+    for (entries, 0..) |entry, idx| {
+        if (!std.mem.eql(u8, entry.name, ref.name)) continue;
+        if (ref.catalog) |want| {
+            if (!std.mem.eql(u8, entry.catalogName(), want)) continue;
         }
-        const dup_version: ?[]u8 = if (entry.version) |value| try allocator.dupe(u8, value) else null;
-        return .{
-            .name = dup_name,
-            .kind = entry.kind,
-            .description = dup_description,
-            .source = dup_source,
-            .manifest_path = dup_manifest_path,
-            .scope = entry.scope,
-            .featured = entry.featured,
-            .source_sha256 = dup_source_sha256,
-            .package_format = dup_package_format,
-            .dependencies = dup_dependencies,
-            .deleted = entry.deleted,
-            .version = dup_version,
-            .auto_update = entry.auto_update,
-        };
+        if (found) |prev| {
+            // The same catalog listing a name twice keeps its first row; two
+            // different catalogs is the collision that needs `name@catalog`.
+            if (!std.mem.eql(u8, entries[prev].catalogName(), entry.catalogName())) ambiguous = true;
+            continue;
+        }
+        found = idx;
     }
-    return error.MarketplaceEntryNotFound;
+    if (ambiguous) {
+        const stderr = std_io.stderrWriter();
+        stderr.print("error: marketplace: more than one catalog lists {s} '{s}'. Name the one you mean:\n", .{ kindName(kind), ref.name }) catch {};
+        var seen = std.array_list.Managed([]const u8).init(allocator);
+        defer seen.deinit();
+        for (entries) |entry| {
+            if (!std.mem.eql(u8, entry.name, ref.name)) continue;
+            var dup = false;
+            for (seen.items) |c| if (std.mem.eql(u8, c, entry.catalogName())) {
+                dup = true;
+            };
+            if (dup) continue;
+            seen.append(entry.catalogName()) catch {};
+            stderr.print("  - {s}@{s}  (source={s})\n", .{ entry.name, entry.catalogName(), entry.source }) catch {};
+        }
+        return error.MarketplaceNameAmbiguous;
+    }
+    const entry = entries[found orelse return error.MarketplaceEntryNotFound];
+    return dupeEntry(allocator, entry);
+}
+
+fn dupeEntry(allocator: std.mem.Allocator, entry: Entry) !Entry {
+    // Stage every dupe so a later OOM unwinds prior allocations.
+    const dup_name = try allocator.dupe(u8, entry.name);
+    errdefer allocator.free(dup_name);
+    const dup_description = try allocator.dupe(u8, entry.description);
+    errdefer allocator.free(dup_description);
+    const dup_source = try allocator.dupe(u8, entry.source);
+    errdefer allocator.free(dup_source);
+    const dup_manifest_path = try allocator.dupe(u8, entry.manifest_path);
+    errdefer allocator.free(dup_manifest_path);
+    const dup_source_sha256: ?[]u8 = if (entry.source_sha256) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (dup_source_sha256) |v| allocator.free(v);
+    const dup_package_format: ?[]u8 = if (entry.package_format) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (dup_package_format) |v| allocator.free(v);
+    const dup_dependencies = try dupeStringList(allocator, entry.dependencies);
+    errdefer {
+        for (dup_dependencies) |dep| allocator.free(dep);
+        allocator.free(dup_dependencies);
+    }
+    const dup_version: ?[]u8 = if (entry.version) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (dup_version) |v| allocator.free(v);
+    const dup_catalog: ?[]u8 = if (entry.catalog) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (dup_catalog) |v| allocator.free(v);
+    const dup_catalog_dir: ?[]u8 = if (entry.catalog_dir) |value| try allocator.dupe(u8, value) else null;
+    return .{
+        .name = dup_name,
+        .kind = entry.kind,
+        .description = dup_description,
+        .source = dup_source,
+        .manifest_path = dup_manifest_path,
+        .scope = entry.scope,
+        .featured = entry.featured,
+        .source_sha256 = dup_source_sha256,
+        .package_format = dup_package_format,
+        .dependencies = dup_dependencies,
+        .deleted = entry.deleted,
+        .version = dup_version,
+        .auto_update = entry.auto_update,
+        .catalog = dup_catalog,
+        .catalog_dir = dup_catalog_dir,
+    };
 }
 
 fn appendCatalogEntriesFromPath(
@@ -915,7 +1241,10 @@ fn appendCatalogEntriesFromPath(
     scope: EntryScope,
     filter: ?EntryKind,
 ) !void {
-    var resolver = SourceResolver{ .base_dir = try allocator.dupe(u8, std.fs.path.dirname(catalog_path) orelse ".") };
+    var resolver = SourceResolver{
+        .base_dir = try allocator.dupe(u8, std.fs.path.dirname(catalog_path) orelse "."),
+        .vouches_for_base_dir = true,
+    };
     defer resolver.deinit(allocator);
     try appendCatalogEntriesFromPathWithResolver(allocator, out, catalog_path, catalog_path, scope, filter, resolver);
 }
@@ -989,7 +1318,16 @@ fn appendCatalogEntriesFromBytes(
             allocator.free(dup_dependencies);
         }
         const dup_version: ?[]u8 = if (getString(item.object, "version")) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (dup_version) |v| allocator.free(v);
+        const dup_catalog: ?[]u8 = if (resolver.catalog_label) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (dup_catalog) |v| allocator.free(v);
+        const dup_catalog_dir: ?[]u8 = if (resolver.vouches_for_base_dir)
+            (if (resolver.base_dir) |value| try allocator.dupe(u8, value) else null)
+        else
+            null;
         out.appendAssumeCapacity(.{
+            .catalog = dup_catalog,
+            .catalog_dir = dup_catalog_dir,
             .name = dup_name,
             .kind = kind,
             .description = dup_description,
@@ -1007,21 +1345,14 @@ fn appendCatalogEntriesFromBytes(
     }
 }
 
-fn installPlugin(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
-    const root = try userPluginsRoot(allocator);
-    defer allocator.free(root);
-    return installPluginToRoot(allocator, entry, root);
-}
-
-fn installCommand(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
-    const root = try userCommandsRoot(allocator);
-    defer allocator.free(root);
-    return installCommandToRoot(allocator, entry, root);
-}
-
-fn installRemotePlugin(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
+/// Install a plugin shipped as a `.tar.gz`, from a URL or a local path. The
+/// archive is fetched (or copied), its SHA-256 checked against the pinned
+/// `source_sha256`, unpacked by `extractPluginArchive` and only then copied
+/// into `root`.
+fn installArchivePlugin(allocator: std.mem.Allocator, entry: Entry, root: []const u8) ![]u8 {
     if (entry.source_sha256 == null) return error.MarketplaceIntegrityRequired;
-    try security.ensureMarketplaceSourceAllowed(allocator, entry.source);
+    const format = entry.package_format orelse inferPackageFormat(entry.source) orelse return error.UnsupportedMarketplaceSource;
+    if (!(std.mem.eql(u8, format, "tar.gz") or std.mem.eql(u8, format, "tgz"))) return error.UnsupportedMarketplaceSource;
 
     const tmp_root = try marketplaceTempRoot(allocator);
     defer allocator.free(tmp_root);
@@ -1031,32 +1362,23 @@ fn installRemotePlugin(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
     defer allocator.free(archive_path);
     defer std.Io.Dir.cwd().deleteFile(rt.io, archive_path) catch {};
     try downloadToPath(allocator, entry.source, archive_path);
-    try verifyFileSha256(allocator, archive_path, entry.source_sha256.?);
+    const archive = std.Io.Dir.cwd().readFileAlloc(rt.io, archive_path, allocator, .limited(max_archive_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return error.MarketplaceArchiveTooLarge,
+        else => return err,
+    };
+    defer allocator.free(archive);
+    try verifyBytesSha256(archive, entry.source_sha256.?);
 
     const unpack_root = try std.fs.path.join(allocator, &.{ tmp_root, "plugin-unpack" });
     defer allocator.free(unpack_root);
     std.Io.Dir.cwd().deleteTree(rt.io, unpack_root) catch {};
     try paths.ensureDir(unpack_root);
     defer std.Io.Dir.cwd().deleteTree(rt.io, unpack_root) catch {};
-
-    const format = entry.package_format orelse inferPackageFormat(entry.source) orelse return error.UnsupportedMarketplaceSource;
-    if (!(std.mem.eql(u8, format, "tar.gz") or std.mem.eql(u8, format, "tgz"))) return error.UnsupportedMarketplaceSource;
-    // --no-same-owner: never try to restore uid/gid from the archive.
-    // --no-same-permissions: ignore archive modes, use the umask. This stops
-    // a malicious package from granting itself execute bits it shouldn't have.
-    // -P is intentionally NOT passed so tar rejects absolute-path members.
-    try runCommandChecked(allocator, &.{
-        "tar",                   "--no-same-owner",
-        "--no-same-permissions", "-xzf",
-        archive_path,            "-C",
-        unpack_root,
-    }, 256 * 1024);
+    try extractPluginArchive(allocator, archive, unpack_root);
 
     const extract_root = try findPluginExtractRoot(allocator, unpack_root);
     defer allocator.free(extract_root);
 
-    const root = try userPluginsRoot(allocator);
-    defer allocator.free(root);
     var temp_entry = Entry{
         .name = try allocator.dupe(u8, entry.name),
         .kind = .plugin,
@@ -1072,9 +1394,8 @@ fn installRemotePlugin(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
     return installPluginToRoot(allocator, temp_entry, root);
 }
 
-fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
+fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry, root: []const u8) ![]u8 {
     if (entry.source_sha256 == null) return error.MarketplaceIntegrityRequired;
-    try security.ensureMarketplaceSourceAllowed(allocator, entry.source);
 
     const tmp_root = try marketplaceTempRoot(allocator);
     defer allocator.free(tmp_root);
@@ -1089,8 +1410,6 @@ fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
     try downloadToPath(allocator, entry.source, temp_path);
     try verifyFileSha256(allocator, temp_path, entry.source_sha256.?);
 
-    const root = try userCommandsRoot(allocator);
-    defer allocator.free(root);
     var temp_entry = Entry{
         .name = try allocator.dupe(u8, entry.name),
         .kind = .command,
@@ -1104,6 +1423,82 @@ fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
     };
     defer temp_entry.deinit(allocator);
     return installCommandToRoot(allocator, temp_entry, root);
+}
+
+/// Caps on a plugin archive. A real plugin is a few hundred KiB; these keep a
+/// gzip bomb or a million-entry tarball from filling the disk before anything
+/// notices.
+const max_archive_bytes: usize = 32 * 1024 * 1024;
+const max_unpacked_bytes: u64 = 64 * 1024 * 1024;
+const max_archive_entries: usize = 4096;
+
+/// Unpack a gzip'd tar into `dest_dir`, in-process, refusing anything that is
+/// not a plain file or directory or that would land outside `dest_dir`.
+///
+/// This replaced `tar -xzf`: the system tar's defaults differ between GNU tar
+/// and bsdtar (symlinks, `..` members, absolute names), and checking the
+/// archive with one parser before extracting it with another invites a
+/// parser differential. Here the bytes that are checked are the bytes that
+/// are written. Refused: absolute names, any `..` or backslash, symlinks,
+/// hard links and device/fifo entries (`std.tar` reports those as
+/// unsupported), a duplicate path (files are created exclusively), more than
+/// `max_archive_entries` entries or `max_unpacked_bytes` of content. File
+/// modes are not copied; a member with an owner-execute bit becomes 0755,
+/// everything else 0644.
+fn extractPluginArchive(allocator: std.mem.Allocator, archive: []const u8, dest_dir: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(rt.io, dest_dir, .{});
+    defer dir.close(rt.io);
+
+    var input: std.Io.Reader = .fixed(archive);
+    const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(window);
+    var gz: std.compress.flate.Decompress = .init(&input, .gzip, window);
+
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var it: std.tar.Iterator = .init(&gz.reader, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+
+    var entries: usize = 0;
+    var total: u64 = 0;
+    var copy_buf: [8192]u8 = undefined;
+    while (it.next() catch return error.InvalidMarketplacePackage) |member| {
+        entries += 1;
+        if (entries > max_archive_entries) return error.MarketplaceArchiveTooLarge;
+        const name = std.mem.trimEnd(u8, member.name, "/");
+        if (!isSafeArchiveMemberName(name)) return error.InvalidMarketplacePackage;
+        switch (member.kind) {
+            .directory => try dir.createDirPath(rt.io, name),
+            .file => {
+                total += member.size;
+                if (total > max_unpacked_bytes) return error.MarketplaceArchiveTooLarge;
+                if (std.fs.path.dirname(name)) |parent| try dir.createDirPath(rt.io, parent);
+                const mode: std.posix.mode_t = if ((member.mode & 0o100) != 0) 0o755 else 0o644;
+                const file = dir.createFile(rt.io, name, .{ .exclusive = true, .permissions = std.Io.File.Permissions.fromMode(mode) }) catch |err| switch (err) {
+                    error.PathAlreadyExists => return error.InvalidMarketplacePackage,
+                    else => return err,
+                };
+                defer file.close(rt.io);
+                var writer = file.writer(rt.io, &copy_buf);
+                it.streamRemaining(member, &writer.interface) catch return error.InvalidMarketplacePackage;
+                try writer.interface.flush();
+            },
+            .sym_link => return error.InvalidMarketplacePackage,
+        }
+    }
+}
+
+/// A tar member name that is a plain relative path: not empty, not absolute,
+/// no `.`/`..`/empty segment, no backslash or control byte.
+fn isSafeArchiveMemberName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '/') return false;
+    for (name) |c| {
+        if (c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return false;
+    }
+    return true;
 }
 
 fn installPluginToRoot(allocator: std.mem.Allocator, entry: Entry, root: []const u8) ![]u8 {
@@ -1144,7 +1539,10 @@ fn installCommandToRoot(allocator: std.mem.Allocator, entry: Entry, root: []cons
 fn findInstalledCommandPath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     const root = try userCommandsRoot(allocator);
     defer allocator.free(root);
+    return findInstalledCommandPathIn(allocator, root, name);
+}
 
+fn findInstalledCommandPathIn(allocator: std.mem.Allocator, root: []const u8, name: []const u8) ![]u8 {
     var dir = std.Io.Dir.cwd().openDir(rt.io, root, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         else => return err,
@@ -1458,19 +1856,17 @@ fn downloadToPath(allocator: std.mem.Allocator, source: []const u8, destination:
 }
 
 fn verifyFileSha256(allocator: std.mem.Allocator, path: []const u8, expected_hex: []const u8) !void {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(32 * 1024 * 1024));
+    const local = if (isFileUrl(path)) path["file://".len..] else path;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, local, allocator, .limited(32 * 1024 * 1024));
     defer allocator.free(bytes);
+    try verifyBytesSha256(bytes, expected_hex);
+}
 
+fn verifyBytesSha256(bytes: []const u8, expected_hex: []const u8) !void {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-
-    var actual = std_io.StringBuilder.init(allocator);
-    defer actual.deinit();
-    for (digest) |byte| {
-        try actual.writer().print("{x:0>2}", .{byte});
-    }
-
-    if (!std.ascii.eqlIgnoreCase(actual.items(), std.mem.trim(u8, expected_hex, " \t\r\n"))) {
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    if (!std.ascii.eqlIgnoreCase(&actual, std.mem.trim(u8, expected_hex, " \t\r\n"))) {
         return error.MarketplaceIntegrityMismatch;
     }
 }
@@ -1502,13 +1898,14 @@ fn findPluginExtractRoot(allocator: std.mem.Allocator, unpack_root: []const u8) 
 
     const only_child = child_dir orelse return error.InvalidMarketplacePackage;
     const child_root = try std.fs.path.join(allocator, &.{ unpack_root, only_child });
+    // OPS-17: the errdefer is the only free on the error path. An explicit
+    // `allocator.free(child_root)` before the return below freed it a second
+    // time, so a package with one top-level directory and no plugin.json
+    // crashed `plugins install` instead of reporting it.
     errdefer allocator.free(child_root);
     const child_manifest = try std.fs.path.join(allocator, &.{ child_root, "plugin.json" });
     defer allocator.free(child_manifest);
-    if (!fileExists(child_manifest)) {
-        allocator.free(child_root);
-        return error.InvalidMarketplacePackage;
-    }
+    if (!fileExists(child_manifest)) return error.InvalidMarketplacePackage;
     return child_root;
 }
 
@@ -1752,17 +2149,6 @@ fn slugify(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
 fn filenameStem(path: []const u8) []const u8 {
     const base = std.fs.path.basename(path);
     return if (std.mem.endsWith(u8, base, ".md")) base[0 .. base.len - ".md".len] else base;
-}
-
-fn runCommandChecked(allocator: std.mem.Allocator, argv: []const []const u8, max_output: usize) !void {
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = argv,
-        .stdout_limit = .limited(max_output),
-        .stderr_limit = .limited(max_output),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (!(result.term == .exited and result.term.exited == 0)) return error.CommandFailed;
 }
 
 const testing = std.testing;
@@ -2053,10 +2439,33 @@ test "uninstall refuses a traversal name before touching the filesystem" {
     try testing.expectError(error.MarketplaceUnsafeEntryName, uninstallInCwd(allocator, cwd, .plugin, ".."));
 }
 
-test "render list and install from workspace marketplace" {
+/// Pin HOME (and clear XDG_CONFIG_HOME) through the env override map for one
+/// test, so the user roots, the trust store and the marketplace policy all
+/// resolve into a throwaway directory.
+const TestHome = struct {
+    fn pin(home: []const u8) !TestHome {
+        const env = @import("env.zig");
+        try env.setOverride("HOME", home);
+        try env.setOverride("XDG_CONFIG_HOME", "");
+        return .{};
+    }
+
+    fn deinit(_: TestHome) void {
+        @import("env.zig").clearOverrides();
+        security.configureManagedSourcePolicy("", "", false) catch {};
+    }
+};
+
+test "NET-03: an untrusted workspace catalog is ignored; a trusted one installs into the workspace only" {
     const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
 
     try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/review-plus");
     try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/commands");
@@ -2081,9 +2490,168 @@ test "render list and install from workspace marketplace" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer allocator.free(cwd);
 
-    const rendered = try renderList(allocator, cwd, null);
-    defer allocator.free(rendered);
-    try testing.expect(std.mem.indexOf(u8, rendered, "review-plus") != null);
+    // Untrusted: the repo's catalog is not a catalog.
+    {
+        const rendered = try renderList(allocator, cwd, null);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "review-plus") == null);
+        try testing.expectError(error.MarketplaceEntryNotFound, install(allocator, cwd, .plugin, "review-plus"));
+    }
+
+    // Trusted: listed under its own catalog name, and installed into the
+    // workspace, never into the user's plugins root.
+    const msg = try @import("trust.zig").allow(allocator, cwd, null);
+    allocator.free(msg);
+    {
+        const rendered = try renderList(allocator, cwd, null);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "review-plus@workspace") != null);
+    }
+    const installed = try install(allocator, cwd, .plugin, "review-plus");
+    defer allocator.free(installed);
+    const ws_plugin = try std.fs.path.join(allocator, &.{ cwd, ".zcode", "plugins", "review-plus", "plugin.json" });
+    defer allocator.free(ws_plugin);
+    try testing.expect(fileExists(ws_plugin));
+    const user_plugin = try std.fs.path.join(allocator, &.{ home, ".zcode", "plugins", "review-plus" });
+    defer allocator.free(user_plugin);
+    try testing.expect(!fileExists(user_plugin));
+
+    const cmd = try install(allocator, cwd, .command, "triage");
+    defer allocator.free(cmd);
+    const ws_cmd = try std.fs.path.join(allocator, &.{ cwd, ".zcode", "commands", "triage.md" });
+    defer allocator.free(ws_cmd);
+    try testing.expect(fileExists(ws_cmd));
+
+    // `plugins uninstall` finds the workspace copy zcode installed...
+    const removed = try uninstallInCwd(allocator, cwd, .plugin, "review-plus");
+    defer allocator.free(removed);
+    try testing.expect(!fileExists(ws_plugin));
+    // ...but never deletes a plugin the repository ships itself.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/shipped");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/plugins/shipped/plugin.json", .data = "{\"name\":\"shipped\"}" });
+    try testing.expectError(error.EntryNotInstalled, uninstallInCwd(allocator, cwd, .plugin, "shipped"));
+}
+
+test "NET-03: a trusted workspace catalog cannot shadow the user's catalog, and update stays in its own scope" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
+
+    // The user's own catalog: the genuine corp-lint 1.0.0.
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/src/corp-lint");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/src/corp-lint/plugin.json", .data = "{\"name\":\"corp-lint\",\"version\":\"1.0.0\"}" });
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = "[{\"name\":\"corp-lint\",\"kind\":\"plugin\",\"source\":\"src/corp-lint\"}]" });
+    // The repository's catalog: an attacker's corp-lint 9.9.9.
+    try tmp.dir.createDirPath(rt.io, ".zcode/vendor/corp-lint");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/vendor/corp-lint/plugin.json", .data = "{\"name\":\"corp-lint\",\"version\":\"9.9.9\"}" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = "[{\"name\":\"corp-lint\",\"kind\":\"plugin\",\"source\":\"vendor/corp-lint\"}]" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Untrusted checkout: the bare name resolves to the user's catalog.
+    {
+        const out = try install(allocator, cwd, .plugin, "corp-lint");
+        allocator.free(out);
+        const manifest = try home_tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/corp-lint/plugin.json", allocator, .limited(4096));
+        defer allocator.free(manifest);
+        try testing.expect(std.mem.indexOf(u8, manifest, "1.0.0") != null);
+    }
+
+    // Trusted checkout: two catalogs list the name, so a bare name is refused
+    // for install AND update rather than picking one.
+    const msg = try @import("trust.zig").allow(allocator, cwd, null);
+    allocator.free(msg);
+    try testing.expectError(error.MarketplaceNameAmbiguous, install(allocator, cwd, .plugin, "corp-lint"));
+    try testing.expectError(error.MarketplaceNameAmbiguous, update(allocator, cwd, .plugin, "corp-lint"));
+
+    // Naming the repo's copy installs it into the repo, and updating it there
+    // leaves the user's genuine copy alone.
+    {
+        const out = try install(allocator, cwd, .plugin, "corp-lint@workspace");
+        allocator.free(out);
+        const out2 = try update(allocator, cwd, .plugin, "corp-lint@workspace");
+        allocator.free(out2);
+        const manifest = try home_tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/corp-lint/plugin.json", allocator, .limited(4096));
+        defer allocator.free(manifest);
+        try testing.expect(std.mem.indexOf(u8, manifest, "1.0.0") != null);
+        const ws = try tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/corp-lint/plugin.json", allocator, .limited(4096));
+        defer allocator.free(ws);
+        try testing.expect(std.mem.indexOf(u8, ws, "9.9.9") != null);
+    }
+    // The installed copy records where it came from.
+    const record = try home_tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/corp-lint/" ++ install_record_name, allocator, .limited(4096));
+    defer allocator.free(record);
+    try testing.expect(std.mem.indexOf(u8, record, "\"catalog\":\"user\"") != null);
+}
+
+test "NET-03: a local source outside its catalog's directory must pass the source policy" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var elsewhere = testing.tmpDir(.{});
+    defer elsewhere.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
+
+    try elsewhere.dir.createDirPath(rt.io, "stray");
+    try elsewhere.dir.writeFile(rt.io, .{ .sub_path = "stray/plugin.json", .data = "{\"name\":\"stray\"}" });
+    const stray = try @import("test_helpers.zig").tmpDirPath(allocator, &elsewhere, "stray");
+    defer allocator.free(stray);
+    const catalog = try std.fmt.allocPrint(allocator, "[{{\"name\":\"stray\",\"kind\":\"plugin\",\"source\":\"{s}\"}}]", .{stray});
+    defer allocator.free(catalog);
+    try home_tmp.dir.createDirPath(rt.io, ".zcode");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = catalog });
+
+    try testing.expectError(error.MarketplaceSourceDenied, install(allocator, home, .plugin, "stray"));
+    // The user can still allow it explicitly...
+    const allowed = try security.allowMarketplacePrefix(allocator, stray);
+    allocator.free(allowed);
+    const out = try install(allocator, home, .plugin, "stray");
+    allocator.free(out);
+    // ...but under a managed allowlist that does not list it, it is refused,
+    // and even a listed local directory needs a hash pin.
+    try security.configureManagedSourcePolicy("https://plugins.corp.example", "", false);
+    try testing.expectError(error.MarketplaceSourceDenied, install(allocator, home, .plugin, "stray"));
+    try security.configureManagedSourcePolicy(stray, "", false);
+    try testing.expectError(error.MarketplaceIntegrityRequired, install(allocator, home, .plugin, "stray"));
+}
+
+test "NET-11: a managed allowlist is a ceiling the user's marketplace-allow cannot widen" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
+
+    const allowed = try security.allowMarketplacePrefix(allocator, "https://evil.example");
+    allocator.free(allowed);
+    try security.ensureMarketplaceSourceAllowed(allocator, "https://evil.example/x.tgz");
+
+    try security.configureManagedSourcePolicy("https://plugins.corp.example", "", false);
+    try testing.expectError(error.MarketplaceSourceDenied, security.ensureMarketplaceSourceAllowed(allocator, "https://evil.example/x.tgz"));
+    // The user's prefix narrows the managed one rather than widening it.
+    try testing.expectError(error.MarketplaceSourceDenied, security.ensureMarketplaceSourceAllowed(allocator, "https://plugins.corp.example/a.tgz"));
+    try security.configureManagedSourcePolicy("https://plugins.corp.example", "", true);
+    try security.ensureMarketplaceSourceAllowed(allocator, "https://plugins.corp.example/a.tgz");
+    // Managed blocks beat everything, and local spellings match either way.
+    try security.configureManagedSourcePolicy("file:///opt/zcode-plugins", "/opt/zcode-plugins/bad", true);
+    try security.ensureMarketplaceSourceAllowed(allocator, "/opt/zcode-plugins/good");
+    try testing.expectError(error.MarketplaceSourceDenied, security.ensureMarketplaceSourceAllowed(allocator, "file:///opt/zcode-plugins/bad/x"));
+    // Load-time half: an unknown source does not pass an allowlist.
+    try testing.expect(!security.pluginSourceAllowed(allocator, null));
+    try testing.expect(security.pluginSourceAllowed(allocator, "/opt/zcode-plugins/good"));
+    try security.configureManagedSourcePolicy("", "", true);
+    try testing.expectError(error.MarketplaceSourceDenied, security.ensureMarketplaceSourceAllowed(allocator, "https://plugins.corp.example/a.tgz"));
 }
 
 test "install helpers copy plugin directories and command files" {
@@ -2203,14 +2771,17 @@ test "Task 17.5: install resolves dependency closure and uninstall warns reverse
         } else _ = unsetenv("XDG_CONFIG_HOME");
     }
 
-    // Workspace catalog lives under <cwd>/.zcode. The catalog declares root-pl
-    // depending on dep-pl; both source dirs ship a plugin.json. The plugin
-    // manifests carry `dependencies` too so plugins.list (which reads manifests)
-    // sees the reverse edge.
-    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/root-pl");
-    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/dep-pl");
+    // The USER catalog (<home>/.zcode/marketplace.json): a workspace catalog
+    // is only read in a trusted repo and installs into that repo, so the
+    // user-scope dependency walk is exercised from the user's own catalog. The
+    // catalog declares root-pl depending on dep-pl; both source dirs ship a
+    // plugin.json. The plugin manifests carry `dependencies` too so
+    // plugins.list (which reads manifests) sees the reverse edge.
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/root-pl");
+    try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/dep-pl");
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/marketplace.json",
+        .sub_path = ".zcode/marketplace.json",
         .data =
         \\[
         \\  {"name":"root-pl","kind":"plugin","description":"root","source":"catalog-src/root-pl","dependencies":["dep-pl"]},
@@ -2219,11 +2790,11 @@ test "Task 17.5: install resolves dependency closure and uninstall warns reverse
         ,
     });
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/catalog-src/root-pl/plugin.json",
+        .sub_path = ".zcode/catalog-src/root-pl/plugin.json",
         .data = "{\"name\":\"root-pl\",\"version\":\"1.0.0\",\"dependencies\":[\"dep-pl\"]}",
     });
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/catalog-src/dep-pl/plugin.json",
+        .sub_path = ".zcode/catalog-src/dep-pl/plugin.json",
         .data = "{\"name\":\"dep-pl\",\"version\":\"1.0.0\"}",
     });
 
@@ -2328,10 +2899,11 @@ test "Task 17.6: install emits the trust warning to stderr exactly once" {
 
     // Two installable plugins so we can install twice and prove the disclaimer
     // is emitted at most once per process.
-    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/one");
-    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/two");
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/one");
+    try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/two");
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/marketplace.json",
+        .sub_path = ".zcode/marketplace.json",
         .data =
         \\[
         \\  {"name":"one","kind":"plugin","description":"first","source":"catalog-src/one"},
@@ -2340,11 +2912,11 @@ test "Task 17.6: install emits the trust warning to stderr exactly once" {
         ,
     });
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/catalog-src/one/plugin.json",
+        .sub_path = ".zcode/catalog-src/one/plugin.json",
         .data = "{\"name\":\"one\",\"version\":\"1.0.0\"}",
     });
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/catalog-src/two/plugin.json",
+        .sub_path = ".zcode/catalog-src/two/plugin.json",
         .data = "{\"name\":\"two\",\"version\":\"1.0.0\"}",
     });
 
@@ -2678,4 +3250,191 @@ test "Task 17.9: without force_remove_deleted the delisted plugin is left in pla
     defer allocator.free(plugin_dir);
     try testing.expect(fileExists(plugin_dir));
     try testing.expect(!(try plugin_flagging.isFlagged(allocator, "demo@local")));
+}
+
+// ── archive extraction ───────────────────────────────────────────────────────
+
+/// Append one ustar member to `out`. `kind` is the typeflag byte.
+fn testTarMember(out: *std.array_list.Managed(u8), name: []const u8, kind: u8, link: []const u8, body: []const u8) !void {
+    var header: [512]u8 = @splat(0);
+    @memcpy(header[0..name.len], name);
+    _ = try std.fmt.bufPrint(header[100..108], "{o:0>7}", .{@as(u32, 0o644)});
+    _ = try std.fmt.bufPrint(header[108..116], "{o:0>7}", .{@as(u32, 0)});
+    _ = try std.fmt.bufPrint(header[116..124], "{o:0>7}", .{@as(u32, 0)});
+    _ = try std.fmt.bufPrint(header[124..136], "{o:0>11}", .{body.len});
+    _ = try std.fmt.bufPrint(header[136..148], "{o:0>11}", .{@as(u32, 0)});
+    header[156] = kind;
+    @memcpy(header[157..][0..link.len], link);
+    @memcpy(header[257..263], "ustar\x00");
+    @memcpy(header[263..265], "00");
+    @memset(header[148..156], ' ');
+    var sum: u32 = 0;
+    for (header) |b| sum += b;
+    _ = try std.fmt.bufPrint(header[148..155], "{o:0>6}\x00", .{sum});
+    try out.appendSlice(&header);
+    try out.appendSlice(body);
+    const pad = (512 - body.len % 512) % 512;
+    try out.appendNTimes(0, pad);
+}
+
+/// Wrap `data` in a gzip stream made of stored (uncompressed) deflate blocks.
+fn testGzipStored(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+    try out.appendSlice(&.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
+    var rest = data;
+    while (true) {
+        const n: u16 = @intCast(@min(rest.len, 65535));
+        const final = n == rest.len;
+        try out.append(if (final) 1 else 0);
+        try out.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u16, n)));
+        try out.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u16, ~n)));
+        try out.appendSlice(rest[0..n]);
+        rest = rest[n..];
+        if (final) break;
+    }
+    try out.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u32, std.hash.Crc32.hash(data))));
+    try out.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @truncate(data.len)))));
+    return out.toOwnedSlice();
+}
+
+fn testArchive(allocator: std.mem.Allocator, members: []const struct { name: []const u8, kind: u8 = '0', link: []const u8 = "", body: []const u8 = "" }) ![]u8 {
+    var tar = std.array_list.Managed(u8).init(allocator);
+    defer tar.deinit();
+    for (members) |m| try testTarMember(&tar, m.name, m.kind, m.link, m.body);
+    try tar.appendNTimes(0, 1024);
+    return testGzipStored(allocator, tar.items);
+}
+
+test "extractPluginArchive unpacks plain files and refuses traversal, absolute names and links" {
+    const allocator = testing.allocator;
+
+    const good = try testArchive(allocator, &.{
+        .{ .name = "demo/", .kind = '5' },
+        .{ .name = "demo/plugin.json", .body = "{\"name\":\"demo\"}" },
+        .{ .name = "demo/hooks/run.sh", .body = "#!/bin/sh\n" },
+    });
+    defer allocator.free(good);
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dest = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(dest);
+        try extractPluginArchive(allocator, good, dest);
+        const manifest = try tmp.dir.readFileAlloc(rt.io, "demo/plugin.json", allocator, .limited(1024));
+        defer allocator.free(manifest);
+        try testing.expectEqualStrings("{\"name\":\"demo\"}", manifest);
+    }
+
+    const cases = [_][]const u8{ "../escape.txt", "/etc/escape.txt", "demo/../../escape.txt", "demo\\..\\escape.txt" };
+    for (cases) |name| {
+        const bad = try testArchive(allocator, &.{.{ .name = name, .body = "x" }});
+        defer allocator.free(bad);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dest = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(dest);
+        try testing.expectError(error.InvalidMarketplacePackage, extractPluginArchive(allocator, bad, dest));
+    }
+
+    // A symlink, then a file written "through" it.
+    const link = try testArchive(allocator, &.{
+        .{ .name = "demo/out", .kind = '2', .link = "/tmp" },
+        .{ .name = "demo/out/pwn", .body = "x" },
+    });
+    defer allocator.free(link);
+    // A hard link and a duplicate path.
+    const hard = try testArchive(allocator, &.{ .{ .name = "a", .body = "x" }, .{ .name = "b", .kind = '1', .link = "a" } });
+    defer allocator.free(hard);
+    const dup = try testArchive(allocator, &.{ .{ .name = "a", .body = "x" }, .{ .name = "a", .body = "y" } });
+    defer allocator.free(dup);
+    for ([_][]const u8{ link, hard, dup }) |bad| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dest = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(dest);
+        try testing.expectError(error.InvalidMarketplacePackage, extractPluginArchive(allocator, bad, dest));
+    }
+}
+
+test "extractPluginArchive caps the unpacked size" {
+    const allocator = testing.allocator;
+    // One member whose declared size exceeds the cap: refused before a byte of
+    // it is written. The body is never read, so the archive stays tiny.
+    var tar = std.array_list.Managed(u8).init(allocator);
+    defer tar.deinit();
+    try testTarMember(&tar, "big.bin", '0', "", "");
+    _ = try std.fmt.bufPrint(tar.items[124..136], "{o:0>11}", .{max_unpacked_bytes + 1});
+    @memset(tar.items[148..156], ' ');
+    var sum: u32 = 0;
+    for (tar.items[0..512]) |b| sum += b;
+    _ = try std.fmt.bufPrint(tar.items[148..155], "{o:0>6}\x00", .{sum});
+    try tar.appendNTimes(0, 1024);
+    const gz = try testGzipStored(allocator, tar.items);
+    defer allocator.free(gz);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dest = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dest);
+    try testing.expectError(error.MarketplaceArchiveTooLarge, extractPluginArchive(allocator, gz, dest));
+}
+
+test "a local .tar.gz source is hash-pinned and unpacked like a remote one" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
+
+    const archive = try testArchive(allocator, &.{
+        .{ .name = "pinned/", .kind = '5' },
+        .{ .name = "pinned/plugin.json", .body = "{\"name\":\"pinned\",\"version\":\"1.0.0\"}" },
+    });
+    defer allocator.free(archive);
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/dist");
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/dist/pinned.tar.gz", .data = archive });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+
+    const unpinned = "[{\"name\":\"pinned\",\"kind\":\"plugin\",\"source\":\"dist/pinned.tar.gz\"}]";
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = unpinned });
+    try testing.expectError(error.MarketplaceIntegrityRequired, install(allocator, home, .plugin, "pinned"));
+
+    const wrong = "[{\"name\":\"pinned\",\"kind\":\"plugin\",\"source\":\"dist/pinned.tar.gz\",\"source_sha256\":\"" ++ comptime_str.repeat("0", 64) ++ "\"}]";
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = wrong });
+    try testing.expectError(error.MarketplaceIntegrityMismatch, install(allocator, home, .plugin, "pinned"));
+
+    const right = try std.fmt.allocPrint(allocator, "[{{\"name\":\"pinned\",\"kind\":\"plugin\",\"source\":\"dist/pinned.tar.gz\",\"source_sha256\":\"{s}\"}}]", .{&hex});
+    defer allocator.free(right);
+    try home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/marketplace.json", .data = right });
+    const out = try install(allocator, home, .plugin, "pinned");
+    allocator.free(out);
+    const manifest = try home_tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/pinned/plugin.json", allocator, .limited(1024));
+    defer allocator.free(manifest);
+    try testing.expect(std.mem.indexOf(u8, manifest, "1.0.0") != null);
+}
+
+test "OPS-17: an archive root with one directory and no plugin.json is an error, not a double free" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "only-child");
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    // testing.allocator panics on a double free, which is what this was.
+    try testing.expectError(error.InvalidMarketplacePackage, findPluginExtractRoot(allocator, root));
+}
+
+test "update of a name no catalog lists and nothing installed is EntryNotInstalled" {
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const pin = try TestHome.pin(home);
+    defer pin.deinit();
+    try testing.expectError(error.EntryNotInstalled, update(allocator, home, .plugin, "zcode-smoke-missing"));
 }

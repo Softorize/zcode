@@ -10,6 +10,7 @@ const file_integrity = @import("file_integrity.zig");
 const jwks_cache = @import("jwks_cache.zig");
 const keychain = @import("keychain.zig");
 const paths = @import("paths.zig");
+const policy_load = @import("../policy/policy_load.zig");
 const private_net = @import("private_net.zig");
 const providers = @import("../providers/mod.zig");
 const sandbox = @import("sandbox.zig");
@@ -75,7 +76,10 @@ pub fn run(
     try checkAudit(allocator, cfg, &resolved, &checks);
     try checkUpdatePolicy(allocator, cfg, &checks);
     try checkKeychain(allocator, &checks);
+    try checkManagedVersionGates(allocator, &checks);
     try checkPolicyBundle(allocator, &resolved, &checks);
+    try checkControlPlaneSync(allocator, cfg, &checks);
+    try checkPluginPolicy(allocator, cfg, &checks);
     try checkFleetRelease(allocator, cwd, &checks);
     try checkVsCodeExtension(allocator, cwd, &checks);
 
@@ -99,6 +103,68 @@ pub fn run(
     }
 
     return fail_count == 0;
+}
+
+/// `doctor enterprise` when the configuration could not be loaded at all
+/// (OPS-10): one `config_load` fail naming the problem, plus the checks that
+/// need no configuration, in the same text/JSON shape as `run`. Returns
+/// whether the report has no failures (it never does).
+pub fn reportUnloadableConfig(
+    allocator: std.mem.Allocator,
+    err: anyerror,
+    problem: ?[]const u8,
+    json: bool,
+    writer: anytype,
+) !bool {
+    var checks = std.array_list.Managed(Check).init(allocator);
+    defer {
+        for (checks.items) |*check| check.deinit(allocator);
+        checks.deinit();
+    }
+    try checkPlatform(allocator, &checks);
+    if (problem) |p| {
+        try add(&checks, allocator, "config_load", .fail, "configuration could not be loaded, so zcode does not run: {s} ({s})", .{ p, @errorName(err) });
+    } else {
+        try add(&checks, allocator, "config_load", .fail, "configuration could not be loaded, so zcode does not run: {s}; run any zcode command to see the file and line", .{@errorName(err)});
+    }
+    try checkManagedVersionGates(allocator, &checks);
+
+    var pass_count: usize = 0;
+    var warn_count: usize = 0;
+    var fail_count: usize = 0;
+    for (checks.items) |check| switch (check.status) {
+        .pass => pass_count += 1,
+        .warn => warn_count += 1,
+        .fail => fail_count += 1,
+    };
+    if (json) {
+        try writeJson(writer, checks.items, pass_count, warn_count, fail_count);
+    } else {
+        try writer.writeAll("zcode enterprise doctor\n\n");
+        for (checks.items) |check| {
+            try writer.print("{s} {s}: {s}\n", .{ check.status.label(), check.id, check.message });
+        }
+        try writer.print("\nSummary: {d} pass, {d} warn, {d} fail\n", .{ pass_count, warn_count, fail_count });
+    }
+    return fail_count == 0;
+}
+
+/// Managed files this zcode skips because they set a `min_zcode_version`
+/// above it (OPS-10). Their settings are not in force on this machine.
+fn checkManagedVersionGates(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    const managed_path = (try config_parse.resolveManagedConfigPath(allocator)) orelse return;
+    defer allocator.free(managed_path);
+    var dropins = config_parse.listManagedDropInFiles(allocator, managed_path) catch std.array_list.Managed([]u8).init(allocator);
+    defer config_parse.deinitManagedDropInFiles(allocator, &dropins);
+    var files = std.array_list.Managed([]const u8).init(allocator);
+    defer files.deinit();
+    try files.append(managed_path);
+    for (dropins.items) |d| try files.append(d);
+    for (files.items) |path| {
+        const min = config_parse.managedFileSkippedFor(allocator, path) orelse continue;
+        defer allocator.free(min);
+        try add(checks, allocator, "managed_version_gate", .warn, "{s} requires zcode {s} or later and is skipped by this zcode; its settings are not in force here", .{ path, min });
+    }
 }
 
 /// cli-flags-28: `zcode doctor` (no subcommand) -- a GENERAL installation
@@ -362,6 +428,13 @@ fn checkManagedPathOverrides(allocator: std.mem.Allocator, checks: *std.array_li
         const raw = env.getenv(name) orelse continue;
         const value = std.mem.trim(u8, raw, " \t\r\n");
         if (value.len == 0) continue;
+        // DOCS-30: a release binary never reads ZCODE_MANAGED_SETTINGS_JSON
+        // (`paths.managed_settings_env_override_enabled`), so reporting it as
+        // "the managed tier is whatever that variable points at" was false.
+        if (std.mem.eql(u8, name, "ZCODE_MANAGED_SETTINGS_JSON") and !paths.managed_settings_env_override_enabled) {
+            try add(checks, allocator, id, .warn, "{s} is set in the environment but ignored: only test builds honour it, and this binary always reads {s}", .{ name, default_path orelse "the OS managed-settings.json" });
+            continue;
+        }
         if (!config_parse.managedFileDeployed(default_path)) {
             try add(checks, allocator, id, .fail, "{s} is set in the environment and no administrator-owned managed file is deployed, so the managed tier is whatever that variable points at", .{name});
         } else {
@@ -721,6 +794,7 @@ fn checkKeychain(allocator: std.mem.Allocator, checks: *std.array_list.Managed(C
 
 fn checkPolicyBundle(allocator: std.mem.Allocator, resolved: *const paths.PathSet, checks: *std.array_list.Managed(Check)) !void {
     try checkPolicySettingsTier(allocator, resolved, checks);
+    try checkAdminPolicy(allocator, checks);
     if (std.fs.path.dirname(resolved.policy_path)) |policy_dir| {
         if (pathExists(policy_dir)) {
             try checkDirectoryPermissions(allocator, checks, "policy_dir_permissions", policy_dir, "policy directory");
@@ -732,13 +806,135 @@ fn checkPolicyBundle(allocator: std.mem.Allocator, resolved: *const paths.PathSe
     }
     const sidecar_status = file_integrity.verifySha256Sidecar(allocator, resolved.policy_path) catch |err| {
         if (err == error.FileNotFound) {
-            try add(checks, allocator, "policy_hash", .warn, "policy file is not deployed yet", .{});
+            try add(checks, allocator, "policy_hash", .fail, "user policy sidecar exists but {s} does not", .{resolved.policy_path});
             return;
         }
-        try add(checks, allocator, "policy_hash", .fail, "policy sidecar verification failed: {s}", .{@errorName(err)});
+        try add(checks, allocator, "policy_hash", .fail, "user policy sidecar verification failed: {s}", .{@errorName(err)});
         return;
     };
-    try add(checks, allocator, "policy_hash", if (sidecar_status == .verified) .pass else .warn, "policy SHA-256 sidecar is {s}", .{if (sidecar_status == .verified) "verified" else "missing"});
+    if (!pathExists(resolved.policy_path)) {
+        // The user tier is optional and can only add restrictions; fleet tool
+        // policy lives in the administrator policy checked above.
+        try add(checks, allocator, "policy_hash", .pass, "no user policy file at {s} (optional; it can only add restrictions)", .{resolved.policy_path});
+        return;
+    }
+    if (policy_load.report.user.status == .failed) {
+        try add(checks, allocator, "user_policy", .fail, "user policy {s} cannot be applied ({s})", .{ resolved.policy_path, policy_load.describeError(errorFromName(policy_load.report.user.err_name)) });
+    }
+    try add(checks, allocator, "policy_hash", if (sidecar_status == .verified) .pass else .warn, "user policy SHA-256 sidecar is {s}", .{if (sidecar_status == .verified) "verified" else "missing"});
+}
+
+/// The administrator's tool-policy floor (`policy.toml` beside managed.toml).
+/// The user's own `<zcode_home>/policy/policy.toml` can only add to it, so
+/// this, not the user file, is where fleet tool policy belongs.
+fn checkAdminPolicy(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    const admin_path = (try config_parse.resolveAdminPolicyPath(allocator)) orelse {
+        try add(checks, allocator, "admin_policy", .warn, "no administrator policy path on this platform", .{});
+        return;
+    };
+    defer allocator.free(admin_path);
+    const tier = &policy_load.report.admin;
+    if (tier.status == .failed) {
+        try add(checks, allocator, "admin_policy", .fail, "administrator policy {s} cannot be applied ({s}); zcode refuses to run until it is fixed", .{ admin_path, policy_load.describeError(errorFromName(tier.err_name)) });
+        return;
+    }
+    if (!pathExists(admin_path)) {
+        try add(checks, allocator, "admin_policy", .warn, "no administrator tool policy deployed at {s}; blocked_tool / blocked_shell_pattern / allow_network rules only come from the user-writable policy file", .{admin_path});
+        return;
+    }
+    try checkConfigFilePermissions(allocator, checks, "admin_policy_permissions", admin_path, "administrator policy");
+    try checkSha256SidecarPermissions(allocator, checks, "admin_policy_hash_permissions", admin_path, "administrator policy SHA-256 sidecar");
+    const sidecar_status = file_integrity.verifySha256Sidecar(allocator, admin_path) catch |err| {
+        try add(checks, allocator, "admin_policy_hash", .fail, "administrator policy sidecar verification failed: {s}", .{@errorName(err)});
+        return;
+    };
+    try add(checks, allocator, "admin_policy_hash", if (sidecar_status == .verified) .pass else .warn, "administrator policy SHA-256 sidecar is {s}", .{if (sidecar_status == .verified) "verified" else "missing"});
+    try add(checks, allocator, "admin_policy", .pass, "administrator tool policy is applied from {s}", .{admin_path});
+}
+
+/// `TierReport.err_name` keeps the name, not the error; map the ones
+/// `describeError` words back.
+fn errorFromName(name: []const u8) anyerror {
+    const known = [_]anyerror{
+        error.InvalidPolicyBool,                 error.InvalidPolicyValue,    error.InvalidPolicyKey,
+        error.UnknownPolicyKey,                  error.InvalidApprovalMode,   error.InvalidBlockedTool,
+        error.InvalidBlockedShellPattern,        error.Sha256SidecarMismatch, error.InvalidSha256Sidecar,
+        error.UntrustedSha256SidecarPermissions, error.AccessDenied,          error.StreamTooLong,
+        error.FileNotFound,
+    };
+    for (known) |e| if (std.mem.eql(u8, @errorName(e), name)) return e;
+    return error.Unexpected;
+}
+
+/// Control-plane policy and managed-settings sync, as the run that is
+/// executing this doctor saw them (`control_plane.*_report`).
+fn checkControlPlaneSync(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    const control_plane = @import("control_plane.zig");
+    const any_sync = cfg.control_plane_policy_sync or cfg.control_plane_managed_settings_sync;
+    if (!any_sync) return;
+
+    const reports = [_]struct { id: []const u8, enabled: bool, report: *const control_plane.SyncReport, key: []const u8 }{
+        .{ .id = "policy_sync", .enabled = cfg.control_plane_policy_sync, .report = &control_plane.policy_report, .key = "control_plane_policy_sync" },
+        .{ .id = "managed_settings_sync", .enabled = cfg.control_plane_managed_settings_sync, .report = &control_plane.managed_settings_report, .key = "control_plane_managed_settings_sync" },
+    };
+    for (reports) |r| {
+        if (!r.enabled) continue;
+        const rep = r.report;
+        if (rep.ignored_unmanaged) {
+            try add(checks, allocator, r.id, .warn, "{s} is set outside managed config and was ignored; set it in managed.toml", .{r.key});
+            continue;
+        }
+        if (!rep.attempted) {
+            try add(checks, allocator, r.id, .warn, "{s} is set but no sync ran in this process", .{r.key});
+            continue;
+        }
+        const problem = rep.problem() orelse "";
+        const authority: []const u8 = switch (rep.authority) {
+            .signed => "signed",
+            .unsigned => "unsigned",
+        };
+        if (std.mem.eql(u8, r.id, "policy_sync") and policy_load.report.sync_required_failed) {
+            try add(checks, allocator, r.id, .fail, "control_plane_policy_sync_required is set and the bundle was not synced: {s}; every other zcode command refuses to run", .{problem});
+        } else if (rep.synced) {
+            try add(checks, allocator, r.id, .pass, "{s} bundle version {d} fetched and verified ({s})", .{ r.id, rep.version orelse 0, authority });
+        } else if (rep.have_bundle) {
+            try add(checks, allocator, r.id, .warn, "sync failed ({s}); using the last verified bundle, version {d} ({s})", .{ problem, rep.version orelse 0, authority });
+        } else {
+            try add(checks, allocator, r.id, .fail, "sync failed and no verified bundle is cached: {s}", .{problem});
+        }
+    }
+
+    if (cfg.control_plane_bundle_pubkey.len > 0 and cfg.isManagedLocked("control_plane_bundle_pubkey")) {
+        try add(checks, allocator, "control_plane_bundle_signing", .pass, "control-plane bundles must carry an ed25519 signature from the key pinned in managed config", .{});
+    } else {
+        try add(checks, allocator, "control_plane_bundle_signing", .warn, "no control_plane_bundle_pubkey is pinned in managed config, so bundles are only integrity-checked and may only add restrictions", .{});
+    }
+}
+
+/// The managed plugin block-list (`policy_plugins.json`) and the managed
+/// plugin-source policy (`plugin_marketplace_*`).
+fn checkPluginPolicy(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    const plugin_policy = @import("plugin_policy.zig");
+    const st = try plugin_policy.status(allocator);
+    defer if (st.path) |p| allocator.free(p);
+    if (st.path) |p| switch (st.state) {
+        .absent => try add(checks, allocator, "plugin_policy", .pass, "no managed plugin block-list deployed at {s}", .{p}),
+        .invalid => try add(checks, allocator, "plugin_policy", .fail, "managed plugin block-list {s} is unreadable or not valid JSON; every plugin loads disabled and installs are refused until it is fixed", .{p}),
+        .ok => {
+            try checkConfigFilePermissions(allocator, checks, "plugin_policy_permissions", p, "managed plugin block-list");
+            try add(checks, allocator, "plugin_policy", .pass, "managed plugin block-list {s} force-disables {d} plugin(s)", .{ p, st.blocked });
+        },
+    };
+
+    const managed_allow = cfg.plugin_marketplace_allowlist.len > 0 and cfg.isManagedLocked("plugin_marketplace_allowlist");
+    const managed_only = cfg.plugin_marketplace_managed_only and cfg.isManagedLocked("plugin_marketplace_managed_only");
+    if (managed_only and !managed_allow) {
+        try add(checks, allocator, "plugin_sources", .warn, "plugin_marketplace_managed_only is set with no managed plugin_marketplace_allowlist, so no plugin source is allowed", .{});
+    } else if (managed_allow) {
+        try add(checks, allocator, "plugin_sources", .pass, "plugin sources are limited by managed config to: {s}{s}", .{ cfg.plugin_marketplace_allowlist, if (managed_only) " (managed only)" else "" });
+    } else {
+        try add(checks, allocator, "plugin_sources", .warn, "plugin and marketplace sources are not limited by managed config; set plugin_marketplace_allowlist (and plugin_marketplace_managed_only) to require approved sources", .{});
+    }
 }
 
 /// Which file actually backs the highest-precedence `policy` settings tier.
@@ -877,7 +1073,9 @@ fn checkConfigFilePermissions(
         return;
     }
     if (worldReadable(stat.permissions.toMode()) and fileContainsSensitiveConfigKey(allocator, path)) {
-        try add(checks, allocator, id, .warn, "{s} contains sensitive keys and is world-readable at {s} (mode 0o{o:0>3}); prefer 0640/0600 with an admin group", .{ label, path, permissionBits(stat.permissions.toMode()) });
+        // Not "make it 0600": a managed file every zcode user cannot read stops
+        // zcode for all of them (fail closed). The secret has to move instead.
+        try add(checks, allocator, id, .warn, "{s} contains sensitive keys and is world-readable at {s} (mode 0o{o:0>3}); keep the file readable by every zcode user and move the secret out (for example control_plane_token into each user's own config.toml)", .{ label, path, permissionBits(stat.permissions.toMode()) });
         return;
     }
     try add(checks, allocator, id, .pass, "{s} permissions are acceptable at {s} (mode 0o{o:0>3})", .{ label, path, permissionBits(stat.permissions.toMode()) });
@@ -1449,4 +1647,91 @@ test "enterprise doctor json string escapes control bytes" {
     defer out.deinit();
     try writeJsonString(out.writer(), "a\"b\\c\n");
     try testing.expectEqualStrings("\"a\\\"b\\\\c\\n\"", out.items());
+}
+
+fn findCheck(checks: []const Check, id: []const u8) ?Check {
+    for (checks) |c| if (std.mem.eql(u8, c.id, id)) return c;
+    return null;
+}
+
+test "POLICY-07: doctor reports a control plane that could not be reached instead of dying" {
+    const control_plane = @import("control_plane.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    cfg.control_plane_policy_sync = true;
+    defer control_plane.policy_report = .{};
+
+    // The run fell back to a cached bundle: warn, and name the problem.
+    control_plane.policy_report = .{ .attempted = true, .from_cache = true, .have_bundle = true, .version = 4 };
+    control_plane.policy_report.setProblem("could not fetch https://cp.example/v1/policy/bundle (ConnectionRefused)");
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkControlPlaneSync(testing.allocator, &cfg, &checks);
+        const c = findCheck(checks.items, "policy_sync").?;
+        try testing.expectEqual(Status.warn, c.status);
+        try testing.expect(std.mem.indexOf(u8, c.message, "ConnectionRefused") != null);
+        try testing.expectEqual(Status.warn, findCheck(checks.items, "control_plane_bundle_signing").?.status);
+    }
+    // Nothing usable: fail.
+    control_plane.policy_report = .{ .attempted = true };
+    control_plane.policy_report.setProblem("could not fetch (DnsResolutionFailed)");
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkControlPlaneSync(testing.allocator, &cfg, &checks);
+        try testing.expectEqual(Status.fail, findCheck(checks.items, "policy_sync").?.status);
+    }
+    // Synced and signed with a managed key: pass.
+    control_plane.policy_report = .{ .attempted = true, .synced = true, .have_bundle = true, .authority = .signed, .version = 5 };
+    try cfg.setOwnedString(testing.allocator, &cfg.control_plane_bundle_pubkey, "x");
+    try cfg.setOwnedString(testing.allocator, &cfg.managed_locked_keys, "control_plane_bundle_pubkey");
+    {
+        var checks = std.array_list.Managed(Check).init(testing.allocator);
+        defer deinitChecks(testing.allocator, &checks);
+        try checkControlPlaneSync(testing.allocator, &cfg, &checks);
+        try testing.expectEqual(Status.pass, findCheck(checks.items, "policy_sync").?.status);
+        try testing.expectEqual(Status.pass, findCheck(checks.items, "control_plane_bundle_signing").?.status);
+    }
+}
+
+test "NET-22: doctor fails a malformed managed plugin block-list" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "policy_plugins.json", .data = "{\"enabledPlugins\":{\"a@local\":false,}}" });
+    const dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+    const managed = try std.fs.path.join(allocator, &.{ dir, "managed.toml" });
+    defer allocator.free(managed);
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed);
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var checks = std.array_list.Managed(Check).init(allocator);
+    defer deinitChecks(allocator, &checks);
+    try checkPluginPolicy(allocator, &cfg, &checks);
+    try testing.expectEqual(Status.fail, findCheck(checks.items, "plugin_policy").?.status);
+    try testing.expectEqual(Status.warn, findCheck(checks.items, "plugin_sources").?.status);
+}
+
+test "OPS-10: doctor enterprise --json still prints JSON when the config cannot be loaded" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    const ok = try reportUnloadableConfig(testing.allocator, error.UnknownManagedConfigKey, "unknown key 'x' in /etc/zcode/managed.toml (zcode 0.12.0 does not know it)", true, out.writer());
+    try testing.expect(!ok);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.items(), .{});
+    defer parsed.deinit();
+    try testing.expect(!parsed.value.object.get("ok").?.bool);
+    var saw = false;
+    for (parsed.value.object.get("checks").?.array.items) |c| {
+        if (std.mem.eql(u8, c.object.get("id").?.string, "config_load")) {
+            saw = true;
+            try testing.expectEqualStrings("fail", c.object.get("status").?.string);
+            try testing.expect(std.mem.indexOf(u8, c.object.get("message").?.string, "/etc/zcode/managed.toml") != null);
+        }
+    }
+    try testing.expect(saw);
 }

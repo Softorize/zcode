@@ -377,6 +377,28 @@ pub fn renderMarketplacePolicy(allocator: std.mem.Allocator) ![]u8 {
         defer allocator.free(safe);
         try out.writer().print("- block {s}\n", .{safe});
     }
+    if (managedSourcePolicyActive()) {
+        // The managed layer outranks everything above; say so where the user
+        // looks, so a user prefix that no longer widens anything is not a
+        // mystery.
+        try out.writer().print("managed (plugin_marketplace_*): managed_only={}\n", .{managed_only_flag});
+        var allow_it = std.mem.splitScalar(u8, managedAllowCsv(), ',');
+        while (allow_it.next()) |raw| {
+            const prefix = std.mem.trim(u8, raw, " \t");
+            if (prefix.len == 0) continue;
+            const safe = try display_safe.sanitize(allocator, prefix);
+            defer allocator.free(safe);
+            try out.writer().print("- managed allow {s}\n", .{safe});
+        }
+        var block_it = std.mem.splitScalar(u8, managedBlockCsv(), ',');
+        while (block_it.next()) |raw| {
+            const prefix = std.mem.trim(u8, raw, " \t");
+            if (prefix.len == 0) continue;
+            const safe = try display_safe.sanitize(allocator, prefix);
+            defer allocator.free(safe);
+            try out.writer().print("- managed block {s}\n", .{safe});
+        }
+    }
     return out.toOwnedSlice();
 }
 
@@ -392,6 +414,118 @@ pub fn unblockMarketplacePrefix(allocator: std.mem.Allocator, prefix: []const u8
     return mutateMarketplacePrefixes(allocator, prefix, .remove_block);
 }
 
+// ── NET-11: managed plugin and marketplace source policy ──────────────────
+//
+// `~/.zcode/trust/marketplace-policy.json` is the user's own preference file:
+// the governed user edits it with `zcode trust marketplace-allow`. A fleet
+// needs a control the user cannot widen, so three managed-lockable keys feed
+// this second layer (installed once per run by `policy/policy_load.zig`):
+//
+//   - `plugin_marketplace_blocklist`: no source may match these prefixes;
+//   - `plugin_marketplace_allowlist`: a CEILING -- every source must match it,
+//     and a user allow prefix can only narrow it further;
+//   - `plugin_marketplace_managed_only`: only the managed allowlist counts.
+//     The user's allow prefixes are ignored, and with no managed allowlist
+//     nothing is allowed at all.
+//
+// The same answer gates catalog refresh, every install (remote and local
+// sources alike), already installed plugins at load time (through the source
+// recorded when they were installed, see `plugins.zig`) and `--plugin-dir`.
+//
+// Fixed storage rather than an allocation: the values live for the whole
+// process and are read from leaf modules that hold no allocator of their own.
+var managed_allow_buf: [4096]u8 = undefined;
+var managed_allow_len: usize = 0;
+var managed_block_buf: [4096]u8 = undefined;
+var managed_block_len: usize = 0;
+var managed_only_flag: bool = false;
+
+pub fn configureManagedSourcePolicy(allow_csv: []const u8, block_csv: []const u8, managed_only: bool) !void {
+    const allow = std.mem.trim(u8, allow_csv, " \t\r\n");
+    const block = std.mem.trim(u8, block_csv, " \t\r\n");
+    if (allow.len > managed_allow_buf.len or block.len > managed_block_buf.len) return error.ManagedSourcePolicyTooLong;
+    @memcpy(managed_allow_buf[0..allow.len], allow);
+    managed_allow_len = allow.len;
+    @memcpy(managed_block_buf[0..block.len], block);
+    managed_block_len = block.len;
+    managed_only_flag = managed_only;
+}
+
+fn managedAllowCsv() []const u8 {
+    return managed_allow_buf[0..managed_allow_len];
+}
+
+fn managedBlockCsv() []const u8 {
+    return managed_block_buf[0..managed_block_len];
+}
+
+/// True when the managed layer restricts where plugins may come from with an
+/// allowlist or the managed-only switch, i.e. when a plugin whose source is
+/// unknown can no longer be assumed acceptable.
+pub fn managedSourceAllowlistActive() bool {
+    return managed_only_flag or managed_allow_len > 0;
+}
+
+/// True when any managed source control is configured.
+pub fn managedSourcePolicyActive() bool {
+    return managedSourceAllowlistActive() or managed_block_len > 0;
+}
+
+fn csvPrefixMatches(csv: []const u8, source: []const u8) bool {
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const prefix = std.mem.trim(u8, raw, " \t");
+        if (prefix.len == 0) continue;
+        if (sourcePrefixMatches(source, prefix)) return true;
+    }
+    return false;
+}
+
+/// `urlPrefixMatches`, plus the two spellings of one local path: a prefix
+/// written `/opt/plugins` matches the source `file:///opt/plugins/x` and the
+/// other way round, so an administrator does not have to guess which form a
+/// catalog used.
+fn sourcePrefixMatches(source: []const u8, prefix: []const u8) bool {
+    if (urlPrefixMatches(source, prefix)) return true;
+    const file_scheme = "file://";
+    if (std.mem.startsWith(u8, source, file_scheme)) {
+        return urlPrefixMatches(source[file_scheme.len..], prefix);
+    }
+    if (std.fs.path.isAbsolute(source) and std.mem.startsWith(u8, prefix, file_scheme)) {
+        return urlPrefixMatches(source, prefix[file_scheme.len..]);
+    }
+    return false;
+}
+
+/// The load-time half: may a plugin whose recorded install source is `source`
+/// (null = unknown) be enabled? Always yes when no managed source control is
+/// configured.
+pub fn pluginSourceAllowed(allocator: std.mem.Allocator, source: ?[]const u8) bool {
+    if (!managedSourcePolicyActive()) return true;
+    const s = source orelse return !managedSourceAllowlistActive();
+    ensureMarketplaceSourceAllowed(allocator, s) catch return false;
+    return true;
+}
+
+/// True when the user's own `marketplace-policy.json` lists allow prefixes.
+pub fn userSourceAllowlistActive(allocator: std.mem.Allocator) bool {
+    var policy = loadMarketplacePolicy(allocator) catch return true;
+    defer policy.deinit(allocator);
+    return policy.allow_prefixes.len > 0;
+}
+
+/// Only the block half of `ensureMarketplaceSourceAllowed`, managed and user
+/// prefixes both: for a source the caller already vouches for (a local path
+/// inside the catalog's own directory).
+pub fn ensureMarketplaceSourceNotBlocked(allocator: std.mem.Allocator, url: []const u8) !void {
+    if (csvPrefixMatches(managedBlockCsv(), url)) return error.MarketplaceSourceDenied;
+    var policy = try loadMarketplacePolicy(allocator);
+    defer policy.deinit(allocator);
+    for (policy.block_prefixes) |prefix| {
+        if (sourcePrefixMatches(url, prefix)) return error.MarketplaceSourceDenied;
+    }
+}
+
 pub fn ensureMarketplaceSourceAllowed(allocator: std.mem.Allocator, url: []const u8) !void {
     // Remote HTTP and local file URLs both go through the policy
     // gate. Previously only HTTP was checked; file:// sources bypassed
@@ -402,13 +536,35 @@ pub fn ensureMarketplaceSourceAllowed(allocator: std.mem.Allocator, url: []const
     const is_remote = isRemoteHttpUrl(url);
     const is_file = std.mem.startsWith(u8, url, "file://");
     const is_abs_path = !is_remote and !is_file and std.fs.path.isAbsolute(url);
-    if (!is_remote and !is_file and !is_abs_path) return;
+    if (!is_remote and !is_file and !is_abs_path) {
+        // Nothing to match a prefix against. Under a managed allowlist that
+        // is a denial, not a pass.
+        if (managedSourceAllowlistActive()) return error.MarketplaceSourceDenied;
+        return;
+    }
+
+    // Managed blocks first: nothing the user wrote can lift them.
+    if (csvPrefixMatches(managedBlockCsv(), url)) return error.MarketplaceSourceDenied;
 
     var policy = try loadMarketplacePolicy(allocator);
     defer policy.deinit(allocator);
 
     for (policy.block_prefixes) |prefix| {
-        if (urlPrefixMatches(url, prefix)) return error.MarketplaceSourceDenied;
+        if (sourcePrefixMatches(url, prefix)) return error.MarketplaceSourceDenied;
+    }
+
+    if (managedSourceAllowlistActive()) {
+        // A ceiling: the source must be under a managed prefix...
+        if (!csvPrefixMatches(managedAllowCsv(), url)) return error.MarketplaceSourceDenied;
+        // ...and, unless only managed prefixes count, under a user prefix
+        // too when the user has narrowed it.
+        if (!managed_only_flag and policy.allow_prefixes.len > 0) {
+            for (policy.allow_prefixes) |prefix| {
+                if (sourcePrefixMatches(url, prefix)) return;
+            }
+            return error.MarketplaceSourceDenied;
+        }
+        return;
     }
 
     // When an allow-list is configured, every source must be covered
@@ -423,7 +579,7 @@ pub fn ensureMarketplaceSourceAllowed(allocator: std.mem.Allocator, url: []const
         return error.MarketplaceSourceDenied;
     }
     for (policy.allow_prefixes) |prefix| {
-        if (urlPrefixMatches(url, prefix)) return;
+        if (sourcePrefixMatches(url, prefix)) return;
     }
     return error.MarketplaceSourceDenied;
 }
@@ -579,13 +735,23 @@ fn mutateMarketplacePrefixes(
     if (mode == .remove_block and !removed_block_match) return error.MarketplacePrefixNotBlocked;
 
     try writeMarketplacePolicy(allocator, path, allow.items, block.items);
-    return std.fmt.allocPrint(allocator, "{s} marketplace prefix {s}", .{
+    // Under a managed allowlist a user allow prefix can only narrow it, and
+    // with the managed-only switch it is not read at all. Saying "allowed"
+    // without that would be the exact misunderstanding NET-11 was about.
+    const note: []const u8 = if (mode != .allow or !managedSourceAllowlistActive())
+        ""
+    else if (managed_only_flag)
+        " (has no effect: managed config sets plugin_marketplace_managed_only, so only its plugin_marketplace_allowlist counts)"
+    else
+        " (managed config sets plugin_marketplace_allowlist; sources must match it as well)";
+    return std.fmt.allocPrint(allocator, "{s} marketplace prefix {s}{s}", .{
         switch (mode) {
             .allow => "allowed",
             .block => "blocked",
             .remove_block => "unblocked",
         },
         prefix,
+        note,
     });
 }
 

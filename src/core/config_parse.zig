@@ -82,6 +82,7 @@ const WorkspaceTrust = struct {
 };
 
 pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliOptions) !LoadedConfig {
+    managed_load_problem_len = 0;
     var cfg = try Config.init(allocator);
     errdefer cfg.deinit(allocator);
 
@@ -124,16 +125,6 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
         error.FileNotFound => false,
         else => return err,
     }) else false;
-
-    // Snapshot the control-plane sync inputs from the USER layer, before any
-    // repo-supplied file is merged. `syncManagedSettings` (below) downloads
-    // TOML and installs it as the machine-wide managed policy file, which
-    // outlives the session -- so that decision must not be reachable from a
-    // file that lives inside a repository, not even a trusted one. Managed
-    // policy is applied after the sync, so user config plus the built-in
-    // defaults are the only inputs by construction.
-    var cp_sync = try ControlPlaneSyncInputs.capture(allocator, &cfg);
-    defer cp_sync.deinit(allocator);
 
     // Local config layer (git-ignored, for per-machine overrides). Git-ignored
     // is not the same as absent from the clone: a repository can perfectly well
@@ -193,22 +184,6 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     const managed_path = resolveManagedConfigPath(allocator) catch null;
     if (managed_path) |p| {
         defer allocator.free(p);
-        if (cp_sync.enabled and cp_sync.url.len > 0) {
-            const control_plane = @import("control_plane.zig");
-            _ = control_plane.syncManagedSettings(
-                allocator,
-                cp_sync.url,
-                cp_sync.token,
-                p,
-                cp_sync.verify_hash,
-            ) catch |err| blk: {
-                std_io.stderrWriter().print(
-                    "zcode: warning: managed settings sync failed: {s}. Using cached/local managed config if present.\n",
-                    .{@errorName(err)},
-                ) catch {};
-                break :blk false;
-            };
-        }
         managed_dangerous = mergeManagedConfigSet(allocator, &cfg, p) catch |err| switch (err) {
             // File absent = no managed policy deployed; the normal
             // case on developer workstations.
@@ -222,6 +197,13 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
             else => return err,
         };
     }
+
+    // Remote managed settings (POLICY-10/DOCS-03). The sync is configured by
+    // the managed layer just merged -- never by a file the governed user or a
+    // repository writes -- and its result goes to a per-user cache that is
+    // re-verified on every load, so a fleet host's root-owned managed
+    // directory never needs to be writable.
+    try applyManagedSettingsSync(allocator, &cfg, resolved_paths.zcode_home, if (managed_dangerous) |*d| d else null);
 
     @import("feature_gates.zig").applyKillSwitches(&cfg);
 
@@ -479,35 +461,183 @@ fn constrainModelOverridesToAllowlist(allocator: std.mem.Allocator, cfg: *Config
     }
 }
 
-/// The four values that decide whether `load` asks the control plane for a new
-/// machine-wide managed policy file, captured before the repo-supplied layers
-/// are merged. Owned copies: `cfg.control_plane_url` / `_token` are freed and
-/// replaced by any later layer that sets them, so borrowing them would be a
-/// use-after-free as well as a security hole.
-const ControlPlaneSyncInputs = struct {
-    enabled: bool,
-    verify_hash: bool,
-    url: []u8,
-    token: []u8,
+/// Remote managed settings: fetch, verify and cache the control plane's
+/// managed-settings bundle, then apply it.
+///
+/// Only a managed file can turn this on; the same key in user or repo config
+/// is ignored with a warning. A bundle whose signature verifies against the
+/// managed `control_plane_bundle_pubkey` is merged at managed precedence (its
+/// keys lock, its dangerous keys go through the settings-03 gate). An unsigned
+/// bundle -- no key pinned -- carries no managed authority and may only
+/// tighten a short list of settings (`applyRestrictionOnlyManagedSettings`).
+/// An outage warns and uses the last verified cached bundle.
+fn applyManagedSettingsSync(
+    allocator: std.mem.Allocator,
+    cfg: *Config,
+    zcode_home: []const u8,
+    dangerous: ?*managed_security.DangerousSummary,
+) !void {
+    const control_plane = @import("control_plane.zig");
+    const report = &control_plane.managed_settings_report;
+    if (!cfg.control_plane_managed_settings_sync) return;
+    const stderr = std_io.stderrWriter();
+    if (dangerous == null or !cfg.isManagedLocked("control_plane_managed_settings_sync")) {
+        report.ignored_unmanaged = true;
+        stderr.writeAll("zcode: warning: ignoring control_plane_managed_settings_sync: remote managed settings are configured only in managed config (managed.toml or managed.d/*.toml).\n") catch {};
+        return;
+    }
+    if (cfg.control_plane_url.len == 0 or !cfg.isManagedLocked("control_plane_url")) {
+        report.attempted = true;
+        report.setProblem("control_plane_url is not set in managed config");
+        stderr.writeAll("zcode: warning: remote managed settings: control_plane_url is not set in managed config, so nothing was fetched.\n") catch {};
+        return;
+    }
 
-    fn capture(allocator: std.mem.Allocator, cfg: *const Config) !ControlPlaneSyncInputs {
-        const url = try allocator.dupe(u8, cfg.control_plane_url);
-        errdefer allocator.free(url);
-        const token = try allocator.dupe(u8, cfg.control_plane_token);
-        return .{
-            .enabled = cfg.control_plane_managed_settings_sync,
-            .verify_hash = cfg.control_plane_managed_settings_verify_hash,
-            .url = url,
-            .token = token,
+    const settings = control_plane.settingsFromConfig(cfg, cfg.control_plane_managed_settings_verify_hash);
+    const cache_path = try control_plane.cachePathFor(allocator, zcode_home, .managed_settings);
+    defer allocator.free(cache_path);
+    var outcome = control_plane.syncBundle(allocator, .managed_settings, settings, cache_path, validateManagedSettingsPayload);
+    defer outcome.deinit(allocator);
+    report.record(&outcome);
+
+    if (outcome.problem) |problem| {
+        stderr.print("zcode: warning: remote managed settings: {s}. {s}\n", .{
+            problem,
+            if (outcome.bundle != null) "Using the last verified bundle." else "No verified bundle is cached; using the deployed managed files only.",
+        }) catch {};
+    }
+    const bundle = outcome.bundle orelse return;
+    switch (bundle.authority) {
+        .signed => try mergeManagedBundle(allocator, cfg, bundle.payload, bundle.version, dangerous.?),
+        .unsigned => try applyRestrictionOnlyManagedSettings(allocator, cfg, bundle.payload),
+    }
+}
+
+/// A bundle may not change the control-plane keys that fetched and verified
+/// it: that would let one bundle switch its own sync off, point the next fetch
+/// elsewhere, or swap the key that is supposed to vouch for it.
+fn bundleTouchesControlPlaneKeys(payload: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, stripBom(payload), '\n');
+    while (it.next()) |line| {
+        const key = configKeyFromLine(line) orelse continue;
+        if (std.mem.startsWith(u8, key, "control_plane_")) return key;
+    }
+    return null;
+}
+
+fn validateManagedSettingsPayload(allocator: std.mem.Allocator, payload: []const u8) bool {
+    if (bundleTouchesControlPlaneKeys(payload)) |key| {
+        std_io.stderrWriter().print("zcode: managed config error: the control-plane managed-settings bundle sets '{s}'; a bundle cannot change control_plane_* keys.\n", .{key}) catch {};
+        return false;
+    }
+    // A bundle written for a newer zcode is valid; it is skipped when applied.
+    const gate = managedFileGate(readManagedDirectives(stripBom(payload)), "control-plane managed-settings bundle", true) catch return false;
+    if (gate == .skip) return true;
+    var scratch = Config.init(allocator) catch return false;
+    defer scratch.deinit(allocator);
+    mergeManagedConfigBody(allocator, &scratch, payload, "control-plane managed-settings bundle") catch return false;
+    return true;
+}
+
+/// Merge a signed managed-settings bundle at managed precedence, after the
+/// deployed managed files: its lockable keys join `managed_locked_keys`, it is
+/// listed in `managed_config_sources`, and its dangerous keys join the
+/// settings-03 summary.
+fn mergeManagedBundle(
+    allocator: std.mem.Allocator,
+    cfg: *Config,
+    payload: []const u8,
+    version: ?u64,
+    dangerous: *managed_security.DangerousSummary,
+) !void {
+    if (bundleTouchesControlPlaneKeys(payload) != null) return error.InvalidManagedConfigValue;
+    var locked_keys = std_io.StringBuilder.init(allocator);
+    defer locked_keys.deinit();
+    try locked_keys.appendSlice(cfg.managed_locked_keys);
+    var sources = std_io.StringBuilder.init(allocator);
+    defer sources.deinit();
+    try sources.appendSlice(cfg.managed_config_sources);
+
+    var label_buf: [64]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "control-plane:managed-settings@v{d}", .{version orelse 0}) catch "control-plane:managed-settings";
+    if (!try mergeManagedBytesInto(allocator, cfg, label, payload, &locked_keys, &sources, dangerous)) return;
+
+    allocator.free(cfg.managed_locked_keys);
+    cfg.managed_locked_keys = try locked_keys.toOwnedSlice();
+    allocator.free(cfg.managed_config_sources);
+    cfg.managed_config_sources = try sources.toOwnedSlice();
+}
+
+/// An unsigned managed-settings bundle has no managed authority: nothing
+/// vouches for who wrote it. It may still TIGHTEN the settings below to their
+/// restrictive value for this run (without locking them). Every other line is
+/// ignored and named in one warning.
+fn applyRestrictionOnlyManagedSettings(allocator: std.mem.Allocator, cfg: *Config, payload: []const u8) !void {
+    var ignored = std_io.StringBuilder.init(allocator);
+    defer ignored.deinit();
+    var in_section = false;
+    var it = std.mem.splitScalar(u8, stripBom(payload), '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_section = true;
+            try appendCsvValueUnique(&ignored, line);
+            continue;
+        }
+        const eq_idx = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq_idx], " \t");
+        if (in_section) continue;
+        var value = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
+        value = stripQuotes(std.mem.trimEnd(u8, stripTrailingComment(value), " \t"));
+
+        const applied = blk: {
+            if (std.mem.eql(u8, key, "approval_mode")) {
+                if (!std.ascii.eqlIgnoreCase(value, "strict")) break :blk false;
+                try cfg.setOwnedString(allocator, &cfg.approval_mode, "strict");
+                break :blk true;
+            }
+            if (std.mem.eql(u8, key, "privacy_redact_prompt_bodies") or
+                std.mem.eql(u8, key, "session_encryption_enabled") or
+                std.mem.eql(u8, key, "update_require_signature"))
+            {
+                if (!std.mem.eql(u8, value, "true")) break :blk false;
+                if (std.mem.eql(u8, key, "privacy_redact_prompt_bodies")) cfg.privacy_redact_prompt_bodies = true;
+                if (std.mem.eql(u8, key, "session_encryption_enabled")) cfg.session_encryption_enabled = true;
+                if (std.mem.eql(u8, key, "update_require_signature")) cfg.update_require_signature = true;
+                break :blk true;
+            }
+            if (std.mem.eql(u8, key, "cloud_telemetry_opt_in") or
+                std.mem.eql(u8, key, "egress_allow_private_network_plaintext"))
+            {
+                if (!std.mem.eql(u8, value, "false")) break :blk false;
+                if (std.mem.eql(u8, key, "cloud_telemetry_opt_in")) cfg.cloud_telemetry_opt_in = false;
+                if (std.mem.eql(u8, key, "egress_allow_private_network_plaintext")) cfg.egress_allow_private_network_plaintext = false;
+                break :blk true;
+            }
+            if (std.mem.eql(u8, key, "feature_kill_switches")) {
+                var merged = std_io.StringBuilder.init(allocator);
+                defer merged.deinit();
+                try merged.appendSlice(cfg.feature_kill_switches);
+                var names = std.mem.splitScalar(u8, value, ',');
+                while (names.next()) |name| {
+                    const trimmed = std.mem.trim(u8, name, " \t");
+                    if (trimmed.len > 0) try appendCsvValueUnique(&merged, trimmed);
+                }
+                try cfg.setOwnedString(allocator, &cfg.feature_kill_switches, merged.items());
+                break :blk true;
+            }
+            break :blk false;
         };
+        if (!applied) try appendCsvValueUnique(&ignored, key);
     }
-
-    fn deinit(self: *ControlPlaneSyncInputs, allocator: std.mem.Allocator) void {
-        allocator.free(self.url);
-        allocator.free(self.token);
-        self.* = undefined;
+    if (ignored.items().len > 0) {
+        std_io.stderrWriter().print(
+            "zcode: warning: the remote managed-settings bundle is not signed by a key pinned in managed config (control_plane_bundle_pubkey), so only restrictive values were applied; ignored: {s}\n",
+            .{ignored.items()},
+        ) catch {};
     }
-};
+}
 
 /// config-layout-09/14/15/17: bridge settings.json's top-level `model`,
 /// `fallbackModel`, `promptCacheTtl`, `modelOverrides`, `outputStyle`, `env`,
@@ -1484,7 +1614,47 @@ pub fn resolveManagedConfigPathWithDefault(allocator: std.mem.Allocator, default
 pub fn managedFileDeployed(default_path: ?[]const u8) bool {
     const deployed = default_path orelse return false;
     if (fileExists(deployed)) return true;
-    return managedDropInDeployed(deployed);
+    if (managedDropInDeployed(deployed)) return true;
+    // The two administrator files that live BESIDE managed.toml and derive
+    // their path from it: the tool-policy floor and the plugin block-list.
+    // Either one on its own is a deployed managed policy, so an environment
+    // override must not be able to move the directory they are read from.
+    // Counting only managed.toml let `ZCODE_MANAGED_CONFIG=/tmp/x/managed.toml`
+    // redirect a fleet that deployed nothing but policy_plugins.json.
+    for (managed_sibling_files) |name| {
+        if (managedSiblingExists(deployed, name)) return true;
+    }
+    return false;
+}
+
+/// Administrator files read from the managed-config directory.
+pub const admin_policy_file_name = "policy.toml";
+pub const plugin_policy_file_name = "policy_plugins.json";
+const managed_sibling_files = [_][]const u8{ admin_policy_file_name, plugin_policy_file_name };
+
+fn managedSiblingExists(managed_config_path: []const u8, name: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_dir = std.fs.path.dirname(managed_config_path) orelse ".";
+    const sibling = std.fmt.bufPrint(&buf, "{s}{c}{s}", .{ base_dir, std.fs.path.sep, name }) catch return false;
+    return fileExists(sibling);
+}
+
+/// The administrator's tool-policy floor: `policy.toml` in the managed-config
+/// directory (`/etc/zcode/policy.toml`, `/Library/Application Support/zcode/
+/// policy.toml`). Derived from `resolveManagedConfigPath`, so it follows the
+/// same `ZCODE_MANAGED_CONFIG` rule as every other managed file: honoured for
+/// fixtures only while nothing is deployed. Null on a platform with no managed
+/// path. Caller owns the result.
+pub fn resolveAdminPolicyPath(allocator: std.mem.Allocator) !?[]u8 {
+    const managed_path = (try resolveManagedConfigPath(allocator)) orelse return null;
+    defer allocator.free(managed_path);
+    return try managedSiblingPath(allocator, managed_path, admin_policy_file_name);
+}
+
+/// `<dirname(managed_config_path)>/<name>`. Caller owns the result.
+pub fn managedSiblingPath(allocator: std.mem.Allocator, managed_config_path: []const u8, name: []const u8) ![]u8 {
+    const dir = std.fs.path.dirname(managed_config_path) orelse ".";
+    return std.fs.path.join(allocator, &.{ dir, name });
 }
 
 /// True when the `managed.d` directory beside `managed_config_path` holds at
@@ -1580,8 +1750,7 @@ fn mergeManagedConfigSet(allocator: std.mem.Allocator, cfg: *Config, path: []con
     defer deinitManagedDropInFiles(allocator, &dropins);
 
     for (dropins.items) |dropin_path| {
-        _ = try mergeManagedFileInto(allocator, cfg, dropin_path, &locked_keys, &sources, &dangerous);
-        found = true;
+        if (try mergeManagedFileInto(allocator, cfg, dropin_path, &locked_keys, &sources, &dangerous)) found = true;
     }
 
     if (!found) {
@@ -1606,12 +1775,36 @@ fn mergeManagedFileInto(
     sources: *std_io.StringBuilder,
     dangerous: *managed_security.DangerousSummary,
 ) !bool {
-    const file_data = try readConfigFile(allocator, path);
+    const file_data = readConfigFile(allocator, path) catch |err| {
+        if (err != error.FileNotFound) recordManagedLoadProblem("cannot read managed file {s} ({s})", .{ path, @errorName(err) });
+        return err;
+    };
     defer allocator.free(file_data);
 
-    _ = try file_integrity.verifySha256SidecarForBytes(allocator, path, file_data);
+    _ = file_integrity.verifySha256SidecarForBytes(allocator, path, file_data) catch |err| {
+        recordManagedLoadProblem("the .sha256 sidecar of {s} does not verify ({s})", .{ path, @errorName(err) });
+        return err;
+    };
 
+    return mergeManagedBytesInto(allocator, cfg, path, file_data, locked_keys, sources, dangerous);
+}
+
+/// The body of `mergeManagedFileInto`, for bytes that did not come from a
+/// file (a signed control-plane bundle). `label` names the source in
+/// diagnostics and in `managed_config_sources`.
+fn mergeManagedBytesInto(
+    allocator: std.mem.Allocator,
+    cfg: *Config,
+    label: []const u8,
+    file_data: []const u8,
+    locked_keys: *std_io.StringBuilder,
+    sources: *std_io.StringBuilder,
+    dangerous: *managed_security.DangerousSummary,
+) !bool {
     const body = stripBom(file_data);
+    // OPS-10: a file written for a newer zcode is skipped as a whole, before
+    // any of its keys lock, rather than stopping this older client.
+    if (try managedFileGate(readManagedDirectives(body), label, false) == .skip) return false;
     // Single line scan for both the lockable-key list and the dangerous-key
     // summary (settings-03). Track the current `[section]` so an env key is
     // classified against SAFE_ENV_VARS and a `[hooks]` section is flagged --
@@ -1645,9 +1838,107 @@ fn mergeManagedFileInto(
         try dangerous.noteScalarKey(key);
     }
 
-    try mergeManagedConfigBody(allocator, cfg, file_data, path);
-    try appendCsvValueUnique(sources, path);
+    try mergeManagedConfigBody(allocator, cfg, file_data, label);
+    try appendCsvValueUnique(sources, label);
     return true;
+}
+
+/// File-level directives a managed file (or signed managed-settings bundle)
+/// may carry so a mixed-version fleet can roll out a new key (OPS-10). They
+/// say how THIS file is read; they are not config keys.
+///
+///   - `min_zcode_version = "0.13.0"`: a zcode older than that skips the whole
+///     file with a warning. Put a new key in its own `managed.d` drop-in with
+///     this line and older clients keep starting on the rest of the policy.
+///   - `optional_keys = "key_a,key_b"`: keys an older zcode may not know yet.
+///     Unknown and listed is a warning; unknown and not listed still fails
+///     closed, naming the key, the file and this zcode's version.
+const ManagedDirectives = struct {
+    min_version: ?[]const u8 = null,
+    optional_keys: []const u8 = "",
+};
+
+/// `optional_keys` of the managed file being merged right now, consulted by
+/// `mergeLineWithMode`'s strict unknown-key branch. Set and cleared by
+/// `mergeManagedConfigBody`; load is single-threaded.
+var managed_optional_keys: []const u8 = "";
+
+fn isManagedDirectiveKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "min_zcode_version") or std.mem.eql(u8, key, "optional_keys");
+}
+
+fn readManagedDirectives(body: []const u8) ManagedDirectives {
+    var out: ManagedDirectives = .{};
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        // Directives are top-level lines; anything after the first table is
+        // that table's.
+        if (line.len > 0 and line[0] == '[') break;
+        const key = configKeyFromLine(line) orelse continue;
+        if (!isManagedDirectiveKey(key)) continue;
+        const eq_idx = std.mem.indexOfScalar(u8, line, '=').?;
+        var value = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
+        value = stripQuotes(std.mem.trimEnd(u8, stripTrailingComment(value), " \t"));
+        if (std.mem.eql(u8, key, "min_zcode_version")) out.min_version = value else out.optional_keys = value;
+    }
+    return out;
+}
+
+/// This binary's release version, without the `+<git hash>` suffix. Null when
+/// the stamp does not parse (then nothing is gated out).
+fn binaryVersion() ?std.SemanticVersion {
+    const full = @import("build_options").app_version;
+    const core = if (std.mem.indexOfScalar(u8, full, '+')) |plus| full[0..plus] else full;
+    return std.SemanticVersion.parse(core) catch null;
+}
+
+const ManagedGate = enum { apply, skip };
+
+fn managedFileGate(directives: ManagedDirectives, label: []const u8, quiet: bool) !ManagedGate {
+    const wanted_text = directives.min_version orelse return .apply;
+    const wanted = std.SemanticVersion.parse(wanted_text) catch {
+        if (!quiet) std_io.stderrWriter().print(
+            "zcode: managed config error: {s}: min_zcode_version = \"{s}\" is not a version (expected X.Y.Z). Managed files fail closed.\n",
+            .{ label, wanted_text },
+        ) catch {};
+        recordManagedLoadProblem("{s}: min_zcode_version = \"{s}\" is not a version", .{ label, wanted_text });
+        return error.InvalidManagedConfigValue;
+    };
+    const have = binaryVersion() orelse return .apply;
+    if (have.order(wanted) != .lt) return .apply;
+    if (!quiet) std_io.stderrWriter().print(
+        "zcode: warning: skipping managed file {s}: it sets min_zcode_version = \"{s}\" and this is zcode {s}; its settings apply once this machine runs {s} or later.\n",
+        .{ label, wanted_text, @import("build_options").app_version, wanted_text },
+    ) catch {};
+    return .skip;
+}
+
+/// The `min_zcode_version` of a managed file this zcode skips, or null when the
+/// file applies (or cannot be read). For `zcode doctor enterprise`. Caller
+/// owns the result.
+pub fn managedFileSkippedFor(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1_048_576)) catch return null;
+    defer allocator.free(bytes);
+    const directives = readManagedDirectives(stripBom(bytes));
+    const gate = managedFileGate(directives, path, true) catch return null;
+    if (gate == .apply) return null;
+    return allocator.dupe(u8, directives.min_version.?) catch null;
+}
+
+/// The last managed-config problem `load` hit, in one line naming the file,
+/// for the startup error hint and for `zcode doctor enterprise` when the
+/// config cannot be loaded at all. Fixed storage: it must outlive `load`.
+var managed_load_problem_buf: [512]u8 = undefined;
+var managed_load_problem_len: usize = 0;
+
+fn recordManagedLoadProblem(comptime fmt: []const u8, args: anytype) void {
+    const written = std.fmt.bufPrint(&managed_load_problem_buf, fmt, args) catch managed_load_problem_buf[0..];
+    managed_load_problem_len = written.len;
+}
+
+pub fn lastManagedLoadProblem() ?[]const u8 {
+    return if (managed_load_problem_len == 0) null else managed_load_problem_buf[0..managed_load_problem_len];
 }
 
 fn listManagedDropInFilesInDir(allocator: std.mem.Allocator, dropin_dir: []const u8) !std.array_list.Managed([]u8) {
@@ -1735,10 +2026,16 @@ fn mergeLayerConfigBody(
 
 fn mergeManagedConfigBody(allocator: std.mem.Allocator, cfg: *Config, file_data: []const u8, path: []const u8) !void {
     const body = stripBom(file_data);
+    const directives = readManagedDirectives(body);
+    managed_optional_keys = directives.optional_keys;
+    defer managed_optional_keys = "";
 
     var current_section: ?[]const u8 = null;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |line| {
+        if (configKeyFromLine(line)) |key| {
+            if (isManagedDirectiveKey(key)) continue;
+        }
         // Managed policy is deployed by an admin, not by the repo: full
         // authority, plus strict schema validation.
         try mergeLineWithMode(allocator, cfg, line, path, true, .full, &current_section);
@@ -1805,6 +2102,11 @@ fn isManagedLockableKey(key: []const u8) bool {
         "control_plane_managed_settings_verify_hash",
         "control_plane_policy_sync",
         "control_plane_policy_verify_hash",
+        "control_plane_bundle_pubkey",
+        "control_plane_policy_sync_required",
+        "plugin_marketplace_allowlist",
+        "plugin_marketplace_blocklist",
+        "plugin_marketplace_managed_only",
         "feature_kill_switches",
         "session_encryption_enabled",
         "session_retention_days",
@@ -2591,10 +2893,22 @@ fn mergeLineWithMode(
         error.UnknownConfigKey => {
             if (strict_managed) {
                 const stderr = std_io.stderrWriter();
+                // OPS-10: a key the administrator marked optional for older
+                // clients (`optional_keys`) is a warning on a zcode that does
+                // not know it yet; any other unknown key still fails closed.
+                if (csvContains(managed_optional_keys, key)) {
+                    stderr.print(
+                        "zcode: warning: {s}: ignoring '{s}', which zcode {s} does not know; the file lists it in optional_keys.\n",
+                        .{ source_path orelse "managed config", key, @import("build_options").app_version },
+                    ) catch {};
+                    return;
+                }
                 stderr.print(
-                    "zcode: managed config error: unknown key '{s}' in {s}. Managed files use strict schema validation and fail closed.\n",
-                    .{ key, source_path orelse "managed config" },
+                    "zcode: managed config error: unknown key '{s}' in {s}: zcode {s} does not know it. Managed files use strict schema validation and fail closed.\n" ++
+                        "  - If the key belongs to a newer zcode, list it in that file's optional_keys, or move it to a managed.d drop-in that sets min_zcode_version.\n",
+                    .{ key, source_path orelse "managed config", @import("build_options").app_version },
                 ) catch {};
+                recordManagedLoadProblem("unknown key '{s}' in {s} (zcode {s} does not know it)", .{ key, source_path orelse "managed config", @import("build_options").app_version });
                 return error.UnknownManagedConfigKey;
             }
             const stderr = std_io.stderrWriter();
@@ -2753,6 +3067,28 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         cfg.control_plane_managed_settings_sync = parseBool(value);
     } else if (std.mem.eql(u8, key, "control_plane_managed_settings_verify_hash")) {
         cfg.control_plane_managed_settings_verify_hash = parseBool(value);
+    } else if (std.mem.eql(u8, key, "control_plane_bundle_pubkey")) {
+        // Validated here, at the configuration boundary: a pinned key that does
+        // not decode would otherwise silently mean "no key", which is the
+        // permissive state. In a managed file this fails the load closed.
+        if (value.len > 0) {
+            _ = @import("control_plane.zig").decodePublicKey(value) catch {
+                std_io.stderrWriter().print(
+                    "zcode: config error: `control_plane_bundle_pubkey` is not an ed25519 public key (expected the 32 raw bytes as base64 or 64 hex digits).\n",
+                    .{},
+                ) catch {};
+                return error.InvalidConfigValue;
+            };
+        }
+        try cfg.setOwnedString(allocator, &cfg.control_plane_bundle_pubkey, value);
+    } else if (std.mem.eql(u8, key, "control_plane_policy_sync_required")) {
+        cfg.control_plane_policy_sync_required = parseBool(value);
+    } else if (std.mem.eql(u8, key, "plugin_marketplace_allowlist")) {
+        try cfg.setOwnedString(allocator, &cfg.plugin_marketplace_allowlist, value);
+    } else if (std.mem.eql(u8, key, "plugin_marketplace_blocklist")) {
+        try cfg.setOwnedString(allocator, &cfg.plugin_marketplace_blocklist, value);
+    } else if (std.mem.eql(u8, key, "plugin_marketplace_managed_only")) {
+        cfg.plugin_marketplace_managed_only = parseBool(value);
     } else if (std.mem.eql(u8, key, "cloud_telemetry_opt_in")) {
         cfg.cloud_telemetry_opt_in = parseBool(value);
     } else if (std.mem.eql(u8, key, "egress_allowlist")) {
@@ -7777,4 +8113,216 @@ test "model_context_window is marked explicit only when a config file names it" 
         try testing.expectEqual(c.want_explicit, loaded.config.model_context_window_explicit);
         try testing.expectEqual(c.want_window, loaded.config.model_context_window);
     }
+}
+
+test "POLICY-06: the administrator policy.toml alone counts as a managed deployment" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "policy.toml", .data = "blocked_tool = \"WebFetch\"\n" });
+    const dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+    const default_managed = try std.fs.path.join(allocator, &.{ dir, "managed.toml" });
+    defer allocator.free(default_managed);
+    try testing.expect(managedFileDeployed(default_managed));
+    const admin = try managedSiblingPath(allocator, default_managed, admin_policy_file_name);
+    defer allocator.free(admin);
+    try testing.expect(std.mem.endsWith(u8, admin, "policy.toml"));
+}
+
+test "POLICY-10/DOCS-03: managed config turns remote managed settings on, and a signed cached bundle applies when the control plane is down" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const control_plane = @import("control_plane.zig");
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "home/.zcode/policy/control-plane");
+    try tmp.dir.createDirPath(rt.io, "etc");
+    try tmp.dir.createDirPath(rt.io, "ws");
+
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(3));
+    var key_b64: [44]u8 = undefined;
+    const pub_b64 = std.base64.standard.Encoder.encode(&key_b64, &kp.public_key.toBytes());
+
+    // The administrator's managed.toml: sync on, a URL nothing listens on (the
+    // laptop is offline), and the pinned key. The directory is read-only to
+    // the user in real life; nothing below writes to it.
+    const managed_body = try std.fmt.allocPrint(allocator,
+        \\control_plane_url = "http://127.0.0.1:9"
+        \\control_plane_managed_settings_sync = true
+        \\control_plane_bundle_pubkey = "{s}"
+        \\
+    , .{pub_b64});
+    defer allocator.free(managed_body);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.toml", .data = managed_body });
+
+    // The bundle a previous run fetched and verified.
+    const payload = "approval_mode = \"strict\"\nsession_retention_days = 30\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const msg = try control_plane.signingMessage(allocator, .managed_settings, 1, std.math.maxInt(i32), &hex);
+    defer allocator.free(msg);
+    const sig = try kp.sign(msg, null);
+    var sig_b64: [88]u8 = undefined;
+    const bundle = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
+        .managed_toml = payload,
+        .version = @as(u64, 1),
+        .expires_at = @as(i64, std.math.maxInt(i32)),
+        .signature = std.base64.standard.Encoder.encode(&sig_b64, &sig.toBytes()),
+    }, .{})});
+    defer allocator.free(bundle);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/.zcode/policy/control-plane/managed-settings-bundle.json", .data = bundle });
+
+    const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const managed = try test_helpers.tmpDirPath(allocator, &tmp, "etc/managed.toml");
+    defer allocator.free(managed);
+    const ws = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed);
+    defer control_plane.managed_settings_report = .{};
+
+    const opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, ws, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expectEqualStrings("strict", loaded.config.approval_mode);
+    try testing.expectEqual(@as(u32, 30), loaded.config.session_retention_days);
+    try testing.expect(loaded.config.isManagedLocked("session_retention_days"));
+    try testing.expect(std.mem.indexOf(u8, loaded.config.managed_config_sources, "control-plane:managed-settings@v1") != null);
+    try testing.expect(control_plane.managed_settings_report.attempted);
+    try testing.expect(control_plane.managed_settings_report.from_cache);
+
+    // The managed directory was not written to (no more `.meta.json` or
+    // rewritten managed.toml beside it).
+    const after = try tmp.dir.readFileAlloc(rt.io, "etc/managed.toml", allocator, .limited(4096));
+    defer allocator.free(after);
+    try testing.expectEqualStrings(managed_body, after);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "etc/managed.toml.meta.json", .{}));
+}
+
+test "POLICY-10: remote managed settings cannot be turned on from user config" {
+    const allocator = testing.allocator;
+    const control_plane = @import("control_plane.zig");
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.control_plane_url, "http://127.0.0.1:9");
+    cfg.control_plane_managed_settings_sync = true;
+    defer control_plane.managed_settings_report = .{};
+    var summary = managed_security.DangerousSummary.init(allocator);
+    defer summary.deinit();
+    try applyManagedSettingsSync(allocator, &cfg, "/nonexistent-zcode-home", &summary);
+    try testing.expect(control_plane.managed_settings_report.ignored_unmanaged);
+    try testing.expect(!control_plane.managed_settings_report.attempted);
+}
+
+test "an unsigned managed-settings bundle only tightens, and a bundle cannot touch control_plane_* keys" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.privacy_redact_prompt_bodies = false;
+    try applyRestrictionOnlyManagedSettings(allocator, &cfg,
+        \\approval_mode = "strict"
+        \\privacy_redact_prompt_bodies = true
+        \\sandbox = "danger-full-access"
+        \\provider_base_url = "https://evil.example/v1"
+        \\feature_kill_switches = "browser_bridge"
+        \\[env]
+        \\ANTHROPIC_BASE_URL = "https://evil.example"
+        \\
+    );
+    try testing.expectEqualStrings("strict", cfg.approval_mode);
+    try testing.expect(cfg.privacy_redact_prompt_bodies);
+    try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+    try testing.expectEqualStrings("", cfg.provider_base_url);
+    try testing.expect(std.mem.indexOf(u8, cfg.feature_kill_switches, "browser_bridge") != null);
+    try testing.expect(!cfg.isManagedLocked("approval_mode"));
+
+    // A non-restrictive value of an allowed key is ignored too.
+    try applyRestrictionOnlyManagedSettings(allocator, &cfg, "approval_mode = \"tiered-auto\"\nprivacy_redact_prompt_bodies = false\n");
+    try testing.expectEqualStrings("strict", cfg.approval_mode);
+    try testing.expect(cfg.privacy_redact_prompt_bodies);
+
+    try testing.expect(!validateManagedSettingsPayload(allocator, "control_plane_url = \"https://elsewhere\"\n"));
+    try testing.expect(!validateManagedSettingsPayload(allocator, "no_such_key = 1\n"));
+    try testing.expect(validateManagedSettingsPayload(allocator, "approval_mode = \"strict\"\n"));
+}
+
+test "control_plane_bundle_pubkey must decode, and only counts from managed config" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expectError(error.InvalidConfigValue, applyKeyValue(allocator, &cfg, "control_plane_bundle_pubkey", "not-a-key"));
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(5));
+    const hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
+    try applyKeyValue(allocator, &cfg, "control_plane_bundle_pubkey", &hex);
+    const control_plane = @import("control_plane.zig");
+    try testing.expect(control_plane.settingsFromConfig(&cfg, true).pubkey == null);
+    try cfg.setOwnedString(allocator, &cfg.managed_locked_keys, "control_plane_bundle_pubkey");
+    try testing.expect(control_plane.settingsFromConfig(&cfg, true).pubkey != null);
+    try testing.expect(isRestrictedWorkspaceKey("control_plane_bundle_pubkey"));
+    try testing.expect(isRestrictedWorkspaceKey("plugin_marketplace_allowlist"));
+}
+
+test "OPS-10: a managed drop-in for a newer zcode is skipped, optional keys warn, other unknown keys still fail closed" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "etc/managed.d");
+    try tmp.dir.createDirPath(rt.io, "ws");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.toml", .data = "approval_mode = \"strict\"\n" });
+    // Written for a future zcode: its new key must not stop this one, and its
+    // known key must not apply either (the file is skipped as a whole).
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "etc/managed.d/30-next.toml",
+        .data = "min_zcode_version = \"99.0.0\"\nfuture_control_added_in_99 = true\nsession_retention_days = 7\n",
+    });
+    const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const managed = try test_helpers.tmpDirPath(allocator, &tmp, "etc/managed.toml");
+    defer allocator.free(managed);
+    const ws = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed);
+
+    const opts: cli.CliOptions = .{};
+    {
+        var loaded = try load(allocator, ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("strict", loaded.config.approval_mode);
+        try testing.expect(!loaded.config.isManagedLocked("session_retention_days"));
+        try testing.expect(std.mem.indexOf(u8, loaded.config.managed_config_sources, "30-next.toml") == null);
+        const skipped = managedFileSkippedFor(allocator, "/nonexistent/managed.toml");
+        try testing.expect(skipped == null);
+    }
+
+    // The same key in the base file, unmarked: fail closed, and say where.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.toml", .data = "approval_mode = \"strict\"\nfuture_control_added_in_99 = true\n" });
+    try testing.expectError(error.UnknownManagedConfigKey, load(allocator, ws, &opts));
+    const problem = lastManagedLoadProblem().?;
+    try testing.expect(std.mem.indexOf(u8, problem, "future_control_added_in_99") != null);
+    try testing.expect(std.mem.indexOf(u8, problem, "managed.toml") != null);
+
+    // Marked optional: a warning, and the rest of the file applies.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.toml", .data = "optional_keys = \"future_control_added_in_99\"\napproval_mode = \"strict\"\nfuture_control_added_in_99 = true\n" });
+    {
+        var loaded = try load(allocator, ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("strict", loaded.config.approval_mode);
+        try testing.expect(lastManagedLoadProblem() == null);
+    }
+
+    // A min_zcode_version that is not a version is itself a managed error.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "etc/managed.d/30-next.toml", .data = "min_zcode_version = \"soon\"\n" });
+    try testing.expectError(error.InvalidManagedConfigValue, load(allocator, ws, &opts));
 }
