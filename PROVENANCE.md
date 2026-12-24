@@ -31,7 +31,9 @@ review clusters listed at the end of this file as unresolved.
 Expressive text that zcode's own comments recorded as ported, copied or
 mirrored from Claude Code was replaced. In a few places text with no such
 comment was replaced too, because its structure plainly followed the reference;
-the comment at each of those passages says so.
+the comment at each of those passages says so. A second pass the same day
+checked the unmarked passages the first pass had left; see "Unmarked text
+checked in the second pass" below.
 
 - **Static system prompt** (`src/core/system_prompt.zig`): the intro, every
   section heading and body, and the ported bullets of the tools section.
@@ -56,7 +58,9 @@ the comment at each of those passages says so.
   `src/tools/tool_schemas.zig` for TaskCreate, TodoWrite, ExitPlanMode,
   AskUserQuestion, Skill, Agent, Sleep, LSP, CronCreate, ToolSearch,
   StructuredOutput, ScheduleWakeup (first sentence), ReadMcpResourceDirTool and
-  Glob's parameters; the StructuredOutput prompt; Glob's truncation hint.
+  Glob's parameters; the StructuredOutput prompt; Glob's truncation hint. The
+  first rewrite of Read, Edit, Write and Grep kept the old bullet order; the
+  second pass regrouped them so that order is gone.
 - **Built-in agents, skills and styles**: the general-purpose, statusline-setup
   and zcode-guide agent text (`agents.zig`); the description, menu label,
   when-to-use text and body of the 15 bundled skills named after Claude Code's
@@ -76,8 +80,49 @@ the comment at each of those passages says so.
   adjectives, verbs and nouns (`word_slug.zig`), the example-prompt templates,
   and the double-Esc tip. The new lists are new selections, not reorderings.
 
-Each replaced passage carries a comment saying it was originally ported, from
-where when the old comment said, and that it was replaced on 2026-12-24. Two
+### Unmarked text checked in the second pass
+
+These passages had no port marker. Their origin cannot be settled from the
+repository: the public history starts with a squashed import on 2026-08-20, so
+there is no record of who wrote them or what they were written from. They were
+not compared against Claude Code, because that would mean consulting it. The
+check was therefore a judgement on the text itself, and each passage was
+handled as follows.
+
+- **Replaced as a precaution**, with original text written from a functional
+  description:
+  - the EndConversation, PushNotification, SendUserFile, ReportFindings,
+    SendUserMessage, ListAgents and Monitor descriptions in
+    `src/tools/tool_schemas.zig`, written during the Claude Code tool-parity
+    work;
+  - the Explore, Plan, verify and reviewer agent descriptions and prompts in
+    `src/core/agents.zig`, and the matching agent list in the orchestration
+    reminder in `src/core/prompt_engine.zig`;
+  - the fix-bug, commit, test and plan skills in `src/core/bundled_skills.zig`;
+  - the KAIROS self-check prompt in `src/kairos.zig` (KAIROS is also a Claude
+    Code feature name; the name is kept);
+  - the two truncation-recovery nudges in `src/agent_runtime.zig`;
+  - the help text of 22 compatibility flags in `src/cli/args.zig`, which were
+    full descriptions that may have followed the reference CLI's help
+    (`--add-dir`, `--tools`, `--mcp-config`, `--strict-mcp-config`,
+    `--plugin-dir`, `--settings`, `--setting-sources`, `--debug`,
+    `--debug-file`, `--brief`, `--forward-subagent-text`,
+    `--prompt-suggestions` and ten more, listed in the comment above
+    `printUsage`). `docs/reference/cli.md` carries the same new lines.
+    `docs/man/zcode.1` still has the old lines until it is regenerated from
+    `zcode --help`.
+- **Left as they are**:
+  - the one-line slash-command descriptions in `src/cli/repl_help.zig`. They
+    are short labels written in zcode's own terms (ZCODE.md, fullscreen, leader
+    keys). Without consulting the reference, none could be identified as a
+    full sentence taken from it;
+  - the remaining flag help lines in `src/cli/args.zig`: short labels, value
+    lists and zcode-only flags.
+
+Each passage replaced in the first pass carries a comment saying it was
+originally ported, from where when the old comment said, and that it was
+replaced on 2026-12-24. Each passage replaced in the second pass carries a
+comment saying it had no port marker and was replaced as a precaution. Two
 comments that quoted a replaced passage in full (the trust gate in
 `src/cli/repl.zig` and the help intro in `src/cli/repl_help.zig`) now describe
 it instead and point to Git history.
@@ -85,11 +130,12 @@ it instead and point to Git history.
 ### How the new text was written
 
 The new text was written on 2026-12-24 by an AI coding assistant: Anthropic's
-Claude (model Claude Opus 5.5), running as several Claude Code agents. For each
-passage an agent first wrote a plain functional description of what the passage
-must achieve (its rules, facts and output constraints) and then wrote new
-wording from that description, with a new structure where the passage allowed
-it.
+Claude (model Claude Opus 5.5), running as several Claude Code agents in the
+first pass and as one of them in the second. For each passage an agent first
+wrote a plain functional description of what the passage must achieve (its
+rules, facts and output constraints) and then wrote new wording from that
+description, with a new structure where the passage allowed it. Those working
+notes were not committed.
 
 **This is not a clean-room rewrite.** The agents that wrote the descriptions
 and the agents that wrote the new text were the same, and they could see the old
@@ -97,9 +143,10 @@ text while doing both. The behavioural rules were kept on purpose, so the new
 passages still say the same things in the same places, and some structure and
 short phrases follow from that. The agents were instructed not to open Claude
 Code source, binaries, captured string dumps or reference checkouts, and to
-work only from the old text in this tree. The only
-similarity check run was a search of the current tree for surviving six-word
-runs of the replaced text. No comparison against Claude Code itself was made,
+work only from the old text in this tree. The only similarity checks run were
+a search of the current tree for surviving six-word runs of the replaced text
+and a word-overlap comparison of the rewritten constants and tool
+descriptions with the text they replaced. No comparison against Claude Code itself was made,
 and an AI model can reproduce phrasing it has seen elsewhere.
 
 ### What remains from the ported material
@@ -129,12 +176,9 @@ and an AI model can reproduce phrasing it has seen elsewhere.
   synthetic tool-result placeholder (`messages.zig`), the `REDIRECT DETECTED:`
   marker, the `--print` gate errors in `src/sdk/output.zig`, and the
   retry-status line.
-- **Unmarked text judged to be zcode's own** but not checked against the
-  reference: the short EndConversation, PushNotification, SendUserFile,
-  ReportFindings, SendUserMessage, ListAgents and Monitor descriptions; the
-  Explore, Plan, verify and reviewer agent prompts; the fix-bug, commit, test and
-  plan skills; the KAIROS prompt; the truncation-recovery nudges in
-  `agent_runtime.zig`.
+- **Unmarked short labels** in `src/cli/repl_help.zig` and `src/cli/args.zig`,
+  checked as described above but not compared against the reference, and the
+  old flag help lines still in `docs/man/zcode.1` until it is regenerated.
 - **Records of the port**: comments across `src/` that cite or quote Claude Code
   sources, the `docs/parity-audit-2026-05-29/` corpus and other planning
   documents, `CHANGELOG.md` entries, and the captured reference fixtures under
