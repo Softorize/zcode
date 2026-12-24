@@ -10,6 +10,8 @@ if [ "$#" -lt 1 ]; then
   exit 1
 fi
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if ! command -v unzip >/dev/null 2>&1; then
   echo "unzip is required to audit VSIX contents" >&2
   exit 1
@@ -60,31 +62,47 @@ check_size() {
 
 check_debug_symbols() {
   local path="$1"
+  local sections=""
+  local rc=0
 
-  # Use strings heuristic to detect DWARF debug info regardless of binary format
-  #
-  # `|| true` on the writer because `grep -q` exits at the first match, which
-  # SIGPIPEs `strings` partway through a multi-megabyte binary. Under
-  # `pipefail` the pipeline then reports 141 -- a non-zero status from the
-  # LEFT side -- so the `if` took the false branch and a binary that DID
-  # carry debug info was reported clean. Swallowing the writer's status
-  # leaves the match itself authoritative.
-  if { strings "$path" 2>/dev/null || true; } | grep -qE 'DW_AT_|\.debug_info|\.debug_line|\.debug_abbrev'; then
-    echo "FAIL: debug symbols detected in $(basename "$path")" >&2
-    fail=1
-    return 1
-  fi
-
-  # Secondary check with readelf for ELF binaries
-  if command -v readelf >/dev/null 2>&1; then
-    if readelf -S "$path" 2>/dev/null | grep -q '\.debug_'; then
-      echo "FAIL: ELF debug sections in $(basename "$path")" >&2
-      fail=1
-      return 1
+  # The binary's own section table is the authority. The previous check
+  # grepped `strings` output for ".debug_info"/"DW_AT_", which proves nothing
+  # either way: it cannot see a Mach-O `__DWARF` segment by that spelling, and
+  # a string literal naming a section is data, not debug info.
+  # binary_sections.py reads ELF64 and Mach-O 64 section tables with the
+  # Python standard library, so the answer is the same on the Linux and the
+  # macOS release runners.
+  if command -v python3 >/dev/null 2>&1; then
+    sections="$(python3 -I "$script_dir/binary_sections.py" "$path" 2>/dev/null)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      # Drain rather than `grep -q`: see check_secrets for the SIGPIPE trap.
+      if printf '%s\n' "$sections" | grep -E '^\.z?debug_|^__DWARF,|,__debug_' >/dev/null; then
+        echo "FAIL: debug sections present in $(basename "$path"):" >&2
+        printf '%s\n' "$sections" | grep -E '^\.z?debug_|^__DWARF,|,__debug_' | sed 's/^/        /' >&2
+        echo "      Build release assets with -Dstrip=true (scripts/release/build_release_asset.sh)." >&2
+        fail=1
+        return 1
+      fi
+      return 0
     fi
   fi
 
-  return 0
+  # No python3, or a container binary_sections.py does not parse: fall back to
+  # file(1), which prints "with debug_info" for an ELF that has it.
+  if command -v file >/dev/null 2>&1; then
+    if file "$path" 2>/dev/null | grep 'with debug_info' >/dev/null; then
+      echo "FAIL: debug symbols detected in $(basename "$path") ($(file -b "$path"))" >&2
+      fail=1
+      return 1
+    fi
+    return 0
+  fi
+
+  # Fail closed: a release binary whose debug info nobody could inspect is not
+  # an audited release binary.
+  echo "FAIL: cannot inspect $(basename "$path") for debug info (need python3 or file)" >&2
+  fail=1
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -139,25 +157,31 @@ check_secrets() {
   local path="$1"
   local label="$2"
 
+  # Real credential SHAPES, not bare prefixes. `sk-ant-` alone matched the
+  # help text that tells users what an Anthropic key looks like ("sk-ant-..."),
+  # so the audit failed every genuine zcode binary while proving nothing about
+  # leaked keys. Each pattern requires the key body that makes it a secret.
   local patterns=(
-    'sk-ant-'          # Anthropic API keys
-    'sk-[a-zA-Z0-9]{20,}'  # OpenAI-style keys
-    'ghp_[a-zA-Z0-9]'  # GitHub personal tokens
-    'gho_[a-zA-Z0-9]'  # GitHub OAuth tokens
-    'ghs_[a-zA-Z0-9]'  # GitHub server tokens
-    'AKIA[A-Z0-9]'     # AWS access keys
-    'xoxb-'            # Slack bot tokens
-    'xoxp-'            # Slack user tokens
-    '-----BEGIN.*PRIVATE KEY-----'
+    'sk-ant-[A-Za-z0-9_-]{24,}'                       # Anthropic API / admin keys
+    'sk-(proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}'   # OpenAI-style keys
+    'gh[pousr]_[A-Za-z0-9]{36}'                       # GitHub classic, OAuth, app tokens
+    'github_pat_[A-Za-z0-9_]{60,}'                    # GitHub fine-grained tokens
+    'AKIA[0-9A-Z]{16}'                                # AWS access key ids
+    'xox[abposr]-[0-9A-Za-z-]{10,}'                   # Slack tokens
+    '-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----'        # PEM private keys
   )
 
   for pat in "${patterns[@]}"; do
-    # `|| true` on the writer for the same reason as check_debug_symbols: a
-    # `grep -q` hit SIGPIPEs `strings`, and under `pipefail` that 141 made the
-    # `if` false -- so a matching secret read as "no secret found", which is
-    # the one direction this scan must never fail in.
-    if { strings "$path" 2>/dev/null || true; } | grep -qE "$pat"; then
-      echo "FAIL: potential secret pattern ($pat) found in $label $(basename "$path")" >&2
+    # `-e` before the pattern: the PEM pattern starts with "-", and without
+    # it grep parsed the pattern as an option, exited 2, and the `if` read
+    # that as "no secret found", so an embedded private key passed.
+    #
+    # `|| true` on the writer and a draining grep (no `-q`): a `grep -q` hit
+    # exits early, SIGPIPEs `strings`, and under `pipefail` the 141 made the
+    # `if` false, so a matching secret read as clean -- the one direction this
+    # scan must never fail in.
+    if { strings "$path" 2>/dev/null || true; } | grep -E -e "$pat" >/dev/null; then
+      echo "FAIL: potential secret ($pat) found in $label $(basename "$path")" >&2
       fail=1
       return 1
     fi
@@ -185,7 +209,10 @@ check_binary() {
 
 check_regular_file() {
   local path="$1"
-  case "$path" in
+  # Classify by file NAME. The old `case "$path"` matched `*zcode*` against
+  # the whole path, so on a checkout under .../zcode/ every file in dist/ --
+  # SHA256SUMS, update.json, the formula -- was audited as a binary.
+  case "$(basename "$path")" in
     *.map)
       echo "disallowed release artifact: $path" >&2
       fail=1
@@ -194,9 +221,15 @@ check_regular_file() {
       # Cosign signatures, Fulcio certs, bundles, and SLSA provenance ride
       # with the binaries but are short text/JSON files; skip binary checks.
       ;;
-    *zcode*)
-      # Known binary asset - run full binary checks
+    zcode|zcode-linux-x86_64|zcode-linux-aarch64|zcode-macos-x86_64|zcode-macos-aarch64)
+      # The executables themselves: size, debug info, platform, secrets.
       check_binary "$path"
+      ;;
+    *)
+      # Every other shipped file (manifest, formula, checksums, man page,
+      # SBOM) is text a reader can see, so a credential that leaked into one
+      # is as published as one in a binary.
+      check_secrets "$path" "release file"
       ;;
   esac
 }

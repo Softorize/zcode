@@ -561,6 +561,112 @@ cat >> "$gate_macos_only/.github/workflows/ci.yml" <<'YML'
 YML
 check "ci gate meta-check leaves a macOS-only test job alone" gate_passes "$gate_macos_only"
 
+# --- 3d. workflow pin gate ------------------------------------------
+# check_workflow_pins.sh used to reject only `@vN`, `@main` and `@master`, and
+# never looked a SHA up, so release.yml pinned softprops/action-gh-release to
+# a commit that does not exist and the gate passed it. Offline it must refuse
+# every non-SHA ref and a pin with no exact release comment; online (driven by
+# a stub curl here) a SHA the API does not know is a failure, while a lookup
+# that cannot complete is only a warning.
+pin_root="$tmp/pin-gate"
+pin_script="$repo_root/scripts/ci/check_workflow_pins.sh"
+good_sha=34e114876b0b11c390a56381ad16ebd13914f8d5
+make_pin_fixture() { # make_pin_fixture <name> <uses line>
+  local dir="$pin_root/$1"
+  mkdir -p "$dir/wf"
+  printf 'jobs:\n  a:\n    steps:\n      - uses: ./.github/actions/zcode\n      - %s\n' "$2" > "$dir/wf/ci.yml"
+  echo "$dir"
+}
+pins_pass() { ( cd "$1" && bash "$pin_script" "${@:2}" wf >/dev/null 2>&1 ); }
+pins_fail() { ( cd "$1" && ! bash "$pin_script" "${@:2}" wf >/dev/null 2>&1 ); }
+pin_ok="$(make_pin_fixture ok "uses: actions/checkout@$good_sha # v4.3.1")"
+check "pin gate passes a SHA pin with an exact release comment" pins_pass "$pin_ok"
+check "pin gate rejects a dotted tag" pins_fail "$(make_pin_fixture tag 'uses: actions/checkout@v4.2.0')"
+check "pin gate rejects a branch" pins_fail "$(make_pin_fixture branch 'uses: evil/action@develop')"
+check "pin gate rejects a short SHA" pins_fail "$(make_pin_fixture short 'uses: actions/checkout@34e1148 # v4.3.1')"
+check "pin gate rejects a SHA with only a major-version comment" pins_fail "$(make_pin_fixture major "uses: actions/checkout@$good_sha # v4")"
+check "pin gate rejects an undigested container image" pins_fail "$(make_pin_fixture docker 'uses: docker://alpine:3.20')"
+
+# Online pass against a stub curl. PIN_STUB_MODE picks the API's answer:
+#   ok       every SHA exists and every tag resolves to the pinned SHA
+#   missing  the SHA lookup answers 422 "No commit found"
+#   moved    the SHA exists but the tag resolves somewhere else
+#   offline  curl cannot connect (http_code 000)
+mkdir -p "$pin_root/bin"
+cat > "$pin_root/bin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w|-H|--max-time|--retry|--retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+ref="${url##*/commits/}"
+case "$PIN_STUB_MODE" in
+  offline) exit 7 ;;
+  missing) case "$ref" in v*) printf '%s' "$PIN_STUB_SHA" > "$out"; printf 200 ;; *) printf '{}' > "$out"; printf 422 ;; esac ;;
+  moved) case "$ref" in v*) printf '%s' 0000000000000000000000000000000000000000 > "$out" ;; *) printf '%s' "$ref" > "$out" ;; esac; printf 200 ;;
+  *) case "$ref" in v*) printf '%s' "$PIN_STUB_SHA" > "$out" ;; *) printf '%s' "$ref" > "$out" ;; esac; printf 200 ;;
+esac
+CURLSH
+chmod +x "$pin_root/bin/curl"
+pins_online() { # pins_online <mode> <expect pass|fail>
+  local rc=0
+  ( cd "$pin_ok" && PATH="$pin_root/bin:$PATH" PIN_STUB_MODE="$1" PIN_STUB_SHA="$good_sha" \
+      bash "$pin_script" --online wf >"$pin_root/online-$1.out" 2>&1 ) || rc=$?
+  if [ "$2" = pass ]; then [ "$rc" -eq 0 ]; else [ "$rc" -ne 0 ]; fi
+}
+check "pin gate online confirms a SHA that exists and matches its tag" pins_online ok pass
+check "pin gate online fails a SHA that does not exist upstream" pins_online missing fail
+check "pin gate online names the missing commit" has_text "$pin_root/online-missing.out" "does not exist upstream"
+check "pin gate online fails a comment whose tag is another commit" pins_online moved fail
+check "pin gate online only warns when the API is unreachable" pins_online offline pass
+check "pin gate online says the unreachable lookup was skipped" has_text "$pin_root/online-offline.out" "skipped"
+
+# --- 3e. release artifact audit --------------------------------------
+# The audit fails a release three ways it used to get wrong: it rejected every
+# real zcode binary because the help text contains "sk-ant-..."; it could not
+# detect a PEM private key at all (grep parsed the "-----BEGIN" pattern as an
+# option); and it judged debug info from `strings` rather than the section
+# table. Fixtures are generated here so no secret-shaped literal is committed.
+audit_root="$tmp/audit"
+audit_script="$repo_root/scripts/release/audit_release_artifacts.sh"
+mkdir -p "$audit_root/debug" "$audit_root/clean" "$audit_root/help" "$audit_root/key" "$audit_root/pem"
+write_elf() { # write_elf <path> <section name>
+  python3 -I - "$1" "$2" <<'PY'
+import struct, sys
+path, extra = sys.argv[1], sys.argv[2].encode()
+strtab = b"\0" + extra + b"\0.shstrtab\0"
+shoff, n = 64, 3
+data_off = shoff + n * 64
+ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+hdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, n, 2)
+def sh(name, typ, off, size):
+    return struct.pack("<IIQQQQIIQQ", name, typ, 0, 0, off, size, 0, 0, 1, 0)
+shdrs = sh(0, 0, 0, 0) + sh(1, 1, data_off, 0) + sh(2 + len(extra), 3, data_off, len(strtab))
+with open(path, "wb") as f:
+    f.write(hdr + shdrs + strtab)
+PY
+}
+write_elf "$audit_root/debug/zcode-linux-x86_64" .debug_info
+write_elf "$audit_root/clean/zcode-linux-x86_64" .text
+audit_pass() { bash "$audit_script" "$1" >/dev/null 2>&1; }
+audit_fail() { ! bash "$audit_script" "$1" >/dev/null 2>&1; }
+check "release audit fails a binary with a .debug_info section" audit_fail "$audit_root/debug/zcode-linux-x86_64"
+check "release audit passes the same binary without debug sections" audit_pass "$audit_root/clean/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/help/zcode-linux-x86_64"
+printf '\nAPI key, e.g. sk-ant-... or sk-...\n' >> "$audit_root/help/zcode-linux-x86_64"
+check "release audit does not mistake help text for an API key" audit_pass "$audit_root/help/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/key/zcode-linux-x86_64"
+printf '\n%s%s\n' "sk-ant-api03-" "$(printf 'Q%.0s' $(seq 1 40))" >> "$audit_root/key/zcode-linux-x86_64"
+check "release audit fails a binary carrying an Anthropic key shape" audit_fail "$audit_root/key/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/pem/zcode-linux-x86_64"
+printf '\n-----BEGIN %s-----\n' "PRIVATE KEY" >> "$audit_root/pem/zcode-linux-x86_64"
+check "release audit fails a binary carrying a PEM private key" audit_fail "$audit_root/pem/zcode-linux-x86_64"
+
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist
 
