@@ -103,8 +103,17 @@ zcode mcp auth logout <server>
 ```
 
 For HTTP-style servers, OAuth discovery and PKCE login are automatic. A
-`ws://` / `wss://` server is probed through its HTTP equivalent. When discovery
-cannot find the endpoints, pass the authorization URL explicitly:
+`ws://` / `wss://` server is probed through its HTTP equivalent. Discovery is
+checked so that a server cannot steer the login elsewhere: its protected-resource
+metadata must name this server as the `resource` (RFC 9728), the
+authorization-server metadata is fetched from the URL derived from that
+metadata's `authorization_servers` entry (RFC 8414) and its `issuer` must match
+it, every OAuth endpoint must be https (or loopback), and an `iss` in the
+browser callback must equal the issuer -- required when the server advertises
+it (RFC 9207). zcode prints the authorization server's host before it opens the
+browser. A non-standard `authorization_uri` challenge parameter is ignored.
+When discovery cannot find the endpoints, pass the authorization URL
+explicitly:
 
 ```bash
 zcode mcp auth login <server> 'oauth:https://example.com/auth?redirect_uri={{callback_url}}'
