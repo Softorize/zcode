@@ -2919,19 +2919,17 @@ pub fn activateAgentByNameImpl(
     var agent = (try agents_mod.findByName(allocator, cwd, requested)) orelse {
         return std.fmt.allocPrint(allocator, "agent not found: {s}", .{requested});
     };
-    errdefer agent.deinit(allocator);
+    // Owned here until it becomes `active_agent`. The errdefer used to stay
+    // armed after the explicit deinits below (freeing it twice) and after
+    // the hand-off (freeing the active agent if the final message failed).
+    var agent_owned = true;
+    errdefer if (agent_owned) agent.deinit(allocator);
 
     clearActiveAgentInternalImpl(allocator, active_agent, active_provider, active_model, agent_previous_provider, agent_previous_model);
     const model_applied = agent.model.len > 0 and apply_frontmatter_model;
     if (model_applied) {
-        captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model) catch |err| {
-            agent.deinit(allocator);
-            return err;
-        };
-        applyModelTokenImpl(allocator, agent.model, active_provider, active_model) catch |err| {
-            agent.deinit(allocator);
-            return err;
-        };
+        try captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model);
+        try applyModelTokenImpl(allocator, agent.model, active_provider, active_model);
     }
 
     const model_display = if (model_applied)
@@ -2945,6 +2943,7 @@ pub fn activateAgentByNameImpl(
         "<inherit>";
     const mode_display = agents_mod.modeName(agent.mode);
     active_agent.* = agent;
+    agent_owned = false;
     return std.fmt.allocPrint(allocator, "activated agent {s} mode={s} model={s}", .{ active_agent.*.?.name, mode_display, model_display });
 }
 

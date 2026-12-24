@@ -847,6 +847,12 @@ zcode trust hooks | hook-allow <path> | hook-revoke <path>
 zcode trust marketplace | marketplace-allow <prefix> | marketplace-block <prefix>
 ```
 
+A trust entry covers the root `zcode trust allow` resolves (the repository's
+top level, or the directory itself outside a repository) and every directory
+under it. A repository cloned into a subfolder of a trusted directory is
+therefore trusted too, so trust individual repositories, not a parent such as
+`~/src`.
+
 ### What a headless run trusts
 
 Two kinds of repository-supplied content are treated as approved in a

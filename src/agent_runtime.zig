@@ -13972,6 +13972,17 @@ pub const AgentRuntime = struct {
         // of the session, at the cost of wedging any long session for good.
         // Reaping covers it without that cost: the list length stays within
         // one of the number of agents actually running.
+        // The answer is built BEFORE the thread starts: once it runs, the
+        // context owns every buffer the errdefers above cover, so an
+        // allocation failure after the spawn used to free them under the
+        // running agent (and remove its worktree).
+        const spawned_msg = try std.fmt.allocPrint(
+            self.allocator,
+            "Agent spawned in background.\nbackground_agent_id={s}\nUse `/tasks`, TaskGet, or TaskOutput to inspect it.",
+            .{task_id_for_return},
+        );
+        errdefer self.allocator.free(spawned_msg);
+
         self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         self.reapFinishedBackgroundThreadsLocked();
@@ -13994,11 +14005,7 @@ pub const AgentRuntime = struct {
             // moment that is known to be after that write.
         };
 
-        return std.fmt.allocPrint(
-            self.allocator,
-            "Agent spawned in background.\nbackground_agent_id={s}\nUse `/tasks`, TaskGet, or TaskOutput to inspect it.",
-            .{task_id_for_return},
-        );
+        return spawned_msg;
     }
 
     fn extractTaskField(text: []const u8, field: []const u8) ?[]const u8 {

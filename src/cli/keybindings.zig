@@ -1656,17 +1656,23 @@ fn addOrReplaceRuntimeBinding(
 
     for (out.entries, 0..) |entry, idx| {
         if (entry.context == context and std.mem.eql(u8, entry.key, normalized)) {
-            allocator.free(entry.key);
-            if (entry.command) |existing_command| allocator.free(existing_command);
             if (action != null or command_copy != null) {
+                allocator.free(entry.key);
+                if (entry.command) |existing_command| allocator.free(existing_command);
                 out.entries[idx].key = normalized;
                 out.entries[idx].action = action;
                 out.entries[idx].command = command_copy;
             } else {
-                if (idx + 1 < out.entries.len) {
-                    std.mem.copyForwards(RuntimeBinding, out.entries[idx .. out.entries.len - 1], out.entries[idx + 1 ..]);
-                }
-                out.entries = try allocator.realloc(out.entries, out.entries.len - 1);
+                // Allocate the shorter list first. Freeing the entry and
+                // shifting in place before a `try realloc` left, on failure,
+                // a list whose last two entries shared one (freed) key.
+                const shrunk = try allocator.alloc(RuntimeBinding, out.entries.len - 1);
+                @memcpy(shrunk[0..idx], out.entries[0..idx]);
+                @memcpy(shrunk[idx..], out.entries[idx + 1 ..]);
+                allocator.free(entry.key);
+                if (entry.command) |existing_command| allocator.free(existing_command);
+                allocator.free(out.entries);
+                out.entries = shrunk;
                 allocator.free(normalized);
             }
             return;
@@ -2393,4 +2399,26 @@ test "loadRuntimeKeybindings frees report warnings without leaking" {
     // file is present, which is fine -- the point is the free path runs.
     var kb = loadRuntimeKeybindings(testing.allocator);
     kb.deinit(testing.allocator);
+}
+
+fn ops17UnbindOnce(allocator: std.mem.Allocator) !void {
+    // A StringBuilder reports an allocation failure as WriteFailed.
+    ops17UnbindOnceInner(allocator) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+}
+
+fn ops17UnbindOnceInner(allocator: std.mem.Allocator) !void {
+    var rk: RuntimeKeybindings = .{ .owned = true };
+    defer rk.deinit(allocator);
+    try addOrReplaceRuntimeBinding(&rk, allocator, .Chat, "ctrl+a", null, "/one");
+    try addOrReplaceRuntimeBinding(&rk, allocator, .Chat, "ctrl+b", null, "/two");
+    try addOrReplaceRuntimeBinding(&rk, allocator, .Chat, "ctrl+c", null, "/three");
+    // Unbind the middle one: the removal path.
+    try addOrReplaceRuntimeBinding(&rk, allocator, .Chat, "ctrl+b", null, null);
+}
+
+test "OPS-17 sweep: unbinding a key frees exactly once whichever allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, ops17UnbindOnce, .{});
 }
