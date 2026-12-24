@@ -504,7 +504,9 @@ zcode loads configuration and code from. A command that could edit one of them
 could grant itself permissions, or add a hook or MCP server zcode then runs
 *outside* the sandbox. This is a different list from the permission layer's
 protected paths (`core/path_safety.zig`), which decide what zcode
-auto-approves *before* a tool runs; this one applies to a command that is
+auto-approves *before* a tool runs (matched the way a case-insensitive macOS
+volume compares names, so `.GIT`, or `.zſhrc` with a long s, asks as `.git`
+and `.zshrc` do); this one applies to a command that is
 already running, and has no prompt behind it. Four groups:
 
 - **the working directory and every directory above it** — the `.claude`
