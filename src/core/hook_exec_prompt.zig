@@ -30,27 +30,35 @@ const env = @import("env.zig");
 pub const PROMPT_TIMEOUT_MS: u64 = 30_000;
 pub const AGENT_TIMEOUT_MS: u64 = 60_000;
 
-/// System prompt for prompt hooks, adapted from execPromptHook.ts:65-69 --
-/// reworded to zcode's own identity (never claim to be Claude Code /
-/// Anthropic's product) while keeping the same verification contract.
+/// System prompt for prompt hooks. It keeps the same `{ok, reason}`
+/// verification contract and speaks as zcode (never as Claude Code /
+/// Anthropic's product).
+///
+/// Provenance: originally adapted from Claude Code execPromptHook.ts:65-69.
+/// Replaced on 2026-12-24 with original zcode text written from a functional
+/// description of the prompt; see PROVENANCE.md. The two JSON shapes are the
+/// contract and are unchanged.
 const PROMPT_SYSTEM =
-    \\You are evaluating a hook in zcode.
+    \\zcode is running a prompt hook, and you decide whether its condition holds.
     \\
-    \\Your response must be a JSON object matching one of the following schemas:
-    \\1. If the condition is met, return: {"ok": true}
-    \\2. If the condition is not met, return: {"ok": false, "reason": "Reason for why it is not met"}
+    \\Reply with one JSON object and nothing else:
+    \\- the condition holds: {"ok": true}
+    \\- the condition does not hold: {"ok": false, "reason": "<why it does not hold>"}
 ;
 
-/// System prompt for agent hooks, condensed from execAgentHook.ts. The reference
-/// runs a multi-turn agentic verifier; our first-parity single-shot variant asks
-/// for the same `{ok, reason}` result directly. Reworded to zcode's own
-/// identity (never claim to be Claude Code / Anthropic's product).
+/// System prompt for agent hooks. The reference runs a multi-turn agentic
+/// verifier; our first-parity single-shot variant asks for the same
+/// `{ok, reason}` result directly, speaking as zcode.
+///
+/// Provenance: originally condensed from Claude Code execAgentHook.ts.
+/// Replaced on 2026-12-24 with original zcode text written from a functional
+/// description of the prompt; see PROVENANCE.md.
 const AGENT_SYSTEM =
-    \\You are verifying a stop condition in zcode. Your task is to verify that the agent completed the given plan.
+    \\zcode is checking a stop condition: did the agent finish the plan it was given?
     \\
-    \\Return your result as a JSON object with:
-    \\- ok: true if the condition is met
-    \\- ok: false with a reason if the condition is not met
+    \\Reply with a JSON object:
+    \\- ok: true when the condition holds
+    \\- ok: false, plus a reason, when it does not
 ;
 
 /// The json-schema the model output must conform to (`{ok: boolean, reason?:
@@ -471,7 +479,7 @@ test "agent hook: ok:true returns a non-blocking success" {
     try testing.expect(outcome.ran);
     try testing.expect(!outcome.blocked);
     // The agent system prompt (not the prompt-hook one) was used.
-    try testing.expect(std.mem.indexOf(u8, rec.last_system.?, "verifying a stop condition") != null);
+    try testing.expect(std.mem.indexOf(u8, rec.last_system.?, "checking a stop condition") != null);
 }
 
 test "agent hook: ok:false blocks with the reason" {
@@ -503,8 +511,12 @@ test "hook verifier system prompts never claim to be Claude Code" {
     // as zcode, never as Claude Code or Anthropic's product.
     try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "Claude Code") == null);
     try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "Claude Code") == null);
-    try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "in zcode") != null);
-    try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "in zcode") != null);
+    try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "zcode is running") != null);
+    try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "zcode is checking") != null);
+    // The verification contract the parser reads.
+    try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "{\"ok\": true}") != null);
+    try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "{\"ok\": false, \"reason\":") != null);
+    try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "ok: false, plus a reason") != null);
 }
 
 test "bench-r23 fix-up: a prompt/agent hook's model call carries the dispatch's timeout, not the adapter default" {
