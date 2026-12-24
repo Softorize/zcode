@@ -57,7 +57,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - Fuzz testing covers all 48 parser functions
 - Zig's safety checks (bounds checking, integer overflow detection in debug/ReleaseSafe)
 
-**Residual risk:** ReleaseFast builds disable safety checks for performance. CI tests run in ReleaseSafe mode.
+**Residual risk:** ReleaseFast builds disable safety checks for performance; published binaries are ReleaseSafe. CI unit, integration and fuzz tests run in Debug, `cli_smoke` runs on ReleaseSafe, and every release binary is executed on its own OS and architecture before signing.
 
 ### 3. Secret Leakage
 

@@ -2,8 +2,8 @@
 
 > **Status: no release published yet.** This repository has no tags, so every
 > `https://github.com/Softorize/zcode/releases/...` URL on this page returns
-> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
-> here are implemented and will work from the first tag onwards. Until then,
+> 404 today. The packaging, checksum, Sigstore signature, provenance attestation
+> and air-gap paths described here are implemented and will work from the first tag onwards. Until then,
 > build from source -- see
 > [getting started](../getting-started.md).
 
@@ -11,7 +11,8 @@ Target: macOS 13+ managed by Jamf Pro.
 
 ## 1. Package the binary
 
-Wrap the notarized zcode binary as a signed `.pkg` using
+Wrap the release binary (releases are notarized; a pre-release may be
+unsigned, so sign it with your own Developer ID) as a signed `.pkg` using
 `productbuild` or Composer. Payload layout:
 
 ```
@@ -21,8 +22,8 @@ Wrap the notarized zcode binary as a signed `.pkg` using
 ```
 
 Use the air-gapped bundle output directly for the payload if you want
-each install to run cosign + slsa-verifier verification at install
-time.
+each install to verify itself offline, with `cosign --trusted-root`
+and/or `gh attestation verify`.
 
 ## 2. Managed config profile
 

@@ -135,7 +135,7 @@ curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | s
 command and the asset URLs in
 [docs/RELEASES.md](docs/RELEASES.md), [docs/fleet/](docs/fleet/) and
 [docs/security/VERIFY_RELEASE.md](docs/security/VERIFY_RELEASE.md) do not
-resolve today. The packaging, checksum, cosign, SLSA and air-gap paths they
+resolve today. The packaging, checksum, Sigstore signature, provenance attestation and air-gap paths they
 describe are implemented and will work from the first tag onwards. Until then,
 build from source.
 
@@ -445,7 +445,7 @@ If encryption is on and no usable key can be loaded or stored, zcode stops inste
 - Release binaries are also checked against the release checksum manifest; if checksum verification cannot be completed, update is blocked.
 - The checksum alone is integrity, not authenticity: it is published from the same release as the binary, so only the signature attests where the binary came from.
 - Override only for emergency/manual testing with `ZCODE_ALLOW_UNSIGNED_UPDATE=1`.
-- Release automation can sign and notarize macOS assets when `APPLE_*` signing and notary secrets are configured.
+- A release fails unless its macOS binaries are Developer ID signed and notarized (the `APPLE_*` secrets). Pre-releases may ship unsigned, and their notes say so.
 
 ### Shell isolation
 
@@ -508,7 +508,7 @@ Run it with `zcode commands run review-focus src/main.zig regression-risk`.
 - GitHub App bootstrap docs: `docs/GITHUB_APP.md`
 - Release packaging docs: `docs/RELEASES.md`
 
-These workflows expect the provider API key in repository secrets, for example `OPENAI_API_KEY`.
+These workflows expect the provider API key in repository secrets, for example `OPENAI_API_KEY`, and take the model from the `ZCODE_BOT_MODEL` repository variable. Each runs as two jobs: one runs the model without any token that can write, the other posts the result.
 
 Policy (`~/.zcode/policy/policy.toml`):
 

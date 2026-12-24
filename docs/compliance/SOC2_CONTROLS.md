@@ -16,12 +16,12 @@ in scope for this document.
 | CC6.3 | Access modification | Managed config locks approval_mode | `src/core/config_parse.zig` |
 | CC6.6 | Boundary protection | Sandbox profiles + egress chokepoint | `src/core/sandbox.zig`, `src/core/egress.zig` |
 | CC6.7 | Data transmission | HTTPS-only + SSRF guard | `src/core/ssrf_guard.zig`, `src/update.zig` |
-| CC6.8 | Malware / tamper | Cosign release signatures + SLSA3 | `.github/workflows/release.yml`, `docs/security/VERIFY_RELEASE.md` |
+| CC6.8 | Malware / tamper | Sigstore signatures + GitHub build-provenance attestations (SLSA v1.0 Build L2) | `.github/workflows/release.yml`, `docs/security/VERIFY_RELEASE.md` |
 | CC7.1 | Monitoring | HMAC-chained audit log | `src/core/logger.zig`, `docs/security/AUDIT_LOG.md` |
 | CC7.2 | Anomaly detection | Audit-log `zcode audit verify` + destructive-shell guard | `src/tools/bash_security.zig` |
 | CC7.3 | Incident response | `SECURITY.md` disclosure policy | `SECURITY.md` |
 | CC7.4 | Evidence | Tamper-evident audit log + SBOM | `src/core/logger.zig`, release SBOM |
-| CC8.1 | Change management | CI gates (gitleaks, SAST, dep-pin, fuzz, CodeQL) | `.github/workflows/*.yml` |
+| CC8.1 | Change management | CI gates (gitleaks, SAST, dep-pin, fuzz, CodeQL); a release requires green checks on the tagged commit. Making them required on `main` is a repository setting the owner must enable | `.github/workflows/*.yml` |
 | C1.1 | Confidentiality | Session-at-rest encryption + OS keychain for secrets + PII redaction | `src/session/store.zig`, `src/core/keychain.zig`, `src/core/logger.zig` |
 | P1.1 | Privacy notice | `privacy_redact_prompt_bodies` config | `docs/compliance/GDPR_DPA.md` |
 | P4.1 | Data retention | `session_retention_days` + `audit_retention_days` | `src/session/store.zig`, `src/core/logger.zig` |
@@ -32,7 +32,8 @@ in scope for this document.
   scheduled. An internal, AI-assisted source review took place in December
   2026; it is not an independent assessment and should not be presented as
   one.
-- **Continuous monitoring**: CodeQL runs weekly + per-PR; fuzz
+- **Continuous monitoring**: CodeQL runs weekly + per-PR on the VS Code
+  extension and the workflows only (it does not support Zig); fuzz
   harness runs nightly.
 - **Access review**: default local CLI deployments inherit OS account
   access review. When zcode is deployed as an API or daemon, OIDC identity

@@ -118,7 +118,7 @@ or a user can override them.
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
-| `update_require_signature` | `false` | Refuse an update whose signature cannot be verified. |
+| `update_require_signature` | `false` | Updates are verified either way. `true` also makes `ZCODE_ALLOW_UNSIGNED_UPDATE` ineffective; `false`, even when managed, does not turn verification off. |
 | `update_pinned_version` | empty | Pin the fleet to one version during a staged rollout. |
 | `egress_allowlist` | empty | Approved hosts for provider, update, marketplace, MCP and control-plane traffic. |
 | `egress_denylist` | empty | Explicit host blocks. |

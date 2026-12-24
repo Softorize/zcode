@@ -737,7 +737,7 @@ fn checkUpdatePolicy(allocator: std.mem.Allocator, cfg: *const config_mod.Config
     if (cfg.update_require_signature) {
         try add(checks, allocator, "update_signature", .pass, "release signature verification is required", .{});
     } else {
-        try add(checks, allocator, "update_signature", .warn, "update_require_signature=false; enterprise fleets should require signed releases", .{});
+        try add(checks, allocator, "update_signature", .warn, "update_require_signature=false: updates are still verified, but ZCODE_ALLOW_UNSIGNED_UPDATE=1 can skip it; set true to close that", .{});
     }
 
     if (cfg.update_pinned_version.len > 0) {

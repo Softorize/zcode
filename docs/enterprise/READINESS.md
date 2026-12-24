@@ -37,8 +37,8 @@ or daemon-like surfaces beyond the local user boundary.
   failures as deployment blockers.
 - Run `zcode audit verify` during endpoint health checks or forensic
   collection.
-- Archive release assets with checksums, cosign signatures, SLSA
-  provenance, and SBOMs.
+- Archive release assets with checksums, Sigstore signatures, provenance
+  attestations, and SBOMs.
 - Keep CI gates enabled for formatting, tests, integration tests, gitleaks,
   Zig SAST, dependency pin checks, workflow pin checks, reproducible builds,
   CodeQL, and fuzzing.

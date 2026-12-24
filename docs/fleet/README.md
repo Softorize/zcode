@@ -2,8 +2,8 @@
 
 > **Status: no release published yet.** This repository has no tags, so every
 > `https://github.com/Softorize/zcode/releases/...` URL on this page returns
-> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
-> here are implemented and will work from the first tag onwards. Until then,
+> 404 today. The packaging, checksum, Sigstore signature, provenance attestation
+> and air-gap paths described here are implemented and will work from the first tag onwards. Until then,
 > build from source -- see
 > [getting started](../getting-started.md).
 
@@ -155,8 +155,9 @@ managed config if present, so an outage does not brick developer machines.
   other env-driven policies should be set in the user's environment
   by the MDM profile (launchd plist on macOS, systemd drop-in on Linux).
 - Air-gapped environments should use the bundles produced by
-  `scripts/release/airgap_bundle.sh`. The bundled installer now fails
-  closed unless checksum, cosign, and SLSA verification succeed; use
+  `scripts/release/airgap_bundle.sh`. Verify the tarball itself first;
+  the bundled installer then re-verifies the binary offline and refuses if a
+  verifier fails or none is present. Use
   `ZCODE_AIRGAP_ALLOW_UNVERIFIED=1` only as an emergency break-glass
   override.
 
