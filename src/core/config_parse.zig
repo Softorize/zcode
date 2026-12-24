@@ -3408,8 +3408,16 @@ pub fn userSettingOverriddenBy(allocator: std.mem.Allocator, cwd: []const u8, ke
     }
     if (cwd.len == 0) return null;
     var ws_trust = WorkspaceTrust{ .allocator = allocator, .cwd = cwd };
+    var resolved = try paths.resolve(allocator);
+    defer resolved.deinit(allocator);
     for ([_][]const u8{ "config.toml", "settings.local.toml" }) |name| {
         const p = try paths.workspacePathAlloc(allocator, cwd, name);
+        // Run from the home directory, `<cwd>/.zcode/config.toml` IS the user
+        // config just written: it cannot override itself.
+        if (sameFile(p, resolved.user_config_path)) {
+            allocator.free(p);
+            continue;
+        }
         if (fileSetsRootKey(allocator, p, key)) {
             const applies = !isRestrictedWorkspaceKey(key) or ws_trust.authority() == .full;
             if (applies) return p;
@@ -3430,6 +3438,15 @@ pub fn overrideNote(allocator: std.mem.Allocator, cwd: []const u8, key: []const 
         "{s} is also set in {f}, which takes precedence here; the saved value applies where that file does not",
         .{ key, display_safe.text(winner) },
     ) catch null;
+}
+
+fn sameFile(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    var buf_a: [std.fs.max_path_bytes]u8 = undefined;
+    var buf_b: [std.fs.max_path_bytes]u8 = undefined;
+    const ra = std.Io.Dir.cwd().realPathFile(rt.io, a, &buf_a) catch return false;
+    const rb = std.Io.Dir.cwd().realPathFile(rt.io, b, &buf_b) catch return false;
+    return std.mem.eql(u8, buf_a[0..ra], buf_b[0..rb]);
 }
 
 fn fileSetsRootKey(allocator: std.mem.Allocator, path: []const u8, key: []const u8) bool {
@@ -4564,6 +4581,16 @@ test "OPS-08: a saved setting that a managed or workspace file overrides says so
     defer testing.allocator.free(note);
     try testing.expect(std.mem.indexOf(u8, note, "managed.toml") != null);
     try testing.expect(std.mem.indexOf(u8, note, "takes precedence") != null);
+
+    // Run from HOME, the "workspace" config is the user config itself and
+    // must not be reported as overriding the value just saved there.
+    try env.setOverride("ZCODE_MANAGED_CONFIG", "");
+    const home = try std.fs.path.join(testing.allocator, &.{ root, "home" });
+    defer testing.allocator.free(home);
+    var home_override = try @import("test_helpers.zig").HomeOverride.install(testing.allocator, home);
+    defer home_override.deinit();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/.zcode/config.toml", .data = "default_model = \"mine\"\n" });
+    try testing.expect(overrideNote(testing.allocator, home, "default_model") == null);
 }
 
 test "OPS-08: persisting through a symlinked config.toml keeps the link" {
