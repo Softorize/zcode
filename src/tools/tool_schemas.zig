@@ -647,7 +647,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // tools-04: the real reference tool at the "Brief" alias target --
         // agent-to-user messaging used in --brief/non-interactive flows.
         .name = "SendUserMessage",
-        .description = "Send a message directly to the user. In a non-interactive (headless/print) session this is how the agent delivers user-facing output instead of plain assistant text; in an interactive session it surfaces the message the same way a normal reply would.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Shows the user a message. When the session runs headless (print or SDK mode), this is the channel for anything the user should read, in place of plain assistant text. In an interactive session the message appears just like an ordinary reply.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"The message to send to the user.\"}},\"required\":[\"message\"]}",
         .usage_hint = "Use to deliver a message to the user, especially when running non-interactively and a plain text reply would not otherwise be surfaced.",
         .search_hint = "send a message to the user",
@@ -686,10 +690,14 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // Built on the same background-task runner as Bash's
         // `run_in_background`, so it shares its notification-on-exit path.
         .name = "Monitor",
-        .description = "Run a shell command that streams events; the agent is re-invoked when the command exits.\n\nUse this instead of a foreground `sleep`-poll loop to wait on a condition -- pair it with an until-loop command (e.g. `until curl -sf http://localhost:8080/health; do sleep 2; done`) so the wake-up happens exactly when the condition is met.\n\nDOCUMENTED DEVIATION: the reference wakes the agent on every emitted stdout line; this implementation wakes on command exit (via the same background-task notification Bash's run_in_background uses), not per-line.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Starts a shell command in the background and wakes you when it exits.\n\nTo wait for something, such as a server coming up or a build finishing, give it a loop that ends once the condition holds, for example `until curl -sf http://localhost:8080/health; do sleep 2; done`. That beats sleeping and polling in the foreground.\n\nYou are woken once, when the command exits, through the same background-task notice Bash's run_in_background uses. Lines it prints along the way do not wake you.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run and monitor.\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional timeout in milliseconds before the monitored command is stopped.\"},\"description\":{\"type\":\"string\",\"description\":\"Brief human-readable description of what is being monitored.\"}},\"required\":[\"command\"]}",
         .usage_hint = "Use to wait on a condition (server up, build finished) via an until-loop command instead of a blocked foreground sleep. Returns immediately; the agent is notified when the command exits.",
-        .search_hint = "run a shell command that streams events and wakes the agent",
+        .search_hint = "run a background shell command and wake when it exits",
     },
     .{
         // tools-09: self-paced /loop dynamic-mode wake control.
@@ -723,7 +731,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // bench-r8 (r2): `SendMessage` is deferred, so the one tool this
         // listing exists to feed costs a ToolSearch hop. Saying so here is
         // what keeps that hop from being a surprise mid-conversation.
-        .description = "Lists agents you can message -- in-process subagents you spawned, and the teammates on your team. Names are the address: send with SendMessage(to=\"<name>\"), whose schema you fetch with ToolSearch(query=\"select:SendMessage\") first.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Returns the names of everyone you can message: subagents you started in this process and members of your team. Use a name as the address in SendMessage(to=\"<name>\"). SendMessage is deferred, so load it with ToolSearch(query=\"select:SendMessage\") before the first send.",
         .json_schema = "{\"type\":\"object\",\"properties\":{}}",
         .usage_hint = "Call before SendMessage when you don't already know the exact recipient name.",
         .search_hint = "discover agents and teammates you can message",
@@ -732,7 +744,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
     .{
         // tools-11: structured code-review findings output.
         .name = "ReportFindings",
-        .description = "Report code-review findings as a typed list so the host can render them. Call it once with the verified findings ranked most-severe first (empty array if nothing survived verification).",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Hands the host the results of a code review as structured data it can display. Call it a single time, listing only findings that held up under verification, worst first. If none held up, pass an empty list.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"description\":\"Effort level the review ran at\"},\"findings\":{\"type\":\"array\",\"description\":\"Verified findings, most-severe first; empty if none survived\",\"items\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"description\":\"Repo-relative path of the file the finding is in\"},\"line\":{\"type\":\"integer\",\"description\":\"1-indexed line the finding anchors to\"},\"summary\":{\"type\":\"string\",\"description\":\"One-sentence statement of the defect\"},\"failure_scenario\":{\"type\":\"string\",\"description\":\"Concrete inputs/state -> wrong output/crash\"},\"category\":{\"type\":\"string\",\"description\":\"Short kebab-case slug of the finding type\"},\"short_summary\":{\"type\":\"string\",\"description\":\"Compressed label for compact UI, <= 60 chars\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"CONFIRMED\",\"PLAUSIBLE\"]},\"outcome\":{\"type\":\"string\",\"enum\":[\"fixed\",\"skipped\",\"no_change_needed\"]}},\"required\":[\"file\",\"summary\",\"failure_scenario\"]}}},\"required\":[\"findings\"]}",
         .usage_hint = "Call once at the end of a code review with the verified findings list (empty array if none). Do not also render findings as ad hoc prose.",
         .search_hint = "report code-review findings as a structured list",
@@ -741,7 +757,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // tools-12: OS-level notification, built on the existing os_notify.zig
         // primitive (already exercised by its own tests).
         .name = "PushNotification",
-        .description = "Send an OS-level push notification to the user's desktop. Use sparingly -- for genuinely important events the user might miss (a long task finished, input is needed) rather than routine progress updates.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Pops up a desktop notification on the user's machine. Save it for news the user would want even while away, such as a long job finishing or a question that needs an answer. Routine progress does not qualify.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"title\",\"message\"]}",
         .usage_hint = "Use for a genuinely important event the user might miss while away from the terminal.",
         .search_hint = "send an OS-level push notification",
@@ -750,7 +770,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // tools-12: surfaces a file + message in a dedicated REPL output
         // channel (distinct from a plain assistant-text file mention).
         .name = "SendUserFile",
-        .description = "Hand the user a file to look at, with a short message for context. Use for a deliverable the user should open directly (a report, a screenshot, a generated artifact) rather than mentioning the path in prose.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Delivers a file to the user with a short note saying what it is. Use it for something the user should open themselves, such as a report, a screenshot or a generated file, instead of only naming its path in your reply.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"Absolute path to the file to hand the user.\"},\"message\":{\"type\":\"string\",\"description\":\"Short message giving context for the file.\"}},\"required\":[\"file_path\",\"message\"]}",
         .usage_hint = "Use to hand the user a finished deliverable file directly, with a one-line explanation of what it is.",
         .search_hint = "hand the user a file with a message",
@@ -761,9 +785,13 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // watch for; it does not itself reach into the (unowned) REPL loop to
         // force termination -- see handleEndConversation's doc comment.
         .name = "EndConversation",
-        .description = "End the conversation. Use only for sustained user abuse directed at the assistant, or when the user explicitly asks to see it demonstrated.",
+        // Provenance (2026-12-24): this description had no port marker but was
+        // written during the Claude Code tool-parity work and may have followed
+        // the reference's wording. It was replaced on 2026-12-24 with original
+        // zcode text written from a functional description; see PROVENANCE.md.
+        .description = "Closes this conversation for good. Reserve it for a user who keeps up abuse aimed at you, or one who explicitly asks to see the tool in action.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\",\"description\":\"Brief reason for ending the conversation.\"}},\"required\":[]}",
-        .usage_hint = "Rarely used -- only for sustained abuse or an explicit user request to demonstrate it.",
+        .usage_hint = "Almost never needed: only persistent abuse, or an explicit request to see it work.",
         .search_hint = "end the conversation",
         .should_defer = true,
     },

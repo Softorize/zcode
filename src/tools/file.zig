@@ -2430,7 +2430,8 @@ fn contentHasShebang(content: []const u8) bool {
 ///
 /// The precondition itself is documented behaviour and does not move: an
 /// edit to a file not Read in this conversation is refused (FILE_EDIT's
-/// first bullet in `tool_descriptions.zig`). What was wrong was the RECOVERY.
+/// read-first bullet in `tool_descriptions.zig`). What was wrong was the
+/// RECOVERY.
 ///
 /// The refusal used to be prose only -- "call Read(X) first" -- and left the
 /// tracker untouched, so the guard was still unsatisfied afterwards and the

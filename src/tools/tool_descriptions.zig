@@ -146,18 +146,24 @@ pub const SHELL_USAGE =
 
 // Provenance: originally ported from Claude Code's Read tool description.
 // Replaced on 2026-12-24 with original zcode text written from a functional
-// description of the passage; see PROVENANCE.md.
+// description of the passage, then restructured the same day so it no longer
+// follows the old bullet order (grouped by what to read, what comes back and
+// when not to call it); see PROVENANCE.md.
 pub const FILE_READ =
-    "Returns the contents of a file on this machine. Any file can be opened, and a path the user gives you can be taken as correct.\n" ++
+    "Reads one file from this machine and returns its lines numbered from 1, as cat -n prints them. Any file is readable, and a path the user hands you can be used as given.\n" ++
     "\n" ++
-    "Usage:\n" ++
-    " - Pass `file_path` as an absolute path.\n" ++
-    " - One call returns at most 2000 lines, counted from the top or from `offset` (a 1-indexed line number). If a longer file is cut, the result says where. For more, page with `offset` and `limit` (a line count) instead of raising max_bytes, or set `allow_large` to take a large file whole.\n" ++
-    " - Lines come back numbered from 1, in the style of cat -n.\n" ++
-    " - PDF (.pdf) and Jupyter notebook (.ipynb) files are read when supported. A large PDF needs a page range.\n" ++
-    " - A directory is not a file: list it with `ls` through Bash.\n" ++
-    " - After an Edit or Write, do not read the file back to check it. A failed change reports an error, and the file state is tracked for you.\n" ++
-    " - An empty file gives a system-reminder warning, not an error.";
+    "Choosing what to read:\n" ++
+    " - `file_path` must be absolute.\n" ++
+    " - A call stops after 2000 lines, from the top or from `offset` (1-indexed). Read on by moving `offset` and setting `limit` to a line count rather than raising max_bytes, or set `allow_large` to get a large file in one piece.\n" ++
+    " - A large PDF needs a page range. PDFs (.pdf) and notebooks (.ipynb) are read when supported.\n" ++
+    "\n" ++
+    "What comes back:\n" ++
+    " - If the file goes on past what was returned, the result says where it stopped.\n" ++
+    " - An empty file returns a system-reminder warning, not an error.\n" ++
+    "\n" ++
+    "When not to call it:\n" ++
+    " - On a directory: run `ls` with Bash instead.\n" ++
+    " - To check an Edit or Write. A failed change returns an error and the file state is tracked for you.";
 
 // bench-r14: same fault as SHELL_USAGE above -- "(use Glob)" / "(use Grep)"
 // named the two tools the default set withdraws, and this hint is on the wire
@@ -170,17 +176,12 @@ pub const FILE_READ_USAGE =
 
 // Provenance: originally ported from Claude Code's Write tool description.
 // Replaced on 2026-12-24 with original zcode text written from a functional
-// description of the passage; see PROVENANCE.md. The bench-r13 bullet is
-// zcode's own and is unchanged.
+// description of the passage, then restructured the same day so it no longer
+// follows the old bullet order; see PROVENANCE.md. The bench-r13 bullet is
+// zcode's own; it moved up but its text is unchanged.
 pub const FILE_WRITE =
-    "Saves content to a file on this machine.\n" ++
+    "Creates a file on this machine, or replaces an existing one completely, with the content you pass.\n" ++
     "\n" ++
-    "Usage:\n" ++
-    " - A file already at that path is replaced. Replacing one is only allowed after you have Read it in this conversation; otherwise the write is refused.\n" ++
-    // bench-r8 (r2): "Edit/MultiEdit" named a tool this round demoted to
-    // deferred, so half the steer pointed at a schema the turn does not
-    // carry. `Edit` does the same job one hunk at a time.
-    " - To change part of an existing file, use Edit, which sends only the diff. Write is for new files and for genuine full rewrites.\n" ++
     // bench-r13 per-request-overhead-and-tool-efficiency (b): this used to
     // say the opposite -- FILE_WRITE_USAGE told the model to "verify the
     // parent directory exists; if not, create it with Bash `mkdir -p` first"
@@ -194,21 +195,23 @@ pub const FILE_WRITE =
     // refusal before discovering Write could have done it alone. State the
     // behaviour the code actually has.
     " - Missing parent directories in `file_path` are created as part of the write. Never spend a Bash `mkdir -p` call first.\n" ++
-    " - Do not add documentation files (*.md, README*) the user did not ask for.\n" ++
-    " - No emojis unless the user asks for them.";
+    // bench-r8 (r2): "Edit/MultiEdit" named a tool this round demoted to
+    // deferred, so half the steer pointed at a schema the turn does not
+    // carry. `Edit` does the same job one hunk at a time.
+    " - Write is for a new file or a full rewrite. For part of a file, use Edit, which sends only the diff.\n" ++
+    " - Overwriting a file that exists is refused unless you have Read it in this conversation.\n" ++
+    " - Create documentation files (*.md, README*) only on request, and add emojis only if the user wants them.";
 
 pub const FILE_WRITE_USAGE =
     "Use to create new files or for complete rewrites. Do NOT use for targeted edits (use Edit -- it sends only the diff). Any missing parent directories in `file_path` are created as part of the write, so writing into a directory that does not exist yet needs no `mkdir` and no Bash call.";
 
 // Provenance: originally ported from Claude Code's Edit tool description.
 // Replaced on 2026-12-24 with original zcode text written from a functional
-// description of the passage; see PROVENANCE.md. The bench-r13 replace_all
-// bullet is zcode's own and is unchanged.
+// description of the passage, then restructured the same day so it no longer
+// follows the old bullet order (matching rules first, preconditions last);
+// see PROVENANCE.md. The bench-r13 replace_all bullet is zcode's own; it moved
+// up but its text is unchanged.
 pub const FILE_EDIT =
-    "Swaps one exact piece of text in a file for another.\n" ++
-    "\n" ++
-    "Usage:\n" ++
-    " - The file has to have been Read in this conversation first. An edit to a file you have not Read is refused.\n" ++
     // bench-r13 (b): the parameter names here used to be `find` / `replace` /
     // `all=true`, which are dispatch synonyms (see tool_dispatch.zig's
     // handleFileEdit) but are NOT the names the JSON schema shipped next to
@@ -217,16 +220,18 @@ pub const FILE_EDIT =
     // were being given two different vocabularies for the same three
     // arguments. The schema's names win: they are the ones the model can see
     // typed.
-    " - Each line of Read output starts with a line number and a tab. That prefix is not part of the file: leave it out of `old_string`/`new_string`, and copy the indentation that comes after it exactly.\n" ++
-    " - If `old_string` occurs more than once (or not at all), nothing is written. Add neighbouring lines to it until only one place in the file matches.\n" ++
+    "Changes a file by finding the exact text in `old_string` and putting `new_string` in its place.\n" ++
+    "\n" ++
     // bench-r13 (b): `replace_all` used to be mentioned only as the remedy
     // for a non-unique-match FAILURE, so "rename this symbol everywhere" did
     // not read as a job this tool does. Measured on `multi-file-rename`: the
     // model spent 15 single-occurrence Edits where one `replace_all` per file
     // would have done, because nothing told it that was the idiom.
     " - `replace_all: true` replaces EVERY occurrence in the file in a single call. That is the tool for renaming a symbol or updating a repeated string: one Edit per file, not one Edit per occurrence. It is also the remedy when `old_string` is deliberately short and cannot be made unique.\n" ++
-    " - Changing a file that exists beats adding a new one.\n" ++
-    " - No emojis unless the user asks for them.";
+    " - Otherwise `old_string` must match exactly one place. Matching several places, or none, leaves the file untouched: widen it with nearby lines until it is unique.\n" ++
+    " - Read shows each line after a line number and a tab. Copy the text that follows that prefix, indentation exactly as shown, and never the prefix.\n" ++
+    " - A file you have not Read in this conversation cannot be edited.\n" ++
+    " - Prefer changing an existing file to creating a new one, and add no emojis unless asked.";
 
 // bench-r20 briefly ended this hint by sanctioning a scripted rewrite through
 // Bash for "a MECHANICAL change identical across many files". That is reverted,
@@ -259,15 +264,13 @@ pub const FILE_EDIT_USAGE =
 
 // Provenance: originally ported from Claude Code's Grep tool description.
 // Replaced on 2026-12-24 with original zcode text written from a functional
-// description of the passage; see PROVENANCE.md. The two bench-r13
-// output_mode bullets are zcode's own and are unchanged.
+// description of the passage, then restructured the same day so it no longer
+// follows the old bullet order (results first, then file filters, then
+// pattern syntax); see PROVENANCE.md. The two bench-r13 output_mode bullets
+// are zcode's own and are unchanged.
 pub const GREP =
-    "Searches file contents with ripgrep.\n" ++
+    "Searches inside files with ripgrep. Use it for every content search instead of `grep` or `rg` in Bash: its permissions and result format are made for this.\n" ++
     "\n" ++
-    "Usage:\n" ++
-    " - Do content searches here, not with `grep`/`rg` in Bash: permissions and result format are set up for this tool.\n" ++
-    " - Patterns are full regex: \"log.*Error\", \"function\\\\s+\\\\w+\".\n" ++
-    " - Narrow the files with `glob` (\"*.zig\", \"**/*.tsx\") or with `type` (\"zig\", \"py\", \"rust\"). For a standard language `type` is the quicker of the two.\n" ++
     // bench-r13 (b): this bullet used to call `content` "the default for
     // line-level work" while the JSON schema shipped beside it said
     // "Defaults to files_with_matches when omitted" and
@@ -283,8 +286,9 @@ pub const GREP =
     // one call, and saying so is the difference between 1 call and 12.
     " - `output_mode` picks the shape of the result and DEFAULTS to `files_with_matches` when omitted: `files_with_matches` returns only the paths that matched, `content` returns the matching lines themselves (`path:line:text`) from every file that matched, and `count` returns per-file match counts.\n" ++
     " - `output_mode: \"content\"` extracts values, it does not just locate files: ONE call returns every matching line from every matching file, so a value that occurs once in each of N files comes back in one call instead of N Reads. Add `-A`/`-B`/`-C` when the value you want sits on a neighbouring line. Reach for Read only when you need a whole file rather than the lines that matched.\n" ++
-    " - Cross-line patterns (`struct \\\\{[\\\\s\\\\S]*?field`) need `multiline: true`.\n" ++
-    " - Braces are repetition syntax to ripgrep. Escape literal ones: Go's `interface{}` is searched as `interface\\\\{\\\\}`. A pattern that should match but finds nothing often has an unescaped brace.";
+    " - Limit which files are searched with `glob` (\"*.zig\", \"**/*.tsx\") or `type` (\"zig\", \"py\", \"rust\"); `type` is faster for a standard language.\n" ++
+    " - The pattern is a full regex, e.g. \"log.*Error\" or \"function\\\\s+\\\\w+\". One that spans lines, like `struct \\\\{[\\\\s\\\\S]*?field`, needs `multiline: true`.\n" ++
+    " - Braces mean repetition to ripgrep, so escape a literal one: Go's `interface{}` is `interface\\\\{\\\\}`. No hits where you expect some usually means an unescaped brace.";
 
 pub const GREP_USAGE =
     "Use to search file contents by regex. Do NOT use to find files by name (use Glob). `output_mode` defaults to `files_with_matches` (paths only), which is what you want for a repo-wide \"where is X defined?\" before Reading the hits. Set `output_mode=content` whenever you want the matched lines themselves -- that collects the same values from N files in ONE call, so prefer it over Reading each file in turn.";

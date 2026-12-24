@@ -890,7 +890,7 @@ const RESTRICTED_REMOVED_TOOL_NAMES = [_][]const u8{
     // The shell itself.
     "Bash",
     "shell",
-    // "Run a shell command that streams events."
+    // Runs a shell command in the background.
     "Monitor",
     // "Execute a batch of primitive tool calls (Read/Write/Edit/Glob/Grep/
     // Bash) in one round-trip" -- a shell by another name.
