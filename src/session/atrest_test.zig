@@ -437,7 +437,22 @@ test "data-at-rest: prompt history is sealed, and 10,000 sealed entries load new
     at_rest.install(&kr);
     defer at_rest.install(null);
 
+    // 9,950 sealed lines written at once (as a long-lived install has them),
+    // then 50 through the real append path.
+    var log: std.ArrayListUnmanaged(u8) = .empty;
+    defer log.deinit(a);
     var i: usize = 0;
+    while (i < 9_950) : (i += 1) {
+        const entry = try std.fmt.allocPrint(a, "{{\"display\":\"prompt number {d}\",\"pastedContents\":{{}},\"timestamp\":{d},\"project\":\"/repo\",\"sessionId\":\"\"}}", .{ i, i });
+        defer a.free(entry);
+        const sealed = try at_rest.sealText(a, &kr, entry, .history, &.{});
+        defer a.free(sealed);
+        try log.appendSlice(a, sealed);
+        try log.append(a, '\n');
+    }
+    const log_path = try sb.path("history.jsonl");
+    defer a.free(log_path);
+    try writePrivate(log_path, log.items);
     while (i < 10_000) : (i += 1) {
         var buf: [64]u8 = undefined;
         repl_history.appendPrompt(a, "/repo", try std.fmt.bufPrint(&buf, "prompt number {d}", .{i}));
