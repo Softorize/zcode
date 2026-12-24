@@ -8053,6 +8053,9 @@ fn renderSandboxStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]
 /// current branch.
 fn fetchPrComments(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
+    if (@import("core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(allocator, "pr-comments: gh was not run: {s} is refused by the managed egress lists.", .{host});
+    }
 
     // Step 1: get PR number for the current branch.
     const view = std.process.run(allocator, rt.io, .{
@@ -8151,6 +8154,9 @@ fn derivePrReviewState(is_draft: bool, review_decision: []const u8) []const u8 {
 ///   - gh not installed       -> null with install hint
 fn fetchPrStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
+    if (@import("core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(allocator, "pr-status: gh was not run: {s} is refused by the managed egress lists.", .{host});
+    }
 
     const view = std.process.run(allocator, rt.io, .{
         .argv = &.{

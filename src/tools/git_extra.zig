@@ -106,6 +106,13 @@ pub fn openPr(
         );
     }
 
+    if (@import("../core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(
+            allocator,
+            "gh was not run: {s} is refused by the managed egress lists. open this URL manually:\n{s}",
+            .{ host, compare_url },
+        );
+    }
     if (!hasGhCli(allocator)) {
         return std.fmt.allocPrint(
             allocator,

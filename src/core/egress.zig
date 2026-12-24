@@ -291,6 +291,37 @@ pub fn checkHostLists(host: []const u8, policy: Policy) Decision {
     return listsDecision(host, policy);
 }
 
+/// The host the `gh` CLI would contact that the managed lists refuse, or null
+/// when it may run. `gh` opens its own connections, so the only place to hold
+/// it to the lists is before it starts: github.com and its API host, or the
+/// GitHub Enterprise host `GH_HOST` names.
+pub fn ghRefusedHost() ?[]const u8 {
+    if (@import("env.zig").getenv("GH_HOST")) |raw| {
+        const host = std.mem.trim(u8, raw, " \t\r\n");
+        if (host.len > 0 and !std.ascii.eqlIgnoreCase(host, "github.com")) {
+            return if (checkHostLists(host, .{}) == .allow) null else host;
+        }
+    }
+    for ([_][]const u8{ "github.com", "api.github.com" }) |host| {
+        if (checkHostLists(host, .{}) != .allow) return host;
+    }
+    return null;
+}
+
+test "ghRefusedHost holds gh to the managed lists, GH_HOST included" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    defer resetRuntimePolicyForTesting();
+    try env_mod.setOverride("GH_HOST", "");
+    try testing.expect(ghRefusedHost() == null);
+    configureRuntimePolicy("api.anthropic.com,github.com", "", false);
+    try testing.expectEqualStrings("api.github.com", ghRefusedHost().?);
+    configureRuntimePolicy("github.com,*.github.com", "", false);
+    try testing.expect(ghRefusedHost() == null);
+    try env_mod.setOverride("GH_HOST", "ghe.corp.example");
+    try testing.expectEqualStrings("ghe.corp.example", ghRefusedHost().?);
+}
+
 fn listsDecision(host_opt: ?[]const u8, policy: Policy) Decision {
     const have_denylist = policy.denylist.len > 0 or policy.denylist_csv.len > 0 or runtime_denylist_csv.len > 0;
     const have_allowlist = policy.allowlist.len > 0 or policy.allowlist_csv.len > 0 or runtime_allowlist_csv.len > 0;
