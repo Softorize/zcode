@@ -2955,20 +2955,31 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, loaded_cfg.config.session_encryption_enabled) catch |err| switch (err) {
-        error.SessionKeyPersistFailed => {
-            const stderr = std_io.stderrWriter();
-            try stderr.writeAll(
-                "error: cannot persist the session encryption key and cannot continue with encryption enabled.\n" ++
-                    "  - Install/start an OS keychain backend (Keychain on macOS, libsecret on Linux),\n" ++
-                    "  - or export ZCODE_SESSION_KEY=hex:<64 hex chars> to supply a key explicitly,\n" ++
-                    "  - or set session_encryption_enabled = false in ~/.zcode/config.toml.\n",
-            );
+    @import("core/keychain.zig").require_os_backend = loaded_cfg.config.keychain_require_os_backend;
+    // Erasing sessions, and replacing a lost key, must work when the key is
+    // gone: those commands open the store without requiring one.
+    // So must the commands that read no session at all -- above all the
+    // doctors, which have to be able to report a broken or refused keychain.
+    // They open the key if it is there, and never mint one.
+    const session_key_required = loaded_cfg.config.session_encryption_enabled and switch (opts.command) {
+        .session_delete, .project_purge, .session_list => false,
+        .session_rotate_key => !opts.replace_lost_key,
+        .doctor_general, .doctor_enterprise, .version, .help, .completion, .list_env => false,
+        .keychain_set, .keychain_get, .keychain_delete, .keychain_list => false,
+        .config_show, .config_path, .config_schema, .policy_show, .policy_validate, .audit_verify => false,
+        .trust_status, .trust_allow, .trust_revoke, .trust_hooks, .trust_hook_allow, .trust_hook_revoke => false,
+        .providers_status, .providers_logout, .models_list => false,
+        else => true,
+    };
+    var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, session_key_required) catch |err| switch (err) {
+        error.SessionKeyPersistFailed, error.SessionKeyMissing, error.SessionKeyLocked, error.SessionKeyUnavailable, error.InvalidSessionKey => {
+            try @import("session/at_rest.zig").writeLoadErrorHelp(std_io.stderrWriter(), err);
             std.process.exit(2);
         },
         else => return err,
     };
     defer store.deinit();
+    store.allow_partial = opts.allow_partial;
 
     // bench-r19 FIX-UP: tell the store the run was asked to leave nothing on
     // disk. The four `removeSessionArtifacts` call sites delete what the store
@@ -3703,8 +3714,14 @@ fn dispatch(
         ),
         .providers_logout => try session_mgmt.cmdProvidersLogout(opts.subject orelse cfg.default_provider, stdout),
         .providers_status => try session_mgmt.cmdProvidersStatus(allocator, cfg, stdout),
-        .keychain_set => try session_mgmt.cmdKeychainSet(allocator, opts.subject, opts.prompt, stdout),
-        .keychain_get => try session_mgmt.cmdKeychainGet(allocator, opts.subject, stdout),
+        .keychain_set => session_mgmt.cmdKeychainSet(allocator, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
+            error.KeychainCommandFailed => std.process.exit(1),
+            else => return err,
+        },
+        .keychain_get => session_mgmt.cmdKeychainGet(allocator, opts.subject, stdout) catch |err| switch (err) {
+            error.KeychainCommandFailed => std.process.exit(1),
+            else => return err,
+        },
         .keychain_delete => session_mgmt.cmdKeychainDelete(allocator, opts.subject, stdout) catch |err| switch (err) {
             error.EntryNotInstalled => std.process.exit(1),
             error.MissingToolArg => std.process.exit(2),
@@ -3829,6 +3846,8 @@ fn dispatch(
         },
         .session_export => session_mgmt.cmdSessionExport(allocator, store, opts.subject, opts.markdown, stdout) catch |err| switch (err) {
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
+            // The store already said which records and what to do.
+            error.SessionIntegrity => std.process.exit(1),
             else => return err,
         },
         .session_checkpoint => session_mgmt.cmdSessionCheckpoint(allocator, cwd, store, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
@@ -3861,42 +3880,14 @@ fn dispatch(
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
             else => return err,
         },
-        .session_rotate_key => blk: {
-            // ZCODE_SESSION_KEY wins over the keychain at load time,
-            // so rotating the keychain entry while the env var is set
-            // would be a silent no-op. Refuse explicitly and tell the
-            // operator what to do.
-            if (@import("core/env.zig").getenv("ZCODE_SESSION_KEY")) |raw| {
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len > 0) {
-                    try stdout.writeAll(
-                        "Refusing to rotate: ZCODE_SESSION_KEY is set and wins over the keychain at load time.\n" ++
-                            "Rotation would not change the active key. Unset the env var first, or rotate the env value directly.\n",
-                    );
-                    std.process.exit(1);
-                }
-            }
-
-            const new_key = try session_store.Store.rotateSessionKey(allocator);
-            // Print a one-way fingerprint (SHA-256 of the key) rather
-            // than a prefix of the key itself. A prefix would be 64
-            // bits of the AES-256 secret leaked to terminal scrollback
-            // / shell history / CI logs under the label "fingerprint".
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(&new_key, &digest, .{});
-            const alphabet = "0123456789abcdef";
-            var hex_buf: [64]u8 = undefined;
-            for (digest, 0..) |b, i| {
-                hex_buf[i * 2] = alphabet[@as(usize, b >> 4)];
-                hex_buf[i * 2 + 1] = alphabet[@as(usize, b & 0x0f)];
-            }
-            try stdout.writeAll("Session key rotated. New key stored in OS keychain.\n");
-            try stdout.writeAll("Fingerprint (SHA-256, first 16 hex chars): ");
-            try stdout.writeAll(hex_buf[0..16]);
-            try stdout.writeAll("...\n");
-            try stdout.writeAll("WARNING: sessions encrypted with the previous key are now unreadable.\n");
-            try stdout.writeAll("Export them first with `zcode session export <id>` if needed.\n");
-            break :blk;
+        .session_rotate_key => session_mgmt.session_cmds.cmdSessionRotateKey(allocator, store, opts.yolo, opts.replace_lost_key, stdout) catch |err| switch (err) {
+            error.ConfirmationRequired, error.SessionKeyFromEnvironment, error.SessionKeyMissing => std.process.exit(1),
+            else => return err,
+        },
+        .session_delete => session_mgmt.session_cmds.cmdSessionDelete(allocator, store, opts.subject, opts.respawn_all, opts.older_than_days, opts.yolo, stdout) catch |err| switch (err) {
+            error.SessionNotFound, error.InvalidSessionId, error.UsageErrorReported => std.process.exit(2),
+            error.ConfirmationRequired, error.SessionLive, error.PartialErase => std.process.exit(1),
+            else => return err,
         },
         // These print their own message; skip the generic error report.
         .daemon_start => session_mgmt.cmdDaemonStart(allocator, stdout) catch |err| switch (err) {
@@ -4077,7 +4068,10 @@ fn dispatch(
             const ok = try enterprise_doctor.runGeneral(allocator, cwd, cfg, opts.json, stdout);
             if (!ok) std.process.exit(1);
         },
-        .project_purge => try project_purge.run(allocator, cwd, opts.subject, opts.dry_run, opts.yolo, stdout),
+        .project_purge => project_purge.run(allocator, store, cwd, opts.subject, opts.dry_run, opts.yolo, stdout) catch |err| switch (err) {
+            error.SessionLive => std.process.exit(1),
+            else => return err,
+        },
         .respawn => try bg_cmds.cmdRespawn(allocator, opts.subject, opts.respawn_all, stdout),
         .benchmark_run => try session_mgmt.cmdBenchmarkRun(allocator, cwd, cfg, policy, stdout),
         .api_schema => try api_server.cmdApiSchema(stdout),
@@ -4210,6 +4204,8 @@ fn recordCommandAuditEvent(audit: *logger_mod.AuditLogger, opts: *const cli.CliO
         .trust_marketplace_block => .{ .event = "trust_change", .command = "trust marketplace block" },
         .trust_marketplace_unblock => .{ .event = "trust_change", .command = "trust marketplace unblock" },
         .session_rotate_key => .{ .event = "key_rotation", .command = "session rotate-key" },
+        .session_delete => .{ .event = "data_erasure", .command = "session delete" },
+        .project_purge => if (opts.dry_run or !opts.yolo) return else .{ .event = "data_erasure", .command = "project purge" },
         else => return,
     };
     var buf: [1024]u8 = undefined;
@@ -4937,7 +4933,10 @@ fn printConfigPaths(allocator: std.mem.Allocator, writer: anytype) !void {
     try writer.print("user_config      = {s}\n", .{resolved.user_config_path});
     try writer.print("policy           = {s}  (user tier: can only add restrictions)\n", .{resolved.policy_path});
     try writer.print("permission_rules = {s}\n", .{resolved.permission_rules_path});
-    try writer.print("sessions_dir     = {s}\n", .{resolved.sessions_dir});
+    const projects_dir = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects" });
+    defer allocator.free(projects_dir);
+    try writer.print("projects_dir     = {s}  (session transcripts, one folder per project)\n", .{projects_dir});
+    try writer.print("sessions_dir     = {s}  (tool output, notes, and transcripts from older releases)\n", .{resolved.sessions_dir});
     try writer.print("logs_dir         = {s}\n", .{resolved.logs_dir});
     try writer.print("mcp_registry     = {s}\n", .{resolved.mcp_registry_path});
     try writer.print("keybindings      = {s}\n", .{resolved.keybindings_path});

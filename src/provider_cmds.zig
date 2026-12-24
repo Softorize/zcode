@@ -135,12 +135,14 @@ pub fn cmdKeychainSet(
         try writer.writeAll("usage: zcode keychain set <provider> <secret>\n");
         return;
     };
+    keychain.last_store = null;
     keychain.set(allocator, p, s) catch |err| {
-        try writer.print("keychain set failed: {s}\n", .{@errorName(err)});
-        if (err == error.KeychainLocked) try writer.print("  - {s}\n", .{keychain.keychain_locked_hint});
-        return;
+        const stderr = std_io.stderrWriter();
+        try stderr.print("error: keychain set: the secret was not stored ({s}).\n", .{@errorName(err)});
+        if (err == error.KeychainLocked) try stderr.print("  - {s}\n", .{keychain.keychain_locked_hint});
+        return error.KeychainCommandFailed;
     };
-    try writer.print("Stored secret for provider '{s}'.\n", .{p});
+    try writer.print("Stored secret for provider '{s}' in {s}.\n", .{ p, keychain.lastStoreName() });
 }
 
 pub fn cmdKeychainGet(
@@ -153,9 +155,10 @@ pub fn cmdKeychainGet(
         return;
     };
     const secret = keychain.get(allocator, p) catch |err| {
-        try writer.print("keychain get failed: {s}\n", .{@errorName(err)});
-        if (err == error.KeychainLocked) try writer.print("  - {s}\n", .{keychain.keychain_locked_hint});
-        return;
+        const stderr = std_io.stderrWriter();
+        try stderr.print("error: keychain get: no secret could be read for '{s}' ({s}).\n", .{ p, @errorName(err) });
+        if (err == error.KeychainLocked) try stderr.print("  - {s}\n", .{keychain.keychain_locked_hint});
+        return error.KeychainCommandFailed;
     };
     defer allocator.free(secret);
     try writer.print("{s}\n", .{secret});

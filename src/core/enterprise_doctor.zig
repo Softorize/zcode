@@ -87,7 +87,7 @@ pub fn run(
     try checkTelemetry(allocator, cfg, &checks);
     try checkAudit(allocator, cfg, &resolved, &checks);
     try checkUpdatePolicy(allocator, cfg, &checks);
-    try checkKeychain(allocator, &checks);
+    try checkKeychain(allocator, cfg, &checks);
     try checkManagedVersionGates(allocator, &checks);
     try checkPolicyBundle(allocator, &resolved, &checks);
     try checkControlPlaneSync(allocator, cfg, &checks);
@@ -201,7 +201,7 @@ pub fn runGeneral(
     try checkConfigValidity(allocator, cfg, &checks);
     try checkProviderConfigured(allocator, cfg, &checks);
     try checkProviderBaseUrl(allocator, cfg, &checks);
-    try checkKeychain(allocator, &checks);
+    try checkKeychain(allocator, cfg, &checks);
     try checkAuditWritable(allocator, &checks);
     try checkWorkspaceSettingsFiles(allocator, cwd, &checks);
 
@@ -912,11 +912,8 @@ fn checkEgress(allocator: std.mem.Allocator, cfg: *const config_mod.Config, chec
 }
 
 fn checkPrivacyPosture(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
-    if (cfg.session_encryption_enabled) {
-        try add(checks, allocator, "session_encryption", .pass, "session-at-rest encryption is enabled", .{});
-    } else {
-        try add(checks, allocator, "session_encryption", .warn, "session_encryption_enabled=false; enterprise fleets should encrypt session records at rest", .{});
-    }
+    try checkSessionEncryption(allocator, cfg, checks);
+    try checkStateDirPermissions(allocator, checks);
 
     if (cfg.privacy_redact_prompt_bodies) {
         try add(checks, allocator, "privacy_redaction", .pass, "prompt/response bodies are redacted from audit and telemetry payloads", .{});
@@ -1005,8 +1002,15 @@ fn checkAudit(allocator: std.mem.Allocator, cfg: *const config_mod.Config, resol
     if (pathExists(hmac_path)) {
         try checkSecretFilePermissions(allocator, checks, "audit_hmac_permissions", hmac_path, "audit HMAC key");
     }
+    // Transcripts live under projects/; sessions/ holds tool output and the
+    // transcripts of older releases. Check whichever exist.
+    const projects_dir = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects" });
+    defer allocator.free(projects_dir);
+    if (pathExists(projects_dir)) {
+        try checkPrivateDirectoryPermissions(allocator, checks, "session_dir_permissions", projects_dir, "session directory");
+    }
     if (pathExists(resolved.sessions_dir)) {
-        try checkPrivateDirectoryPermissions(allocator, checks, "session_dir_permissions", resolved.sessions_dir, "session directory");
+        try checkPrivateDirectoryPermissions(allocator, checks, "session_output_dir_permissions", resolved.sessions_dir, "session tool-output directory");
     }
 }
 
@@ -1032,13 +1036,74 @@ fn checkUpdatePolicy(allocator: std.mem.Allocator, cfg: *const config_mod.Config
     }
 }
 
-fn checkKeychain(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+/// Where secrets actually live, not just which backend `detect` names: the
+/// OS backend may be selected and still unusable (no `secret-tool`, no D-Bus
+/// session on a headless Linux host), and a secret written during such a
+/// fallback stays in the file store. The file store keeps its key beside the
+/// secrets, so it is reported as WARN -- FAIL when policy requires an OS
+/// backend (`keychain_require_os_backend`).
+fn checkKeychain(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
     const backend = keychain.Backend.detect();
-    if (backend == .file_fallback) {
-        try add(checks, allocator, "keychain", .warn, "keychain backend is file_fallback; prefer OS keychain on managed machines", .{});
-    } else {
-        try add(checks, allocator, "keychain", .pass, "keychain backend is {s}", .{@tagName(backend)});
+    const bad: Status = if (cfg.keychain_require_os_backend) .fail else .warn;
+    const policy_hint: []const u8 = if (cfg.keychain_require_os_backend)
+        " (keychain_require_os_backend = true: secrets cannot be stored)"
+    else
+        "; set keychain_require_os_backend = true to refuse the file store";
+
+    const accounts = keychain.fileStoreAccounts(allocator) catch try allocator.alloc([]u8, 0);
+    defer {
+        for (accounts) |a| allocator.free(a);
+        allocator.free(accounts);
     }
+
+    if (keychain.osBackendProblem(backend)) |why| {
+        try add(checks, allocator, "keychain", bad, "secrets are kept in zcode's file store, not an OS keychain ({s}); its encryption key sits beside them in ~/.zcode/keychain.seed{s}", .{ why, policy_hint });
+        return;
+    }
+    if (accounts.len > 0) {
+        const names = try std.mem.join(allocator, ", ", accounts);
+        defer allocator.free(names);
+        try add(checks, allocator, "keychain", bad, "keychain backend {s} is usable, but {d} secret(s) are still in zcode's file store from an earlier fallback ({s}); store them again with `zcode keychain set` (the session key: `zcode session rotate-key --yes`){s}", .{ @tagName(backend), accounts.len, names, policy_hint });
+        return;
+    }
+    try add(checks, allocator, "keychain", .pass, "keychain backend is {s}; no secrets in the file store", .{@tagName(backend)});
+}
+
+/// Session encryption as it really is: on or off, and how strong the key's
+/// storage is. Reads no secret.
+fn checkSessionEncryption(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    if (!cfg.session_encryption_enabled) {
+        try add(checks, allocator, "session_encryption", .warn, "session_encryption_enabled=false; enterprise fleets should encrypt session records at rest", .{});
+        return;
+    }
+    if (@import("env.zig").getenv("ZCODE_SESSION_KEY")) |raw| {
+        if (std.mem.trim(u8, raw, " \t\r\n").len > 0) {
+            try add(checks, allocator, "session_encryption", .pass, "session records, prompt history, title sidecars and checkpoints are encrypted at rest; key supplied by ZCODE_SESSION_KEY", .{});
+            return;
+        }
+    }
+    const accounts = keychain.fileStoreAccounts(allocator) catch try allocator.alloc([]u8, 0);
+    defer {
+        for (accounts) |a| allocator.free(a);
+        allocator.free(accounts);
+    }
+    for (accounts) |a| {
+        if (std.mem.startsWith(u8, a, "__session_key")) {
+            try add(checks, allocator, "session_encryption", if (cfg.keychain_require_os_backend) .fail else .warn, "encryption at rest is on, but the session key is in zcode's file store next to its seed (~/.zcode/keychain.seed): anyone who can read ~/.zcode can decrypt the sessions", .{});
+            return;
+        }
+    }
+    try add(checks, allocator, "session_encryption", .pass, "session records, prompt history, title sidecars and checkpoints are encrypted at rest; key in the {s} backend", .{@tagName(keychain.Backend.detect())});
+}
+
+/// The zcode home must be owner-only: its file names alone say which
+/// repositories and sessions a user has. zcode tightens it on every start;
+/// this reports a home that is not (yet) private.
+fn checkStateDirPermissions(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    var resolved = try paths.resolve(allocator);
+    defer resolved.deinit(allocator);
+    if (!pathExists(resolved.zcode_home)) return;
+    try checkPrivateDirectoryPermissions(allocator, checks, "state_dir_permissions", resolved.zcode_home, "zcode home");
 }
 
 fn checkPolicyBundle(allocator: std.mem.Allocator, resolved: *const paths.PathSet, checks: *std.array_list.Managed(Check)) !void {
@@ -2180,4 +2245,51 @@ test "the doctor fails an unmanaged machine and a widening user setting, and pas
     try testing.expect(saw_managed);
     try testing.expect(saw_widening);
     try testing.expect(!saw_repo_only);
+}
+
+test "doctor keychain check does not pass when the OS backend is unusable or secrets sit in the file store" {
+    const alloc = testing.allocator;
+    defer env.clearOverrides();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    try env.setOverride("HOME", root);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // Linux backend selected, no secret-tool reachable: the host every
+    // secret silently fell back on.
+    try env.setOverride("ZCODE_KEYCHAIN_BACKEND", "linux");
+    try env.setOverride("PATH", "/nonexistent-zcode-test");
+    {
+        var checks = std.array_list.Managed(Check).init(alloc);
+        defer {
+            for (checks.items) |*c| c.deinit(alloc);
+            checks.deinit();
+        }
+        try checkKeychain(alloc, &cfg, &checks);
+        try testing.expectEqual(Status.warn, checks.items[0].status);
+        cfg.keychain_require_os_backend = true;
+        try checkKeychain(alloc, &cfg, &checks);
+        try testing.expectEqual(Status.fail, checks.items[1].status);
+        cfg.keychain_require_os_backend = false;
+    }
+
+    // The session key in the file store: encryption at rest is reported as
+    // WARN, not PASS.
+    try env.setOverride("ZCODE_KEYCHAIN_BACKEND", "file");
+    try keychain.set(alloc, "__session_key__", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    {
+        var checks = std.array_list.Managed(Check).init(alloc);
+        defer {
+            for (checks.items) |*c| c.deinit(alloc);
+            checks.deinit();
+        }
+        try checkSessionEncryption(alloc, &cfg, &checks);
+        try testing.expectEqual(Status.warn, checks.items[0].status);
+        try checkKeychain(alloc, &cfg, &checks);
+        try testing.expectEqual(Status.warn, checks.items[1].status);
+    }
 }

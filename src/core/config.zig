@@ -573,6 +573,9 @@ pub const Config = struct {
     /// decided before the config exists. Empty when unset.
     workspace_trust: []u8,
     session_encryption_enabled: bool,
+    /// Refuse to keep secrets (provider keys, the session key) in zcode's
+    /// file store when the OS keychain cannot be used. Managed-lockable.
+    keychain_require_os_backend: bool = false,
     /// Days to keep session JSONL files in the sessions dir before
     /// the startup cleanup pass deletes them. 0 disables the pass
     /// entirely (default), so the storage primitive is opt-in.

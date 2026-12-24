@@ -122,7 +122,7 @@ fn loginWithKey(
         "https://openrouter.ai/keys";
 
     try writer.print("Paste your {s} API key (get one at {s}).\n", .{ defaults.provider, where });
-    try writer.writeAll("The key is stored in your OS keychain, not in any config file.\n");
+    try writer.writeAll("The key is stored in the OS keychain (or zcode's own file store when there is none), not in any config file.\n");
     try writer.writeAll("key: ");
 
     // Read with terminal echo off where we can: an API key scrolled into the

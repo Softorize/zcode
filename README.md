@@ -429,8 +429,10 @@ preprocessor_api_key = ""
 
 ### Session encryption
 
-- Session records are encrypted at rest by default (AES-256-GCM). The key is created on first use and stored in the OS keychain; there is nothing to set up.
-- `ZCODE_SESSION_KEY` supplies your own 32-byte key instead.
+- Session records, prompt history, title and first-prompt sidecars and checkpoints are encrypted at rest by default (AES-256-GCM). The key is created on first use and kept in the OS keychain as `zcode`/`__session_key__`; there is nothing to set up.
+- `ZCODE_SESSION_KEY` supplies your own 32-byte key instead. An invalid value stops zcode.
+- A missing or locked key while encrypted data exists is an error with instructions. zcode never replaces it with a new key on its own.
+- `zcode session rotate-key --yes` makes a new key current and keeps the old ones, so existing sessions stay readable.
 - Supported key formats:
   - raw hex (64 hex chars)
   - `hex:<64-hex-chars>`

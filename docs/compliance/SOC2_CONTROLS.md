@@ -22,7 +22,7 @@ in scope for this document.
 | CC7.3 | Incident response | `SECURITY.md` disclosure policy | `SECURITY.md` |
 | CC7.4 | Evidence | Tamper-evident audit log + SBOM | `src/core/logger.zig`, release SBOM |
 | CC8.1 | Change management | CI gates (gitleaks, SAST, dep-pin, fuzz, CodeQL); a release requires green checks on the tagged commit. Making them required on `main` is a repository setting the owner must enable | `.github/workflows/*.yml` |
-| C1.1 | Confidentiality | Session-at-rest encryption + OS keychain for secrets + PII redaction | `src/session/store.zig`, `src/core/keychain.zig`, `src/core/logger.zig` |
+| C1.1 | Confidentiality | Session-at-rest encryption + OS keychain for secrets (file-store fallback reported by `doctor enterprise`; `keychain_require_os_backend` forbids it) + PII redaction | `src/session/store.zig`, `src/core/keychain.zig`, `src/core/logger.zig` |
 | P1.1 | Privacy notice | `privacy_redact_prompt_bodies` config | `docs/compliance/GDPR_DPA.md` |
 | P4.1 | Data retention | `session_retention_days` + `audit_retention_days` | `src/session/store.zig`, `src/core/logger.zig` |
 

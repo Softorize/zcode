@@ -380,8 +380,20 @@ fn projectDirNameIsSafe(name: []const u8) bool {
     return true;
 }
 
+/// Create `path` and any missing parents.
+///
+/// A directory inside zcode's own state -- any path with a `.zcode`
+/// component, or under `$XDG_CONFIG_HOME/zcode` -- is created owner-only
+/// (0700): it holds transcripts, prompt history, tool output and keys, and
+/// even its file NAMES say which repositories and sessions a user has. Every
+/// other directory keeps the process umask's default. An existing directory
+/// is never re-moded here; `tightenStateDirs` does that once per start.
 pub fn ensureDir(path: []const u8) !void {
-    std.Io.Dir.cwd().createDirPath(rt.io, path) catch |err| switch (err) {
+    const created = if (isPrivateStatePath(path))
+        std.Io.Dir.cwd().createDirPathStatus(rt.io, path, std.Io.File.Permissions.fromMode(0o700))
+    else
+        std.Io.Dir.cwd().createDirPathStatus(rt.io, path, .default_dir);
+    _ = created catch |err| switch (err) {
         error.PathAlreadyExists => {},
         // 0.16 std.Io.Dir.createDirPath returns NotDir when an existing
         // path component is a symlink, even when the symlink target IS
@@ -393,6 +405,98 @@ pub fn ensureDir(path: []const u8) !void {
         },
         else => return err,
     };
+}
+
+/// Does `path` lie inside zcode's private state? True for any path with a
+/// `.zcode` component (the home store and a workspace's own `.zcode/`), and
+/// for `$XDG_CONFIG_HOME/zcode` and below, which `resolve` uses as the home
+/// on XDG-first installs.
+pub fn isPrivateStatePath(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |component| {
+        if (std.mem.eql(u8, component, PRIMARY_HOME_DIR)) return true;
+    }
+    if (@import("env.zig").getenv("XDG_CONFIG_HOME")) |xdg_raw| {
+        const xdg = std.mem.trimEnd(u8, xdg_raw, "/");
+        if (xdg.len > 0 and std.mem.startsWith(u8, path, xdg)) {
+            const rest = path[xdg.len..];
+            if (std.mem.eql(u8, rest, "/zcode") or std.mem.startsWith(u8, rest, "/zcode/")) return true;
+        }
+    }
+    return false;
+}
+
+/// Make zcode's state directory owner-only, cheaply, on every start.
+///
+/// * `zcode_home` already 0700 (every start after the first): its direct
+///   children are checked -- one readdir, one stat each -- and any directory
+///   another module created with default permissions is tightened. Nothing
+///   deeper is walked: under an owner-only home nothing is reachable by
+///   anyone else anyway.
+/// * `zcode_home` group/world accessible (an install last run by 0.12.117 or
+///   earlier, or one someone loosened): the whole tree is tightened ONCE --
+///   directories to 0700, files to drop every group/world bit -- and the
+///   home itself last, so an interrupted pass simply runs again.
+///
+/// Never follows a symlink: every directory is opened `O_NOFOLLOW` relative
+/// to its already-open parent and every file is re-moded through its own
+/// descriptor, so a link planted in the tree cannot redirect a chmod outside
+/// it. A symlinked home is left alone. Best-effort: nothing here can fail a
+/// command.
+pub fn tightenStateDirs(zcode_home: []const u8) void {
+    if (@import("builtin").os.tag == .windows) return;
+    if (zcode_home.len == 0) return;
+    var home = std.Io.Dir.cwd().openDir(rt.io, zcode_home, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer home.close(rt.io);
+    const st = home.stat(rt.io) catch return;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o077) != 0) {
+        tightenTree(home, 0);
+        home.setPermissions(rt.io, std.Io.File.Permissions.fromMode((mode & 0o7700) | 0o700)) catch {};
+        return;
+    }
+    var it = home.iterate();
+    while (it.next(rt.io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        var child = home.openDir(rt.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer child.close(rt.io);
+        tightenOne(child);
+    }
+}
+
+const tighten_max_depth = 12;
+
+fn tightenOne(dir: std.Io.Dir) void {
+    const st = dir.stat(rt.io) catch return;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o077) == 0) return;
+    dir.setPermissions(rt.io, std.Io.File.Permissions.fromMode((mode & 0o7700) | 0o700)) catch {};
+}
+
+fn tightenTree(dir: std.Io.Dir, depth: usize) void {
+    if (depth > tighten_max_depth) return;
+    var it = dir.iterate();
+    while (it.next(rt.io) catch null) |entry| {
+        switch (entry.kind) {
+            .directory => {
+                var child = dir.openDir(rt.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+                defer child.close(rt.io);
+                tightenTree(child, depth + 1);
+                tightenOne(child);
+            },
+            .file => {
+                const f = dir.openFile(rt.io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                defer f.close(rt.io);
+                const st = f.stat(rt.io) catch continue;
+                if (st.kind != .file) continue;
+                const mode = st.permissions.toMode();
+                if ((mode & 0o077) == 0) continue;
+                f.setPermissions(rt.io, std.Io.File.Permissions.fromMode(mode & 0o7700)) catch {};
+            },
+            // Symlinks, sockets, FIFOs: never followed, never opened.
+            else => {},
+        }
+    }
 }
 
 const testing = std.testing;

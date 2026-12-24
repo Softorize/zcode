@@ -123,7 +123,8 @@ or a user can override them.
 | `workspace_trust` | unset (`store` on a managed machine) | Managed only. `store` keeps a headless run from executing an untrusted repository's project hooks and `.mcp.json` servers; `never` runs none, trust store or not. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
 | `privacy_redact_prompt_bodies` | `true` | Keeps prompt, response, tool-argument and tool-output bodies out of audit records; they keep lengths and SHA-256 digests. Set `false` to log bodies (in plaintext). |
-| `session_encryption_enabled` | `true` | Encrypts session records at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
+| `session_encryption_enabled` | `true` | Encrypts session records, prompt history, title and first-prompt sidecars and checkpoints at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
+| `keychain_require_os_backend` | `false` | Refuses zcode's own file store for secrets when no OS keychain is usable. Set it on hosts where secrets must never sit beside their key. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
 | `audit_fail_closed` | `false` | Refuse to run tools while the audit log cannot be written, instead of warning once and recording the gap later. |

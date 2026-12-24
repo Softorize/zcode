@@ -128,14 +128,22 @@ Exit 2 is "invalid configuration, flags, or arguments". Common causes:
 
 ## Session encryption errors
 
-- `SessionKeyRequired` - `session_encryption_enabled = true` but
-  `ZCODE_SESSION_KEY` is not set. zcode fails fast rather than writing
-  plaintext session data.
-- `InvalidSessionKey` - the key is the wrong length or all zero. It must be 32
+- `the session encryption key is missing` - encrypted sessions exist but their
+  key does not. Restore the keychain entry `zcode/__session_key__` (with the
+  file store: `keychain.seed` and `keychain/__session_key__.bin`), or set
+  `ZCODE_SESSION_KEY` to the old key. To abandon those sessions, run
+  `zcode session rotate-key --replace-lost-key --yes`.
+- `the session encryption key is in a locked keychain` - unlock the keychain
+  and run zcode again. zcode does not create a replacement key.
+- `the session encryption key is not a valid 32-byte key` - it must be 32
   bytes, as raw hex (64 chars), `hex:<64-hex>`, base64 (44 chars) or
-  `base64:<value>`.
-- `zcode session rotate-key` refuses to run while `ZCODE_SESSION_KEY` is set,
-  because the env var would silently shadow the keychain-stored rotation.
+  `base64:<value>`, and not all zero.
+- `N record(s) cannot be used` - records of that session were altered, moved,
+  or sealed under a key this machine does not have. `--allow-partial`
+  continues with the records that open.
+- `zcode session rotate-key` needs `--yes`. It refuses to run while
+  `ZCODE_SESSION_KEY` is set, because the env var would silently shadow the
+  keychain-stored rotation.
 
 ## Provider and network errors
 
