@@ -518,7 +518,10 @@ pub fn curlGet(allocator: std.mem.Allocator, url: []const u8, opts: GetOptions, 
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
         switch (result.term) {
-            .exited => |code| if (code != 0) return error.FetchFailed,
+            .exited => |code| if (code != 0) {
+                std.log.warn("fetch of {s} failed (curl exit {d}): {s}", .{ hops.url(), code, std.mem.trim(u8, result.stderr, " \t\r\n") });
+                return error.FetchFailed;
+            },
             else => return error.FetchFailed,
         }
 
