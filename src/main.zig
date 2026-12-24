@@ -3728,23 +3728,22 @@ fn dispatch(
             try stdout.writeAll("Export them first with `zcode session export <id>` if needed.\n");
             break :blk;
         },
-        .daemon_start => try session_mgmt.cmdDaemonStart(allocator, stdout),
+        // These print their own message; skip the generic error report.
+        .daemon_start => session_mgmt.cmdDaemonStart(allocator, stdout) catch |err| switch (err) {
+            error.InvalidDaemonRole, error.DaemonStartTimeout => std.process.exit(1),
+            else => return err,
+        },
         .daemon_status => try session_mgmt.cmdDaemonStatus(allocator, stdout),
         .daemon_stop => try session_mgmt.cmdDaemonStop(allocator, stdout),
         .daemon_handoff => session_mgmt.cmdDaemonHandoff(allocator, store, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
             else => return err,
         },
-        .daemon_serve => blk: {
-            const port_str = opts.subject orelse return error.MissingToolArg;
-            const port = try std.fmt.parseInt(u16, port_str, 10);
-            // Token is passed via ZCODE_DAEMON_TOKEN env var by `daemon start`
-            // so it does not appear in process listings. Fall back to the
-            // deprecated argv form for backward-compatible invocations.
-            const env_token = @import("core/env.zig").getOwned(allocator, "ZCODE_DAEMON_TOKEN") catch null;
-            defer if (env_token) |t| allocator.free(t);
-            const token = env_token orelse opts.prompt orelse return error.MissingToolArg;
-            break :blk try remote_daemon.serve(allocator, store, port, token);
+        // The token comes from ZCODE_DAEMON_TOKEN only (set by `daemon
+        // start`); a token on the command line is refused, not honoured.
+        .daemon_serve => remote_daemon.serveFromCli(allocator, store, opts.subject, opts.prompt) catch |err| switch (err) {
+            error.InvalidDaemonRole, error.DaemonTokenTooShort, error.DaemonTokenOnCommandLine => std.process.exit(1),
+            else => return err,
         },
         .kairos_start => {
             const msg = try kairos.start(allocator, cwd);
@@ -3912,7 +3911,11 @@ fn dispatch(
         .respawn => try bg_cmds.cmdRespawn(allocator, opts.subject, opts.respawn_all, stdout),
         .benchmark_run => try session_mgmt.cmdBenchmarkRun(allocator, cwd, cfg, policy, stdout),
         .api_schema => try api_server.cmdApiSchema(stdout),
-        .api_serve => try api_server.cmdApiServe(allocator, cwd, cfg, policy, audit, store, mcp, browser, stdout),
+        .api_serve => api_server.cmdApiServe(allocator, cwd, cfg, policy, audit, store, mcp, browser, stdout) catch |err| switch (err) {
+            // Already explained on stderr (an api_role that is not a role).
+            error.InvalidApiRole => std.process.exit(1),
+            else => return err,
+        },
         .auth_jwks_refresh => jwks_cache.cmdRefresh(allocator, cfg, stdout) catch |err| switch (err) {
             error.MissingJwksUrl => {
                 try std_io.stderrWriter().writeAll(

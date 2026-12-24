@@ -26,9 +26,22 @@
     "onCommand:zcode.applySelectedPatch",
     "onCommand:zcode.shareSession",
     "onCommand:zcode.webHandoffSession",
-    "onCommand:zcode.importSharedSession"
+    "onCommand:zcode.importSharedSession",
+    "onCommand:zcode.setApiToken",
+    "onCommand:zcode.clearApiToken"
   ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In Restricted Mode zcode runs with the read-only API profile: status and the session list work, while running prompts, reviews, applying patches and sharing, handing off or importing sessions wait until you trust the workspace.",
+      "restrictedConfigurations": [
+        "zcode.binaryPath",
+        "zcode.apiProfile"
+      ]
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "commands": [
       {
@@ -58,6 +71,14 @@
       {
         "command": "zcode.importSharedSession",
         "title": "zcode: Import Shared Session"
+      },
+      {
+        "command": "zcode.setApiToken",
+        "title": "zcode: Set API Token"
+      },
+      {
+        "command": "zcode.clearApiToken",
+        "title": "zcode: Clear API Token"
       }
     ],
     "configuration": {
@@ -66,7 +87,8 @@
         "zcode.binaryPath": {
           "type": "string",
           "default": "zcode",
-          "description": "Path to the zcode CLI binary used for JSON-lines API requests."
+          "scope": "machine",
+          "description": "Path to the zcode CLI binary used for JSON-lines API requests. Read from user settings only: a workspace's .vscode/settings.json cannot choose which program the extension runs."
         },
         "zcode.apiProfile": {
           "type": "string",
@@ -76,7 +98,8 @@
             "full"
           ],
           "default": "editor",
-          "description": "Capability profile passed to zcode api serve. Use read-only to disable prompt execution, patch application, and session handoff from the extension."
+          "scope": "machine",
+          "description": "Capability profile passed to zcode api serve. Use read-only to disable prompt execution, patch application, and session handoff from the extension. Read from user settings only, and forced to read-only in Restricted Mode."
         },
         "zcode.protocolLog": {
           "type": "string",

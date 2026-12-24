@@ -6,6 +6,7 @@ type RpcRequest = {
   id: string;
   method: string;
   params: Record<string, unknown>;
+  auth?: { bearer: string };
 };
 
 type RpcResponse = {
@@ -33,6 +34,22 @@ function zcodeConfig(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("zcode");
 }
 
+/**
+ * A machine-scoped setting, read from user settings only. The manifest
+ * declares `"scope": "machine"`, and this ignores workspace and folder values
+ * as well, so a checkout's `.vscode/settings.json` cannot pick the binary the
+ * extension spawns or widen the API profile it asks for.
+ */
+function machineSetting<T>(key: string, fallback: T): T {
+  const inspected = zcodeConfig().inspect<T>(key);
+  return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+}
+
+/** Commands that only read; everything else needs a trusted workspace. */
+const READ_ONLY_COMMANDS = new Set(["zcode.status"]);
+
+const API_TOKEN_SECRET = "zcode.apiToken";
+
 function protocolLogMode(): ProtocolLogMode {
   const configured = zcodeConfig().get<string>("protocolLog", "redacted");
   if (configured === "off" || configured === "raw") {
@@ -42,7 +59,11 @@ function protocolLogMode(): ProtocolLogMode {
 }
 
 function apiProfile(): string {
-  const configured = zcodeConfig().get<string>("apiProfile", "editor");
+  // Restricted Mode: only the read-only methods, whatever the user setting.
+  if (!vscode.workspace.isTrusted) {
+    return "read-only";
+  }
+  const configured = machineSetting<string>("apiProfile", "editor");
   if (configured === "read-only" || configured === "full") {
     return configured;
   }
@@ -110,14 +131,36 @@ class ZcodeClient {
   private nextId = 1;
   private pending = new Map<string, (value: RpcResponse) => void>();
 
-  constructor(private readonly output: vscode.OutputChannel) {}
+  constructor(
+    private readonly output: vscode.OutputChannel,
+    private readonly secrets: vscode.SecretStorage,
+  ) {}
+
+  /**
+   * The bearer credential sent with every request: the token saved with
+   * "zcode: Set API Token" (kept in VS Code's SecretStorage, never in
+   * settings), else the ZCODE_API_BEARER_TOKEN the editor was started with,
+   * which is also the token the spawned `zcode api serve` expects.
+   */
+  private async bearerToken(): Promise<string | undefined> {
+    const saved = (await this.secrets.get(API_TOKEN_SECRET))?.trim();
+    if (saved) {
+      return saved;
+    }
+    const inherited = process.env.ZCODE_API_BEARER_TOKEN?.trim();
+    return inherited ? inherited : undefined;
+  }
 
   async request(method: string, params: Record<string, unknown> = {}): Promise<RpcResponse> {
+    const token = await this.bearerToken();
     this.ensureProcess();
     const id = String(this.nextId++);
     const payload: RpcRequest = { id, method, params };
+    if (token) {
+      payload.auth = { bearer: token };
+    }
     const line = JSON.stringify(payload);
-    this.logOutgoing(payload, line);
+    this.logOutgoing(payload);
     this.child!.stdin.write(`${line}\n`);
 
     return await new Promise<RpcResponse>((resolve, reject) => {
@@ -136,6 +179,8 @@ class ZcodeClient {
   dispose(): void {
     this.rl?.close();
     this.child?.kill();
+    this.child = undefined;
+    this.rl = undefined;
     this.pending.clear();
   }
 
@@ -144,7 +189,7 @@ class ZcodeClient {
       return;
     }
 
-    const binaryPath = zcodeConfig().get<string>("binaryPath")?.trim() || "zcode";
+    const binaryPath = machineSetting<string>("binaryPath", "zcode").trim() || "zcode";
     const env = { ...process.env, ZCODE_API_PROFILE: apiProfile() };
 
     try {
@@ -196,11 +241,13 @@ class ZcodeClient {
     });
   }
 
-  private logOutgoing(payload: RpcRequest, rawLine: string): void {
+  private logOutgoing(payload: RpcRequest): void {
     const mode = protocolLogMode();
     if (mode === "off") {
       return;
     }
+    // Even a raw log never shows the credential.
+    const rawLine = JSON.stringify({ ...payload, auth: payload.auth ? "[redacted]" : undefined });
     this.output.appendLine(`> ${mode === "raw" ? rawLine : sanitizedRequestLine(payload)}`);
   }
 
@@ -220,6 +267,15 @@ class ZcodeClient {
 
 function ensureOk(response: RpcResponse): Record<string, unknown> {
   if (!response.ok) {
+    if (response.error === "unauthorized") {
+      void vscode.window
+        .showErrorMessage("zcode refused the request: API authentication is on and no matching token was sent.", "Set API Token")
+        .then((choice) => {
+          if (choice === "Set API Token") {
+            void vscode.commands.executeCommand("zcode.setApiToken");
+          }
+        });
+    }
     throw new Error(response.error ?? "zcode api request failed");
   }
   return response.result ?? {};
@@ -491,30 +547,72 @@ async function pickSession(client: ZcodeClient, title: string): Promise<string |
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("zcode");
-  const client = new ZcodeClient(output);
+  const client = new ZcodeClient(output, context.secrets);
   context.subscriptions.push(output, { dispose: () => client.dispose() });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.status", async () => {
+  // A running `api serve` keeps the profile it was started with, so restart
+  // it when trust is granted or a machine setting changes.
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => client.dispose()));
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration("zcode.binaryPath") || event.affectsConfiguration("zcode.apiProfile")) {
+      client.dispose();
+    }
+  }));
+
+  const register = (command: string, handler: () => Promise<void>) => {
+    context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
+      if (!vscode.workspace.isTrusted && !READ_ONLY_COMMANDS.has(command)) {
+        void vscode.window.showWarningMessage("zcode: this command runs zcode against the workspace, so it needs a trusted workspace. Status works in Restricted Mode.");
+        return;
+      }
+      await handler();
+    }));
+  };
+
+  context.subscriptions.push(vscode.commands.registerCommand("zcode.setApiToken", async () => {
+    const token = await vscode.window.showInputBox({
+      prompt: "zcode API bearer token (stored in VS Code's secret storage)",
+      password: true,
+      ignoreFocusOut: true,
+    });
+    if (token === undefined) {
+      return;
+    }
+    if (!token.trim()) {
+      await context.secrets.delete(API_TOKEN_SECRET);
+      void vscode.window.showInformationMessage("zcode API token cleared.");
+      return;
+    }
+    await context.secrets.store(API_TOKEN_SECRET, token.trim());
+    void vscode.window.showInformationMessage("zcode API token saved.");
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand("zcode.clearApiToken", async () => {
+    await context.secrets.delete(API_TOKEN_SECRET);
+    void vscode.window.showInformationMessage("zcode API token cleared.");
+  }));
+
+  register("zcode.status", async () => {
     const result = ensureOk(await client.request("status"));
     output.show(true);
     output.appendLine(JSON.stringify(result, null, 2));
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.runPrompt", async () => {
+  register("zcode.runPrompt", async () => {
     const prompt = await vscode.window.showInputBox({ prompt: "Prompt for zcode" });
     if (!prompt) {
       return;
     }
     const result = ensureOk(await client.request("run", { prompt }));
     await showTextDocument("zcode run", String(result.output ?? ""), "markdown");
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.reviewWorking", async () => {
+  register("zcode.reviewWorking", async () => {
     const result = ensureOk(await client.request("review", { target: "working" }));
     await showTextDocument("zcode review", String(result.output ?? ""), "markdown");
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.applySelectedPatch", async () => {
+  register("zcode.applySelectedPatch", async () => {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       void vscode.window.showErrorMessage("Open an editor with a unified diff selection first.");
@@ -536,9 +634,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const result = ensureOk(await client.request("diff.apply", { patch }));
     void vscode.window.showInformationMessage(String(result.output ?? "patch applied"));
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.shareSession", async () => {
+  register("zcode.shareSession", async () => {
     const sessionId = await pickSession(client, "Share zcode session");
     if (!sessionId) {
       return;
@@ -546,9 +644,9 @@ export function activate(context: vscode.ExtensionContext): void {
     const label = await vscode.window.showInputBox({ prompt: "Share label", value: "editor-handoff" });
     const result = ensureOk(await client.request("session.share", { session_id: sessionId, label }));
     await showTextDocument("zcode session share", String(result.output ?? ""), "plaintext");
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.webHandoffSession", async () => {
+  register("zcode.webHandoffSession", async () => {
     const sessionId = await pickSession(client, "Web handoff zcode session");
     if (!sessionId) {
       return;
@@ -556,19 +654,19 @@ export function activate(context: vscode.ExtensionContext): void {
     const label = await vscode.window.showInputBox({ prompt: "Handoff label", value: "editor-handoff" });
     const result = ensureOk(await client.request("session.handoff", { session_id: sessionId, label }));
     await showTextDocument("zcode web handoff", String(result.output ?? ""), "plaintext");
-  }));
+  });
 
-  context.subscriptions.push(vscode.commands.registerCommand("zcode.importSharedSession", async () => {
+  register("zcode.importSharedSession", async () => {
     const bundle = await vscode.window.showInputBox({
       prompt: "Bundle path or handoff URL",
-      placeHolder: "https://127.0.0.1:8766/share/... or /path/to/bundle.json",
+      placeHolder: "http://127.0.0.1:<port>/share/<bundle>?token=... or /path/to/bundle.json",
     });
     if (!bundle) {
       return;
     }
     const result = ensureOk(await client.request("session.import", { bundle }));
     await showTextDocument("zcode import shared session", String(result.output ?? ""), "plaintext");
-  }));
+  });
 }
 
 export function deactivate(): void {}
