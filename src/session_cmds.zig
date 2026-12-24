@@ -28,6 +28,9 @@ const session_store = @import("session/store.zig");
 const session_search = @import("core/session_search.zig");
 const session_bundles = @import("session/bundles.zig");
 const session_transcript = @import("session/transcript.zig");
+const session_erase = @import("session/erase.zig");
+const at_rest = @import("session/at_rest.zig");
+const keychain_mod = @import("core/keychain.zig");
 const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const agent_runtime = @import("agent_runtime.zig");
@@ -639,6 +642,14 @@ pub fn cmdSessionExport(
 
     var loaded = try store.load(session_id);
     defer loaded.deinit(allocator);
+    // Records from 0.12.117 and earlier open, but were never bound to their
+    // session and position: say so, once, without touching stdout.
+    if (loaded.integrity.unbound > 0) {
+        std_io.stderrWriter().print(
+            "note: session {s}: {d} record(s) predate record binding (written by zcode 0.12.117 or earlier); they are exported, but moving or reordering them could not be detected.\n",
+            .{ session_id, loaded.integrity.unbound },
+        ) catch {};
+    }
 
     if (markdown) {
         const session_export_md = @import("core/session_export_md.zig");
@@ -775,6 +786,162 @@ pub fn cmdSessionShare(
     const safe_label = try display_safe.sanitize(allocator, saved.label);
     defer allocator.free(safe_label);
     try writer.print("share bundle saved\tid={s}\tlabel={s}\tpath={s}\n", .{ saved.id, safe_label, saved.path });
+    // A share bundle exists to be handed to someone, so it is deliberately
+    // NOT sealed with the session key. Say so where it cannot break a script
+    // parsing the line above.
+    std_io.stderrWriter().writeAll(
+        "note: the share bundle is a plaintext copy of the whole conversation (mode 0600, not encrypted).\n" ++
+            "  Delete it when it is no longer needed; `zcode session delete <id>` removes it with the session.\n",
+    ) catch {};
+}
+
+/// `zcode session delete <id> | --all | --older-than <days>` -- erase a
+/// session and every trace of it (see `session/erase.zig` for the
+/// inventory). Nothing is deleted without `--yes`: without it, the command
+/// says what it would remove and fails with `error.ConfirmationRequired`.
+pub fn cmdSessionDelete(
+    allocator: std.mem.Allocator,
+    store: *session_store.Store,
+    subject: ?[]const u8,
+    all: bool,
+    older_than_days: ?u32,
+    assume_yes: bool,
+    writer: anytype,
+) !void {
+    const stderr = std_io.stderrWriter();
+    const modes = @as(u8, @intFromBool(subject != null)) + @intFromBool(all) + @intFromBool(older_than_days != null);
+    if (modes != 1) {
+        try stderr.writeAll(
+            "error: session delete: name exactly one of <session-id>, --all, or --older-than <days>.\n" ++
+                "  Usage: zcode session delete <session-id> --yes\n" ++
+                "         zcode session delete --all --yes\n" ++
+                "         zcode session delete --older-than <days> --yes\n",
+        );
+        return error.UsageErrorReported;
+    }
+
+    if (subject) |id| {
+        session_store.validateSessionId(id) catch {
+            const display = try formatDisplaySessionId(allocator, id);
+            defer allocator.free(display);
+            try stderr.print("error: session delete: invalid session id '{s}'.\n  - Run `zcode session list --all-projects` for valid IDs.\n", .{display});
+            return error.InvalidSessionId;
+        };
+        if (!session_erase.sessionExists(allocator, store, id)) {
+            const display = try formatDisplaySessionId(allocator, id);
+            defer allocator.free(display);
+            try stderr.print("error: session delete: no such session '{s}'.\n  - Run `zcode session list --all-projects` to see available IDs.\n", .{display});
+            return error.SessionNotFound;
+        }
+    }
+
+    if (!assume_yes) {
+        if (subject) |id| {
+            try stderr.print("session delete: this permanently removes session {s}: its transcript and sidecars, checkpoints, tool output, notes, cost record, share bundles made from it, and its prompt-history lines.\n", .{id});
+        } else if (all) {
+            try stderr.writeAll("session delete --all: this permanently removes EVERY session, checkpoint, share bundle, spilled tool output, the prompt history and the cost log under the zcode home.\n");
+        } else {
+            try stderr.print("session delete --older-than {d}: this permanently removes every session last written more than {d} day(s) ago, with all of its traces, and older prompt-history, cost-log and tool-output entries.\n", .{ older_than_days.?, older_than_days.? });
+        }
+        try stderr.writeAll("  Re-run with --yes to delete.\n");
+        return error.ConfirmationRequired;
+    }
+
+    var report: session_erase.Report = .{};
+    if (subject) |id| {
+        session_erase.eraseSession(allocator, store, id, &report) catch |err| switch (err) {
+            error.SessionNotFound => return err,
+            else => return err,
+        };
+        if (report.spared_live > 0) {
+            try stderr.print("error: session delete: session {s} is open in another zcode process (or liveness cannot be checked); close it and re-run.\n", .{id});
+            return error.SessionLive;
+        }
+        try writer.print("deleted session {s}\tfiles={d}\thistory_entries={d}\n", .{ id, report.files, report.history_entries });
+    } else if (all) {
+        session_erase.eraseAll(allocator, store, &report) catch |err| switch (err) {
+            error.SessionsLive => {
+                try stderr.print("error: session delete --all: {d} session(s) are open in other zcode processes; close them and re-run.\n", .{report.spared_live});
+                return error.SessionLive;
+            },
+            else => return err,
+        };
+        try writer.print("deleted {d} session(s)\tfiles={d}\n", .{ report.sessions, report.files });
+    } else {
+        try session_erase.eraseOlderThan(allocator, store, older_than_days.?, &report);
+        try writer.print("deleted {d} session(s) older than {d} day(s)\tfiles={d}\thistory_entries={d}\tspared_live={d}\n", .{ report.sessions, older_than_days.?, report.files, report.history_entries, report.spared_live });
+    }
+    if (report.unattributed_history > 0) {
+        try stderr.print(
+            "note: {d} transcript(s) could not be read (no key for them), so their prompt-history lines could not be told apart from others in the same project.\n  Remove those with `zcode project purge <path> --yes` or `zcode session delete --all --yes`.\n",
+            .{report.unattributed_history},
+        );
+    }
+    if (report.errors > 0) {
+        try stderr.print("warning: session delete: {d} file(s) could not be removed.\n", .{report.errors});
+    }
+    try stderr.writeAll(
+        "note: the audit log (~/.zcode/logs/audit-*.jsonl) is not edited by erasure: it is HMAC-chained and expires after audit_retention_days.\n",
+    );
+    if (report.errors > 0) return error.PartialErase;
+}
+
+/// `zcode session rotate-key --yes [--replace-lost-key]`.
+pub fn cmdSessionRotateKey(
+    allocator: std.mem.Allocator,
+    store: *session_store.Store,
+    assume_yes: bool,
+    replace_lost: bool,
+    writer: anytype,
+) !void {
+    const stderr = std_io.stderrWriter();
+    // ZCODE_SESSION_KEY wins over the keychain at load time, so rotating the
+    // keychain entry while the env var is set would be a silent no-op.
+    if (@import("core/env.zig").getenv(at_rest.session_key_env)) |raw| {
+        if (std.mem.trim(u8, raw, " \t\r\n").len > 0) {
+            try stderr.writeAll(
+                "Refusing to rotate: ZCODE_SESSION_KEY is set and wins over the keychain at load time.\n" ++
+                    "Rotation would not change the active key. Unset the env var first, or rotate the env value directly.\n",
+            );
+            return error.SessionKeyFromEnvironment;
+        }
+    }
+    if (store.keyring == null and !replace_lost) {
+        try stderr.writeAll(
+            "error: session rotate-key: no session key is loaded.\n" ++
+                "  - If the key was lost and the sessions sealed under it are to be abandoned, re-run with --replace-lost-key --yes.\n",
+        );
+        return error.SessionKeyMissing;
+    }
+    if (!assume_yes) {
+        if (store.keyring == null) {
+            try stderr.writeAll(
+                "session rotate-key --replace-lost-key: this creates a NEW session key in place of the lost one.\n" ++
+                    "  Everything sealed under the lost key stays on disk and stays unreadable unless that key is restored.\n",
+            );
+        } else {
+            try stderr.writeAll(
+                "session rotate-key: this creates a new session key for everything written from now on.\n" ++
+                    "  The current key is kept in the keyring, so existing sessions stay readable.\n",
+            );
+        }
+        try stderr.writeAll("  Re-run with --yes to rotate.\n");
+        return error.ConfirmationRequired;
+    }
+
+    keychain_mod.last_store = null;
+    const result = try session_store.Store.rotateSessionKey(allocator, store.zcode_home, store.keyring, replace_lost);
+    const where: []const u8 = if (keychain_mod.last_store) |b| switch (b) {
+        .macos_security => "the macOS login keychain",
+        .linux_secret_tool => "the Secret Service keyring (secret-tool)",
+        .windows_dpapi, .file_fallback => "zcode's file store (~/.zcode/keychain/, key beside it in keychain.seed)",
+    } else "the keychain";
+    try writer.print("Session key rotated. New key id {s}, stored in {s}.\n", .{ &result.new_id, where });
+    if (result.old_id) |old| {
+        try writer.print("The previous key (id {s}) is kept, so sessions written under it stay readable.\n", .{&old});
+    } else {
+        try writer.writeAll("No previous key was available; items sealed under the lost key remain unreadable.\n");
+    }
 }
 
 pub fn cmdSessionImport(

@@ -12,10 +12,12 @@ const keychain = @import("../core/keychain.zig");
 const git_fs = @import("../core/git_fs.zig");
 const session_registry = @import("../core/session_registry.zig");
 const build_options = @import("build_options");
+const at_rest = @import("at_rest.zig");
+const erase = @import("erase.zig");
+const tool_artifacts = @import("../core/tool_artifacts.zig");
+const repl_history = @import("../cli/repl_history.zig");
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
-const session_key_env = "ZCODE_SESSION_KEY";
-const session_keychain_account = "__session_key__";
-const encrypted_record_type = "encrypted_v1";
+const encrypted_record_type = at_rest.record_type;
 
 pub const SessionEntry = struct {
     id: []u8,
@@ -52,6 +54,9 @@ pub const LoadedSession = struct {
     /// that pass "" through appendSnapshot). Always owned/duped so the
     /// matching free is unconditional.
     origin_cwd: []u8,
+    /// What the load found besides the conversation: records it could not
+    /// open or place, and records that predate binding. See `Integrity`.
+    integrity: Integrity = .{},
 
     pub fn deinit(self: *LoadedSession, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -76,11 +81,57 @@ pub const LoadedSession = struct {
     }
 };
 
+/// The integrity report `Store.load` builds while reading a transcript.
+///
+/// A record that cannot be read must not silently vanish from a resumed or
+/// exported conversation: that answers (or hands a data subject) a transcript
+/// with turns missing while reporting success. So every such record is
+/// counted here, and `load` refuses -- `error.SessionIntegrity` -- unless the
+/// caller asked for a partial result (`Store.allow_partial`).
+pub const Integrity = struct {
+    /// Encrypted records that would not open: no key loaded, a key id this
+    /// install does not have, or a tag that does not verify (altered bytes).
+    undecryptable: usize = 0,
+    /// Of those, records from 0.12.117 or earlier, which name no key.
+    undecryptable_legacy: usize = 0,
+    /// Bound records that say they belong to a different session: spliced in
+    /// from another transcript.
+    foreign: usize = 0,
+    /// Bound records whose position goes backwards, or skips ahead (records
+    /// removed from the middle).
+    out_of_order: usize = 0,
+    missing: usize = 0,
+    /// Readable records written before records were bound to their session
+    /// and position (0.12.117 and earlier). Informational: they load, but
+    /// splicing or reordering them cannot be detected.
+    unbound: usize = 0,
+    /// Lines that are not JSON at all -- a write torn by a crash. Not a
+    /// failure (the store heals the tail before its next append), but
+    /// reported.
+    torn: usize = 0,
+    /// First unknown key id met, for the message.
+    unknown_kid: [16]u8 = @splat(0),
+    unknown_kid_set: bool = false,
+
+    pub fn failures(self: Integrity) usize {
+        return self.undecryptable + self.foreign + self.out_of_order + self.missing;
+    }
+};
+
 pub const Store = struct {
     allocator: std.mem.Allocator,
     sessions_dir: []u8,
     encryption_enabled: bool,
-    encryption_key: ?[Aes256Gcm.key_length]u8,
+    /// The session-key ring (current key plus every older key this install
+    /// still has), or null when encryption is off and no key exists. Owned.
+    keyring: ?*at_rest.Keyring,
+    /// `--allow-partial`: let `load` return the readable records of a
+    /// transcript some of whose records could not be opened, instead of
+    /// failing. Set once from `main.zig`.
+    allow_partial: bool = false,
+    /// Suppress `load`'s integrity message (erasure reads a transcript only
+    /// to learn its span, and reports on its own).
+    integrity_quiet: bool = false,
     /// `<zcode_home>` -- the parent directory of `sessions_dir`. Computed
     /// once at init so per-project bucket paths
     /// (`<zcode_home>/projects/<slug>/`, sessions-storage-02) can be derived
@@ -193,18 +244,121 @@ pub const Store = struct {
     /// simply not written: the named transcript is byte-for-byte what it was,
     /// and the run is as unrecorded as the flag asks.
     persistence_disabled: bool = false,
+    /// The last key id `decodeLine` could not find, for error messages.
+    last_unknown_kid: [16]u8 = @splat(0),
+    last_unknown_kid_set: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, sessions_dir: []const u8, encryption_enabled: bool) !Store {
-        try paths.ensureDir(sessions_dir);
-        const key = try loadSessionKey(allocator, encryption_enabled);
         const home = std.fs.path.dirname(sessions_dir) orelse sessions_dir;
-        return .{
+        // Owner-only state, checked on every start (one readdir when already
+        // right; see `paths.tightenStateDirs`). Only a directory that IS a
+        // zcode home is touched: a store opened on some other directory (a
+        // test's temp dir) must not re-mode its parent's tree.
+        if (paths.isPrivateStatePath(home)) paths.tightenStateDirs(home);
+        try paths.ensureDir(sessions_dir);
+        const kr = try at_rest.load(allocator, home, encryption_enabled);
+        errdefer if (kr) |k| at_rest.destroy(k);
+        // The prompt history is sealed with the same ring by code that never
+        // sees this Store. Whenever a session key exists, everything it
+        // protects is sealed with it -- the transcript always was -- so the
+        // first store with a key installs it.
+        if (kr) |k| {
+            if (at_rest.active() == null) at_rest.install(k);
+        }
+        var store: Store = .{
             .allocator = allocator,
             .sessions_dir = try allocator.dupe(u8, sessions_dir),
             .encryption_enabled = encryption_enabled,
-            .encryption_key = key,
+            .keyring = kr,
             .zcode_home = try allocator.dupe(u8, home),
         };
+        if (kr) |k| {
+            if (k.first_run_of_release and paths.isPrivateStatePath(home)) store.sealLegacyState();
+        }
+        return store;
+    }
+
+    /// Seal, once, what 0.12.117 and earlier (or a run without a key) left in
+    /// plaintext that is now sealed: the title and first-prompt sidecars, the
+    /// prompt history, and checkpoints. Each file is replaced atomically.
+    /// Transcripts are NOT rewritten -- another process may be appending to
+    /// one -- their plaintext or unbound records stay readable as they are.
+    /// Best-effort: anything that fails is sealed the next time it is read.
+    pub fn sealLegacyState(self: *Store) void {
+        const kr = self.keyring orelse return;
+        var dirs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (dirs.items) |d| self.allocator.free(d);
+            dirs.deinit(self.allocator);
+        }
+        dirs.append(self.allocator, self.allocator.dupe(u8, self.sessions_dir) catch return) catch return;
+        const projects = std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" }) catch return;
+        defer self.allocator.free(projects);
+        if (std.Io.Dir.cwd().openDir(rt.io, projects, .{ .iterate = true })) |pd_const| {
+            var pd = pd_const;
+            defer pd.close(rt.io);
+            var it = pd.iterate();
+            while (it.next(rt.io) catch null) |e| {
+                if (e.kind != .directory) continue;
+                const d = std.fs.path.join(self.allocator, &.{ projects, e.name }) catch continue;
+                dirs.append(self.allocator, d) catch self.allocator.free(d);
+            }
+        } else |_| {}
+
+        for (dirs.items) |d| {
+            var ids: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (ids.items) |i| self.allocator.free(i);
+                ids.deinit(self.allocator);
+            }
+            {
+                var dir = std.Io.Dir.cwd().openDir(rt.io, d, .{ .iterate = true }) catch continue;
+                defer dir.close(rt.io);
+                var it = dir.iterate();
+                while (it.next(rt.io) catch null) |e| {
+                    if (e.kind != .file) continue;
+                    for (PRIVATE_SIDECARS) |suffix| {
+                        if (!std.mem.endsWith(u8, e.name, suffix)) continue;
+                        const id = e.name[0 .. e.name.len - suffix.len];
+                        validateSessionId(id) catch continue;
+                        const name = self.allocator.dupe(u8, e.name) catch continue;
+                        ids.append(self.allocator, name) catch self.allocator.free(name);
+                    }
+                }
+            }
+            for (ids.items) |name| {
+                for (PRIVATE_SIDECARS) |suffix| {
+                    if (!std.mem.endsWith(u8, name, suffix)) continue;
+                    const id = name[0 .. name.len - suffix.len];
+                    const p = std.fs.path.join(self.allocator, &.{ d, name }) catch continue;
+                    defer self.allocator.free(p);
+                    const v = self.readPrivateSidecarAt(p, id, suffix, 16 * 1024, true) catch null;
+                    if (v) |val| self.allocator.free(val);
+                }
+            }
+        }
+        repl_history.sealLegacyLines(self.allocator, self.zcode_home, kr);
+        @import("bundles.zig").sealLegacyCheckpoints(self.allocator, self);
+    }
+
+    /// Does this store seal what it writes?
+    pub fn hasKey(self: *const Store) bool {
+        return self.keyring != null;
+    }
+
+    /// Test seam: write plaintext from here on, whatever key the host's
+    /// keychain held when the store was opened.
+    pub fn dropKeyForTest(self: *Store) void {
+        if (self.keyring) |k| at_rest.destroy(k);
+        self.keyring = null;
+    }
+
+    /// Test seam: seal under `key`, with no keychain involved.
+    pub fn useTestKey(self: *Store, key: [Aes256Gcm.key_length]u8) !void {
+        self.dropKeyForTest();
+        const k = try self.allocator.create(at_rest.Keyring);
+        k.* = at_rest.Keyring.initForTest(self.allocator, key);
+        self.keyring = k;
     }
 
     /// Pin the id the next `createSessionId` call returns (sessions-storage-03
@@ -222,19 +376,75 @@ pub const Store = struct {
         self.mark_next_snapshot_compact = true;
     }
 
-    /// Generate a fresh random 256-bit session key, store it in the OS
-    /// keychain (overwriting any prior key), and return the new key.
-    /// Existing encrypted sessions written under the old key become
-    /// unreadable after rotation - callers that need graceful rotation
-    /// should export or decrypt first.
-    pub fn rotateSessionKey(allocator: std.mem.Allocator) ![Aes256Gcm.key_length]u8 {
-        var new_key: [Aes256Gcm.key_length]u8 = undefined;
+    pub const RotateResult = struct {
+        old_id: ?at_rest.KeyId,
+        new_id: at_rest.KeyId,
+    };
+
+    /// Make a fresh key the one new items are sealed under, KEEPING every
+    /// key in use so far: nothing already written becomes unreadable.
+    ///
+    /// Survives a kill at any point. Each key is first written to its own
+    /// write-once keychain account (`__session_key_<kid>__`) and read back;
+    /// only then does the key index name the new key current, and only then
+    /// is `__session_key__` (what older releases read) overwritten. A run
+    /// interrupted between any two steps still finds every key on the next
+    /// start (`at_rest.load` reconciles), and the old key is never deleted.
+    ///
+    /// `replace_lost` is the explicit, opt-in path for an install whose key
+    /// is gone: there is no old key to keep, so a fresh one is minted and the
+    /// lost key's id stays in the index, so items under it are reported as
+    /// sealed under a missing key rather than as damaged.
+    pub fn rotateSessionKey(allocator: std.mem.Allocator, zcode_home: []const u8, current: ?*at_rest.Keyring, replace_lost: bool) !RotateResult {
+        if (current == null and !replace_lost) return error.SessionKeyMissing;
+        // One rotation (or first-run mint) at a time across processes.
+        var lock = at_rest.KeyLock.acquire(allocator, zcode_home);
+        defer lock.release();
+        var new_key: at_rest.Key = undefined;
         rng.secureBytes(&new_key);
-        try storeKeyInKeychain(allocator, new_key);
-        return new_key;
+        defer std.crypto.secureZero(u8, &new_key);
+        const new_id = at_rest.keyId(new_key);
+
+        var old_id: ?at_rest.KeyId = null;
+        if (current) |kr| {
+            if (kr.source == .env) return error.SessionKeyFromEnvironment;
+            old_id = kr.current_id;
+            // 1. The old key under its own id (it may predate per-key
+            //    accounts). Verified by reading it back.
+            const have = at_rest.readPerKeyAccount(allocator, kr.current_id) catch null;
+            if (have == null or !std.mem.eql(u8, &have.?, &kr.current)) {
+                try at_rest.writePerKeyAccount(allocator, kr.current);
+                const back = try at_rest.readPerKeyAccount(allocator, kr.current_id);
+                if (!std.mem.eql(u8, &back, &kr.current)) return error.SessionKeyPersistFailed;
+            }
+        }
+        // 2. The new key under its own id, verified.
+        try at_rest.writePerKeyAccount(allocator, new_key);
+        const back = try at_rest.readPerKeyAccount(allocator, new_id);
+        if (!std.mem.eql(u8, &back, &new_key)) return error.SessionKeyPersistFailed;
+
+        // 3. The index: every id so far, the new one current.
+        var index = at_rest.readIndex(allocator, zcode_home) catch |err| switch (err) {
+            error.FileNotFound => at_rest.Index{},
+            else => return err,
+        };
+        defer index.deinit(allocator);
+        var ids: std.ArrayListUnmanaged(at_rest.KeyId) = .empty;
+        defer ids.deinit(allocator);
+        for (index.keys) |k| try ids.append(allocator, k);
+        if (old_id) |o| {
+            if (!index.contains(o)) try ids.append(allocator, o);
+        }
+        try ids.append(allocator, new_id);
+        try at_rest.writeIndex(allocator, zcode_home, new_id, ids.items);
+
+        // 4. The account every release reads.
+        try at_rest.writeCurrentAccount(allocator, new_key);
+        return .{ .old_id = old_id, .new_id = new_id };
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.keyring) |k| at_rest.destroy(k);
         self.allocator.free(self.sessions_dir);
         self.allocator.free(self.zcode_home);
         if (self.pinned_next_session_id) |p| self.allocator.free(p);
@@ -345,8 +555,20 @@ pub const Store = struct {
         // `.origin` is the breadcrumb a picker/resume flow discovers a
         // session by, so leaving it behind would still advertise a session
         // that is supposed to have left nothing -- it goes whether or not the
-        // transcript was ours, since the sidecar always is.
+        // transcript was ours, since the sidecar always is. So does every
+        // other sidecar (`.firstprompt` is the prompt itself).
         std.Io.Dir.cwd().deleteFile(rt.io, origin) catch {};
+        const base = origin[0 .. origin.len - ".origin".len];
+        for (SIDECAR_SUFFIXES) |suffix| {
+            const p = std.mem.concat(self.allocator, u8, &.{ base, suffix }) catch continue;
+            defer self.allocator.free(p);
+            std.Io.Dir.cwd().deleteFile(rt.io, p) catch {};
+        }
+
+        // And the session's own directories outside the bucket: tool output
+        // and spill files, notes, the cost record, checkpoints.
+        var report: erase.Report = .{};
+        erase.erasePerSessionDirsFor(self, session_id, &report);
     }
 
     /// Mint a session id. sessions-storage-03: Claude Code session ids are
@@ -398,6 +620,11 @@ pub const Store = struct {
         defer self.allocator.free(path);
         if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
 
+        // The conversation whose tools run next: spilled tool output lands in
+        // its artifact directory and is erased with it. A subagent's tools
+        // work for the session that delegated, which stays the one noted.
+        if (!self.isSubagentSession(session_id)) tool_artifacts.noteActiveSession(session_id);
+
         // sessions-storage-04: cheap, write-once origin breadcrumb so a
         // picker/resume command can learn where this session started
         // without a full Store.load. Best-effort -- a failure here must
@@ -408,6 +635,11 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
+        // Another zcode process may be appending to this same transcript.
+        // The record's position (`seq`) is read from the tail and written
+        // after it, so the two must not interleave with another writer's.
+        lockForAppend(file);
+        defer file.unlock(rt.io);
         // 0600 is the right mode for a transcript the store CREATED. An
         // adopted one is the caller's file: silently tightening its
         // permissions (irreversibly, as far as this process is concerned) is
@@ -418,6 +650,7 @@ pub const Store = struct {
             };
         }
         healTornTail(path, file);
+        const seq = self.nextRecordSeq(path);
 
         var minted: [36]u8 = undefined;
         const effective_uuid: []const u8 = if (turn_uuid.len > 0) turn_uuid else blk: {
@@ -485,7 +718,7 @@ pub const Store = struct {
             }, .{})});
         }
 
-        try self.appendRecordLine(file, record_buf.items());
+        try self.appendRecordLine(file, session_id, seq, record_buf.items());
         // zcode's own size cap is a policy for zcode's own storage. Dropping
         // the oldest records out of a transcript the caller named -- and
         // splicing a `transcript_trimmed` marker into it -- is a destructive
@@ -525,12 +758,15 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
+        lockForAppend(file);
+        defer file.unlock(rt.io);
         if (!external) {
             file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
                 std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
             };
         }
         healTornTail(path, file);
+        var seq = self.nextRecordSeq(path);
 
         const timestamp = try formatIso8601(self.allocator, clock.nowSeconds());
         defer self.allocator.free(timestamp);
@@ -542,7 +778,8 @@ pub const Store = struct {
         const is_compact = self.mark_next_snapshot_compact;
         self.mark_next_snapshot_compact = false;
         if (is_compact) {
-            try self.appendCompactBoundaryRecord(file, session_id, timestamp);
+            try self.appendCompactBoundaryRecord(file, session_id, seq, timestamp);
+            seq += 1;
         }
 
         var minted: [36]u8 = undefined;
@@ -616,7 +853,7 @@ pub const Store = struct {
             .prLinks = pr_joined,
         }, .{})});
 
-        try self.appendRecordLine(file, record_buf.items());
+        try self.appendRecordLine(file, session_id, seq, record_buf.items());
         if (!external) self.trimIfOversized(path);
     }
 
@@ -626,7 +863,7 @@ pub const Store = struct {
     /// `$l(e) => e?.type==="system" && e.subtype==="compact_boundary"`
     /// transcript marker so downstream consumers can skip/collapse the
     /// summarized region.
-    fn appendCompactBoundaryRecord(self: *Store, file: std.Io.File, session_id: []const u8, timestamp: []const u8) !void {
+    fn appendCompactBoundaryRecord(self: *Store, file: std.Io.File, session_id: []const u8, seq: u64, timestamp: []const u8) !void {
         var minted: [36]u8 = undefined;
         uuid.v4Hex(&minted);
 
@@ -640,7 +877,7 @@ pub const Store = struct {
             .timestamp = timestamp,
             .isSidechain = false,
         }, .{})});
-        try self.appendRecordLine(file, record_buf.items());
+        try self.appendRecordLine(file, session_id, seq, record_buf.items());
     }
 
     pub fn load(self: *Store, session_id: []const u8) !LoadedSession {
@@ -654,17 +891,20 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
 
         var history = std.array_list.Managed(types.HistoryTurn).init(self.allocator);
+        // Declared BEFORE the errdefer below so it runs AFTER it: scope-exit
+        // actions run in reverse order, and the other way round the errdefer
+        // walked `history.items` after `deinit` had freed them -- a crash on
+        // any error return past the first turn.
+        defer history.deinit();
         // errdefer frees each appended turn's duped content on error exit
-        // (the outer `defer` below only freed the ArrayList storage, not
-        // the content strings, so a mid-load OOM leaked every turn parsed
-        // so far). On success, toOwnedSlice empties history.items, so the
-        // errdefer's item loop runs over zero items and the subsequent
-        // defer frees the empty storage -- no double-free either way.
+        // (the `defer` above only frees the ArrayList storage, not the
+        // content strings, so a mid-load OOM leaked every turn parsed so
+        // far). On success, toOwnedSlice empties history.items, so the
+        // errdefer's item loop runs over zero items -- no double-free.
         errdefer for (history.items) |t| {
             self.allocator.free(t.content);
             self.allocator.free(@constCast(t.uuid));
         };
-        defer history.deinit();
 
         var facts = std.array_list.Managed([]u8).init(self.allocator);
         errdefer freeArrayListStrings(self.allocator, &facts);
@@ -708,30 +948,65 @@ pub const Store = struct {
         var message_count_at_snapshot: usize = 0;
 
         var lines = std.mem.splitScalar(u8, bytes, '\n');
-        var corrupt_line_count: usize = 0;
         var line_number: usize = 0;
+        var integrity: Integrity = .{};
+        // Position of the last bound record seen. Bound records must not go
+        // backwards (reordered) or skip (removed from the middle). Records
+        // from two processes appending at once may share a position, which
+        // is fine.
+        var last_seq: ?u64 = null;
+        // A transcript the caller pointed at by path keeps whatever session
+        // id its own records were bound to; only store-owned sessions must
+        // match the id they are loaded under.
+        const expect_sid: ?[]const u8 = if (self.isExternal(session_id)) null else session_id;
+        self.last_unknown_kid_set = false;
         while (lines.next()) |line| {
             line_number += 1;
             if (line.len == 0) continue;
 
-            // Skip corrupt lines instead of failing the entire load. A
-            // torn trailing write from a crashed process (see the
-            // appendTurn path) or an encrypted record with a mangled
-            // auth tag would otherwise make the whole session
-            // permanently unreadable. We log the first few skipped
-            // lines and continue with the rest of the history.
-            const decoded_line = self.decodeRecordLine(line) catch |err| {
-                corrupt_line_count += 1;
-                if (corrupt_line_count <= 3) {
-                    std.log.warn("session: skipping corrupt record in {s} at line {d}: {s}", .{ path, line_number, @errorName(err) });
-                }
+            const decoded = self.decodeLine(line, expect_sid) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                // An encrypted record that will not open. It is NOT skipped
+                // quietly: the conversation would come back with turns
+                // missing while reporting success. Counted, and `load`
+                // refuses below unless a partial result was asked for. Its
+                // clear position still counts, so the next record is not
+                // also reported as a gap.
+                integrity.undecryptable += 1;
+                // A record with no key id was sealed by 0.12.117 or earlier:
+                // when no key opens it, the likeliest cause is a key this
+                // install no longer has, not tampering.
+                if (std.mem.indexOf(u8, line[0..@min(line.len, 512)], "\"kid\":") == null) integrity.undecryptable_legacy += 1;
+                std.log.debug("session: record {d} of {s} cannot be decrypted: {s}", .{ line_number, path, @errorName(err) });
+                if (envelopeSeq(line)) |s| last_seq = if (last_seq) |ls| @max(ls, s) else s;
                 continue;
             };
+            const decoded_line = decoded.bytes;
             defer self.allocator.free(decoded_line);
 
+            if (decoded.bound) {
+                if (!decoded.sid_ok) {
+                    integrity.foreign += 1;
+                    continue;
+                }
+                if (last_seq) |ls| {
+                    if (decoded.seq < ls) {
+                        integrity.out_of_order += 1;
+                    } else if (decoded.seq > ls + 1) {
+                        integrity.missing += @intCast(decoded.seq - ls - 1);
+                    }
+                }
+                last_seq = if (last_seq) |ls| @max(ls, decoded.seq) else decoded.seq;
+            } else if (decoded.sealed) {
+                integrity.unbound += 1;
+            }
+
             var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded_line, .{}) catch |err| {
-                corrupt_line_count += 1;
-                if (corrupt_line_count <= 3) {
+                // A torn write from a crashed process: `healTornTail` isolates
+                // it on its own line before the next append, so it costs only
+                // itself. Skipped, as before, and counted.
+                integrity.torn += 1;
+                if (integrity.torn <= 3) {
                     std.log.warn("session: skipping unparseable record in {s} at line {d}: {s}", .{ path, line_number, @errorName(err) });
                 }
                 continue;
@@ -848,6 +1123,17 @@ pub const Store = struct {
             }
         }
 
+        // Refuse before anything below takes ownership: every errdefer above
+        // still owns what it frees.
+        if (self.last_unknown_kid_set) {
+            integrity.unknown_kid = self.last_unknown_kid;
+            integrity.unknown_kid_set = true;
+        }
+        if (integrity.failures() > 0) {
+            if (!self.integrity_quiet) self.reportIntegrity(session_id, integrity);
+            if (!self.allow_partial) return error.SessionIntegrity;
+        }
+
         const facts_owned = try arrayListToConstSlice(self.allocator, facts.items);
         errdefer freeStringList(self.allocator, facts_owned);
 
@@ -882,6 +1168,7 @@ pub const Store = struct {
         activated_conditional_skills.deinit();
 
         return .{
+            .integrity = integrity,
             .id = try self.allocator.dupe(u8, session_id),
             .history = try history.toOwnedSlice(),
             .snapshot = .{
@@ -899,6 +1186,48 @@ pub const Store = struct {
             .conversation_summary = conversation_summary,
             .origin_cwd = origin_cwd,
         };
+    }
+
+    /// Tell the user, on stderr, which records of `session_id` could not be
+    /// used and what to do about it. Written once per load.
+    fn reportIntegrity(self: *Store, session_id: []const u8, integrity: Integrity) void {
+        const w = std_io.stderrWriter();
+        const verb: []const u8 = if (self.allow_partial) "warning" else "error";
+        w.print("{s}: session {s}: {d} record(s) cannot be used", .{ verb, session_id, integrity.failures() }) catch return;
+        w.writeAll(" (") catch return;
+        var first = true;
+        const parts = [_]struct { n: usize, what: []const u8 }{
+            .{ .n = integrity.undecryptable, .what = "cannot be decrypted" },
+            .{ .n = integrity.foreign, .what = "belong to another session" },
+            .{ .n = integrity.out_of_order, .what = "out of order" },
+            .{ .n = integrity.missing, .what = "missing from the middle" },
+        };
+        for (parts) |p| {
+            if (p.n == 0) continue;
+            if (!first) w.writeAll(", ") catch return;
+            first = false;
+            w.print("{d} {s}", .{ p.n, p.what }) catch return;
+        }
+        w.writeAll(").\n") catch return;
+        if (integrity.undecryptable > 0) {
+            if (self.keyring == null) {
+                w.writeAll("  - No session key is loaded. Restore the keychain entry zcode/__session_key__, or set ZCODE_SESSION_KEY to the key the session was written under.\n") catch {};
+            } else if (integrity.unknown_kid_set) {
+                w.print("  - They were sealed under key {s}, which this install does not have. Restore that key (keychain entry zcode/__session_key_{s}__, or ZCODE_SESSION_KEY).\n", .{ &integrity.unknown_kid, &integrity.unknown_kid }) catch {};
+            } else if (integrity.undecryptable_legacy == integrity.undecryptable) {
+                w.writeAll("  - They were written by zcode 0.12.117 or earlier, which recorded no key id, and no key this install has opens them: the key they were sealed under was lost or replaced (or the records were altered). Restore that key, or set ZCODE_SESSION_KEY to it.\n") catch {};
+            } else {
+                w.writeAll("  - Their authentication tags do not verify: the transcript was altered.\n") catch {};
+            }
+        }
+        if (integrity.foreign + integrity.out_of_order + integrity.missing > 0) {
+            w.writeAll("  - The transcript was edited outside zcode: records were moved, reordered or removed.\n") catch {};
+        }
+        if (self.allow_partial) {
+            w.writeAll("  - Continuing with the readable records only (--allow-partial).\n") catch {};
+        } else {
+            w.writeAll("  - Refusing to continue with part of the conversation missing. Re-run with --allow-partial to use only the readable records.\n") catch {};
+        }
     }
 
     /// List every session in `self.sessions_dir` (the pre-migration flat
@@ -1065,7 +1394,75 @@ pub const Store = struct {
         defer self.allocator.free(filename);
         const path = try std.fs.path.join(self.allocator, &.{ dir_path, filename });
         defer self.allocator.free(path);
+        // No opportunistic re-sealing here: this runs inside a directory
+        // listing, and writing into the directory being iterated is how a
+        // readdir loop skips entries.
+        if (isPrivateSidecar(suffix)) return self.readPrivateSidecarAt(path, id, suffix, limit, false);
         return readTrimmedSidecar(self.allocator, path, limit);
+    }
+
+    /// The sidecars that hold conversation-derived text: the user's title,
+    /// the model's title, and the first prompt verbatim. They are sealed
+    /// with the session key whenever this store has one, like the transcript
+    /// they summarise. The others (`.origin`, `.branch`, `.mode`, ...) hold
+    /// paths and flags a directory listing reads, and stay plaintext 0600.
+    pub const PRIVATE_SIDECARS = [_][]const u8{ ".label", ".aititle", ".firstprompt" };
+
+    fn isPrivateSidecar(suffix: []const u8) bool {
+        for (PRIVATE_SIDECARS) |p| if (std.mem.eql(u8, p, suffix)) return true;
+        return false;
+    }
+
+    /// Read a private sidecar: sealed, or (written by 0.12.117 or earlier,
+    /// or while encryption was off) plaintext. A plaintext one is re-sealed
+    /// in place, atomically, when this store has a key and `convert` is set.
+    /// Returns the trimmed value, or null when absent, empty, or sealed under
+    /// a key this install does not have (it is display metadata; the
+    /// transcript it summarises is what `load` reports on).
+    fn readPrivateSidecarAt(self: *Store, path: []const u8, session_id: []const u8, suffix: []const u8, limit: usize, convert: bool) !?[]u8 {
+        const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, path, self.allocator, .limited(limit * 2 + 1024)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer self.allocator.free(raw);
+        const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed_raw.len == 0) return null;
+
+        if (at_rest.looksSealedLine(trimmed_raw)) {
+            const opened = at_rest.openText(self.allocator, self.keyring, trimmed_raw, .sidecar, &.{ session_id, suffix }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    std.log.debug("session: {s} sidecar of {s} cannot be opened: {s}", .{ suffix, session_id, @errorName(err) });
+                    return null;
+                },
+            };
+            defer self.allocator.free(opened);
+            const t = std.mem.trim(u8, opened, " \t\r\n");
+            if (t.len == 0) return null;
+            return try self.allocator.dupe(u8, t);
+        }
+
+        if (trimmed_raw.len > limit) return error.StreamTooLong;
+        const value = try self.allocator.dupe(u8, trimmed_raw);
+        if (convert and self.keyring != null) {
+            self.writePrivateSidecarAt(path, session_id, suffix, value) catch |err| {
+                std.log.warn("session: could not re-seal {s} sidecar of {s}: {s}", .{ suffix, session_id, @errorName(err) });
+            };
+        }
+        return value;
+    }
+
+    fn writePrivateSidecarAt(self: *Store, path: []const u8, session_id: []const u8, suffix: []const u8, value: []const u8) !void {
+        if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
+        if (self.keyring) |kr| {
+            const sealed = try at_rest.sealText(self.allocator, kr, value, .sidecar, &.{ session_id, suffix });
+            defer self.allocator.free(sealed);
+            const line = try std.mem.concat(self.allocator, u8, &.{ sealed, "\n" });
+            defer self.allocator.free(line);
+            try writeSidecarAtomic(self.allocator, path, line);
+            return;
+        }
+        try writeSidecarAtomic(self.allocator, path, value);
     }
 
     pub fn freeSessionEntries(self: *Store, entries: []SessionEntry) void {
@@ -1261,25 +1658,14 @@ pub const Store = struct {
         const path = try self.labelPath(session_id);
         defer self.allocator.free(path);
 
-        const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, self.allocator, .limited(1024)) catch |err| switch (err) {
-            error.FileNotFound => {
-                const session_path = self.sessionPath(session_id) catch return null;
-                defer self.allocator.free(session_path);
-                return self.lastRecordField(session_path, "customTitle");
-            },
-            else => return err,
-        };
-        // Trim trailing whitespace so a newline at the end of an
-        // editor-edited file doesn't pollute the rendered label.
-        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-        if (trimmed.len == 0) {
-            self.allocator.free(bytes);
-            return null;
+        if (!fileExists(path)) {
+            const session_path = self.sessionPath(session_id) catch return null;
+            defer self.allocator.free(session_path);
+            return self.lastRecordField(session_path, "customTitle");
         }
-        if (trimmed.len == bytes.len) return bytes;
-        const copy = try self.allocator.dupe(u8, trimmed);
-        self.allocator.free(bytes);
-        return copy;
+        // Trimmed, so a newline at the end of an editor-edited file doesn't
+        // pollute the rendered label.
+        return self.readPrivateSidecarAt(path, session_id, ".label", 1024, true);
     }
 
     /// Write `label` to the sidecar file for `session_id`. Passing
@@ -1300,7 +1686,7 @@ pub const Store = struct {
         }
 
         try paths.ensureDir(self.sessions_dir);
-        try writeSidecarAtomic(self.allocator, path, trimmed);
+        try self.writePrivateSidecarAt(path, session_id, ".label", trimmed);
     }
 
     /// Return the path to the AI-title sidecar file for `session_id`.
@@ -1324,23 +1710,12 @@ pub const Store = struct {
         const path = try self.aiTitlePath(session_id);
         defer self.allocator.free(path);
 
-        const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, self.allocator, .limited(1024)) catch |err| switch (err) {
-            error.FileNotFound => {
-                const session_path = self.sessionPath(session_id) catch return null;
-                defer self.allocator.free(session_path);
-                return self.lastRecordField(session_path, "aiTitle");
-            },
-            else => return err,
-        };
-        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-        if (trimmed.len == 0) {
-            self.allocator.free(bytes);
-            return null;
+        if (!fileExists(path)) {
+            const session_path = self.sessionPath(session_id) catch return null;
+            defer self.allocator.free(session_path);
+            return self.lastRecordField(session_path, "aiTitle");
         }
-        if (trimmed.len == bytes.len) return bytes;
-        const copy = try self.allocator.dupe(u8, trimmed);
-        self.allocator.free(bytes);
-        return copy;
+        return self.readPrivateSidecarAt(path, session_id, ".aititle", 1024, true);
     }
 
     /// Write `title` to the AI-title sidecar for `session_id`. Passing an
@@ -1374,7 +1749,7 @@ pub const Store = struct {
         }
 
         try paths.ensureDir(self.sessions_dir);
-        try writeSidecarAtomic(self.allocator, path, safe.items());
+        try self.writePrivateSidecarAt(path, session_id, ".aititle", safe.items());
     }
 
     // ── Session metadata sidecars (Phase 11 sessions-07) ──────────────
@@ -1504,7 +1879,7 @@ pub const Store = struct {
     pub fn readFirstPrompt(self: *Store, session_id: []const u8) !?[]u8 {
         const path = try self.firstPromptPath(session_id);
         defer self.allocator.free(path);
-        if (try readTrimmedSidecar(self.allocator, path, 16 * 1024)) |sidecar| return sidecar;
+        if (try self.readPrivateSidecarAt(path, session_id, ".firstprompt", 16 * 1024, true)) |sidecar| return sidecar;
 
         const session_path = self.sessionPath(session_id) catch return null;
         defer self.allocator.free(session_path);
@@ -1532,7 +1907,12 @@ pub const Store = struct {
             }
         } else |_| {}
 
-        try self.writeSingleLineSidecar(path, trimmed);
+        // Verbatim user text: sealed like the transcript it comes from.
+        var safe = std_io.StringBuilder.init(self.allocator);
+        defer safe.deinit();
+        for (trimmed) |ch| try safe.append(if (ch == '\n' or ch == '\r') ' ' else ch);
+        try paths.ensureDir(self.sessions_dir);
+        try self.writePrivateSidecarAt(path, session_id, ".firstprompt", safe.items());
         return true;
     }
 
@@ -1897,6 +2277,15 @@ pub const Store = struct {
     /// (plus the `ZCODE_SESSIONS_DIR` override the registry writers honor) so
     /// the sweep reads the same registry those writers wrote, without
     /// re-deriving `$HOME`.
+    /// Does a live zcode process hold `session_id` open (or can liveness not
+    /// be established)? Erasure refuses such a session, as retention does.
+    pub fn isSessionLive(self: *Store, session_id: []const u8) bool {
+        const guard = self.liveSessionGuard();
+        defer guard.live.deinit(self.allocator);
+        if (guard.live.unknown) return true;
+        return guard.live.holds(session_id);
+    }
+
     fn liveSessionGuard(self: *Store) LiveGuard {
         const registry_dir = session_registry.registryDirFor(self.allocator, self.sessions_dir) catch {
             return .{ .live = .{ .unknown = true }, .mine = self.retention_protected_ids };
@@ -1981,7 +2370,12 @@ pub const Store = struct {
         const projects_root = try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" });
         defer self.allocator.free(projects_root);
         var dir = std.Io.Dir.cwd().openDir(rt.io, projects_root, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => return result,
+            error.FileNotFound => {
+                var report: erase.Report = .{};
+                erase.pruneGlobal(self.allocator, self, @intCast(@divTrunc(cutoff_ns, std.time.ns_per_s)), &report);
+                result.errors += report.errors;
+                return result;
+            },
             else => return err,
         };
         defer dir.close(rt.io);
@@ -1997,6 +2391,12 @@ pub const Store = struct {
             };
             self.cleanupSubagentDir(sub_dir, cutoff_ns, &guard, &result);
         }
+        // Retention covers the global files too: prompt-history lines, the
+        // cost log, spill files, share bundles and orphaned leftovers older
+        // than the window.
+        var report: erase.Report = .{};
+        erase.pruneGlobal(self.allocator, self, @intCast(@divTrunc(cutoff_ns, std.time.ns_per_s)), &report);
+        result.errors += report.errors;
         return result;
     }
 
@@ -2156,9 +2556,17 @@ pub const Store = struct {
         std.Io.Dir.cwd().deleteTree(rt.io, checkpoints) catch {
             result.errors += 1;
         };
+
+        // The rest of the per-session inventory (see `session/erase.zig`):
+        // large tool output and spill files, the session-memory notes, and
+        // the cost sidecar. Each is a full copy of conversation content or
+        // keyed by the session, so retention takes them with the transcript.
+        var report: erase.Report = .{};
+        erase.erasePerSessionDirsFor(self, session_id, &report);
+        result.errors += report.errors;
     }
 
-    fn appendRecordLine(self: *Store, file: std.Io.File, record_json: []const u8) !void {
+    fn appendRecordLine(self: *Store, file: std.Io.File, session_id: []const u8, seq: u64, record_json: []const u8) !void {
         // Escape U+2028/U+2029 so a prompt or tool output that
         // contains those Unicode line terminators doesn't break
         // external tools that split the .jsonl file by ECMA-262
@@ -2180,10 +2588,12 @@ pub const Store = struct {
         // two writes left the same torn tail, which `lastRecordField` (whose
         // tail walk assumes "the file always ends with '\n'") then computed the
         // `parentUuid` chain from.
-        if (self.encryption_key) |key| {
+        if (self.keyring) |kr| {
             // Encrypt the record, not the newline: the newline is the record
-            // SEPARATOR that `load()` splits on and must stay cleartext.
-            const encrypted = try encryptRecord(self.allocator, key, safe);
+            // SEPARATOR that `load()` splits on and must stay cleartext. The
+            // record is bound to this session and to its position, so it
+            // cannot be spliced into another transcript or reordered.
+            const encrypted = try at_rest.sealRecord(self.allocator, kr, safe, session_id, seq);
             defer self.allocator.free(encrypted);
             const enc_line = try std.mem.concat(self.allocator, u8, &.{ encrypted, "\n" });
             defer self.allocator.free(enc_line);
@@ -2200,27 +2610,63 @@ pub const Store = struct {
     /// transcript through the same decoder `load` reads one with, rather than
     /// growing a second idea of what a record line is.
     pub fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
+        return (try self.decodeLine(line, null)).bytes;
+    }
+
+    /// One transcript line, decoded, with what the envelope said about it.
+    const DecodedLine = struct {
+        /// The record JSON (a copy of `line` when it was not encrypted).
+        bytes: []u8,
+        sealed: bool = false,
+        bound: bool = false,
+        seq: u64 = 0,
+        /// False when a bound record names a session other than the
+        /// expected one. Always true when no session was expected.
+        sid_ok: bool = true,
+    };
+
+    /// Decode `line`. A non-JSON line (a torn write) and a plaintext record
+    /// come back as copies; an encrypted record is opened with the keyring,
+    /// and, when `expect_sid` is given, checked against it.
+    fn decodeLine(self: *Store, line: []const u8, expect_sid: ?[]const u8) !DecodedLine {
+        // Plaintext records never mention the envelope type, so most of them
+        // skip the extra parse entirely.
+        if (!at_rest.looksSealedLine(line)) return .{ .bytes = try self.allocator.dupe(u8, line) };
+
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
-            // Backward compatibility: keep non-JSON lines as-is.
-            return self.allocator.dupe(u8, line);
+            // A torn encrypted line: returned as-is, so the caller's JSON
+            // parse rejects it exactly as it rejects any other torn line.
+            return .{ .bytes = try self.allocator.dupe(u8, line) };
         };
         defer parsed.deinit();
-
-        if (parsed.value != .object) {
-            return self.allocator.dupe(u8, line);
-        }
-
+        if (parsed.value != .object) return .{ .bytes = try self.allocator.dupe(u8, line) };
         const obj = parsed.value.object;
-        const kind = getString(obj, "type") orelse return self.allocator.dupe(u8, line);
-        if (!std.mem.eql(u8, kind, encrypted_record_type)) {
-            return self.allocator.dupe(u8, line);
-        }
+        const kind = getString(obj, "type") orelse return .{ .bytes = try self.allocator.dupe(u8, line) };
+        if (!std.mem.eql(u8, kind, encrypted_record_type)) return .{ .bytes = try self.allocator.dupe(u8, line) };
 
-        const key = self.encryption_key orelse return error.SessionKeyRequired;
-        const nonce_hex = getString(obj, "nonce") orelse return error.InvalidEncryptedRecord;
-        const tag_hex = getString(obj, "tag") orelse return error.InvalidEncryptedRecord;
-        const cipher_hex = getString(obj, "ciphertext") orelse return error.InvalidEncryptedRecord;
-        return decryptRecord(self.allocator, key, nonce_hex, tag_hex, cipher_hex);
+        const opened = at_rest.openRecord(self.allocator, self.keyring, obj) catch |err| {
+            if (err == error.SessionKeyUnknown) {
+                if (getString(obj, "kid")) |kid| {
+                    if (kid.len == 16) {
+                        @memcpy(&self.last_unknown_kid, kid);
+                        self.last_unknown_kid_set = true;
+                    }
+                }
+            }
+            return err;
+        };
+        const sid_ok = if (expect_sid) |want| (!opened.bound or std.mem.eql(u8, opened.sid, want)) else true;
+        return .{ .bytes = opened.plaintext, .sealed = true, .bound = opened.bound, .seq = opened.seq, .sid_ok = sid_ok };
+    }
+
+    /// The position the next record appended to `path` takes: one past the
+    /// last bound record already there, or 0. Reads backwards from the end
+    /// in 64 KiB steps, looking only at each line's start (the envelope's
+    /// clear fields), so a normal append costs one small read. Plaintext
+    /// stores do not bind records and skip this entirely.
+    fn nextRecordSeq(self: *Store, path: []const u8) u64 {
+        if (self.keyring == null) return 0;
+        return if (lastBoundSeq(self.allocator, path)) |s| s + 1 else 0;
     }
 
     /// Read the `uuid` of the LAST record already on disk at `path`
@@ -2365,7 +2811,7 @@ pub const Store = struct {
             // with a whole conversation in it.
             var decoded: ?[]u8 = null;
             defer if (decoded) |d| self.allocator.free(d);
-            if (self.encryption_key != null and std.mem.indexOf(u8, raw_trimmed, "\"" ++ encrypted_record_type ++ "\"") != null) {
+            if (self.keyring != null and at_rest.looksSealedLine(raw_trimmed)) {
                 decoded = self.decodeRecordLine(raw_trimmed) catch null;
             }
             const trimmed = decoded orelse raw_trimmed;
@@ -2483,6 +2929,11 @@ pub const Store = struct {
     /// the same bucket. Does not create the directory -- callers that are
     /// about to write into it call `paths.ensureDir` on the result (or its
     /// dirname) themselves.
+    /// The project bucket `cwd`'s sessions are recorded in. Caller owns it.
+    pub fn projectDirFor(self: *Store, cwd: []const u8) ![]u8 {
+        return self.projectDirForCwd(cwd);
+    }
+
     fn projectDirForCwd(self: *Store, cwd: []const u8) ![]u8 {
         // `CLAUDE_CODE_PROJECT_DIR_NAME` names this directory outright, so
         // neither the path-derived slug nor the worktree-root resolution that
@@ -2739,6 +3190,9 @@ pub const Store = struct {
         defer rewritten.deinit();
 
         var removed: usize = 0;
+        // Survivors are renumbered from 0 as they are re-sealed, so dropping
+        // a record from the middle does not read back as a gap.
+        var seq: u64 = 0;
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
@@ -2746,7 +3200,7 @@ pub const Store = struct {
             const decoded = self.decodeRecordLine(line) catch {
                 // Corrupt line: preserve it verbatim rather than dropping
                 // data we cannot interpret. It round-trips unchanged.
-                try self.appendRecordPlaintext(&rewritten, line, true);
+                try self.appendRecordPlaintext(&rewritten, line, true, session_id, 0);
                 continue;
             };
             defer self.allocator.free(decoded);
@@ -2757,7 +3211,8 @@ pub const Store = struct {
                 continue;
             }
 
-            try self.appendRecordPlaintext(&rewritten, decoded, false);
+            try self.appendRecordPlaintext(&rewritten, decoded, false, session_id, seq);
+            seq += 1;
         }
 
         if (removed == 0) return 0;
@@ -2791,7 +3246,7 @@ pub const Store = struct {
     /// encryption the live append path uses. When `verbatim` is true the
     /// line is a record we could not decode (corrupt); we copy it as-is
     /// without re-escaping or re-encrypting so its bytes survive intact.
-    fn appendRecordPlaintext(self: *Store, out: *std_io.StringBuilder, plaintext: []const u8, verbatim: bool) !void {
+    fn appendRecordPlaintext(self: *Store, out: *std_io.StringBuilder, plaintext: []const u8, verbatim: bool, session_id: []const u8, seq: u64) !void {
         if (verbatim) {
             try out.writer().writeAll(plaintext);
             try out.writer().writeAll("\n");
@@ -2801,8 +3256,8 @@ pub const Store = struct {
         const safe = try parse_helpers.ndjsonSafeEscape(self.allocator, plaintext);
         defer self.allocator.free(safe);
 
-        if (self.encryption_key) |key| {
-            const encrypted = try encryptRecord(self.allocator, key, safe);
+        if (self.keyring) |kr| {
+            const encrypted = try at_rest.sealRecord(self.allocator, kr, safe, session_id, seq);
             defer self.allocator.free(encrypted);
             try out.writer().writeAll(encrypted);
             try out.writer().writeAll("\n");
@@ -2851,16 +3306,10 @@ pub const Store = struct {
 /// tmp path lives next to target so the rename is inode-cheap and
 /// crosses no filesystem boundary.
 fn writeSidecarAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {}; // best-effort durability
-    }
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+    // A unique temp name: two processes (re)writing one sidecar -- now also
+    // when a plaintext one is re-sealed on read -- must not share a temp
+    // file, or one could rename the other's half-written bytes into place.
+    return at_rest.writeFileAtomicPrivate(allocator, target, bytes);
 }
 
 /// Atomically replace the session JSONL at `target` with `bytes`
@@ -3055,177 +3504,67 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     };
 }
 
-fn loadSessionKey(allocator: std.mem.Allocator, required: bool) !?[Aes256Gcm.key_length]u8 {
-    // Precedence:
-    //   1. ZCODE_SESSION_KEY (env) - explicit operator-supplied key,
-    //      lets CI and headless setups drive encryption without a
-    //      keychain round-trip.
-    //   2. OS keychain entry - durable per-install key, provisioned
-    //      once per machine and reused across runs.
-    //   3. Auto-generate and store in keychain (only when
-    //      encryption is required); keeps the default-on experience
-    //      working on fresh installs with no operator action.
-    if (@import("../core/env.zig").getenv(session_key_env)) |raw_ptr| {
-        const raw = std.mem.trim(u8, raw_ptr, " \t\r\n");
-        if (raw.len > 0) {
-            return @as(?[Aes256Gcm.key_length]u8, try parseSessionKey(raw));
+/// Take an exclusive advisory lock on an open transcript for the duration of
+/// one append. Best-effort: a filesystem without flock still appends, with
+/// the (pre-existing) chance that two writers pick the same position, which
+/// the reader accepts.
+fn lockForAppend(file: std.Io.File) void {
+    file.lock(rt.io, .exclusive) catch {};
+}
+
+/// The `seq` a bound envelope line carries in clear, read from its first
+/// bytes without parsing the ciphertext. Null for any other line.
+fn envelopeSeq(line: []const u8) ?u64 {
+    const head = line[0..@min(line.len, 512)];
+    if (!std.mem.startsWith(u8, head, "{\"type\":\"" ++ encrypted_record_type ++ "\",\"v\":2,")) return null;
+    const marker = "\"seq\":";
+    const at = std.mem.indexOf(u8, head, marker) orelse return null;
+    var i = at + marker.len;
+    var n: u64 = 0;
+    var digits: usize = 0;
+    while (i < head.len and head[i] >= '0' and head[i] <= '9') : (i += 1) {
+        n = std.math.mul(u64, n, 10) catch return null;
+        n = std.math.add(u64, n, head[i] - '0') catch return null;
+        digits += 1;
+    }
+    if (digits == 0) return null;
+    return n;
+}
+
+/// The position of the last bound record in `path`, scanning backwards from
+/// the end. Only line STARTS are inspected, so a 64 KiB step normally finds
+/// it at once; a transcript of only legacy records is walked once, on its
+/// first append after the upgrade.
+fn lastBoundSeq(allocator: std.mem.Allocator, path: []const u8) ?u64 {
+    const file = std.Io.Dir.cwd().openFile(rt.io, path, .{}) catch return null;
+    defer file.close(rt.io);
+    const len = file.length(rt.io) catch return null;
+    if (len == 0) return null;
+    const step: u64 = 64 * 1024;
+    const buf = allocator.alloc(u8, @intCast(@min(step, len))) catch return null;
+    defer allocator.free(buf);
+    var head: [512]u8 = undefined;
+
+    var end: u64 = len;
+    while (end > 0) {
+        const start = end -| step;
+        const chunk = buf[0..@intCast(end - start)];
+        const n = file.readPositionalAll(rt.io, chunk, start) catch return null;
+        const got = chunk[0..n];
+        // Every '\n' in the chunk starts a line; so does offset 0 of the file.
+        var idx: usize = got.len;
+        while (idx > 0) {
+            idx -= 1;
+            const is_start = got[idx] == '\n' or (start == 0 and idx == 0);
+            if (!is_start) continue;
+            const line_off: u64 = start + idx + @intFromBool(got[idx] == '\n');
+            if (line_off >= len) continue;
+            const hn = file.readPositionalAll(rt.io, &head, line_off) catch return null;
+            if (envelopeSeq(head[0..hn])) |s| return s;
         }
+        end = start;
     }
-
-    if (keychain.get(allocator, session_keychain_account)) |raw_key| {
-        defer allocator.free(raw_key);
-        const parsed = parseSessionKey(raw_key) catch {
-            if (required) return error.InvalidSessionKey;
-            return null;
-        };
-        return @as(?[Aes256Gcm.key_length]u8, parsed);
-    } else |_| {}
-
-    if (!required) return null;
-
-    // Auto-generate on first run so default-on encryption is
-    // frictionless. Persistence MUST succeed: otherwise the next
-    // run generates a different key and every session written
-    // during this run becomes permanently undecryptable. The
-    // keychain module already falls back to a ChaCha20-Poly1305
-    // file store when the OS keychain is unavailable, so failure
-    // here means the filesystem itself refused the write (read-
-    // only mount, no home dir, EACCES). Fail closed so the
-    // operator can fix the substrate, set ZCODE_SESSION_KEY
-    // explicitly, or disable encryption before any session data
-    // is written under a key we cannot recover.
-    var fresh: [Aes256Gcm.key_length]u8 = undefined;
-    rng.secureBytes(&fresh);
-    storeKeyInKeychain(allocator, fresh) catch |err| {
-        std.log.err(
-            "session: failed to persist auto-generated session key ({s}); refusing to encrypt sessions with an ephemeral key. Set ZCODE_SESSION_KEY explicitly or disable session encryption.",
-            .{@errorName(err)},
-        );
-        return error.SessionKeyPersistFailed;
-    };
-    return @as(?[Aes256Gcm.key_length]u8, fresh);
-}
-
-fn storeKeyInKeychain(allocator: std.mem.Allocator, key: [Aes256Gcm.key_length]u8) !void {
-    const alphabet = "0123456789abcdef";
-    var hex_buf: [Aes256Gcm.key_length * 2]u8 = undefined;
-    for (key, 0..) |b, i| {
-        hex_buf[i * 2] = alphabet[@as(usize, b >> 4)];
-        hex_buf[i * 2 + 1] = alphabet[@as(usize, b & 0x0f)];
-    }
-    try keychain.set(allocator, session_keychain_account, &hex_buf);
-}
-
-fn parseSessionKey(raw: []const u8) ![Aes256Gcm.key_length]u8 {
-    const key = blk: {
-        if (std.mem.startsWith(u8, raw, "hex:")) break :blk try parseHexKey(raw["hex:".len..]);
-        if (std.mem.startsWith(u8, raw, "base64:")) break :blk try parseBase64Key(raw["base64:".len..]);
-        if (raw.len == Aes256Gcm.key_length * 2) break :blk try parseHexKey(raw);
-        break :blk try parseBase64Key(raw);
-    };
-
-    // Reject obviously weak keys. An all-zero key means "someone typed
-    // 0000... to silence the require-key check" or "the env var was
-    // truncated by a misconfigured secret store". Session AES-GCM
-    // encryption with a zero key is effectively no encryption, and
-    // the user sees "encryption enabled" in status/config. Fail hard
-    // so the operator fixes the misconfiguration before any session
-    // record is written to disk.
-    var all_zero = true;
-    for (key) |b| {
-        if (b != 0) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) return error.InvalidSessionKey;
-
-    return key;
-}
-
-fn parseHexKey(hex: []const u8) ![Aes256Gcm.key_length]u8 {
-    var out: [Aes256Gcm.key_length]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch return error.InvalidSessionKey;
-    return out;
-}
-
-fn parseBase64Key(encoded: []const u8) ![Aes256Gcm.key_length]u8 {
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSessionKey;
-    if (decoded_len != Aes256Gcm.key_length) return error.InvalidSessionKey;
-
-    var out: [Aes256Gcm.key_length]u8 = undefined;
-    std.base64.standard.Decoder.decode(out[0..], encoded) catch return error.InvalidSessionKey;
-    return out;
-}
-
-fn encryptRecord(allocator: std.mem.Allocator, key: [Aes256Gcm.key_length]u8, plaintext: []const u8) ![]u8 {
-    var nonce: [Aes256Gcm.nonce_length]u8 = undefined;
-    rng.secureBytes(&nonce);
-
-    const ciphertext = try allocator.alloc(u8, plaintext.len);
-    defer allocator.free(ciphertext);
-
-    var tag: [Aes256Gcm.tag_length]u8 = undefined;
-    Aes256Gcm.encrypt(ciphertext, &tag, plaintext, "", nonce, key);
-
-    const nonce_hex = try hexEncodeAlloc(allocator, nonce[0..]);
-    defer allocator.free(nonce_hex);
-    const tag_hex = try hexEncodeAlloc(allocator, tag[0..]);
-    defer allocator.free(tag_hex);
-    const cipher_hex = try hexEncodeAlloc(allocator, ciphertext);
-    defer allocator.free(cipher_hex);
-
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-    try out.writer().print("{f}", .{std.json.fmt(.{
-        .type = encrypted_record_type,
-        .alg = "aes-256-gcm",
-        .nonce = nonce_hex,
-        .tag = tag_hex,
-        .ciphertext = cipher_hex,
-    }, .{})});
-    return out.toOwnedSlice();
-}
-
-fn decryptRecord(
-    allocator: std.mem.Allocator,
-    key: [Aes256Gcm.key_length]u8,
-    nonce_hex: []const u8,
-    tag_hex: []const u8,
-    cipher_hex: []const u8,
-) ![]u8 {
-    var nonce: [Aes256Gcm.nonce_length]u8 = undefined;
-    _ = std.fmt.hexToBytes(&nonce, nonce_hex) catch return error.InvalidEncryptedRecord;
-
-    var tag: [Aes256Gcm.tag_length]u8 = undefined;
-    _ = std.fmt.hexToBytes(&tag, tag_hex) catch return error.InvalidEncryptedRecord;
-
-    const ciphertext = try hexDecodeAlloc(allocator, cipher_hex);
-    defer allocator.free(ciphertext);
-
-    const plaintext = try allocator.alloc(u8, ciphertext.len);
-    errdefer allocator.free(plaintext);
-    Aes256Gcm.decrypt(plaintext, ciphertext, tag, "", nonce, key) catch return error.InvalidEncryptedRecord;
-    return plaintext;
-}
-
-fn hexEncodeAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    const alphabet = "0123456789abcdef";
-    const out = try allocator.alloc(u8, bytes.len * 2);
-    errdefer allocator.free(out);
-    for (bytes, 0..) |b, idx| {
-        out[idx * 2] = alphabet[@as(usize, b >> 4)];
-        out[idx * 2 + 1] = alphabet[@as(usize, b & 0x0f)];
-    }
-    return out;
-}
-
-fn hexDecodeAlloc(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    if (hex.len % 2 != 0) return error.InvalidEncryptedRecord;
-    const out = try allocator.alloc(u8, hex.len / 2);
-    errdefer allocator.free(out);
-    _ = std.fmt.hexToBytes(out, hex) catch return error.InvalidEncryptedRecord;
-    return out;
+    return null;
 }
 
 fn getInteger(obj: std.json.ObjectMap, key: []const u8) ?i64 {
@@ -3371,11 +3710,11 @@ test "parse role" {
 test "parseSessionKey rejects all-zero keys" {
     // 64 hex zeros -> 32 bytes of zero.
     const all_zero_hex = comptime_str.repeat("0", 64);
-    try testing.expectError(error.InvalidSessionKey, parseSessionKey(all_zero_hex));
+    try testing.expectError(error.InvalidSessionKey, at_rest.parseKey(all_zero_hex));
     // Explicit hex: prefix.
-    try testing.expectError(error.InvalidSessionKey, parseSessionKey("hex:" ++ all_zero_hex));
+    try testing.expectError(error.InvalidSessionKey, at_rest.parseKey("hex:" ++ all_zero_hex));
     // base64 of 32 zero bytes = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".
-    try testing.expectError(error.InvalidSessionKey, parseSessionKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+    try testing.expectError(error.InvalidSessionKey, at_rest.parseKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
 }
 
 test "parse session key from hex and base64" {
@@ -3384,7 +3723,7 @@ test "parse session key from hex and base64" {
         "8899aabbccddeeff" ++
         "0011223344556677" ++
         "8899aabbccddeeff";
-    const from_hex = try parseSessionKey(key_hex);
+    const from_hex = try at_rest.parseKey(key_hex);
     try testing.expectEqual(@as(u8, 0x00), from_hex[0]);
     try testing.expectEqual(@as(u8, 0xff), from_hex[15]);
 
@@ -3392,22 +3731,24 @@ test "parse session key from hex and base64" {
         "ABEiM0RVZneImaq7" ++
         "zN3u/wARIjNEVWZ3" ++
         "iJmqu8zd7v8=";
-    const from_b64 = try parseSessionKey(key_b64);
+    const from_b64 = try at_rest.parseKey(key_b64);
     try testing.expectEqual(@as(u8, 0x00), from_b64[0]);
     try testing.expectEqual(@as(u8, 0xff), from_b64[31]);
 }
 
 test "encrypted record roundtrip" {
     const allocator = testing.allocator;
-    const key = try parseSessionKey(
+    const key = try at_rest.parseKey(
         "0011223344556677" ++
             "8899aabbccddeeff" ++
             "0011223344556677" ++
             "8899aabbccddeeff",
     );
+    var kr = at_rest.Keyring.initForTest(allocator, key);
+    defer kr.deinit();
 
     const plain = "{\"type\":\"turn\",\"role\":\"user\",\"content\":\"hi\"}";
-    const encrypted = try encryptRecord(allocator, key, plain);
+    const encrypted = try at_rest.sealRecord(allocator, &kr, plain, "sess-rt", 0);
     defer allocator.free(encrypted);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, encrypted, .{});
@@ -3416,15 +3757,9 @@ test "encrypted record roundtrip" {
     const obj = parsed.value.object;
     try testing.expect(std.mem.eql(u8, getString(obj, "type") orelse "", encrypted_record_type));
 
-    const decrypted = try decryptRecord(
-        allocator,
-        key,
-        getString(obj, "nonce") orelse return error.TestUnexpectedResult,
-        getString(obj, "tag") orelse return error.TestUnexpectedResult,
-        getString(obj, "ciphertext") orelse return error.TestUnexpectedResult,
-    );
-    defer allocator.free(decrypted);
-    try testing.expectEqualStrings(plain, decrypted);
+    const opened = try at_rest.openRecord(allocator, &kr, obj);
+    defer allocator.free(opened.plaintext);
+    try testing.expectEqualStrings(plain, opened.plaintext);
 }
 
 test "createSessionId produces unique, well-formed ids" {
@@ -3650,7 +3985,7 @@ test "removeTurnByUuid preserves snapshot records and round-trips encrypted surv
     // be unavailable in CI, so any init failure skips rather than fails.
     var store = Store.init(testing.allocator, sessions_dir, true) catch return error.SkipZigTest;
     defer store.deinit();
-    if (store.encryption_key == null) return error.SkipZigTest;
+    if (!store.hasKey()) return error.SkipZigTest;
 
     const a = "0000aaaa-0000-0000-0000-00000000aaaa";
     const b = "0000bbbb-0000-0000-0000-00000000bbbb";
@@ -4567,7 +4902,7 @@ test "a record and its newline are one append, and a torn tail does not swallow 
 
     var store = try Store.init(testing.allocator, sessions_dir, false);
     defer store.deinit();
-    store.encryption_key = null;
+    store.dropKeyForTest();
 
     try store.appendTurn("sess-torn", .user, "first turn", "");
     try store.appendTurn("sess-torn", .assistant, "second turn", "");
@@ -4626,7 +4961,7 @@ test "appendTurn writes the Claude-Code-shaped record with all required keys" {
     // Force plaintext regardless of a pre-existing keychain entry on the
     // host running this test -- this test asserts the exact on-disk JSON
     // shape, which encryption would otherwise wrap.
-    store.encryption_key = null;
+    store.dropKeyForTest();
 
     try store.appendTurn("sess-cc-schema", .user, "hello", "");
     try store.appendTurn("sess-cc-schema", .assistant, "hi there", "");
@@ -4760,7 +5095,7 @@ test "countTurns counts new-schema user/assistant records" {
     defer store.deinit();
     // countTurns scans raw on-disk bytes without decrypting; force
     // plaintext regardless of a pre-existing keychain entry on the host.
-    store.encryption_key = null;
+    store.dropKeyForTest();
 
     try store.appendTurn("sess-count-new", .user, "one", "");
     try store.appendTurn("sess-count-new", .assistant, "two", "");
@@ -4781,7 +5116,7 @@ test "countTurns counts the turns of an encrypted session" {
     var store = try Store.init(testing.allocator, sessions_dir, false);
     defer store.deinit();
     // A fixed key of the test's own, so no keychain is involved.
-    store.encryption_key = @splat(7);
+    try store.useTestKey(@splat(7));
 
     try store.appendTurn("sess-count-enc", .user, "one", "");
     try store.appendTurn("sess-count-enc", .assistant, "two", "");
@@ -4824,7 +5159,7 @@ test "appendSnapshot marked compact writes a compact_boundary record and isCompa
     // This test asserts the raw on-disk JSON shape of the boundary/summary
     // records; force plaintext regardless of a pre-existing keychain entry
     // on the host running this test.
-    store.encryption_key = null;
+    store.dropKeyForTest();
 
     try store.appendTurn("sess-compact", .user, "before compaction", "");
     store.markNextSnapshotAsCompact();
@@ -5387,7 +5722,7 @@ test "trimIfOversized drops the oldest turns and leaves a transcript_trimmed mar
     var store = try Store.init(testing.allocator, sessions_dir, false);
     defer store.deinit();
     // Force plaintext: this test asserts the raw on-disk shape.
-    store.encryption_key = null;
+    store.dropKeyForTest();
     // A tiny cap so a handful of turns already trips the trim path without
     // writing hundreds of megabytes. Each Claude-Code-shaped turn envelope
     // (uuid/parentUuid/sessionId/timestamp/version/message/... ) runs a few
@@ -5933,7 +6268,7 @@ test "bench-r23: a marked subagent session's transcript lives in a nested subage
     // an OS-keychain key when it finds one, so whether the transcript is
     // encrypted depends on the developer's machine. Dropping the key here
     // makes the assertion about the record shape and nothing else.
-    store.encryption_key = null;
+    store.dropKeyForTest();
 
     const slug = try paths.projectSlug(alloc, root);
     defer alloc.free(slug);
@@ -6017,4 +6352,11 @@ test "bench-r23: retention sweeps a bucket's nested subagents/ folder too" {
     const result = try store.cleanupOldSessions(30);
     try testing.expect(result.deleted >= 1);
     try testing.expect(!fileExists(child_path));
+}
+
+test {
+    // Discovered through here: `main.zig` lists the session store among the
+    // modules whose tests run, and these are its at-rest parts.
+    _ = @import("at_rest.zig");
+    _ = @import("erase.zig");
 }

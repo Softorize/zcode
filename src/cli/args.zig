@@ -53,6 +53,7 @@ pub const CommandKind = enum {
     session_undo,
     session_fork,
     session_rotate_key,
+    session_delete,
     daemon_start,
     daemon_status,
     daemon_stop,
@@ -672,6 +673,15 @@ pub const CliOptions = struct {
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
     dry_run: bool = false,
+    /// `zcode session delete --older-than <days>`.
+    older_than_days: ?u32 = null,
+    /// `--allow-partial`: resume or export a session some of whose records
+    /// cannot be decrypted or placed, using only the readable ones. Without
+    /// it such a session refuses to load.
+    allow_partial: bool = false,
+    /// `zcode session rotate-key --replace-lost-key`: the explicit way past a
+    /// missing session key, abandoning what was sealed under it.
+    replace_lost_key: bool = false,
     /// `zcode install [target]`: optional pinned-version target
     /// (stable|latest|an exact version string). `options.subject` also
     /// carries it (dispatched as `.update`); this flag distinguishes
@@ -2320,7 +2330,18 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 // scripts written against `claude project purge --yes` work.
                 options.yolo = true;
             } else if (std.mem.eql(u8, arg, "--all")) {
+                // `respawn --all`, and `session delete --all`.
                 options.respawn_all = true;
+            } else if (std.mem.eql(u8, arg, "--older-than") or std.mem.startsWith(u8, arg, "--older-than=")) {
+                const raw = try parseFlagValue(argv, &i, arg, "--older-than");
+                options.older_than_days = std.fmt.parseInt(u32, std.mem.trimEnd(u8, raw, "d"), 10) catch {
+                    try std_io.stderrWriter().print("error: invalid --older-than '{s}'. Expected a whole number of days, e.g. --older-than 30.\n", .{raw});
+                    return error.UsageErrorReported;
+                };
+            } else if (std.mem.eql(u8, arg, "--allow-partial")) {
+                options.allow_partial = true;
+            } else if (std.mem.eql(u8, arg, "--replace-lost-key")) {
+                options.replace_lost_key = true;
             } else if (std.mem.eql(u8, arg, "--ax-screen-reader")) {
                 // cli-flags-24: pure alias of --accessible.
                 options.accessible = true;
@@ -2576,7 +2597,20 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  import <bundle-json>                   Import a session bundle.
                 \\  undo <id> [count]                      Drop the last N turns.
                 \\  fork <id> [label]                      Copy <id> into a new session.
-                \\  rotate-key                             Rotate the session encryption key.
+                \\  delete <id> --yes                      Erase a session and every trace of it
+                \\                                         (sidecars, checkpoints, tool output,
+                \\                                         shares, prompt-history lines).
+                \\  delete --all --yes                     Erase every session.
+                \\  delete --older-than <days> --yes       Erase sessions older than <days>.
+                \\  rotate-key --yes                       New session encryption key; the old
+                \\                                         one is kept so old sessions still open.
+                \\
+                \\Options:
+                \\  --allow-partial                        Resume/export using only the records
+                \\                                         that decrypt; without it a damaged or
+                \\                                         key-less session refuses to load.
+                \\  --replace-lost-key                     With rotate-key: mint a key in place of
+                \\                                         a lost one (its sessions stay unreadable).
                 \\
                 \\Examples:
                 \\  zcode session list
@@ -2679,6 +2713,14 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
         }
         if (std.mem.eql(u8, positional.items[1], "rotate-key")) {
             options.command = .session_rotate_key;
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "delete")) {
+            options.command = .session_delete;
+            options.subject = if (positional.items.len > 2) positional.items[2] else null;
+            if (options.subject == null and !options.respawn_all and options.older_than_days == null) {
+                return reportUsageError("session delete", "<session-id> | --all | --older-than <days>", "session delete <session-id> --yes");
+            }
             return options;
         }
         return error.UnknownSubcommand;
