@@ -582,6 +582,23 @@ fn readPolicySource(allocator: std.mem.Allocator) !?std.json.Parsed(std.json.Val
     return readSettingsFile(allocator, zcode_path);
 }
 
+/// Is the policy settings tier an ADMINISTRATOR-OWNED file on this machine,
+/// i.e. is `readPolicySource` reading the OS managed-settings.json rather
+/// than the user's own `{zcode_home}/policy/settings.json`?
+///
+/// The distinction is what "the managed tier" means for anything that grants
+/// authority by being managed: an `allow` rule that survives a managed
+/// `strict` lock, a sandbox grant that survives a managed `sandbox` lock, the
+/// "this machine is managed" fact the workspace-trust default keys on. The
+/// fallback file sits in the governed user's home and must never count.
+pub fn policySourceIsAdminOwned() bool {
+    const os_path = paths.managedSettingsJsonPath(rt.gpa) catch return false;
+    const p = os_path orelse return false;
+    defer rt.gpa.free(p);
+    std.Io.Dir.cwd().access(rt.io, p, .{}) catch return false;
+    return true;
+}
+
 /// Fail-closed startup gate for the authoritative settings source: when an
 /// administrator-owned managed-settings.json is deployed and cannot be used,
 /// abort instead of running without it. Mirrors the managed TOML path, which

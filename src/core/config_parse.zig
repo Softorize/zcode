@@ -223,6 +223,13 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
         };
     }
 
+    // The managed tier has just had the last word, so `approval_mode` and
+    // `sandbox` hold the administrator's values right now. Capture them
+    // before a tightening flag below moves the live field, so the lock is
+    // never read off a value the session itself chose.
+    try captureManagedPosture(allocator, &cfg);
+    try applyLockedFlagTightening(allocator, &cfg, opts);
+
     @import("feature_gates.zig").applyKillSwitches(&cfg);
 
     // Resolve model ALIASES once, after every layer and flag has had its say.
@@ -262,6 +269,43 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
         .workspace_config_found = workspace_found,
         .managed_dangerous = managed_dangerous,
     };
+}
+
+/// Record the managed values of the two posture keys a session can move
+/// (`approval_mode`, `sandbox`) so `core/managed_lock.zig` judges every later
+/// change against what the administrator set, not against the live field.
+fn captureManagedPosture(allocator: std.mem.Allocator, cfg: *Config) !void {
+    if (cfg.isManagedLocked("approval_mode")) {
+        try cfg.setOwnedString(allocator, &cfg.managed_approval_mode, cfg.approval_mode);
+    }
+    if (cfg.isManagedLocked("sandbox")) {
+        try cfg.setOwnedString(allocator, &cfg.managed_sandbox, cfg.sandbox);
+    }
+}
+
+/// A `--permission-mode` / `--approval-mode` / `--sandbox` flag is applied
+/// before the managed merge (`applyCliOverrides`), so the managed value
+/// silently replaced it. That is right for a flag that WIDENS the lock
+/// (`main` refuses those outright, exit 2, naming the key) and wrong for one
+/// that narrows it: "a tightening by a user is always allowed", so a
+/// `--permission-mode plan` under a managed `strict` keeps its plan.
+fn applyLockedFlagTightening(allocator: std.mem.Allocator, cfg: *Config, opts: *const cli.CliOptions) !void {
+    const managed_lock = @import("managed_lock.zig");
+    const posture = managed_lock.Posture.fromConfig(cfg);
+    if (posture.approval_mode != null) {
+        if (opts.approval_mode) |requested| {
+            if (managed_lock.checkApprovalMode(posture, requested) == .allowed) {
+                try setOwnedStringLower(allocator, &cfg.approval_mode, requested);
+            }
+        }
+    }
+    if (posture.sandbox != null) {
+        if (opts.sandbox) |requested| {
+            if (managed_lock.checkSandboxProfile(posture, requested) == .allowed) {
+                try setOwnedStringLower(allocator, &cfg.sandbox, requested);
+            }
+        }
+    }
 }
 
 /// Fold the session model's `modelSettings` entry into the two fields the
@@ -1442,6 +1486,87 @@ pub fn resolveManagedConfigPath(allocator: std.mem.Allocator) !?[]u8 {
     return resolveManagedConfigPathWithDefault(allocator, defaultManagedConfigPath());
 }
 
+/// `resolveManagedConfigPath` without its one-line warning about an ignored
+/// `ZCODE_MANAGED_CONFIG`, for `peekManagedTrustPin`, which runs before the
+/// load that prints it.
+fn resolveManagedConfigPathQuiet(allocator: std.mem.Allocator) !?[]u8 {
+    const override = blk: {
+        const raw = @import("env.zig").getenv("ZCODE_MANAGED_CONFIG") orelse break :blk null;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk if (trimmed.len > 0) trimmed else null;
+    };
+    if (@import("builtin").is_test) {
+        if (override) |p| return try allocator.dupe(u8, p);
+    }
+    const default_path = defaultManagedConfigPath();
+    if (override) |p| {
+        if (!managedFileDeployed(default_path)) return try allocator.dupe(u8, p);
+    }
+    return if (default_path) |d| try allocator.dupe(u8, d) else null;
+}
+
+/// What the managed TOML tier says about workspace trust, read BEFORE the
+/// config is loaded: the trust verdict is consulted by the load itself (and by
+/// the sandbox settings family before it), so it cannot wait for
+/// `mergeManagedConfigSet`.
+pub const ManagedTrustPeek = struct {
+    /// A managed base file or drop-in is present.
+    present: bool = false,
+    /// Its `workspace_trust`, last writer wins in merge order.
+    pin: ?@import("workspace_trust.zig").Policy = null,
+};
+
+/// Read the managed files' `workspace_trust` without merging anything. Lenient
+/// on purpose -- the strict merge in `load` runs moments later and fails the
+/// session closed on any malformed file -- but an unreadable managed file
+/// still counts as present, so the default it implies is the managed one.
+pub fn peekManagedTrustPin(allocator: std.mem.Allocator) ManagedTrustPeek {
+    var out: ManagedTrustPeek = .{};
+    const path = (resolveManagedConfigPathQuiet(allocator) catch return .{ .present = true }) orelse return out;
+    defer allocator.free(path);
+
+    if (readConfigFile(allocator, path)) |data| {
+        defer allocator.free(data);
+        out.present = true;
+        if (scanTrustPin(data)) |p| out.pin = p;
+    } else |err| {
+        if (err != error.FileNotFound) out.present = true;
+    }
+
+    var dropins = listManagedDropInFiles(allocator, path) catch return out;
+    defer deinitManagedDropInFiles(allocator, &dropins);
+    for (dropins.items) |dropin| {
+        out.present = true;
+        const data = readConfigFile(allocator, dropin) catch continue;
+        defer allocator.free(data);
+        if (scanTrustPin(data)) |p| out.pin = p;
+    }
+    return out;
+}
+
+/// The top-level `workspace_trust` value in one TOML body, parsed the way
+/// `mergeLineWithMode` parses a scalar.
+fn scanTrustPin(file_data: []const u8) ?@import("workspace_trust.zig").Policy {
+    var found: ?@import("workspace_trust.zig").Policy = null;
+    var in_table = false;
+    var it = std.mem.splitScalar(u8, stripBom(file_data), '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_table = true;
+            continue;
+        }
+        if (in_table) continue;
+        const eq_idx = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, line[0..eq_idx], " \t"), "workspace_trust")) continue;
+        var value = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
+        value = stripQuotes(std.mem.trimEnd(u8, stripTrailingComment(value), " \t"));
+        if (@import("workspace_trust.zig").parsePolicyName(value)) |p| found = p;
+    }
+    return found;
+}
+
 /// `resolveManagedConfigPath` with the administrator-owned default path
 /// injected, so the override decision is testable without touching the real
 /// system location.
@@ -1812,6 +1937,7 @@ fn isManagedLockableKey(key: []const u8) bool {
         "privacy_redact_prompt_bodies",
         "update_require_signature",
         "update_pinned_version",
+        "workspace_trust",
     };
     for (lockable) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
@@ -2717,6 +2843,21 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         // `approval_mode = "TIERED-AUTO"` doesn't fail validation
         // (pass 47 did the same normalization for the CLI path).
         try setOwnedStringLower(allocator, &cfg.approval_mode, value);
+    } else if (std.mem.eql(u8, key, "workspace_trust")) {
+        // The headless trust pin, as a managed TOML key (the settings.json
+        // spelling is `workspaceTrust`). Only the managed tier's value is
+        // consulted -- `peekManagedTrustPin` reads it before the load -- but
+        // the key is accepted in every file so the strict managed validator
+        // knows it, and it is a lockable (therefore restricted) key so a
+        // repository cannot set it at all.
+        if (@import("workspace_trust.zig").parsePolicyName(value) == null) {
+            std_io.stderrWriter().print(
+                "zcode: config error: `workspace_trust = {s}` is not one of store, never, headless, always.\n",
+                .{value},
+            ) catch {};
+            return error.InvalidWorkspaceTrust;
+        }
+        try setOwnedStringLower(allocator, &cfg.workspace_trust, value);
     } else if (std.mem.eql(u8, key, "sandbox")) {
         try setOwnedStringLower(allocator, &cfg.sandbox, value);
         // Somebody wrote the profile down. That is what makes the OS shell
@@ -7859,6 +8000,7 @@ test "model_context_window is marked explicit only when a config file names it" 
         try testing.expectEqual(c.want_window, loaded.config.model_context_window);
     }
 }
+
 // ── NET-01, POLICY-05, POLICY-09 and the managed posture capture ──────────
 
 test "NET-01: every provider's base-URL and API-key variables are privileged in a repo env block" {
@@ -7899,6 +8041,7 @@ test "NET-01: every provider's base-URL and API-key variables are privileged in 
         try testing.expect(!isPrivilegedEnvName(name));
     }
 }
+
 test "POLICY-09: a managed boolean that is not true or false fails closed" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -7932,4 +8075,110 @@ test "POLICY-09: a managed boolean that is not true or false fails closed" {
     defer user_cfg.deinit(allocator);
     try mergeConfigBody(allocator, &user_cfg, "update_require_signature = yes\n");
     try testing.expect(user_cfg.update_require_signature);
+}
+
+/// A HOME with a user config and a managed file fed through
+/// ZCODE_MANAGED_CONFIG, for the `load()`-level posture tests.
+const ManagedWorld = struct {
+    tmp: testing.TmpDir,
+    home: []u8,
+    ws: []u8,
+
+    fn init(user_toml: []const u8, managed_toml: []const u8) !ManagedWorld {
+        const allocator = testing.allocator;
+        const env_mod = @import("env.zig");
+        const test_helpers = @import("test_helpers.zig");
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, "home/.zcode");
+        try tmp.dir.createDirPath(rt.io, "ws");
+        try tmp.dir.createDirPath(rt.io, "managed");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/.zcode/config.toml", .data = user_toml });
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed/managed.toml", .data = managed_toml });
+        const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+        errdefer allocator.free(home);
+        const ws = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+        errdefer allocator.free(ws);
+        const managed = try test_helpers.tmpDirPath(allocator, &tmp, "managed/managed.toml");
+        defer allocator.free(managed);
+        try env_mod.setOverride("HOME", home);
+        try env_mod.setOverride("XDG_CONFIG_HOME", home);
+        try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed);
+        return .{ .tmp = tmp, .home = home, .ws = ws };
+    }
+
+    fn deinit(self: *ManagedWorld) void {
+        @import("env.zig").clearOverrides();
+        testing.allocator.free(self.home);
+        testing.allocator.free(self.ws);
+        self.tmp.cleanup();
+    }
+};
+
+test "POLICY-02: a tightening --permission-mode survives a managed strict lock, a widening one does not" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init("", "approval_mode = \"strict\"\nsandbox = \"workspace-write\"\n");
+    defer world.deinit();
+
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "plan", .sandbox = "read-only" };
+        var loaded = try load(allocator, world.ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("plan", loaded.config.approval_mode);
+        try testing.expectEqualStrings("strict", loaded.config.managed_approval_mode);
+        try testing.expectEqualStrings("read-only", loaded.config.sandbox);
+        try testing.expectEqualStrings("workspace-write", loaded.config.managed_sandbox);
+    }
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "acceptEdits", .sandbox = "danger-full-access" };
+        var loaded = try load(allocator, world.ws, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("strict", loaded.config.approval_mode);
+        try testing.expectEqualStrings("workspace-write", loaded.config.sandbox);
+    }
+}
+
+test "POLICY-05: a user's kill switch cannot turn off managed audit shipping or policy sync" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init(
+        "feature_kill_switches = \"cloud_telemetry,control_plane_policy_sync,browser_bridge\"\nbrowser_bridge_enabled = true\n",
+        "cloud_telemetry_opt_in = true\ncontrol_plane_url = \"https://cp.example.com\"\n",
+    );
+    defer world.deinit();
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, world.ws, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expect(loaded.config.cloud_telemetry_opt_in);
+    // A gate the administrator did not lock still obeys the user.
+    try testing.expect(!loaded.config.browser_bridge_enabled);
+}
+
+test "peekManagedTrustPin reads the managed TOML pin before the load, last writer wins" {
+    const allocator = testing.allocator;
+    var world = try ManagedWorld.init("", "workspace_trust = \"headless\"\n");
+    defer world.deinit();
+    try world.tmp.dir.createDirPath(rt.io, "managed/managed.d");
+    try world.tmp.dir.writeFile(rt.io, .{ .sub_path = "managed/managed.d/20-trust.toml", .data = "workspace_trust = \"store\" # pinned\n[env]\nworkspace_trust = \"always\"\n" });
+
+    const peek = peekManagedTrustPin(allocator);
+    try testing.expect(peek.present);
+    try testing.expectEqual(@import("workspace_trust.zig").Policy.store_only, peek.pin.?);
+
+    @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("ZCODE_MANAGED_CONFIG", "/nonexistent/zcode/managed.toml");
+    const absent = peekManagedTrustPin(allocator);
+    try testing.expect(!absent.present);
+    try testing.expect(absent.pin == null);
+}
+
+test "workspace_trust is a lockable managed key and an invalid value fails the managed file" {
+    try testing.expect(isManagedLockableKey("workspace_trust"));
+    try testing.expect(isRestrictedWorkspaceKey("workspace_trust"));
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expectError(error.InvalidWorkspaceTrust, applyKeyValue(allocator, &cfg, "workspace_trust", "sometimes"));
+    try applyKeyValue(allocator, &cfg, "workspace_trust", "Store");
+    try testing.expectEqualStrings("store", cfg.workspace_trust);
 }

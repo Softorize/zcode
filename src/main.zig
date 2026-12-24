@@ -26,6 +26,7 @@ const otel_export = @import("core/otel_export.zig");
 const model_fallback_suggestion = @import("core/model_fallback_suggestion.zig");
 const control_plane = @import("core/control_plane.zig");
 const enterprise_doctor = @import("core/enterprise_doctor.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const file_integrity = @import("core/file_integrity.zig");
 const jwks_cache = @import("core/jwks_cache.zig");
 const policy_mod = @import("policy/policy.zig");
@@ -154,6 +155,7 @@ comptime {
     _ = @import("core/file_integrity.zig");
     _ = @import("core/jwks_cache.zig");
     _ = @import("core/enterprise_doctor.zig");
+    _ = @import("core/managed_lock.zig");
     _ = @import("core/log_runtime.zig");
     _ = @import("core/assistant_render.zig");
     _ = @import("core/display_safe.zig");
@@ -1095,6 +1097,151 @@ fn reportEffortCap(
         "--effort {s} is above the maxEffortLevel cap {s}; running at {s}",
         .{ requested.toString(), cap.toString(), applied.toString() },
     );
+}
+
+/// A startup flag that would widen a managed lock: what was asked for, the
+/// managed key, and the value it is locked to.
+const LockedFlag = struct {
+    what_buf: [160]u8 = undefined,
+    what_len: usize = 0,
+    key: []const u8,
+    locked_value: []const u8,
+
+    fn init(text: []const u8, key: []const u8, locked_value: []const u8) LockedFlag {
+        var out: LockedFlag = .{ .key = key, .locked_value = locked_value };
+        const n = @min(text.len, out.what_buf.len);
+        @memcpy(out.what_buf[0..n], text[0..n]);
+        out.what_len = n;
+        return out;
+    }
+
+    fn action(self: *const LockedFlag) []const u8 {
+        return self.what_buf[0..self.what_len];
+    }
+};
+
+/// Exit 2, naming the managed key, for a startup flag that would widen it.
+fn refuseFlagsThatWidenManagedLocks(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    opts: *const cli.CliOptions,
+    cfg: *const config_mod.Config,
+) void {
+    const hit = flagWideningManagedLock(allocator, cwd, opts, cfg) orelse return;
+    const stderr = std_io.stderrWriter();
+    stderr.writeAll("error: ") catch {};
+    managed_lock.writeRefusal(stderr, hit.action(), hit.key, hit.locked_value) catch {};
+    stderr.writeAll("\n") catch {};
+    std.process.exit(2);
+}
+
+/// Every startup flag that can move the permission or sandbox posture, judged
+/// against the managed lock by `core/managed_lock.zig` (POLICY-02/04,
+/// DOCS-02). `--permission-mode`/`--approval-mode` and `--sandbox` already
+/// lost to the managed merge silently; a WIDER value is now an error rather
+/// than a silent no-op, and a narrower one was already applied by
+/// `config_parse.load`. The rest -- `-y`, `--approve-high`,
+/// `--allow-dangerously-skip-permissions`, `--allowedTools`, `--add-dir`,
+/// `--settings` -- never went through the merge at all. Null when nothing
+/// conflicts, which is always the answer on an unmanaged machine.
+fn flagWideningManagedLock(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    opts: *const cli.CliOptions,
+    cfg: *const config_mod.Config,
+) ?LockedFlag {
+    const posture = managed_lock.Posture.fromConfig(cfg);
+    if (!posture.anyLock()) return null;
+    const approval_value = posture.approval_mode orelse "";
+    const sandbox_value = posture.sandbox orelse "";
+
+    // `zcode project purge -y` and `zcode import --yes` spell "skip the
+    // confirmation" with the same flag; no agent runs there and nothing is
+    // approved, so the lock has nothing to say about it.
+    const yes_not_yolo = (opts.command == .project_purge or opts.command == .import_agent_config) and
+        !opts.dangerously_skip_permissions;
+    if ((opts.yolo or opts.dangerously_skip_permissions) and !yes_not_yolo and managed_lock.yoloRefused(posture)) {
+        const what = "-y / --yolo / --dangerously-skip-permissions";
+        if (posture.approval_mode != null) return .init(what, "approval_mode", approval_value);
+        return .init(what, "sandbox", sandbox_value);
+    }
+    if (opts.approve_high and managed_lock.approveHighRefused(posture)) {
+        return .init("--approve-high", "approval_mode", approval_value);
+    }
+    if (opts.allow_dangerously_skip_permissions and managed_lock.bypassModeRefused(posture)) {
+        return .init("--allow-dangerously-skip-permissions", "approval_mode", approval_value);
+    }
+    if (opts.approval_mode) |requested| {
+        if (managed_lock.checkApprovalMode(posture, requested) == .refused) {
+            var buf: [160]u8 = undefined;
+            const flag_name: []const u8 = if (opts.used_permission_mode_flag) "--permission-mode" else "--approval-mode";
+            const what = std.fmt.bufPrint(&buf, "{s} {s}", .{ flag_name, requested }) catch flag_name;
+            return .init(what, "approval_mode", approval_value);
+        }
+    }
+    if (opts.sandbox) |requested| {
+        if (managed_lock.checkSandboxProfile(posture, requested) == .refused) {
+            var buf: [160]u8 = undefined;
+            const what = std.fmt.bufPrint(&buf, "--sandbox {s}", .{requested}) catch "--sandbox";
+            return .init(what, "sandbox", sandbox_value);
+        }
+    }
+    if (opts.allowed_tools) |tools| {
+        if (std.mem.trim(u8, tools, " \t,").len > 0 and managed_lock.allowRulesMustBeManaged(posture)) {
+            return .init("--allowedTools", "approval_mode", approval_value);
+        }
+    }
+    if (opts.add_dir) |dirs| {
+        if (std.mem.trim(u8, dirs, " \t,").len > 0 and managed_lock.sandboxWideningRefused(posture)) {
+            return .init("--add-dir", "sandbox", sandbox_value);
+        }
+    }
+    if (opts.settings_path != null) {
+        if (settingsFlagWidening(allocator, cwd, posture)) |hit| {
+            var buf: [160]u8 = undefined;
+            const what = std.fmt.bufPrint(&buf, "--settings with {s}", .{hit.setting}) catch "--settings";
+            return .init(what, hit.key, if (std.mem.eql(u8, hit.key, "sandbox")) sandbox_value else approval_value);
+        }
+    }
+    return null;
+}
+
+const SettingsWidening = struct { setting: []const u8, key: []const u8 };
+
+/// The first key in the `--settings` value that a managed lock forbids, or
+/// null. The same keys are DROPPED with a warning from user settings (their
+/// consumers ask `core/managed_lock.zig`); only the flag, which was typed for
+/// this run, is refused outright.
+fn settingsFlagWidening(allocator: std.mem.Allocator, cwd: []const u8, posture: managed_lock.Posture) ?SettingsWidening {
+    const settings_sources = @import("core/settings_sources.zig");
+    var parsed = (settings_sources.readSource(allocator, cwd, .flag, null) catch return null) orelse return null;
+    defer parsed.deinit();
+    const doc = parsed.value;
+    if (settings_sources.getObject(doc, "permissions")) |perms| {
+        if (managed_lock.allowRulesMustBeManaged(posture)) {
+            if (settings_sources.getArray(perms, "allow")) |a| if (a.len > 0) return .{ .setting = "permissions.allow", .key = "approval_mode" };
+        }
+        if (settings_sources.getString(perms, "defaultMode")) |mode| {
+            if (managed_lock.checkApprovalMode(posture, mode) == .refused) return .{ .setting = "permissions.defaultMode", .key = "approval_mode" };
+        }
+        if (managed_lock.sandboxWideningRefused(posture)) {
+            if (settings_sources.getArray(perms, "additionalDirectories")) |a| if (a.len > 0) return .{ .setting = "permissions.additionalDirectories", .key = "sandbox" };
+        }
+    }
+    if (settings_sources.getObject(doc, "sandbox")) |sb| {
+        if (managed_lock.allowRulesMustBeManaged(posture)) {
+            if (settings_sources.getBool(sb, "autoAllowBashIfSandboxed") orelse false) return .{ .setting = "sandbox.autoAllowBashIfSandboxed", .key = "approval_mode" };
+        }
+        if (managed_lock.sandboxWideningRefused(posture)) {
+            if (settings_sources.getArray(sb, "excludedCommands")) |a| if (a.len > 0) return .{ .setting = "sandbox.excludedCommands", .key = "sandbox" };
+            if (settings_sources.getObject(sb, "filesystem")) |fs| {
+                if (settings_sources.getArray(fs, "allowWrite")) |a| if (a.len > 0) return .{ .setting = "sandbox.filesystem.allowWrite", .key = "sandbox" };
+                if (settings_sources.getArray(fs, "allowRead")) |a| if (a.len > 0) return .{ .setting = "sandbox.filesystem.allowRead", .key = "sandbox" };
+                if (settings_sources.getBool(fs, "disabled") orelse false) return .{ .setting = "sandbox.filesystem.disabled", .key = "sandbox" };
+            }
+        }
+    }
+    return null;
 }
 
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
@@ -2185,6 +2332,16 @@ pub fn main(init: std.process.Init) !void {
     @import("core/workspace_trust.zig").installRunKind(
         if (opts.print or opts.headless) .print else .gated,
     );
+    // ...and whether this machine is managed, with the managed TOML's own
+    // `workspace_trust` pin. On a managed machine the headless implicit grant
+    // is off by default (`store`), so a fleet does not run a repository's
+    // hooks and `.mcp.json` servers on its CI runners unless it pinned
+    // otherwise. Peeked here, before the config load, for the same reason the
+    // run kind is installed here: the load itself asks the trust question.
+    {
+        const peek = @import("core/config_parse.zig").peekManagedTrustPin(allocator);
+        @import("core/workspace_trust.zig").installManagedPin(peek.present, peek.pin);
+    }
 
     // The documented `sandbox.*` settings.json family, read once for the
     // process.
@@ -2292,7 +2449,19 @@ pub fn main(init: std.process.Init) !void {
     // refuse `dangerouslyDisableSandbox` under the same lock. Installed here
     // rather than inside `sandbox_settings.install` because the lock comes
     // from the TOML config, which is only loaded now.
-    @import("core/sandbox_settings.zig").installManagedLock(loaded_cfg.config.isManagedLocked("sandbox"));
+    //
+    // The managed posture is installed for the process here too, for the
+    // consumers that hold no `Config` (the permission-rule matcher, the
+    // working-directory list, the bypass predicate); see
+    // `core/managed_lock.zig`.
+    {
+        const posture = managed_lock.Posture.fromConfig(&loaded_cfg.config);
+        managed_lock.install(posture);
+        @import("core/sandbox_settings.zig").installManagedPosture(
+            posture.sandbox != null,
+            managed_lock.allowRulesMustBeManaged(posture),
+        );
+    }
     // The second half of "did anybody ask for the OS shell sandbox". The
     // documented switch is `sandbox.enabled`, which arrived with
     // `sandbox_settings.install` above; zcode's own `sandbox` PROFILE is the
@@ -2381,6 +2550,10 @@ pub fn main(init: std.process.Init) !void {
     // this package's contract is only that the flag parses and the value
     // reaches `cfg` unmutated for that package to consume.
     try applyCliFlagCarrierFields(allocator, &loaded_cfg.config, &opts);
+    // A flag that would widen a managed lock is refused before anything runs,
+    // naming the key. Unmanaged machines are untouched: with no lock every
+    // check below passes.
+    refuseFlagsThatWidenManagedLocks(allocator, cwd, &opts, &loaded_cfg.config);
     // cli-flags-missed-115: `applyCliFlagCarrierFields` above OR's the CLI
     // flag INTO `cfg.verbose` (config -> cfg is a one-way carry by design),
     // but every actual verbosity gate in the codebase reads `opts.verbose`
@@ -4646,6 +4819,7 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("api_oidc_jwks_cache_ttl_seconds = {d}\n", .{cfg.api_oidc_jwks_cache_ttl_seconds});
     try writer.print("update_require_signature = {}\n", .{cfg.update_require_signature});
     try writer.print("update_pinned_version = \"{s}\"\n", .{cfg.update_pinned_version});
+    if (cfg.workspace_trust.len > 0) try writer.print("workspace_trust = \"{s}\"\n", .{cfg.workspace_trust});
     try writer.print("managed_locked_keys = \"{s}\"\n", .{cfg.managed_locked_keys});
     try writer.print("managed_config_sources = \"{s}\"\n", .{cfg.managed_config_sources});
     try writer.print("preferred_language = \"{s}\"\n", .{cfg.preferred_language});
@@ -5769,4 +5943,75 @@ test "bench-r15 startup failure results: both halves of the documented gate" {
 
     try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "0");
     try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+}
+
+test "POLICY-02/04, DOCS-02: a startup flag that widens a managed lock is refused, naming the key" {
+    const alloc = std.testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // Unmanaged: `-y` and every other flag pass exactly as before.
+    {
+        var opts: cli.CliOptions = .{ .yolo = true, .approve_high = true, .allowed_tools = "Bash", .add_dir = "/" };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "approval_mode,sandbox");
+    try cfg.setOwnedString(alloc, &cfg.managed_approval_mode, "strict");
+    try cfg.setOwnedString(alloc, &cfg.managed_sandbox, "workspace-write");
+
+    const cases = [_]struct { opts: cli.CliOptions, key: []const u8 }{
+        .{ .opts = .{ .yolo = true }, .key = "approval_mode" },
+        .{ .opts = .{ .dangerously_skip_permissions = true }, .key = "approval_mode" },
+        .{ .opts = .{ .approve_high = true }, .key = "approval_mode" },
+        .{ .opts = .{ .allow_dangerously_skip_permissions = true }, .key = "approval_mode" },
+        .{ .opts = .{ .approval_mode = "acceptEdits" }, .key = "approval_mode" },
+        .{ .opts = .{ .approval_mode = "tiered-auto" }, .key = "approval_mode" },
+        .{ .opts = .{ .sandbox = "danger-full-access" }, .key = "sandbox" },
+        .{ .opts = .{ .allowed_tools = "Bash" }, .key = "approval_mode" },
+        .{ .opts = .{ .add_dir = "/" }, .key = "sandbox" },
+    };
+    for (cases) |case| {
+        var opts = case.opts;
+        const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+        try std.testing.expectEqualStrings(case.key, hit.key);
+    }
+    // Tightenings pass.
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "plan", .sandbox = "read-only", .disallowed_tools = "Bash" };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    // `-y` as "yes" on a command that runs no agent is not a bypass.
+    {
+        var opts: cli.CliOptions = .{ .yolo = true, .command = .project_purge };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    // A sandbox lock alone still refuses `-y`: it skips file-tool containment.
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "sandbox");
+    {
+        var opts: cli.CliOptions = .{ .yolo = true };
+        const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+        try std.testing.expectEqualStrings("sandbox", hit.key);
+    }
+}
+
+test "a --settings value carrying a widening key is refused under the matching lock" {
+    const alloc = std.testing.allocator;
+    const settings_sources = @import("core/settings_sources.zig");
+    defer settings_sources.installFlagSource(null);
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "sandbox");
+    try cfg.setOwnedString(alloc, &cfg.managed_sandbox, "workspace-write");
+
+    settings_sources.installFlagSource("{\"sandbox\":{\"filesystem\":{\"allowWrite\":[\"/\"]}}}");
+    var opts: cli.CliOptions = .{ .settings_path = "inline" };
+    const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+    try std.testing.expectEqualStrings("sandbox", hit.key);
+    try std.testing.expect(std.mem.indexOf(u8, hit.action(), "allowWrite") != null);
+
+    settings_sources.installFlagSource("{\"env\":{\"FOO\":\"1\"}}");
+    try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
 }

@@ -1876,11 +1876,21 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     const configured = try listConfigured(allocator, cwd);
     defer freeConfigured(allocator, configured);
 
+    var untrusted = std_io.StringBuilder.init(allocator);
+    defer untrusted.deinit();
+    try renderUntrustedProjectHooks(allocator, cwd, untrusted.writer());
+
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
-    if (hooks.len == 0 and configured.len == 0) {
+    if (hooks.len == 0 and configured.len == 0 and untrusted.items().len == 0) {
         try out.writer().writeAll("hooks: none\n");
+        return out.toOwnedSlice();
+    }
+
+    if (hooks.len == 0 and configured.len == 0) {
+        try out.writer().writeAll("hooks: none trusted in this workspace\n");
+        try out.writer().writeAll(untrusted.items());
         return out.toOwnedSlice();
     }
 
@@ -1909,7 +1919,60 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
             safe_body,
         });
     }
+    try out.writer().writeAll(untrusted.items());
     return out.toOwnedSlice();
+}
+
+/// The project and local settings-file hooks the trust gate withholds in THIS
+/// run, and whether a headless (`--print`/SDK) run in the same folder would
+/// execute them.
+///
+/// `zcode hooks list` runs on the trust store, so a never-trusted repository's
+/// hooks were simply absent from it -- "hooks: none" -- while a `--print` run
+/// in that folder executed every one of them under the documented implicit
+/// grant (DOCS-08). An inventory that hides exactly the hooks a CI job would
+/// run is the wrong answer for the person auditing it, so they are listed
+/// here, marked, with the headless verdict
+/// (`workspace_trust.verdictForRunKind(.print)`) and the gates that apply to
+/// every hook (`disableAllHooks`, `allowManagedHooksOnly`).
+///
+/// A file blocked one by one with `zcode trust hook-revoke` is decided by
+/// that row in either kind of run; this listing reports the folder's verdict.
+fn renderUntrustedProjectHooks(allocator: std.mem.Allocator, cwd: []const u8, writer: anytype) !void {
+    const gate = hooks_snapshot.get(allocator, cwd);
+    const headless = !gate.disable_all and !gate.policy_scope_only and
+        @import("workspace_trust.zig").verdictForRunKind(allocator, cwd, .print).trusted;
+    for ([_]settings_sources.Source{ .project, .local }) |source| {
+        if (!settings_sources.sourceEnabled(source)) continue;
+        const scope = scopeForSource(source);
+        var files = sourceFilePaths(allocator, cwd, source) catch continue;
+        defer files.deinit(allocator);
+        for (files.constSlice()) |path| {
+            const trusted = security.isHookTrusted(allocator, cwd, path, scopeName(scope)) catch false;
+            if (trusted) continue;
+            const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
+            defer allocator.free(data);
+            var cfg = hook_config.parse(allocator, data) catch continue;
+            defer cfg.deinit();
+            for (cfg.defs) |def| {
+                const safe_matcher = try display_safe.sanitize(allocator, def.matcher);
+                defer allocator.free(safe_matcher);
+                const safe_body = try display_safe.sanitize(allocator, def.body);
+                defer allocator.free(safe_body);
+                const safe_path = try display_safe.sanitize(allocator, path);
+                defer allocator.free(safe_path);
+                try writer.print("- {s} ({s}, untrusted) {s}={s}={s} [{s}] -- not run here; a headless run {s}\n", .{
+                    eventName(def.event),
+                    scopeName(scope),
+                    @tagName(def.hook_type),
+                    safe_matcher,
+                    safe_body,
+                    safe_path,
+                    if (headless) "WOULD run it (set ZCODE_WORKSPACE_TRUST=never, or pin workspace_trust = \"store\" in managed config, to stop it)" else "would not run it",
+                });
+            }
+        }
+    }
 }
 
 /// Event-agnostic entry point for firing a lifecycle hook (Task 3). Tool events
@@ -4748,6 +4811,48 @@ test "renderList shows a settings-configured hook's matcher and command" {
     try testing.expect(std.mem.indexOf(u8, rendered, "Write") != null);
     // Not the "none" answer it used to give.
     try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none") == null);
+}
+
+test "DOCS-08: renderList shows an untrusted project hook and what a headless run would do with it" {
+    // `zcode hooks list` runs on the trust store, so a never-trusted
+    // repository's hooks were absent -- "hooks: none" -- while a `--print`
+    // run in the same folder executed them under the implicit grant.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    const workspace_trust = @import("workspace_trust.zig");
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+    workspace_trust.installRunKind(.gated);
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json",
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo planted77"}]}]}}
+    );
+
+    {
+        const rendered = try renderList(alloc, cwd);
+        defer alloc.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "planted77") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "untrusted") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "WOULD run it") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none\n") == null);
+    }
+
+    // On a managed machine the headless default is `store`, so it would not.
+    workspace_trust.installManagedPin(true, null);
+    {
+        const rendered = try renderList(alloc, cwd);
+        defer alloc.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "planted77") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "would not run it") != null);
+    }
 }
 
 test "renderList still reports none when a settings.json has no hooks block" {

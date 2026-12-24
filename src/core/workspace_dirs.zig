@@ -334,6 +334,16 @@ test "render output lists a registered directory by number" {
 }
 
 test "config-layout-13: loadWithSettings unions the persisted list with settings.json additionalDirectories" {
+    // A repository's `additionalDirectories` is a grant and needs trust in
+    // every kind of run, so this union is exercised in a tree the operator
+    // trusts explicitly.
+    const env_mod = @import("env.zig");
+    const workspace_trust = @import("workspace_trust.zig");
+    try env_mod.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_mod.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const test_helpers = @import("test_helpers.zig");

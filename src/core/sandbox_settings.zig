@@ -51,10 +51,13 @@
 //! last and opens the user's keys -- neither of which any higher scope could
 //! take back, because array entries are UNIONED.
 //!
-//! So the GRANTING keys are gated on `workspace_trust.verdict` for the two
-//! repo-supplied scopes (`.project`, `.local`), exactly the way
-//! `security.zig`'s `settingsFileHookTrusted` gates a settings.json hook, and
-//! for the same reason. The RESTRICTING keys are read from every scope: a
+//! So the GRANTING keys are gated on the trust store for the two
+//! repo-supplied scopes (`.project`, `.local`) -- `workspace_trust
+//! .repoGrantsAllowed`, in every kind of run. The implicit `-p` grant that
+//! lets a project's settings-file HOOKS run headless does not extend here:
+//! the documented trust table marks these keys "Not used" before trust, and
+//! the implicit grant let a cloned `allowWrite: ["/"]` widen a `-p` run's
+//! sandbox to the whole disk (POLICY-01). The RESTRICTING keys are read from every scope: a
 //! cloned repo narrowing its own sandbox is not an attack. `.policy`, `.flag`
 //! and `.user` are the operator's own files and are never gated.
 //!
@@ -66,7 +69,16 @@
 //! remaining routes out of the isolation: `excludedCommands` out of the
 //! sandbox altogether, `filesystem.disabled` out of its filesystem half.
 //! Every route out of the sandbox is gated on the lock, with no exceptions --
-//! one left open makes the lock bypassable by a settings file.
+//! one left open makes the lock bypassable by a settings file. That includes
+//! the WIDENING entries, which the lock used to leave alone: under it a
+//! `filesystem.allowRead` / `allowWrite` entry counts only when it came from
+//! the administrator-owned managed settings file, so a user's
+//! `{"sandbox":{"filesystem":{"allowWrite":["/"]}}}` (or the same through
+//! `--settings`) can no longer hand every Bash child write access to the
+//! whole disk (POLICY-04). `applyManagedFilter` drops them when the lock is
+//! installed. The working-directory routes (`--add-dir`,
+//! `permissions.additionalDirectories`, `/add-dir`) are refused by the same
+//! lock at their own seams; `core/managed_lock.zig` is the one judge.
 //!
 //! `admin_required` is the THIRD lock, and the only one that is not binary
 //! across the whole family: it drops the loosening entries a REPOSITORY
@@ -146,6 +158,10 @@ pub const FsEntry = struct {
     /// indistinguishable and a backend honouring the key drops the credential
     /// denies with them.
     is_credential: bool = false,
+    /// Did this entry come from the ADMINISTRATOR-OWNED managed settings file
+    /// (`settings_sources.policySourceIsAdminOwned`)? Under a managed
+    /// `sandbox` lock that is the only provenance whose allow entries stay.
+    from_managed: bool = false,
 
     pub fn isDeny(self: FsEntry) bool {
         return self.kind == .deny_read or self.kind == .deny_write;
@@ -212,6 +228,11 @@ pub const Policy = struct {
     enabled: bool = false,
     /// `sandbox.autoAllowBashIfSandboxed`.
     auto_allow_bash: bool = false,
+    /// Did the value of `auto_allow_bash` come from the administrator-owned
+    /// managed settings file? It removes the prompt in front of a Bash call,
+    /// which under a managed `strict`/`manual` approval lock only the managed
+    /// tier may do (`installManagedPosture`).
+    auto_allow_bash_managed: bool = false,
     /// `sandbox.allowUnsandboxedCommands`. False means "Claude Code ignores
     /// the `dangerouslyDisableSandbox` parameter".
     allow_unsandboxed_commands: bool = true,
@@ -526,7 +547,12 @@ fn isRepoSupplied(source: settings_sources.Source) bool {
 /// because the tree is untrusted would fail open.
 fn scopeMayGrant(gpa: std.mem.Allocator, cwd: []const u8, source: settings_sources.Source) bool {
     if (!isRepoSupplied(source)) return true;
-    return workspace_trust.verdict(gpa, cwd).trusted;
+    return workspace_trust.repoGrantsAllowed(gpa, cwd);
+}
+
+/// Is `source` the administrator-owned managed settings file?
+fn isAdminManaged(source: settings_sources.Source) bool {
+    return source == .policy and settings_sources.policySourceIsAdminOwned();
 }
 
 /// Read and normalise the whole family. A source with no `sandbox` key, or an
@@ -580,7 +606,10 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         // a Bash call, so a repo-supplied `true` needs trust. A `false` is
         // restrictive and is honoured from anywhere.
         if (settings_sources.getBool(sandbox, "autoAllowBashIfSandboxed")) |v| {
-            if (!v or scopeMayGrant(gpa, cwd, source)) policy.auto_allow_bash = v;
+            if (!v or scopeMayGrant(gpa, cwd, source)) {
+                policy.auto_allow_bash = v;
+                policy.auto_allow_bash_managed = isAdminManaged(source);
+            }
         }
         if (settings_sources.getBool(sandbox, "allowUnsandboxedCommands")) |v| {
             if (!v) policy.allow_unsandboxed_commands = false;
@@ -660,6 +689,7 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         // One verdict per scope, so an untrusted project file drops exactly
         // its granting entries and keeps its denying ones.
         const may_grant = scopeMayGrant(gpa, cwd, source);
+        const from_managed = isAdminManaged(source);
 
         // `excludedCommands` is pure grant -- a matching command gets
         // `buildDirectPlan`: no Seatbelt profile, no bwrap mounts, no
@@ -709,6 +739,7 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                         .kind = list.kind,
                         .path = abs,
                         .is_pattern = std.mem.indexOfAny(u8, abs, "*?") != null,
+                        .from_managed = from_managed,
                     });
                 }
             }
@@ -915,6 +946,7 @@ pub fn install(cwd: []const u8) void {
     // settings file, so a reinstall of the settings family must not drop them.
     const locked = installed.managed_locked;
     const native_explicit = installed.native_profile_explicit;
+    const allow_managed_only = approval_allow_managed_only;
     clear();
     // Ownership moves into `installed_loaded`; `installed` then borrows the
     // slices out of that arena, which lives as long as the process.
@@ -924,21 +956,83 @@ pub fn install(cwd: []const u8) void {
         return;
     };
     installed = installed_loaded.?.policy;
-    installed.managed_locked = locked;
     installed.native_profile_explicit = native_explicit;
+    installManagedPosture(locked, allow_managed_only);
 }
 
-/// Record whether an admin locked the `sandbox` key through managed settings.
+/// Did the managed config lock `approval_mode` to a mode under which only the
+/// managed tier may approve anything? Kept beside `managed_locked` so a
+/// reinstall re-applies both.
+var approval_allow_managed_only: bool = false;
+
+/// Install both halves of the managed posture that reach this family, after
+/// the TOML config is loaded:
+///   * `sandbox_locked` -- the `sandbox` key is managed-locked. Besides what
+///     `excludesCommand` and `filesystemDisabled()` refuse at read time, the
+///     allow entries (`filesystem.allowRead` / `allowWrite`) of every scope
+///     but the administrator-owned managed file are dropped: they widen what
+///     the lock pins.
+///   * `allow_managed_only` -- `approval_mode` is managed-locked to `strict`
+///     or `manual`, so a non-managed `autoAllowBashIfSandboxed: true` may not
+///     remove the prompt in front of a Bash call.
+pub fn installManagedPosture(sandbox_locked: bool, allow_managed_only: bool) void {
+    approval_allow_managed_only = allow_managed_only;
+    if (sandbox_locked) {
+        // Name what the lock is about to set aside, once per process, so a
+        // user whose settings stop applying can see why.
+        var dropped_allow = false;
+        for (installed.filesystem) |entry| {
+            if (!entry.isDeny() and !entry.from_managed) dropped_allow = true;
+        }
+        if (dropped_allow) warnLockDrop("sandbox.filesystem.allowRead/allowWrite", "sandbox");
+        if (installed.excluded_commands.len > 0) warnLockDrop("sandbox.excludedCommands", "sandbox");
+        if (installed.filesystem_disabled) warnLockDrop("sandbox.filesystem.disabled", "sandbox");
+    }
+    installManagedLock(sandbox_locked);
+    if (allow_managed_only and installed.auto_allow_bash and !installed.auto_allow_bash_managed) {
+        warnLockDrop("sandbox.autoAllowBashIfSandboxed", "approval_mode");
+        installed.auto_allow_bash = false;
+        if (installed_loaded) |*l| l.policy.auto_allow_bash = false;
+    }
+}
+
+var lock_drop_warned: [4]u64 = @splat(0);
+var lock_drop_next: usize = 0;
+
+fn warnLockDrop(setting: []const u8, locked_key: []const u8) void {
+    const id = std.hash.Wyhash.hash(0, setting);
+    for (lock_drop_warned) |seen| if (seen == id) return;
+    lock_drop_warned[lock_drop_next % lock_drop_warned.len] = id;
+    lock_drop_next += 1;
+    @import("std_io.zig").stderrWriter().print(
+        "zcode: warning: ignoring {s}: `{s}` is locked by this machine's managed configuration.\n",
+        .{ setting, locked_key },
+    ) catch {};
+}
+
+/// Drop the non-managed allow entries from the installed filesystem list.
 ///
-/// Separate from `install` because the lock lives in the TOML `Config`, which
-/// `main` loads AFTER this family (the family has to be installed before
-/// anything reads a settings file, the config after the settings sources are
-/// selected). Idempotent, and safe to call before `install`: `install` goes
-/// through `clear`, so the flag is re-applied rather than silently lost --
-/// which is why it is set on `installed` and not inside `load`.
+/// Compacted IN PLACE: the list lives in the installed arena, which this
+/// module owns, so narrowing it needs no allocation and therefore has no
+/// failure path that could leave a widening in force. Order is preserved, so
+/// the broadest-first emission the backends rely on still holds.
+fn applyManagedFilter() void {
+    if (installed_loaded == null) return;
+    const entries: []FsEntry = @constCast(installed.filesystem);
+    var keep: usize = 0;
+    for (entries) |entry| {
+        if (!entry.isDeny() and !entry.from_managed) continue;
+        entries[keep] = entry;
+        keep += 1;
+    }
+    installed.filesystem = entries[0..keep];
+    installed_loaded.?.policy.filesystem = installed.filesystem;
+}
+
 pub fn installManagedLock(locked: bool) void {
     installed.managed_locked = locked;
     if (installed_loaded) |*l| l.policy.managed_locked = locked;
+    if (locked) applyManagedFilter();
 }
 
 /// Record whether the operator explicitly chose zcode's own `sandbox` profile
@@ -1833,4 +1927,85 @@ test "bench-r26: every session gets the sandbox protected paths" {
         if (std.mem.eql(u8, path, mcp)) found = true;
     }
     try testing.expect(found);
+}
+
+test "POLICY-04: a managed sandbox lock drops a user's allowWrite and allowRead but keeps its denies" {
+    // The reported bypass: managed `sandbox = "workspace-write"` (locked) and
+    // `~/.claude/settings.json` `{"sandbox":{"filesystem":{"allowWrite":["/"]}}}`
+    // gave every Bash child write access to the whole disk while
+    // `excludedCommands` from the same file was correctly refused.
+    defer resetForTesting();
+    defer @import("env.zig").clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try writeUserSettingsHome(&home_tmp,
+        \\{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["/"],"allowRead":["~/.ssh"],"denyRead":["/vault"]}}}
+    );
+    defer testing.allocator.free(home);
+    var repo_tmp = testing.tmpDir(.{});
+    defer repo_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &repo_tmp);
+    defer testing.allocator.free(cwd);
+
+    // Unlocked: the entries apply as documented.
+    installManagedPosture(false, false);
+    install(cwd);
+    try testing.expectEqual(@as(usize, 3), current().filesystem.len);
+
+    installManagedPosture(true, false);
+    const fs = current().filesystem;
+    try testing.expectEqual(@as(usize, 1), fs.len);
+    try testing.expectEqual(FsEntry.Kind.deny_read, fs[0].kind);
+
+    // ...and a reinstall of the settings family keeps the filter.
+    install(cwd);
+    try testing.expectEqual(@as(usize, 1), current().filesystem.len);
+    installManagedPosture(false, false);
+}
+
+test "a managed strict lock takes a user's autoAllowBashIfSandboxed back" {
+    defer resetForTesting();
+    defer @import("env.zig").clearOverrides();
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try writeUserSettingsHome(&home_tmp,
+        \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}
+    );
+    defer testing.allocator.free(home);
+    var repo_tmp = testing.tmpDir(.{});
+    defer repo_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &repo_tmp);
+    defer testing.allocator.free(cwd);
+
+    installManagedPosture(false, false);
+    install(cwd);
+    try testing.expect(current().auto_allow_bash);
+    installManagedPosture(false, true);
+    try testing.expect(!current().auto_allow_bash);
+    installManagedPosture(false, false);
+}
+
+test "POLICY-01: an untrusted repository's sandbox grants do not apply in a print run" {
+    defer resetForTesting();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+    workspace_trust.installRunKind(.print);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["/"]},"excludedCommands":["curl *"]}}
+    );
+    defer testing.allocator.free(cwd);
+
+    // The implicit `-p` grant (which a project HOOK would get) is no grant
+    // for these keys.
+    try testing.expect(workspace_trust.verdict(testing.allocator, cwd).trusted);
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 0), loaded.policy.filesystem.len);
+    try testing.expectEqual(@as(usize, 0), loaded.policy.excluded_commands.len);
 }

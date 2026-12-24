@@ -40,8 +40,12 @@
 //! Everything else stays on the stricter, store-only gate it already had, which
 //! is also what the documented table says:
 //!
-//!   * `permissions.allow` / `additionalDirectories` from a repo settings file
-//!     -- "Not used" (`config_parse.zig`'s `.restricted` authority)
+//!   * `permissions.allow`, `permissions.defaultMode`, `additionalDirectories`
+//!     and the GRANTING half of `sandbox.*` from a repo settings file -- "Not
+//!     used" -- in EVERY kind of run, `-p` included. `repoGrantsAllowed` is
+//!     the one predicate for that: the store bit or the explicit `always`
+//!     policy (withdrawn by `never` and by `--restricted`), never the
+//!     implicit `-p` grant.
 //!   * frontmatter hooks in a project subagent or `SKILL.md`, and the legacy
 //!     `.zcode/hooks/*.sh` files -- "Not used" (the `workspace` scope name,
 //!     which the content-fingerprint gate still owns)
@@ -50,10 +54,20 @@
 //!
 //! ## The product decision recorded here
 //!
-//! `Policy.headless_implicit` is the DEFAULT, which makes zcode match the
-//! documented reference behaviour: a `-p`/SDK run treats the working tree's
-//! settings-file hooks and `.mcp.json` servers as approved, and an interactive
-//! run does not (zcode has no modal trust dialog, so it stays on the store).
+//! `Policy.headless_implicit` is the DEFAULT on an unmanaged machine, which
+//! makes zcode match the documented reference behaviour: a `-p`/SDK run treats
+//! the working tree's settings-file hooks and `.mcp.json` servers as approved,
+//! and an interactive run does not (zcode has no modal trust dialog, so it
+//! stays on the store).
+//!
+//! On a MANAGED machine -- a managed config (`managed.toml` / `managed.d`) is
+//! applied, or an administrator-owned managed-settings.json is deployed -- the
+//! default is `store_only` instead: a fleet that deployed policy did not ask
+//! for repository authors to run commands on its CI runners, and the old
+//! default made it opt out of that by a key nobody told it about. The
+//! administrator pins the value explicitly with `workspace_trust` in the
+//! managed TOML or `workspaceTrust` in managed-settings.json; when both are
+//! set, the stricter one holds.
 //!
 //! That is a real grant of authority to a checkout, so it is explicit and it is
 //! reversible, in four ways that all work today:
@@ -87,6 +101,7 @@ const settings_sources = @import("settings_sources.zig");
 const std_io = @import("std_io.zig");
 const trust = @import("trust.zig");
 const display_safe = @import("display_safe.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 /// Env override. See the module doc comment for the vocabulary.
 pub const ENV_POLICY = "ZCODE_WORKSPACE_TRUST";
@@ -175,6 +190,30 @@ pub fn resetForTest() void {
     g_run_kind = .unknown;
     warned = false;
     memo_valid = false;
+    grants_memo_valid = false;
+    managed_pin = null;
+    managed_present = false;
+}
+
+// ── Managed TOML pin ──────────────────────────────────────────────────────
+
+/// `workspace_trust` from the managed TOML tier, and whether any managed TOML
+/// file is applied at all. Installed by `main` from
+/// `config_parse.peekManagedTrustPin` BEFORE the first settings read: trust
+/// is decided before the config is loaded (the config load itself asks it).
+var managed_pin: ?Policy = null;
+var managed_present: bool = false;
+
+pub fn installManagedPin(present: bool, pin: ?Policy) void {
+    managed_present = present;
+    managed_pin = pin;
+    memo_valid = false;
+    grants_memo_valid = false;
+}
+
+/// Is this machine managed, as far as the trust default is concerned?
+pub fn managedMachine() bool {
+    return managed_present or settings_sources.policySourceIsAdminOwned();
 }
 
 // ── Policy resolution ─────────────────────────────────────────────────────
@@ -193,6 +232,27 @@ fn parsePolicy(raw: []const u8) ?Policy {
         eqlIgnoreCase(value, "1") or eqlIgnoreCase(value, "true") or
         eqlIgnoreCase(value, "yes")) return .always;
     return null;
+}
+
+/// `parsePolicy` for the config parser, which validates the managed TOML key.
+pub fn parsePolicyName(raw: []const u8) ?Policy {
+    return parsePolicy(raw);
+}
+
+/// How much a policy grants, for picking the stricter of two pins.
+fn grantRank(policy: Policy) u8 {
+    return switch (policy) {
+        .never => 0,
+        .store_only => 1,
+        .headless_implicit => 2,
+        .always => 3,
+    };
+}
+
+fn stricter(a: ?Policy, b: ?Policy) ?Policy {
+    const x = a orelse return b;
+    const y = b orelse return x;
+    return if (grantRank(x) <= grantRank(y)) x else y;
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -242,13 +302,18 @@ fn bareMode() bool {
 /// Repo-supplied sources (`.project`, `.local`) are deliberately absent: a
 /// checkout must not be able to vote on its own trust.
 pub fn resolvePolicy(allocator: std.mem.Allocator, cwd: []const u8) ResolvedPolicy {
-    if (settingPolicy(allocator, cwd, .policy)) |p| return .{ .policy = p, .origin = .managed };
+    // The policy settings source and the managed TOML `workspace_trust` are
+    // both the administrator's; when both pin, the stricter one holds.
+    if (stricter(settingPolicy(allocator, cwd, .policy), managed_pin)) |p| return .{ .policy = p, .origin = .managed };
     if (env.getenv(ENV_POLICY)) |raw| {
         if (parsePolicy(raw)) |p| return .{ .policy = p, .origin = .env_var };
     }
     if (bareMode()) return .{ .policy = .never, .origin = .bare_mode };
     if (settingPolicy(allocator, cwd, .flag)) |p| return .{ .policy = p, .origin = .flag_settings };
     if (settingPolicy(allocator, cwd, .user)) |p| return .{ .policy = p, .origin = .user_settings };
+    // The documented `-p` grant is the unmanaged default only. See the module
+    // comment's product decision.
+    if (managedMachine()) return .{ .policy = .store_only, .origin = .default };
     return .{ .policy = .headless_implicit, .origin = .default };
 }
 
@@ -304,6 +369,7 @@ fn memoKey(cwd: []const u8) u64 {
         h.update(s);
     }
     h.update(&[_]u8{@backingInt(g_run_kind)});
+    h.update(&[_]u8{ if (managed_present) 1 else 0, if (managed_pin) |p| @as(u8, @backingInt(p)) + 1 else 0 });
     h.update(std.mem.asBytes(&trust.mutationEpoch()));
     return h.final();
 }
@@ -333,6 +399,14 @@ pub fn verdictComputations() usize {
 
 fn computeVerdict(allocator: std.mem.Allocator, cwd: []const u8) Verdict {
     computations += 1;
+    return verdictForRunKind(allocator, cwd, g_run_kind);
+}
+
+/// The verdict a run of `kind` WOULD get in this working tree, without
+/// touching the memo, the warning latch or the installed run kind. For the
+/// inventory commands (`zcode hooks list`), which run `.gated` themselves but
+/// have to tell the operator what a `-p` run would execute.
+pub fn verdictForRunKind(allocator: std.mem.Allocator, cwd: []const u8, kind: RunKind) Verdict {
     const resolved = resolvePolicy(allocator, cwd);
     switch (resolved.policy) {
         .never => return .{ .trusted = false, .source = .policy_never, .policy = resolved.policy },
@@ -340,7 +414,7 @@ fn computeVerdict(allocator: std.mem.Allocator, cwd: []const u8) Verdict {
         .store_only, .headless_implicit => {},
     }
 
-    if (resolved.policy == .headless_implicit and g_run_kind == .print) {
+    if (resolved.policy == .headless_implicit and kind == .print) {
         return .{ .trusted = true, .source = .print_implicit, .policy = resolved.policy };
     }
 
@@ -358,6 +432,43 @@ pub fn storeTrusted(allocator: std.mem.Allocator, cwd: []const u8) bool {
     defer st.deinit(allocator);
     return st.trusted;
 }
+
+/// May a repository settings file (`.claude/settings.json`,
+/// `.claude/settings.local.json`) GRANT authority in this run --
+/// `permissions.allow`, `permissions.defaultMode`,
+/// `permissions.additionalDirectories`, and the granting half of `sandbox.*`?
+///
+/// The documented table marks all of them "Not used" before trust in every
+/// column, `-p` included, so this is an EXPLICIT operator decision and never
+/// the implicit `-p` grant above, which covers hooks and `.mcp.json` only: a
+/// `zcode trust allow` store entry, or the `always` policy ("every run treats
+/// the working tree's content as the operator's own", which a managed pin
+/// overrides). Two things withdraw it: a `never` policy ("nothing
+/// repo-supplied executes, store entry or not") and `--restricted` ("loads
+/// only managed settings and `--settings`"). Every error resolves to "no".
+///
+/// Memoised like `verdict`, on the same key: it is asked once per repository
+/// scope by each of four readers at startup, and the store lookup forks git.
+pub fn repoGrantsAllowed(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    if (restricted_mode.active()) return false;
+    const key = memoKey(cwd);
+    if (grants_memo_valid and grants_memo_key == key) return grants_memo_value;
+    const value = blk: {
+        switch (resolvePolicy(allocator, cwd).policy) {
+            .never => break :blk false,
+            .always => break :blk true,
+            .store_only, .headless_implicit => break :blk storeTrusted(allocator, cwd),
+        }
+    };
+    grants_memo_key = key;
+    grants_memo_valid = true;
+    grants_memo_value = value;
+    return value;
+}
+
+var grants_memo_key: u64 = 0;
+var grants_memo_valid: bool = false;
+var grants_memo_value: bool = false;
 
 /// What a trusted verdict is leaning on, when that is something the operator
 /// should be told about.
@@ -782,4 +893,70 @@ test "renderVerdict reports the decision and its reason" {
     try testing.expect(std.mem.indexOf(u8, row, "trusted=true") != null);
     try testing.expect(std.mem.indexOf(u8, row, "source=print-implicit") != null);
     try testing.expect(std.mem.indexOf(u8, row, "policy=headless") != null);
+}
+
+test "on a managed machine the default is store, so a print run withholds" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+
+    installRunKind(.print);
+    installManagedPin(true, null);
+    const v = verdict(a, world.repo);
+    try testing.expect(!v.trusted);
+    try testing.expectEqual(Policy.store_only, v.policy);
+
+    // Unmanaged again: the documented `-p` grant is back.
+    installManagedPin(false, null);
+    try testing.expect(verdict(a, world.repo).trusted);
+}
+
+test "a managed TOML pin outranks the env var and the stricter managed pin holds" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+
+    installRunKind(.print);
+    try env.setOverride(ENV_POLICY, "always");
+    installManagedPin(true, .store_only);
+    {
+        const v = verdict(a, world.repo);
+        try testing.expect(!v.trusted);
+        try testing.expectEqual(Policy.store_only, v.policy);
+    }
+    // The policy settings tier says `never`: stricter than the TOML `store`.
+    try world.write(".zcode/policy/settings.json", "{\"workspaceTrust\": \"never\"}");
+    installManagedPin(true, .store_only);
+    try testing.expectEqual(Policy.never, verdict(a, world.repo).policy);
+}
+
+test "verdictForRunKind answers for a print run from a gated one, without touching the memo" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+
+    installRunKind(.gated);
+    try testing.expect(!verdict(a, world.repo).trusted);
+    const before = verdictComputations();
+    try testing.expect(verdictForRunKind(a, world.repo, .print).trusted);
+    try testing.expectEqual(before, verdictComputations());
+    try testing.expectEqual(RunKind.gated, runKind());
+}
+
+test "repository grants need the store in a print run, and never or --restricted withdraw it" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+
+    installRunKind(.print);
+    // The implicit -p grant covers hooks and .mcp.json, not grants.
+    try testing.expect(verdict(a, world.repo).trusted);
+    try testing.expect(!repoGrantsAllowed(a, world.repo));
+
+    const msg = try trust.allow(a, world.repo, null);
+    a.free(msg);
+    try testing.expect(repoGrantsAllowed(a, world.repo));
+
+    try env.setOverride(ENV_POLICY, "never");
+    try testing.expect(!repoGrantsAllowed(a, world.repo));
 }

@@ -59,6 +59,7 @@ const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
 const permission_decision_mod = @import("core/permission_decision.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const permission_updates_mod = @import("core/permission_updates.zig");
 const approval_mod = @import("core/approval.zig");
 const denial_tracking_mod = @import("core/denial_tracking.zig");
@@ -1267,10 +1268,46 @@ const McpInstructionDelta = struct {
 /// that specific case. Getting that exactly right needs a dedicated "was this
 /// explicit" bit threaded through `Config`, out of scope for this fix.
 fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?permission_decision_mod.Mode) ?permission_decision_mod.Mode {
+    return resolveInitialPermissionModeLocked(cfg_approval_mode, from_settings, .{});
+}
+
+/// `resolveInitialPermissionMode` under a managed posture.
+///
+/// A settings `permissions.defaultMode` used to beat a managed-locked
+/// `approval_mode` outright: the managed value only ever reached
+/// `cfg.approval_mode`, and this function let `from_settings` replace it
+/// whenever that held a legacy name -- which `strict` is. So a user's (or,
+/// before the trust gate, a cloned repository's) `defaultMode: acceptEdits`
+/// switched a `strict` fleet to accept-edits (POLICY-01/02).
+///
+/// Under an approval lock the settings mode now counts only when it is a
+/// tightening (`plan` or `dontAsk` under `strict`); a wider or equivalent one
+/// leaves the session on the locked mode. A reference-mode `cfg_approval_mode`
+/// under a lock can only be a tightening `config_parse.load` already judged.
+fn resolveInitialPermissionModeLocked(
+    cfg_approval_mode: []const u8,
+    from_settings: ?permission_decision_mod.Mode,
+    posture: managed_lock.Posture,
+) ?permission_decision_mod.Mode {
     if (permission_decision_mod.isReferenceModeName(cfg_approval_mode)) {
         return permission_decision_mod.modeFromString(cfg_approval_mode);
     }
-    return from_settings;
+    const settings_mode = from_settings orelse return null;
+    if (posture.approval_mode) |locked| {
+        const name = permission_decision_mod.modeToString(settings_mode);
+        switch (managed_lock.checkApprovalMode(posture, name)) {
+            .allowed => return settings_mode,
+            .locked_equivalent => return null,
+            .refused => {
+                std_io.stderrWriter().print(
+                    "zcode: warning: ignoring permissions.defaultMode \"{s}\": `approval_mode` is locked to \"{s}\" by this machine's managed configuration.\n",
+                    .{ name, locked },
+                ) catch {};
+                return null;
+            },
+        }
+    }
+    return settings_mode;
 }
 
 /// Was the `bypassPermissions` posture available to this session at LAUNCH?
@@ -2632,7 +2669,16 @@ pub const AgentRuntime = struct {
             // `permissions.additionalDirectories` so a checked-in team
             // declaration widens the workspace without a `/add-dir` ever
             // having been run.
-            const from_settings = workspace_dirs_mod.loadWithSettings(allocator, cwd, null) catch empty;
+            // Under a managed `sandbox` lock the writable roots come from the
+            // managed tier alone: the persisted `/add-dir` list and
+            // `--add-dir` are the user's, and `readAdditionalDirectoriesFromSettings`
+            // already drops every non-managed settings scope (POLICY-04).
+            // `main` refuses `--add-dir` at startup under the same lock, so
+            // the CLI carrier below is empty there anyway.
+            const from_settings = if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(cfg)))
+                permission_rules_mod.readAdditionalDirectoriesFromSettings(allocator, cwd, null) catch empty
+            else
+                workspace_dirs_mod.loadWithSettings(allocator, cwd, null) catch empty;
             // config-layout-13: consume the wp4 CLI carrier `cfg.additional_directories`
             // (a comma-joined list built from repeated `--add-dir <path>` flags,
             // src/main.zig / src/cli/args.zig) directly now that it exists,
@@ -2718,9 +2764,10 @@ pub const AgentRuntime = struct {
         // the live permission mode starts here, and `bypass_available` latches
         // whether that start was the bypass posture. See
         // `.permission_mode_override` below for the precedence itself.
-        const initial_permission_mode = resolveInitialPermissionMode(
+        const initial_permission_mode = resolveInitialPermissionModeLocked(
             cfg.approval_mode,
             if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
+            managed_lock.Posture.fromConfig(cfg),
         );
 
         return .{
@@ -3515,7 +3562,43 @@ pub const AgentRuntime = struct {
     /// control channel.
     pub const BypassModeRefused = error{PermissionBypassDisabled};
 
+    /// A mode asked for mid-session that would widen a managed-locked
+    /// `approval_mode`. `sdk/control.zig` turns it into a `control_response`
+    /// error naming the key; a hook's `setMode` reports it as "not applied".
+    pub const ManagedLockRefused = error{ApprovalModeLockedByManagedConfig};
+
+    /// Every in-session route into a permission mode lands here -- the SDK's
+    /// `set_permission_mode`, a `PermissionRequest` hook's `setMode`, the plan
+    /// approval flow -- so the managed approval lock is checked here, once,
+    /// through `core/managed_lock.zig`: a wider mode is refused, an equivalent
+    /// one returns the session to the locked mode itself, a tighter one is
+    /// applied as asked. With no lock nothing changes.
     pub fn setApprovalMode(self: *AgentRuntime, name: []const u8) !void {
+        const posture = managed_lock.Posture.fromConfig(self.cfg);
+        switch (managed_lock.checkApprovalMode(posture, name)) {
+            .refused => return ManagedLockRefused.ApprovalModeLockedByManagedConfig,
+            .locked_equivalent => {
+                // Back onto the locked mode: no override, and the live field
+                // restored if a tightening had narrowed it.
+                const old_mode = self.permission_mode_override orelse .default;
+                self.permission_mode_override = null;
+                if (posture.approval_mode) |locked| {
+                    if (!std.ascii.eqlIgnoreCase(self.cfg.approval_mode, locked)) {
+                        const mutable_cfg: *config_mod.Config = @constCast(self.cfg);
+                        try mutable_cfg.setOwnedString(self.allocator, &mutable_cfg.approval_mode, locked);
+                    }
+                }
+                try applyModeTransitionToStore(
+                    self.allocator,
+                    &self.permission_rules,
+                    &self.stripped_dangerous_stash,
+                    old_mode,
+                    .default,
+                );
+                return;
+            },
+            .allowed => {},
+        }
         if (permission_rules_mod.isBypassModeName(name) and
             permission_rules_mod.bypassBlock(self.allocator, self.cwd) != null)
         {
@@ -3642,6 +3725,9 @@ pub const AgentRuntime = struct {
     pub fn addSessionWorkingDirectory(self: *AgentRuntime, raw: []const u8) !bool {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) return false;
+        // A managed `sandbox` lock pins the writable roots: a hook's
+        // `addDirectories` is one more route that would widen them.
+        if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(self.cfg))) return false;
 
         // Resolve relative to the workspace: the list holds absolute roots
         // (`sandbox.pathWithinWorkspace` compares them as such), so a
@@ -11407,6 +11493,9 @@ pub const AgentRuntime = struct {
     /// mid-session without restarting. Frees the previous slice and swaps in
     /// the freshly-loaded one; on load failure the list is reset to empty.
     pub fn reloadAdditionalDirectories(self: *AgentRuntime) void {
+        // Under a managed `sandbox` lock the list was built from the managed
+        // tier alone at startup and nothing below it may change that.
+        if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(self.cfg))) return;
         const empty: [][]u8 = &.{};
         const next = workspace_dirs_mod.load(self.allocator) catch empty;
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
@@ -20355,4 +20444,62 @@ test "TodoWrite accepts the documented todos shape and the older items shape" {
     defer missing.deinit(alloc);
     try testing.expect(!missing.executed);
     try testing.expect(std.mem.indexOf(u8, missing.output, "'todos'") != null);
+}
+
+test "POLICY-01/02: a settings defaultMode cannot widen a managed approval lock, a tighter one applies" {
+    const strict: managed_lock.Posture = .{ .approval_mode = "strict", .managed = true };
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .acceptEdits, strict) == null);
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .bypassPermissions, strict) == null);
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .default, strict) == null);
+    try testing.expectEqual(permission_decision_mod.Mode.plan, resolveInitialPermissionModeLocked("strict", .plan, strict).?);
+    // A tightening flag `config_parse.load` already applied.
+    try testing.expectEqual(permission_decision_mod.Mode.dontAsk, resolveInitialPermissionModeLocked("dontAsk", .acceptEdits, strict).?);
+    // Unmanaged: unchanged.
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, resolveInitialPermissionModeLocked("tiered-auto", .acceptEdits, .{}).?);
+}
+
+test "POLICY-02: set_permission_mode under a managed strict lock refuses wider modes and names the key" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_locked_keys, "approval_mode,sandbox");
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_approval_mode, "strict");
+    try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, "strict");
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_sandbox, "workspace-write");
+    managed_lock.install(managed_lock.Posture.fromConfig(&h.cfg));
+    defer managed_lock.resetForTest();
+
+    for ([_][]const u8{ "acceptEdits", "bypassPermissions", "tiered-auto" }) |mode| {
+        try testing.expectError(error.ApprovalModeLockedByManagedConfig, runtime.setApprovalMode(mode));
+        try testing.expect(runtime.permission_mode_override == null);
+    }
+    // A tightening applies; an equivalent mode returns to the locked one.
+    try runtime.setApprovalMode("plan");
+    try testing.expectEqual(permission_decision_mod.Mode.plan, runtime.permission_mode_override.?);
+    try runtime.setApprovalMode("default");
+    try testing.expect(runtime.permission_mode_override == null);
+    try testing.expectEqualStrings("strict", h.cfg.approval_mode);
+    // A hook's setMode reports the refusal as "not applied".
+    try testing.expect(!runtime.applySessionPermissionMode("acceptEdits"));
+
+    // The SDK control channel gets an error that names the managed key.
+    var decoded = try sdk_control.decodeRequest(
+        alloc,
+        "{\"type\":\"control_request\",\"request_id\":\"rl1\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"acceptEdits\"}}",
+    );
+    defer decoded.deinit();
+    const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+    defer alloc.free(resp);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"subtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "`approval_mode`") != null);
+
+    // A hook's addDirectories cannot widen a managed sandbox lock either.
+    try testing.expect(!try runtime.addSessionWorkingDirectory(root));
 }
