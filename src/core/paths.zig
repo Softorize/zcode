@@ -264,26 +264,66 @@ pub const MAX_SANITIZED_PROJECT_SLUG_LEN: usize = 200;
 /// rather than silently dropping them. Mirrors (in spirit, not literal
 /// implementation) the simpler per-project key `core/kairos_lock.projectKey`
 /// already uses for the KAIROS lock directory. Caller owns the result.
+///
+/// OPS-14: a path with any non-ASCII byte additionally gets a hash of the RAW
+/// path appended. Every byte outside `[a-zA-Z0-9]` maps to `-`, so before this
+/// `/w/проект` and `/w/данные` (or `Müller`/`Möller`, `café`/`cafè`) shared one
+/// bucket, and `--continue` in one resumed the other's conversation. A pure
+/// ASCII path keeps exactly the name it always had (and Claude Code gives it),
+/// so no existing ASCII bucket moves. A non-ASCII path's old bucket name is
+/// `legacyProjectSlug`; the session store still reads it, but only accepts the
+/// sessions in it whose recorded working directory is this project.
 pub fn projectSlug(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     if (cwd.len == 0) return allocator.dupe(u8, "unknown");
+    if (!needsRawPathHash(cwd)) return legacyProjectSlug(allocator, cwd);
 
-    const sanitized = try allocator.alloc(u8, cwd.len);
+    const sanitized = try sanitizeProjectBytes(allocator, cwd);
     defer allocator.free(sanitized);
-    for (cwd, 0..) |c, i| {
-        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
-        sanitized[i] = if (is_alnum) c else '-';
-    }
+    const base = sanitized[0..@min(sanitized.len, MAX_SANITIZED_PROJECT_SLUG_LEN)];
+    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ base, fnv1a64(cwd) });
+}
+
+/// The bucket name `projectSlug` produced before OPS-14, for every path. For
+/// an ASCII path it is still the current name; for a non-ASCII path it is the
+/// shared, possibly colliding bucket older builds wrote to. Caller owns it.
+pub fn legacyProjectSlug(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    if (cwd.len == 0) return allocator.dupe(u8, "unknown");
+
+    const sanitized = try sanitizeProjectBytes(allocator, cwd);
+    defer allocator.free(sanitized);
 
     if (sanitized.len <= MAX_SANITIZED_PROJECT_SLUG_LEN) {
         return allocator.dupe(u8, sanitized);
     }
+    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ sanitized[0..MAX_SANITIZED_PROJECT_SLUG_LEN], fnv1a64(sanitized) });
+}
 
+/// True when two different paths could produce the same `legacyProjectSlug`
+/// for a reason other than ASCII punctuation (which Claude Code shares, and
+/// which stays as it is): i.e. the path has a byte outside 7-bit ASCII.
+fn needsRawPathHash(cwd: []const u8) bool {
+    for (cwd) |c| {
+        if (c >= 0x80) return true;
+    }
+    return false;
+}
+
+fn sanitizeProjectBytes(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const sanitized = try allocator.alloc(u8, cwd.len);
+    for (cwd, 0..) |c, i| {
+        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
+        sanitized[i] = if (is_alnum) c else '-';
+    }
+    return sanitized;
+}
+
+fn fnv1a64(bytes: []const u8) u64 {
     var hash: u64 = 0xcbf29ce484222325; // FNV-1a offset basis
-    for (sanitized) |b| {
+    for (bytes) |b| {
         hash ^= b;
         hash *%= 0x100000001b3; // FNV-1a prime
     }
-    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ sanitized[0..MAX_SANITIZED_PROJECT_SLUG_LEN], hash });
+    return hash;
 }
 
 /// `CLAUDE_CODE_PROJECT_DIR_NAME`: the operator's chosen name for the
@@ -490,6 +530,56 @@ test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
     defer alloc.free(b);
     try testing.expect(!std.mem.eql(u8, a, b));
     try testing.expect(a.len > MAX_SANITIZED_PROJECT_SLUG_LEN);
+}
+
+test "OPS-14: distinct non-ASCII project paths get distinct buckets; ASCII names do not move" {
+    const alloc = testing.allocator;
+    const pairs = [_][2][]const u8{
+        .{ "/w/\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb5\xd0\xba\xd1\x82", "/w/\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xbd\xd1\x8b\xd0\xb5" }, // проект / данные
+        .{ "/home/M\xc3\xbcller", "/home/M\xc3\xb6ller" }, // Müller / Möller
+        .{ "/srv/caf\xc3\xa9", "/srv/caf\xc3\xa8" }, // café / cafè
+    };
+    for (pairs) |pair| {
+        const a = try projectSlug(alloc, pair[0]);
+        defer alloc.free(a);
+        const b = try projectSlug(alloc, pair[1]);
+        defer alloc.free(b);
+        try testing.expect(!std.mem.eql(u8, a, b));
+        // Stable: the same path always maps to the same bucket.
+        const a2 = try projectSlug(alloc, pair[0]);
+        defer alloc.free(a2);
+        try testing.expectEqualStrings(a, a2);
+        // ...and the old, shared name is still derivable for the read-side
+        // fallback.
+        const la = try legacyProjectSlug(alloc, pair[0]);
+        defer alloc.free(la);
+        const lb = try legacyProjectSlug(alloc, pair[1]);
+        defer alloc.free(lb);
+        try testing.expectEqualStrings(la, lb);
+        try testing.expect(std.mem.startsWith(u8, a, la));
+    }
+
+    // A pure-ASCII path keeps its exact, Claude Code compatible name,
+    // punctuation collisions included (the reference shares them).
+    for ([_][]const u8{ "/Users/dev/zig-code", "/a.b", "/a_b", "/x/" ++ comptime_str.repeat("y", 300) }) |p| {
+        const now = try projectSlug(alloc, p);
+        defer alloc.free(now);
+        const old = try legacyProjectSlug(alloc, p);
+        defer alloc.free(old);
+        try testing.expectEqualStrings(old, now);
+    }
+    const ab = try projectSlug(alloc, "/a.b");
+    defer alloc.free(ab);
+    try testing.expectEqualStrings("-a-b", ab);
+
+    // A long non-ASCII path stays bounded and distinct.
+    const long_prefix = "/w/" ++ comptime_str.repeat("\xd0\xb6", 150);
+    const la = try projectSlug(alloc, long_prefix ++ "/a");
+    defer alloc.free(la);
+    const lb = try projectSlug(alloc, long_prefix ++ "/b");
+    defer alloc.free(lb);
+    try testing.expect(!std.mem.eql(u8, la, lb));
+    try testing.expect(la.len <= MAX_SANITIZED_PROJECT_SLUG_LEN + 17);
 }
 
 test "CLAUDE_CODE_PROJECT_DIR_NAME names the projects/ directory, under either spelling" {

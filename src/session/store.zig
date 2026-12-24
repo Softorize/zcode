@@ -928,7 +928,7 @@ pub const Store = struct {
         if (self.active_cwd.len == 0) return self.list();
         const project_dir = try self.projectDirForCwd(self.active_cwd);
         defer self.allocator.free(project_dir);
-        const project_entries = try self.listDir(project_dir);
+        const project_entries = try self.withLegacyBucketEntries(project_dir, try self.listDir(project_dir));
         errdefer self.freeSessionEntries(project_entries);
 
         if (std.mem.eql(u8, self.sessions_dir, project_dir)) return project_entries;
@@ -2500,6 +2500,74 @@ pub const Store = struct {
         const slug = try paths.projectSlug(self.allocator, effective);
         defer self.allocator.free(slug);
         return std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects", slug });
+    }
+
+    /// OPS-14: the bucket a NON-ASCII project used before `paths.projectSlug`
+    /// started hashing the raw path, when that differs from today's bucket;
+    /// null otherwise (ASCII paths never moved, and an explicit
+    /// `CLAUDE_CODE_PROJECT_DIR_NAME` has no legacy form). Caller owns it.
+    fn legacyProjectDirForCwd(self: *Store, cwd: []const u8) !?[]u8 {
+        if (paths.projectDirNameOverride() != null) return null;
+        const resolved = self.resolveWorktreeRoot(cwd);
+        defer if (resolved) |r| self.allocator.free(r);
+        const effective = resolved orelse cwd;
+        const slug = try paths.projectSlug(self.allocator, effective);
+        defer self.allocator.free(slug);
+        const legacy = try paths.legacyProjectSlug(self.allocator, effective);
+        defer self.allocator.free(legacy);
+        if (std.mem.eql(u8, slug, legacy)) return null;
+        return try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects", legacy });
+    }
+
+    /// OPS-14: fold the sessions of THIS project that an older build wrote to
+    /// the shared legacy bucket into `entries` (which this takes ownership
+    /// of). The legacy bucket may also hold another project's sessions --
+    /// that collision is the bug -- so an entry is accepted only when its
+    /// recorded working directory (`.origin`) maps to `project_dir`. One with
+    /// no recorded origin cannot be attributed and is left out.
+    fn withLegacyBucketEntries(self: *Store, project_dir: []const u8, entries: []SessionEntry) ![]SessionEntry {
+        const legacy_dir = (self.legacyProjectDirForCwd(self.active_cwd) catch null) orelse return entries;
+        defer self.allocator.free(legacy_dir);
+        const legacy_entries = self.listDir(legacy_dir) catch return entries;
+        defer self.allocator.free(legacy_entries);
+
+        var out = std.array_list.Managed(SessionEntry).init(self.allocator);
+        defer out.deinit();
+        errdefer for (out.items) |e| self.freeEntry(e);
+        out.appendSlice(entries) catch {
+            self.freeSessionEntries(legacy_entries[0..legacy_entries.len]);
+            return entries;
+        };
+        self.allocator.free(entries);
+        for (legacy_entries) |entry| {
+            const keep = blk: {
+                const origin = entry.origin_cwd orelse break :blk false;
+                for (out.items) |existing| {
+                    if (std.mem.eql(u8, existing.id, entry.id)) break :blk false;
+                }
+                if (std.mem.eql(u8, origin, self.active_cwd)) break :blk true;
+                const origin_dir = self.projectDirForCwd(origin) catch break :blk false;
+                defer self.allocator.free(origin_dir);
+                break :blk std.mem.eql(u8, origin_dir, project_dir);
+            };
+            if (keep) {
+                out.append(entry) catch {
+                    self.freeEntry(entry);
+                    continue;
+                };
+            } else {
+                self.freeEntry(entry);
+            }
+        }
+        std.mem.sort(SessionEntry, out.items, {}, lessRecentFirst);
+        return out.toOwnedSlice();
+    }
+
+    fn freeEntry(self: *Store, entry: SessionEntry) void {
+        self.allocator.free(entry.id);
+        if (entry.label) |label| self.allocator.free(label);
+        if (entry.origin_cwd) |origin| self.allocator.free(origin);
+        if (entry.tags.len > 0) self.freeTags(entry.tags);
     }
 
     /// sessions-storage-missed-202: resolve `cwd` to its git worktree's
@@ -4947,6 +5015,91 @@ test "CLAUDE_CODE_PROJECT_DIR_NAME names the transcript's project directory" {
     const expected_fallback = try std.fs.path.join(testing.allocator, &.{ root, "projects", slug });
     defer testing.allocator.free(expected_fallback);
     try testing.expectEqualStrings(expected_fallback, fallback);
+}
+
+test "OPS-14: non-ASCII projects no longer share a bucket, and old sessions stay with their own project" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    // проект / данные: every byte of both names maps to '-', so they used to
+    // share `projects/<...>-------------` and `--continue` in one resumed the
+    // other's conversation.
+    const cwd_a = try std.fs.path.join(testing.allocator, &.{ root, "\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb5\xd0\xba\xd1\x82" });
+    defer testing.allocator.free(cwd_a);
+    const cwd_b = try std.fs.path.join(testing.allocator, &.{ root, "\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xbd\xd1\x8b\xd0\xb5" });
+    defer testing.allocator.free(cwd_b);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    // What an older build left behind: one shared bucket holding both
+    // projects' sessions (and one with no recorded origin).
+    const legacy_slug = try paths.legacyProjectSlug(testing.allocator, cwd_a);
+    defer testing.allocator.free(legacy_slug);
+    const legacy_rel = try std.fs.path.join(testing.allocator, &.{ "projects", legacy_slug });
+    defer testing.allocator.free(legacy_rel);
+    try tmp.dir.createDirPath(rt.io, legacy_rel);
+    const seeds = [_][2][]const u8{ .{ "old-a", cwd_a }, .{ "old-b", cwd_b }, .{ "old-x", "" } };
+    for (seeds) |seed| {
+        const jsonl = try std.fmt.allocPrint(testing.allocator, "{s}/{s}.jsonl", .{ legacy_rel, seed[0] });
+        defer testing.allocator.free(jsonl);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = jsonl, .data = "{}\n" });
+        if (seed[1].len == 0) continue;
+        const origin = try std.fmt.allocPrint(testing.allocator, "{s}/{s}.origin", .{ legacy_rel, seed[0] });
+        defer testing.allocator.free(origin);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = origin, .data = seed[1] });
+    }
+
+    store.active_cwd = cwd_a;
+    try store.appendTurn("sess-a", .user, "confidential prompt in project A", "");
+
+    const dir_a = try store.projectDirForCwd(cwd_a);
+    defer testing.allocator.free(dir_a);
+    const dir_b = try store.projectDirForCwd(cwd_b);
+    defer testing.allocator.free(dir_b);
+    try testing.expect(!std.mem.eql(u8, dir_a, dir_b));
+
+    // From B: only B's own old session. Nothing of A's, old or new.
+    store.active_cwd = cwd_b;
+    {
+        const entries = try store.listForActiveProject();
+        defer store.freeSessionEntries(entries);
+        try testing.expectEqual(@as(usize, 1), entries.len);
+        try testing.expectEqualStrings("old-b", entries[0].id);
+    }
+    try testing.expectEqualStrings("old-b", (try session_cmds_continueTarget(&store)).?);
+
+    // From A: the new session and A's old one, still found.
+    store.active_cwd = cwd_a;
+    {
+        const entries = try store.listForActiveProject();
+        defer store.freeSessionEntries(entries);
+        try testing.expectEqual(@as(usize, 2), entries.len);
+        var saw_new = false;
+        var saw_old = false;
+        for (entries) |e| {
+            if (std.mem.eql(u8, e.id, "sess-a")) saw_new = true;
+            if (std.mem.eql(u8, e.id, "old-a")) saw_old = true;
+        }
+        try testing.expect(saw_new and saw_old);
+    }
+}
+
+var continue_target_buf: [64]u8 = undefined;
+
+/// What `--continue` picks: the most recent entry of `listForActiveProject`
+/// (`session_cmds.resolveContinueTarget`), without importing the command layer.
+fn session_cmds_continueTarget(store: *Store) !?[]const u8 {
+    const entries = try store.listForActiveProject();
+    defer store.freeSessionEntries(entries);
+    if (entries.len == 0) return null;
+    const n = @min(entries[0].id.len, continue_target_buf.len);
+    @memcpy(continue_target_buf[0..n], entries[0].id[0..n]);
+    return continue_target_buf[0..n];
 }
 
 test "two different cwds shard into two distinct project directories" {
