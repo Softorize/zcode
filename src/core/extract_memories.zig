@@ -15,6 +15,9 @@
 //!   runExtraction throttle          (:377-386) -> ExtractState.throttleAllows
 //!   extractWrittenPaths             (:251-269) -> extractWrittenPaths
 //! and the prompt builder from prompts.ts buildExtractAutoOnlyPrompt (:50-94).
+//! The prompt builder's own wording was replaced on 2026-12-24 with original
+//! zcode text written from a functional description (see the comment on
+//! buildExtractAutoOnlyPrompt and PROVENANCE.md); the rest is still that port.
 //!
 //! Synchronous v1: like maybeRunDream, the fork runs inline at turn end (the
 //! reference runs it in the background and drains at shutdown). Async/coalesced
@@ -229,10 +232,16 @@ fn pathWithin(base: []const u8, path: []const u8) bool {
     return false;
 }
 
-/// Build the extraction prompt for auto-only memory. Ports
-/// buildExtractAutoOnlyPrompt + the shared opener (prompts.ts:29-94). Reuses
-/// the exact taxonomy text constants the system prompt teaches so the forked
-/// write path produces parity-shaped files. `new_message_count` is the count of
+/// Build the extraction prompt for auto-only memory. Reuses the exact taxonomy
+/// text constants the system prompt teaches so the forked write path produces
+/// parity-shaped files.
+///
+/// Provenance: originally ported from Claude Code buildExtractAutoOnlyPrompt +
+/// the shared opener (prompts.ts:29-94). The text written here was replaced on
+/// 2026-12-24 with original zcode text written from a functional description of
+/// the passage; see PROVENANCE.md. The `- [Title](file.md) - one-line hook`
+/// index-line format, the ~150 character limit and the shared memory_prompt
+/// constants it embeds are unchanged. `new_message_count` is the count of
 /// recent model-visible turns the fork should analyze; `existing_memories` is
 /// the pre-scanned manifest (may be empty); `memory_dir` is the resolved
 /// auto-memory directory. Caller owns the returned slice.
@@ -250,28 +259,28 @@ pub fn buildExtractAutoOnlyPrompt(
     defer out.deinit();
     const w = out.writer();
 
-    // --- opener (prompts.ts:29-44) ---
+    // --- opener ---
     try w.print(
-        "You are now acting as the memory extraction subagent. Analyze the most recent ~{d} messages above and use them to update your persistent memory systems.\n" ++
+        "Your role now: the memory extraction subagent. Read through the ~{d} newest messages above and record in persistent memory whatever from them is worth keeping.\n" ++
             "\n" ++
-            "Available tools: Read, Grep, Glob, read-only Bash (ls/find/cat/stat/wc/head/tail and similar), and Edit/Write for paths inside the memory directory only. Bash rm is not permitted. All other tools - MCP, Agent, write-capable Bash, etc - will be denied.\n" ++
+            "Tools you may use: Read, Grep and Glob; Bash for read-only commands such as ls, find, cat, stat, wc, head and tail; and Edit or Write, but only on paths inside the memory directory. Bash rm is refused, and so is everything else, including MCP tools, Agent and any Bash command that writes.\n" ++
             "\n" ++
-            "You have a limited turn budget. Edit requires a prior Read of the same file, so the efficient strategy is: turn 1 - issue all Read calls in parallel for every file you might update; turn 2 - issue all Write/Edit calls in parallel. Do not interleave reads and writes across multiple turns.\n" ++
+            "You get only a few turns. Edit needs an earlier Read of the same file, so use two turns: first every Read you might need, all in parallel; then every Write and Edit, all in parallel. Do not alternate between reading and writing.\n" ++
             "\n" ++
-            "You MUST only use content from the last ~{d} messages to update your persistent memories. Do not waste any turns attempting to investigate or verify that content further - no grepping source files, no reading code to confirm a pattern exists, no git commands.",
+            "Draw only on those last ~{d} messages. Spend no turns checking or researching what they say: no searching source files, no reading code to confirm a pattern, no git.",
         .{ new_message_count, new_message_count },
     );
 
-    // Existing-memory manifest (opener's `manifest` branch, prompts.ts:30-33).
+    // Existing-memory manifest.
     if (existing_memories.len > 0) {
         try w.print(
-            "\n\n## Existing memory files\n\n{s}\n\nCheck this list before writing - update an existing file rather than creating a duplicate.",
+            "\n\n## Memory files that already exist\n\n{s}\n\nLook here before you write anything. When a file already covers the topic, update it instead of adding a second one.",
             .{existing_memories},
         );
     }
 
     try w.writeAll(
-        "\n\nIf the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry.\n\n",
+        "\n\nWhen the user says outright to remember something, save it right away under the type that suits it best. When they ask you to forget something, find the entry and delete it.\n\n",
     );
 
     // --- four-type taxonomy + what-not-to-save (reused from memory_prompt) ---
@@ -279,22 +288,22 @@ pub fn buildExtractAutoOnlyPrompt(
     try w.writeAll(memory_prompt.WHAT_NOT_TO_SAVE_SECTION);
     try w.writeAll("\n");
 
-    // --- two-step save protocol (prompts.ts howToSave, skipIndex=false) ---
+    // --- two-step save protocol ---
     try w.print(
-        "## How to save memories\n" ++
+        "## Writing a memory\n" ++
             "\n" ++
-            "Saving a memory is a two-step process:\n" ++
+            "Every memory takes two writes.\n" ++
             "\n" ++
-            "**Step 1** - write the memory to its own file (e.g., `user_role.md`, `feedback_testing.md`) using this frontmatter format:\n" ++
+            "**First**, give the memory a file of its own (for example `user_role.md` or `feedback_testing.md`) that starts with this frontmatter:\n" ++
             "\n" ++
             memory_prompt.MEMORY_FRONTMATTER_EXAMPLE ++ "\n" ++
             "\n" ++
-            "**Step 2** - add a pointer to that file in `" ++ memory_prompt.ENTRYPOINT_NAME ++ "`. `" ++ memory_prompt.ENTRYPOINT_NAME ++ "` is an index, not a memory - each entry should be one line, under ~150 characters: `- [Title](file.md) - one-line hook`. It has no frontmatter. Never write memory content directly into `" ++ memory_prompt.ENTRYPOINT_NAME ++ "`.\n" ++
+            "**Second**, point to that file from `" ++ memory_prompt.ENTRYPOINT_NAME ++ "`, which is only an index. Each entry is a single line under ~150 characters, shaped `- [Title](file.md) - one-line hook`. The index has no frontmatter, and memory content never goes in it directly.\n" ++
             "\n" ++
-            "- `" ++ memory_prompt.ENTRYPOINT_NAME ++ "` is always loaded into your system prompt - lines after {d} will be truncated, so keep the index concise\n" ++
-            "- Organize memory semantically by topic, not chronologically\n" ++
-            "- Update or remove memories that turn out to be wrong or outdated\n" ++
-            "- Do not write duplicate memories. First check if there is an existing memory you can update before writing a new one.\n",
+            "- `" ++ memory_prompt.ENTRYPOINT_NAME ++ "` is loaded into your system prompt every session and cut off after {d} lines, so keep it short.\n" ++
+            "- Group memories by subject, not by date.\n" ++
+            "- Fix or delete a memory once it proves wrong or stale.\n" ++
+            "- Never save the same thing twice. Check for a memory you can update before you create one.\n",
         .{memory_prompt.MAX_ENTRYPOINT_LINES},
     );
 
@@ -442,20 +451,23 @@ test "buildExtractAutoOnlyPrompt substitutes count and contains the taxonomy" {
     defer a.free(prompt);
 
     // Message-count substitution (appears twice in the opener).
-    try testing.expect(std.mem.indexOf(u8, prompt, "most recent ~8 messages") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "~8 newest messages") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "last ~8 messages") != null);
-    // The "only use content from the last" constraint.
-    try testing.expect(std.mem.indexOf(u8, prompt, "only use content from the last") != null);
-    // Four reference type names.
-    try testing.expect(std.mem.indexOf(u8, prompt, "<name>user</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "<name>feedback</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "<name>project</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "<name>reference</name>") != null);
+    // The "use only those messages, verify nothing" constraint.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Draw only on those last ~8 messages") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "no git") != null);
+    // The read-then-write two-turn strategy and the tool limits.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Edit needs an earlier Read") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Bash rm is refused") != null);
+    // The shared four-type taxonomy and what-not-to-save sections are embedded.
+    try testing.expect(std.mem.indexOf(u8, prompt, memory_prompt.TYPES_SECTION_INDIVIDUAL) != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, memory_prompt.WHAT_NOT_TO_SAVE_SECTION) != null);
     // The pre-injected manifest.
-    try testing.expect(std.mem.indexOf(u8, prompt, "## Existing memory files") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "## Memory files that already exist") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "foo.md") != null);
-    // Two-step save protocol.
-    try testing.expect(std.mem.indexOf(u8, prompt, "Saving a memory is a two-step process") != null);
+    // Two-step save protocol, with the index-line format the index relies on.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Every memory takes two writes.") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "`- [Title](file.md) - one-line hook`") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "MEMORY.md") != null);
 }
 
@@ -463,7 +475,7 @@ test "buildExtractAutoOnlyPrompt omits the manifest section when empty" {
     const a = testing.allocator;
     const prompt = try buildExtractAutoOnlyPrompt(a, 3, "", "/home/u/.zcode/memory");
     defer a.free(prompt);
-    try testing.expect(std.mem.indexOf(u8, prompt, "## Existing memory files") == null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "## Memory files that already exist") == null);
 }
 
 test "extraction prompt contains no em or en dashes" {

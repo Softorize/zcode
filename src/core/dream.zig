@@ -392,40 +392,47 @@ fn pidAlive(pid: i32) bool {
 }
 
 /// Build the dream consolidation prompt for the subagent.
+///
+/// Provenance: the prompt carried no port note, but its four-phase layout
+/// followed Claude Code's auto-dream consolidation prompt, which this module's
+/// gating mirrors (services/autoDream). On 2026-12-24 it was replaced with
+/// original zcode text written from a functional description of the passage;
+/// see PROVENANCE.md. The memory directory, the 200-line index limit and the
+/// four category names are unchanged.
 pub fn buildDreamPrompt(allocator: std.mem.Allocator) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
 
     try out.writer().writeAll(
-        "You are the memory consolidation agent. Your job is to organize and clean up " ++
-            "the persistent memory files in ~/.zcode/memory/ so they remain useful for future sessions.\n\n" ++
-            "Follow this 4-phase process:\n\n" ++
-            "## Phase 1: Orient\n" ++
-            "- List the memory directory (ls ~/.zcode/memory/)\n" ++
-            "- Read the MEMORY.md index if it exists\n" ++
-            "- Skim existing topic files to understand current state\n\n" ++
-            "## Phase 2: Analyze\n" ++
-            "- Identify duplicate or overlapping memories\n" ++
-            "- Find memories with relative dates (\"yesterday\", \"last week\") and convert to absolute\n" ++
-            "- Spot contradictions between memories\n" ++
-            "- Note stale memories that may no longer be accurate\n\n" ++
-            "## Phase 3: Consolidate\n" ++
-            "- Merge duplicate memories into single coherent files\n" ++
-            "- Update memories with absolute dates\n" ++
-            "- Delete memories that are clearly outdated or contradicted\n" ++
-            "- Keep the most useful, actionable information\n" ++
-            "- Each memory file should have YAML frontmatter (name, category) and clear content\n\n" ++
-            "## Phase 4: Prune Index\n" ++
-            "- Update MEMORY.md to have one line per memory file\n" ++
+        "Your task is housekeeping for the persistent memory in ~/.zcode/memory/. " ++
+            "Tidy those files so that later sessions can still rely on them.\n\n" ++
+            "Work in four passes.\n\n" ++
+            "## 1. Take stock\n" ++
+            "- Run ls ~/.zcode/memory/ to see what is there\n" ++
+            "- Read the MEMORY.md index, if there is one\n" ++
+            "- Skim the topic files to learn what they currently say\n\n" ++
+            "## 2. Find the problems\n" ++
+            "- Memories that repeat or overlap each other\n" ++
+            "- Relative dates such as \"yesterday\" or \"last week\" that need to become real dates\n" ++
+            "- Memories that contradict each other\n" ++
+            "- Memories that have probably gone stale\n\n" ++
+            "## 3. Fix them\n" ++
+            "- Fold duplicates into one clear file\n" ++
+            "- Replace relative dates with absolute ones\n" ++
+            "- Delete memories that are plainly out of date or contradicted\n" ++
+            "- Keep the information that is useful and actionable\n" ++
+            "- Give every memory file YAML frontmatter (name, category) and a clear body\n\n" ++
+            "## 4. Trim the index\n" ++
+            "- MEMORY.md gets exactly one line per memory file\n" ++
             "- Keep MEMORY.md under 200 lines\n" ++
-            "- Remove pointers to deleted files\n" ++
-            "- Shorten verbose entries\n\n" ++
-            "Rules:\n" ++
-            "- Only modify files in ~/.zcode/memory/\n" ++
-            "- Do not create memories about this consolidation task itself\n" ++
-            "- Prefer fewer, higher-quality memories over many small ones\n" ++
-            "- Categories: user, feedback, project, reference\n" ++
-            "- Be conservative: when unsure, keep the memory\n",
+            "- Drop lines that point at deleted files\n" ++
+            "- Shorten entries that ramble\n\n" ++
+            "Ground rules:\n" ++
+            "- Change nothing outside ~/.zcode/memory/\n" ++
+            "- Write no memory about this housekeeping run\n" ++
+            "- A few good memories beat many thin ones\n" ++
+            "- The categories are user, feedback, project, reference\n" ++
+            "- If you are not sure whether to drop a memory, keep it\n",
     );
 
     return out.toOwnedSlice();
@@ -842,4 +849,20 @@ test "stampMarkerAtPath records a timestamp near now" {
     const now = clock.nowSeconds();
     try testing.expect(now - got < 5);
     try testing.expect(now - got >= 0);
+}
+
+test "buildDreamPrompt keeps the consolidation rules" {
+    const prompt = try buildDreamPrompt(testing.allocator);
+    defer testing.allocator.free(prompt);
+    // Scope: only the memory directory is touched.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Change nothing outside ~/.zcode/memory/") != null);
+    // The index limit and the one-line-per-file shape.
+    try testing.expect(std.mem.indexOf(u8, prompt, "under 200 lines") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "one line per memory file") != null);
+    // The four category names memory files use.
+    try testing.expect(std.mem.indexOf(u8, prompt, "user, feedback, project, reference") != null);
+    // Relative dates become absolute; doubt means keep.
+    try testing.expect(std.mem.indexOf(u8, prompt, "absolute") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "keep it") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "\u{2014}") == null);
 }
