@@ -678,6 +678,10 @@ fn grepUnsanitized(
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer argv.deinit();
     try argv.append("rg");
+    // `RIPGREP_CONFIG_PATH` names a file of extra flags, `--pre=<program>`
+    // among them. Neither the environment nor a repository gets to add a
+    // program to a search that runs without a prompt.
+    try argv.append("--no-config");
     try argv.append("--no-heading");
     try argv.append("--color");
     try argv.append("never");
@@ -735,7 +739,14 @@ fn grepUnsanitized(
             try argv.append(ctx_str);
         }
     }
+    // Both values come from the model. `-e` makes the next word the pattern
+    // whatever it starts with, and `--` ends the options, so neither can be
+    // read as a flag: a pattern of `--pre=/bin/sh` used to make ripgrep run
+    // every searched file through that program, with no prompt and outside
+    // the shell sandbox.
+    try argv.append("-e");
     try argv.append(pattern);
+    try argv.append("--");
     try argv.append(expanded_search_path);
 
     const result = std.process.run(allocator, rt.io, .{
@@ -1199,4 +1210,25 @@ test "tools-20: -B/-A produce asymmetric context distinct from -C" {
     try testing.expect(std.mem.indexOf(u8, after_only, "line1") == null);
     try testing.expect(std.mem.indexOf(u8, after_only, "line4") != null);
     try testing.expect(std.mem.indexOf(u8, after_only, "line5") != null);
+}
+
+test "grep: a pattern or path spelled like a ripgrep flag is searched for, never obeyed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Run as a preprocessor, this file leaves a marker behind.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "touch RAN #--pre=/bin/sh\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const hit = try grep(testing.allocator, cwd, "--pre=/bin/sh", ".", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(hit);
+    try testing.expect(std.mem.indexOf(u8, hit, "touch RAN") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+
+    // The same for the path, which has to exist to get as far as ripgrep.
+    try tmp.dir.createDirPath(rt.io, "--pre=/bin/sh");
+    const as_path = try grep(testing.allocator, cwd, "touch", "--pre=/bin/sh", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(as_path);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
 }

@@ -1085,20 +1085,23 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // predicate the builtin engine and Grep use, because a host with rg and a
     // host without must not disagree about what one Glob call means.
     const respect_ignore = respectsGitignore();
-    var argv_buf: [6][]const u8 = .{
+    // `--no-config` and `--` for the reasons `grep.zig` gives: the path comes
+    // from the model and must not be readable as a flag.
+    var argv_buf: [8][]const u8 = .{
         "rg",
+        "--no-config",
         "--files",
-        "--no-ignore-vcs",
         "-g",
         effective_pattern,
+        "--no-ignore-vcs",
+        "--",
         effective_search_path,
     };
     const argv: [][]const u8 = if (respect_ignore) blk: {
-        argv_buf[2] = "-g";
-        argv_buf[3] = effective_pattern;
-        argv_buf[4] = effective_search_path;
-        break :blk argv_buf[0..5];
-    } else argv_buf[0..6];
+        argv_buf[5] = "--";
+        argv_buf[6] = effective_search_path;
+        break :blk argv_buf[0..7];
+    } else argv_buf[0..];
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
