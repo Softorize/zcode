@@ -45,9 +45,11 @@ pub const PathSet = struct {
 /// working directory, which is the checkout's own folder.
 pub fn homeDirAlloc(allocator: std.mem.Allocator) ![]u8 {
     const env = @import("env.zig");
-    var pw_buf: [4096]u8 = undefined;
+    // `env.getenv("HOME")` already applies the rule (absolute HOME, else the
+    // account's home from the user database), so every other HOME reader in
+    // the tree agrees with this one.
     const windows_profile: ?[]const u8 = if (builtin.target.os.tag == .windows) env.getenv("USERPROFILE") else null;
-    const chosen = chooseHomeDir(env.getenv("HOME"), windows_profile orelse passwdHomeDir(&pw_buf)) orelse {
+    const chosen = env.getenv("HOME") orelse env.chooseHomeDir(windows_profile, null) orelse {
         if (!home_unknown_reported.swap(true, .monotonic)) {
             std.log.err(
                 "HOME is not set to an absolute path and the user database has no home directory for this user. " ++
@@ -61,35 +63,6 @@ pub fn homeDirAlloc(allocator: std.mem.Allocator) ![]u8 {
 }
 
 var home_unknown_reported = std.atomic.Value(bool).init(false);
-
-/// The decision `homeDirAlloc` makes, without the lookups, so both fallbacks
-/// are testable without unsetting the test process's own HOME.
-fn chooseHomeDir(home_env: ?[]const u8, account_home: ?[]const u8) ?[]const u8 {
-    if (home_env) |h| {
-        if (h.len > 0 and std.fs.path.isAbsolute(h)) return h;
-    }
-    if (account_home) |h| {
-        if (h.len > 0 and std.fs.path.isAbsolute(h)) return h;
-    }
-    return null;
-}
-
-/// The home directory recorded in the user database for the real uid, or
-/// null when the platform has no such database or the lookup fails. Uses the
-/// reentrant call because the daemon resolves paths from worker threads.
-fn passwdHomeDir(buf: []u8) ?[]const u8 {
-    const has_passwd = switch (builtin.target.os.tag) {
-        .macos, .linux, .freebsd, .openbsd, .netbsd, .dragonfly => true,
-        else => false,
-    };
-    if (comptime !has_passwd) return null;
-    var entry: std.c.passwd = undefined;
-    var result: ?*std.c.passwd = null;
-    if (std.c.getpwuid_r(std.c.getuid(), &entry, buf.ptr, buf.len, &result) != 0) return null;
-    const found = result orelse return null;
-    const dir = found.dir orelse return null;
-    return std.mem.span(dir);
-}
 
 pub fn resolve(allocator: std.mem.Allocator) !PathSet {
     const home = try homeDirAlloc(allocator);
@@ -123,6 +96,10 @@ pub fn resolve(allocator: std.mem.Allocator) !PathSet {
         break :blk try allocator.dupe(u8, legacy_home);
     };
     errdefer allocator.free(zcode_home);
+    // Both inputs are absolute by construction (see `env.normalizeDirVar`);
+    // refuse anything else rather than resolve a relative home against the
+    // working directory, which is the checkout.
+    if (!std.fs.path.isAbsolute(zcode_home)) return error.HomeDirectoryUnknown;
     const user_config_path = try std.fs.path.join(allocator, &.{ zcode_home, "config.toml" });
     errdefer allocator.free(user_config_path);
     const policy_path = try std.fs.path.join(allocator, &.{ zcode_home, "policy", "policy.toml" });
@@ -431,14 +408,54 @@ test "a missing HOME falls back to the account's home, never to a shared directo
     // was started with an empty environment) kept its bearer token, audit HMAC
     // key, sessions and config in a world-shared `/tmp/.zcode`. An empty or
     // relative HOME joined to a `.zcode` next to the working directory.
-    try testing.expectEqualStrings("/home/a", chooseHomeDir("/home/a", "/home/b").?);
-    try testing.expectEqualStrings("/home/b", chooseHomeDir(null, "/home/b").?);
-    try testing.expectEqualStrings("/home/b", chooseHomeDir("", "/home/b").?);
-    try testing.expectEqualStrings("/home/b", chooseHomeDir("relative/home", "/home/b").?);
+    const choose = @import("env.zig").chooseHomeDir;
+    try testing.expectEqualStrings("/home/a", choose("/home/a", "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose(null, "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose("", "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose("relative/home", "/home/b").?);
     // Neither source has an answer: no directory at all, so callers stop.
-    try testing.expect(chooseHomeDir(null, null) == null);
-    try testing.expect(chooseHomeDir("", "") == null);
-    try testing.expect(chooseHomeDir(null, "not/absolute") == null);
+    try testing.expect(choose(null, null) == null);
+    try testing.expect(choose("", "") == null);
+    try testing.expect(choose(null, "not/absolute") == null);
+}
+
+test "an empty or relative HOME or XDG_CONFIG_HOME never puts the zcode home in the checkout" {
+    // OPS-09: HOME="" joined to the relative `.zcode`, so a run wrote its
+    // keychain seed, session key, audit HMAC key and transcripts into the
+    // current repo. A relative XDG_CONFIG_HOME did the same.
+    const alloc = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "", ".", "relative/home", "./x" }) |bad| {
+        try env_mod.setOverride("HOME", bad);
+        if (env_mod.getenv("HOME")) |home| {
+            try testing.expect(std.fs.path.isAbsolute(home));
+            try testing.expectEqualStrings(env_mod.accountHomeDir().?, home);
+        }
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    for ([_][]const u8{ "", "rel/config", "." }) |bad| {
+        try env_mod.setOverride("XDG_CONFIG_HOME", bad);
+        try testing.expect(env_mod.getenv("XDG_CONFIG_HOME") == null);
+        var set = try resolve(alloc);
+        defer set.deinit(alloc);
+        try testing.expect(std.fs.path.isAbsolute(set.zcode_home));
+        try testing.expect(std.mem.startsWith(u8, set.zcode_home, home));
+        try testing.expect(std.fs.path.isAbsolute(set.sessions_dir));
+    }
+    // An absolute XDG_CONFIG_HOME still relocates a fresh install.
+    const xdg = try std.fs.path.join(alloc, &.{ home, "xdg" });
+    defer alloc.free(xdg);
+    try env_mod.setOverride("XDG_CONFIG_HOME", xdg);
+    var set = try resolve(alloc);
+    defer set.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, set.zcode_home, xdg));
 }
 
 test "homeDirAlloc uses the user database when HOME is empty" {
@@ -447,8 +464,7 @@ test "homeDirAlloc uses the user database when HOME is empty" {
     const env_mod = @import("env.zig");
     defer env_mod.clearOverrides();
 
-    var pw_buf: [4096]u8 = undefined;
-    const account_home = passwdHomeDir(&pw_buf) orelse return error.SkipZigTest;
+    const account_home = env_mod.accountHomeDir() orelse return error.SkipZigTest;
 
     // An override shadows the real HOME for every getenv caller; empty is the
     // closest a test can get to unset without touching the process env.
