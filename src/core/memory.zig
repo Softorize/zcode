@@ -150,8 +150,11 @@ fn loadFromDir(
             allocator.free(entry.path);
         }
         // parseMemoryFile leaves entry.path as an empty dupe; replace it with the real path.
+        // Dupe first, then swap: `free` followed by a failing `try dupe` left
+        // the errdefer above to free the old path a second time.
+        const real_path = try allocator.dupe(u8, full_path);
         allocator.free(entry.path);
-        entry.path = try allocator.dupe(u8, full_path);
+        entry.path = real_path;
         entry.scope = scope;
         // Capture the file mtime so rendering can add a freshness
         // caveat for stale entries. A stat failure leaves mtime at

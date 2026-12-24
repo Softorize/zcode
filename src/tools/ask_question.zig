@@ -133,7 +133,7 @@ pub fn parseQuestions(allocator: std.mem.Allocator, args: []const u8) ParseError
     const trimmed = std.mem.trim(u8, args, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return error.NoQuestions;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.NoQuestions;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.NoQuestions;
     defer parsed.deinit();
     if (parsed.value != .object) return error.NoQuestions;
     const root = parsed.value.object;
@@ -314,7 +314,7 @@ fn appendLabelsFromRawString(allocator: std.mem.Allocator, out: *std.array_list.
     if (trimmed.len == 0) return;
 
     if (trimmed[0] == '[') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
             return appendLabelsFromDelimited(allocator, out, trimmed);
         };
         defer parsed.deinit();

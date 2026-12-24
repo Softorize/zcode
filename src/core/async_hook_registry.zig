@@ -155,7 +155,7 @@ pub const Registry = struct {
         const cmd_copy = try allocator.dupe(u8, command);
         errdefer allocator.free(cmd_copy);
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         const id = self.next_id;
@@ -184,7 +184,7 @@ pub const Registry = struct {
 
     /// Number of hooks still in flight (test/observability aid).
     pub fn count(self: *Registry) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.pending.items.len;
     }
@@ -216,7 +216,7 @@ pub const Registry = struct {
         // stderr at exit. The session is over and `collect(.., true)` drained
         // everything, so hand the store back here; `clear` is the only other
         // path that does, and it is the hard-reset one.
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.pending.clearAndFree(allocator);
         return responses;
@@ -226,7 +226,7 @@ pub const Registry = struct {
     /// output. Used on a hard reset; CLAUDE.md: `kill` reaps internally, so do
     /// NOT `wait()` after.
     pub fn clear(self: *Registry, allocator: std.mem.Allocator) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         for (self.pending.items) |*p| {
             if (p.child.stdin) |f| {
@@ -286,7 +286,7 @@ pub const Registry = struct {
     }
 
     fn collect(self: *Registry, allocator: std.mem.Allocator, block_until_done: bool) ![]AsyncResponse {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         var out: std.ArrayList(AsyncResponse) = .empty;
@@ -791,6 +791,22 @@ pub fn killTrackedGroups() void {
     }
 }
 
+/// Copy every tracked async hook's process group into `out` without clearing
+/// the mirror, and return how many were written. Atomic loads only; see
+/// `core/exit_children.zig` for why the exit paths need it before
+/// `killTrackedGroups` empties the table.
+pub fn snapshotGroups(out: []i32) usize {
+    var n: usize = 0;
+    for (&tracked_groups) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0 and n < out.len) {
+            out[n] = pid;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// How many async hooks the emergency sweep can currently reach. Observability
 /// for the tests; the registry's own `count` is the authority on what is
 /// pending.
@@ -885,6 +901,10 @@ test "finalizeAll enforces timeout_ns on a hook that never exits" {
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     // A 200 ms budget stands in for the real per-hook timeout.
     _ = try reg.register(alloc, child, .post_tool_use, true, "sleep", 200 * std.time.ns_per_ms, null, null);
@@ -921,6 +941,10 @@ test "checkResponses does not block on a running but silent hook" {
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     _ = try reg.register(alloc, child, .post_tool_use, false, "sleep", 60 * std.time.ns_per_s, null, null);
     child = undefined;
@@ -969,6 +993,10 @@ test "checkResponses does not block on a hook that ran away and then went silent
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, as the production spawn in hooks.zig asks
+        // for: without it the registry's group kill misses, only `sh` dies,
+        // and the `sleep 600` it forked outlived the test binary.
+        .pgid = 0,
     });
     // A 20 s budget stands in for the 600 s default: long enough that burning
     // it is unmistakable, short enough that a regression fails rather than

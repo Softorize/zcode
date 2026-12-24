@@ -103,7 +103,9 @@ pub fn extractHints(
     }
 
     var stripped = std_io.StringBuilder.init(allocator);
-    errdefer stripped.deinit();
+    // `defer`: it is never returned. An errdefer plus the explicit deinit
+    // below deinit-ed it twice when the final toOwnedSlice failed.
+    defer stripped.deinit();
 
     var cursor: usize = 0;
     while (cursor < output.len) {
@@ -119,7 +121,11 @@ pub fn extractHints(
             // protocol chatter. Matches the reference's regex replace
             // behaviour at claudeCodeHints.ts:84-108.
             if (parseHintLine(allocator, line, src_tok)) |maybe_hint| {
-                if (maybe_hint) |hint| try hints.append(hint);
+                if (maybe_hint) |hint| hints.append(hint) catch |err| {
+                    var owned = hint;
+                    owned.deinit(allocator);
+                    return err;
+                };
             } else |err| return err;
             cursor += line_with_newline_len;
             continue;
@@ -134,7 +140,7 @@ pub fn extractHints(
     // a single blank line so the model-visible output doesn't grow
     // vertical whitespace. Matches the reference's `\n{3,}` collapse.
     const collapsed = try collapseBlankLines(allocator, stripped.items());
-    stripped.deinit();
+    errdefer allocator.free(collapsed);
 
     return ExtractResult{
         .hints = try hints.toOwnedSlice(),
@@ -401,4 +407,19 @@ test "isSupportedVersion recognises v=1" {
     try testing.expect(!isSupportedVersion(0));
     try testing.expect(!isSupportedVersion(2));
     try testing.expect(!isSupportedVersion(999));
+}
+
+fn extractHintsNoLeak(allocator: std.mem.Allocator, output: []const u8) !void {
+    // A StringBuilder reports an allocation failure as WriteFailed.
+    var r = extractHints(allocator, output, "cmd") catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    r.deinit(allocator);
+}
+
+test "OPS-17 sweep: extractHints frees exactly once whichever allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, extractHintsNoLeak, .{
+        "line one\n<claude-code-hint v=\"1\" type=\"plugin\" value=\"x@y\" />\nline two\n\n\n\nline three\n",
+    });
 }

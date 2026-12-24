@@ -101,7 +101,7 @@ pub fn arm(
     session_id: []const u8,
     history_index: usize,
 ) void {
-    armed_mutex.lock(rt.io) catch {};
+    armed_mutex.lockUncancelable(rt.io);
     defer armed_mutex.unlock(rt.io);
     if (cwd.len == 0 or cwd.len > max_cwd_bytes) {
         armed = null;
@@ -125,13 +125,13 @@ pub fn arm(
 
 /// Close a turn. Idempotent.
 pub fn disarm() void {
-    armed_mutex.lock(rt.io) catch {};
+    armed_mutex.lockUncancelable(rt.io);
     defer armed_mutex.unlock(rt.io);
     armed = null;
 }
 
 pub fn isArmed() bool {
-    armed_mutex.lock(rt.io) catch {};
+    armed_mutex.lockUncancelable(rt.io);
     defer armed_mutex.unlock(rt.io);
     return armed != null;
 }
@@ -444,7 +444,7 @@ const Claim = struct {
 /// neither consume the foreground turn's snapshot nor race another thread
 /// into a second `saveCheckpointAt` on the same store.
 fn claimTurnSnapshot() ?Claim {
-    armed_mutex.lock(rt.io) catch {};
+    armed_mutex.lockUncancelable(rt.io);
     defer armed_mutex.unlock(rt.io);
     const state = &(armed orelse return null);
     if (state.owner != std.Thread.getCurrentId()) return null;

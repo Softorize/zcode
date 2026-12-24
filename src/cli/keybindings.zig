@@ -122,7 +122,7 @@ pub fn loadKeybindings(allocator: std.mem.Allocator) Keybindings {
 
 /// Parse keybindings JSON. Returns defaults on any parse failure.
 pub fn parseKeybindings(allocator: std.mem.Allocator, bytes: []const u8) Keybindings {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
     defer parsed.deinit();
 
     if (parsed.value != .object) return .{};
@@ -858,7 +858,7 @@ pub fn loadRuntimeKeybindingsReport(allocator: std.mem.Allocator) RuntimeLoadRep
     };
     defer allocator.free(bytes);
 
-    var parsed_check = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+    var parsed_check = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
         return .{
             .keybindings = defaultRuntimeKeybindings(allocator) catch .{},
             .status = .defaults_parse_error,
@@ -891,7 +891,7 @@ pub fn parseRuntimeKeybindings(allocator: std.mem.Allocator, bytes: []const u8) 
     var out = try defaultRuntimeKeybindings(allocator);
     errdefer out.deinit(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return out;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return out;
     defer parsed.deinit();
 
     if (parsed.value != .object) return out;
@@ -950,7 +950,7 @@ pub fn collectKeybindingWarnings(allocator: std.mem.Allocator, bytes: []const u8
     // raw scan does not depend on a successful parse.
     try collectDuplicateKeyWarnings(&warnings, allocator, bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
         // A hard parse failure is reported by RuntimeLoadStatus.defaults_parse_error;
         // collecting per-binding warnings on unparseable JSON is not meaningful
         // beyond the duplicate scan above.

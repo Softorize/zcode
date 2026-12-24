@@ -1041,7 +1041,7 @@ fn buildSessionResponseBody(
 /// process cwd. Returns an owned slice.
 fn resolveWorkDir(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
     if (body.len > 0) {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch null;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{}) catch null;
         if (parsed) |*p| {
             defer p.deinit();
             if (p.value == .object) {
@@ -1061,7 +1061,7 @@ fn resolveWorkDir(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
 /// Whether the request body asks to skip permission prompts.
 fn bodySkipsPermissions(allocator: std.mem.Allocator, body: []const u8) bool {
     if (body.len == 0) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const v = parsed.value.object.get("dangerously_skip_permissions") orelse return false;
@@ -1572,7 +1572,7 @@ fn loadState(allocator: std.mem.Allocator) !?State {
     };
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return null;
 
@@ -2008,7 +2008,7 @@ test "buildSessionResponseBody contains the direct-connect contract" {
     const body = try buildSessionResponseBody(allocator, "dc-123", "/work/dir", 9123);
     defer allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     const obj = parsed.value.object;

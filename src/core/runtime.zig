@@ -22,6 +22,10 @@ const builtin = @import("builtin");
 /// the `zcode_runtime` module. See `src/core/fuzz_budget.zig`.
 pub const fuzz_budget = @import("fuzz_budget.zig");
 
+/// Depth-limited JSON parsing for every caller (`rt.json_safe.parseFromSlice`).
+/// Lives in this module so files in any directory reach it the same way.
+pub const json_safe = @import("json_safe.zig");
+
 /// Set once in main() from init.io. All shims read this.
 pub var io: std.Io = undefined;
 

@@ -515,7 +515,7 @@ fn writeApiEvent(writer: anytype, event: []const u8, method: []const u8) !void {
 }
 
 fn requestMethodName(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const method = getString(parsed.value.object, "method") orelse return null;
@@ -524,7 +524,7 @@ fn requestMethodName(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
 }
 
 fn handleRequest(allocator: std.mem.Allocator, ctx: *const RequestContext, raw: []const u8) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return encodeErrorResponse(allocator, "0", "invalid JSON request"),
     };
@@ -1018,20 +1018,20 @@ test "api auth enforces a configured token even when api_auth_required is false"
     };
     try testing.expect(settings.requiresCredential());
 
-    var missing = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var missing = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"run","params":{"prompt":"rm -rf /"}}
     , .{});
     defer missing.deinit();
     try testing.expectError(error.ApiUnauthorized, authenticateApiRequest(testing.allocator, settings, missing.value.object));
 
     // A wrong token is still rejected, and the right one still works.
-    var wrong = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var wrong = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"run","auth":{"bearer":"nope"}}
     , .{});
     defer wrong.deinit();
     try testing.expectError(error.ApiUnauthorized, authenticateApiRequest(testing.allocator, settings, wrong.value.object));
 
-    var ok = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var ok = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"run","auth":{"bearer":"secret-token"}}
     , .{});
     defer ok.deinit();
@@ -1054,7 +1054,7 @@ test "api auth enforces a half-configured OIDC setup and stays open when nothing
     };
     try testing.expect(partial_oidc.requiresCredential());
 
-    var missing = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var missing = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"status"}
     , .{});
     defer missing.deinit();
@@ -1117,13 +1117,13 @@ test "api auth accepts configured bearer token and rejects missing credentials" 
         .oidc_jwks_cache_ttl_seconds = 3600,
     };
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"status","auth":{"bearer":"secret-token"}}
     , .{});
     defer parsed.deinit();
     try testing.expect((try authenticateApiRequest(testing.allocator, settings, parsed.value.object)) == null);
 
-    var missing = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+    var missing = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator,
         \\{"id":1,"method":"status"}
     , .{});
     defer missing.deinit();
@@ -1141,7 +1141,7 @@ test "api auth derives role from HS256 OIDC token" {
     , .{token});
     defer testing.allocator.free(request);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, request, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, request, .{});
     defer parsed.deinit();
 
     const role = try authenticateApiRequest(testing.allocator, .{
@@ -1164,7 +1164,7 @@ test "api auth derives role from RS256 OIDC token" {
     , .{staticRS256Jwt()});
     defer testing.allocator.free(request);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, request, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, request, .{});
     defer parsed.deinit();
 
     const role = try authenticateApiRequest(testing.allocator, .{
@@ -1363,7 +1363,7 @@ fn responseLines(allocator: std.mem.Allocator, out: []const u8) ![]std.json.Pars
     var it = std.mem.splitScalar(u8, out, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
         // Skip `request.completed` notifications; keep replies.
         if (parsed.value.object.get("event") != null) {
             parsed.deinit();
@@ -1624,7 +1624,7 @@ test "fuzz request authentication with malformed request lines" {
             const n = smith.slice(&fuzz_buf);
             const input = fuzz_buf[0..n];
             if (requestMethodName(testing.allocator, input) catch null) |m| testing.allocator.free(m);
-            var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{}) catch return;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, input, .{}) catch return;
             defer parsed.deinit();
             if (parsed.value != .object) return;
             var settings = oidcSettings(test_hs256_secret, "");

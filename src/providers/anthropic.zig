@@ -1736,7 +1736,7 @@ test "writeRequestBody emits the real message array when wire_messages is set" {
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     const messages = parsed.value.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 3), messages.len);
@@ -1779,7 +1779,7 @@ test "bench-r12 (r2): the native tools array carries no usage_hint" {
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     const tools = parsed.value.object.get("tools").?.array.items;
     try testing.expectEqual(@as(usize, 1), tools.len);
@@ -1800,7 +1800,7 @@ test "writeRequestBody keeps the single-message shape when wire_messages is empt
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     const messages = parsed.value.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 1), messages.len);
@@ -1830,7 +1830,7 @@ test "writeRequestBody sends an image tool_result as content blocks, not base64 
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     const messages = parsed.value.object.get("messages").?.array.items;
     const result_block = messages[2].object.get("content").?.array.items[0];
@@ -1863,7 +1863,7 @@ test "writeRequestBody puts the cache breakpoint on the opening user packet" {
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, true);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     const messages = parsed.value.object.get("messages").?.array.items;
     // The opening packet is split in two, the stable head carrying the
@@ -1905,7 +1905,7 @@ test "writeRequestBody puts the resolved ttl on every breakpoint it writes" {
     // Every cache_control block carries the hour. A body where only some do
     // would create entries with different expiries over the same prefix, and
     // the shortest one decides when the cache stops being readable.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
 
     var breakpoints: usize = 0;
@@ -2873,7 +2873,7 @@ test "writeRequestBody merges CLAUDE_CODE_EXTRA_BODY into the top level" {
     // Still one well-formed object, with the built-in parameters untouched.
     try testing.expect(std.mem.endsWith(u8, buf.items(), "}"));
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":16384") != null);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    const parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 4711), parsed.value.object.get("knob").?.integer);
 }
@@ -2901,7 +2901,7 @@ test "writeRequestBody refuses an extra-body key the CLI computes" {
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    const parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("the real system prompt", parsed.value.object.get("system").?.string);
     try testing.expectEqualStrings("claude-sonnet-4-5-20250929", parsed.value.object.get("model").?.string);
@@ -2952,7 +2952,7 @@ test "spliceStreamFlag still closes a body that carries extra-body members" {
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
     try spliceStreamFlag(&buf);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    const parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
     defer parsed.deinit();
     try testing.expectEqual(true, parsed.value.object.get("stream").?.bool);
     try testing.expectEqual(@as(i64, 1), parsed.value.object.get("knob").?.integer);

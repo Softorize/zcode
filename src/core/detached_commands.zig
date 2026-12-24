@@ -313,6 +313,20 @@ fn groupHasMembers(pgid: i32) bool {
     return true;
 }
 
+/// Copy every tracked `run_in_background` group into `out` and return how
+/// many were written. Atomic loads only (`core/exit_children.zig`).
+pub fn snapshotGroups(out: []i32) usize {
+    var n: usize = 0;
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0 and n < out.len) {
+            out[n] = pid;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 fn adoptedSnapshot() [max_adopted]i32 {
     var pids: [max_adopted]i32 = @splat(0);
     for (&adopted, &pids) |*slot, *pid| pid.* = slot.load(.acquire);

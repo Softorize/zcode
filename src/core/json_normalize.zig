@@ -12,9 +12,9 @@ pub const LenientParsedJson = struct {
 };
 
 pub fn parseJsonLenient(allocator: std.mem.Allocator, candidate: []const u8) !?LenientParsedJson {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, candidate, .{}) catch {
+    const parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, candidate, .{}) catch {
         const normalized = (try normalizeJsLikeJson(allocator, candidate)) orelse return null;
-        const reparsed = std.json.parseFromSlice(std.json.Value, allocator, normalized, .{}) catch {
+        const reparsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, normalized, .{}) catch {
             allocator.free(normalized);
             return null;
         };

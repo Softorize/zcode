@@ -1,5 +1,6 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
+const state_file = @import("state_file.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
 const plugins_mod = @import("plugins.zig");
@@ -434,14 +435,21 @@ pub fn persistLocalSelection(
     const settings_path = try std.fs.path.join(allocator, &.{ dir_path, "settings.local.json" });
     defer allocator.free(settings_path);
 
-    try std.Io.Dir.cwd().createDirPath(rt.io, dir_path);
-
-    const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, ""),
-        else => return err,
+    // OPS-05: re-read and rewrite under the file's lock (`state_file.update`),
+    // so a concurrent writer's keys are not dropped by a stale copy, and a
+    // symlinked settings.local.json stays a link.
+    const Edit = struct {
+        name: []const u8,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            return try withOutputStyle(a, current orelse "", e.name);
+        }
     };
-    defer allocator.free(existing);
+    try state_file.update(allocator, settings_path, .{ .create_mode = 0o600, .max_bytes = 1024 * 1024 }, Edit{ .name = canonical_name }, Edit.modify);
+}
 
+/// `existing` (a settings.json document, possibly empty) with `outputStyle`
+/// set to `canonical_name` and every other key carried forward.
+fn withOutputStyle(allocator: std.mem.Allocator, existing: []const u8, canonical_name: []const u8) ![]u8 {
     var parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed) |*p| p.deinit();
     const body = std.mem.trim(u8, parse_helpers.stripBom(existing), " \t\r\n");
@@ -472,26 +480,7 @@ pub fn persistLocalSelection(
     defer out.deinit();
     try std.json.Stringify.value(std.json.Value{ .object = root_map }, .{ .whitespace = .indent_2 }, out.writer());
     try out.writer().writeByte('\n');
-
-    try writeFileAtomic(allocator, settings_path, out.items());
-}
-
-fn writeFileAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{
-            .truncate = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
-        });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+    return out.toOwnedSlice();
 }
 
 /// bench-r27: the whole of `/output-style <name>` that is not front-end
@@ -853,7 +842,7 @@ test "bench-r27: select records the canonical name in local settings" {
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    const parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Concise", parsed.value.object.get("outputStyle").?.string);
 }
@@ -903,7 +892,7 @@ test "bench-r27: persistLocalSelection keeps every other settings key, deny rule
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    const parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
 

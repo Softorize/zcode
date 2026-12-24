@@ -60,7 +60,7 @@ pub const Registry = struct {
         const task_copy = try allocator.dupe(u8, task_id);
         errdefer allocator.free(task_copy);
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         if (self.names.getEntry(name)) |entry| {
@@ -79,14 +79,14 @@ pub const Registry = struct {
     /// The returned slice is borrowed from the registry; copy it before any
     /// concurrent re-register if the caller needs to hold it past the lock.
     pub fn lookup(self: *Registry, name: []const u8) ?[]const u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.names.get(name);
     }
 
     /// True if `name` has at least one queued message awaiting delivery.
     pub fn hasPending(self: *Registry, name: []const u8) bool {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.queues.get(name)) |q| return q.items.len > 0;
         return false;
@@ -100,7 +100,7 @@ pub const Registry = struct {
         const text_copy = try allocator.dupe(u8, text);
         errdefer allocator.free(text_copy);
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         if (self.queues.getEntry(name)) |entry| {
@@ -121,7 +121,7 @@ pub const Registry = struct {
     /// the caller frees each `text` and the slice via `freePending`. Returns an
     /// empty slice when there is nothing queued.
     pub fn drainPending(self: *Registry, allocator: std.mem.Allocator, name: []const u8) ![][]u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         const entry = self.queues.getEntry(name) orelse return allocator.alloc([]u8, 0);
@@ -146,7 +146,7 @@ pub const Registry = struct {
 
     /// Number of registered names (observability/test aid).
     pub fn nameCount(self: *Registry) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.names.count();
     }
@@ -154,7 +154,7 @@ pub const Registry = struct {
     /// Free every owned key/value and queued message. Must run after all
     /// threads touching the registry have joined.
     pub fn deinit(self: *Registry, allocator: std.mem.Allocator) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         // No unlock: the registry is being torn down.
 
         var nit = self.names.iterator();

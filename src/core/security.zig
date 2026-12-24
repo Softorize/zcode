@@ -22,7 +22,7 @@ fn parseRegistryJson(
     path: []const u8,
     cmd_label: []const u8,
 ) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    return rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             std_io.stderrWriter().print(
                 "error: {s}: registry file is not valid JSON ({s}): {s}\n  - Fix or delete the file; a new empty registry will be created on the next write.\n",

@@ -728,7 +728,7 @@ pub fn parseServerToolTimeout(value: ?std.json.Value) ?u32 {
     const v = value orelse return null;
     const ms: i128 = switch (v) {
         .integer => |n| n,
-        .float => |f| if (std.math.isFinite(f)) @as(i128, @intFromFloat(f)) else return null,
+        .float => |f| if (std.math.isFinite(f)) std.math.lossyCast(i128, f) else return null,
         .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
         else => return null,
     };
@@ -914,7 +914,7 @@ pub fn parseMcpJsonWithLookup(
     var acc = Accum.init(allocator);
     errdefer acc.deinitFree(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             try acc.addError(
                 allocator,
@@ -1173,7 +1173,7 @@ pub fn loadClaudeDotJsonLocalScope(allocator: std.mem.Allocator, cwd: []const u8
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
         return .{ .servers = &.{}, .errors = &.{} };
     };
     defer parsed.deinit();
@@ -1612,7 +1612,7 @@ pub fn importLegacyRegistry(
     var acc = Accum.init(allocator);
     errdefer acc.deinitFree(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             try acc.addError(allocator, scope, null, .fatal, "legacy registry is not valid JSON ({s})", .{@errorName(err)});
             return acc.finish();
@@ -2643,4 +2643,9 @@ test "renderValidationErrors: severity + scope prefixed, server name when presen
     // Warning line without a server name.
     try testing.expect(std.mem.indexOf(u8, out, "warning: mcp:") != null);
     try testing.expect(std.mem.indexOf(u8, out, "[user] config root is not a JSON object") != null);
+}
+
+test "a .mcp.json timeout of 1e300 clamps instead of panicking" {
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseServerToolTimeout(.{ .float = 1e300 }));
+    try std.testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .float = -1e300 }));
 }

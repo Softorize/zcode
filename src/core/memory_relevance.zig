@@ -202,7 +202,7 @@ fn parseSelection(
     // the buffer and let the parser reject it.
     const json_text = extractFirstJsonObject(response[json_start..]) orelse response[json_start..];
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
         return allocator.alloc([]u8, 0);
     };
     defer parsed.deinit();

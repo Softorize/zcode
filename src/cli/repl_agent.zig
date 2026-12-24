@@ -76,7 +76,7 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
         return;
     }
     const stdout_handle = std.Io.File.stdout().handle;
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     // Text after this block is a reply of its own.
     state.inline_streamed_text = false;
@@ -157,7 +157,7 @@ pub fn inlineCols() usize {
 /// written whole, and the reply's block ends.
 pub fn finishInlineStream(state: *SpinnerState) void {
     if (state.use_fullscreen) return;
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     const open = state.inline_stream_open or state.stream_buf_len > 0;
     if (state.stream_buf_len > 0) {
@@ -176,7 +176,7 @@ pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
     const state: *SpinnerState = @ptrCast(@alignCast(ctx));
     if (chunk.len == 0) return;
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     if (!state.streaming_active) {
         state.streaming_active = true;
     }
@@ -188,7 +188,7 @@ pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
         // Acquire write_mutex for the entire filter+buffer operation. This
         // protects stream_filter (mutated by filterStreamChunk), the stream
         // buffers and stream_md_state from any concurrent flush or reset.
-        state.write_mutex.lock(rt.io) catch {};
+        state.write_mutex.lockUncancelable(rt.io);
         defer state.write_mutex.unlock(rt.io);
 
         // Filter out raw JSON model output, only show assistant text
@@ -442,12 +442,12 @@ pub fn replEndStream(ctx: *anyopaque) void {
         // first such block since the last tool block starts. If no tool call
         // follows, the turn's final answer is appended as its own block and
         // this copy is dropped (see `stream_persist_mark`).
-        state.write_mutex.lock(rt.io) catch {};
+        state.write_mutex.lockUncancelable(rt.io);
         const repaint = state.stream_dirty;
         finishLiveStreamBlockLocked(state);
         state.write_mutex.unlock(rt.io);
 
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         state.streaming_active = false;
         state.mutex.unlock(rt.io);
 
@@ -458,7 +458,7 @@ pub fn replEndStream(ctx: *anyopaque) void {
     }
 
     // Inline: flush ALL remaining content including the incomplete line.
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     flushStreamImpl(state, true);
     state.stream_transcript_len = 0;
     state.inline_stream_open = false;
@@ -466,7 +466,7 @@ pub fn replEndStream(ctx: *anyopaque) void {
     state.stream_reply_state = .{};
     state.write_mutex.unlock(rt.io);
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const was_streaming = state.streaming_active;
     state.streaming_active = false;
     state.mutex.unlock(rt.io);
@@ -538,7 +538,7 @@ pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, tool_det
     in_place: {
         const t = state.transcript orelse break :in_place;
         const alloc = state.transcript_allocator orelse break :in_place;
-        state.write_mutex.lock(rt.io) catch {};
+        state.write_mutex.lockUncancelable(rt.io);
         defer state.write_mutex.unlock(rt.io);
         const idx = newestOpenRunningCallLocked(state) orelse break :in_place;
         const call = &state.running_calls[idx];
@@ -558,7 +558,7 @@ pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, tool_det
 pub fn dropPendingToolCall(state: *SpinnerState, pending: PendingToolRow) void {
     const t = state.transcript orelse return;
     const alloc = state.transcript_allocator orelse return;
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     if (!pending.running) return t.truncateTo(alloc, pending.mark);
     for (state.running_calls[0..state.running_call_count]) |*call| {
@@ -609,7 +609,7 @@ pub fn beginRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail
     if (row.len == 0) return false;
     const t = state.transcript orelse return false;
     const alloc = state.transcript_allocator orelse return false;
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     if (state.running_call_count >= SpinnerState.MAX_RUNNING_CALLS) return false;
     // Like any block: a reply streaming now ends above it, and survives.
@@ -645,7 +645,7 @@ fn runningCallKey(tool_name: []const u8, tool_detail: []const u8) u64 {
 pub fn endRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) bool {
     if (!state.use_fullscreen) return false;
     const key = runningCallKey(tool_name, tool_detail);
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     const calls = state.running_calls[0..state.running_call_count];
     const idx = for (calls, 0..) |*call, i| {
@@ -660,7 +660,7 @@ pub fn endRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail: 
 /// End of the turn: a call row still claiming to run belongs to a call that
 /// never finished (the turn failed under it); take it out.
 pub fn finishRunningCalls(state: *SpinnerState) void {
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     var i = state.running_call_count;
     while (i > 0) {
@@ -783,7 +783,7 @@ fn persistCallBlock(state: *SpinnerState, block: []const u8, preface: []const u8
     const block_start = count;
     collectPlainLines(block, &store, &used, &lines, &count);
 
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     if (state.live_block_start != null) finishLiveStreamBlockLocked(state);
     state.stream_persist_mark = null;
@@ -827,7 +827,7 @@ fn dropRunningCallForBlock(state: *SpinnerState, block: []const u8) bool {
     const first = block[0 .. std.mem.findScalar(u8, block, '\n') orelse block.len];
     var clean_buf: [512]u8 = undefined;
     const plain = stripAnsiStackBuf(first, &clean_buf);
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     const idx = matchRunningCallLocked(state, plain) orelse return false;
     return removeRunningRowLocked(state, idx);
@@ -916,7 +916,7 @@ pub fn streamRepaintDueAt(dirty: bool, last_repaint_ns: i128, now_ns: i128) bool
 }
 
 pub fn streamRepaintDue(state: *SpinnerState, now_ns: i128) bool {
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     return streamRepaintDueAt(state.stream_dirty, state.last_repaint_ns, now_ns);
 }
@@ -933,7 +933,7 @@ pub fn repaintTurnFrame(state: *SpinnerState) void {
     const redraw_fn = state.live_redraw_fn orelse return;
     const redraw_ctx = state.live_redraw_ctx orelse return;
 
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     syncLiveStreamBlockLocked(state);
     state.stream_dirty = false;
     state.last_repaint_ns = clock.nowNanos();
@@ -946,7 +946,7 @@ pub fn repaintTurnFrame(state: *SpinnerState) void {
     redraw_fn(redraw_ctx, state.scroll_offset_delta.swap(0, .acq_rel));
 
     if (state.indicator_active.load(.acquire)) {
-        state.write_mutex.lock(rt.io) catch {};
+        state.write_mutex.lockUncancelable(rt.io);
         repl_spinner_mod.paintIndicatorLocked(state);
         state.write_mutex.unlock(rt.io);
     }
@@ -1163,7 +1163,7 @@ fn persistBlockMarked(state: *SpinnerState, block: []const u8) ?usize {
         return null;
     }
     // The transcript is read by the frame repaint on the indicator thread.
-    state.write_mutex.lock(rt.io) catch {};
+    state.write_mutex.lockUncancelable(rt.io);
     defer state.write_mutex.unlock(rt.io);
     // A block that lands while a reply is still streaming closes the reply
     // where it stands: what streams after it is a reply of its own, below

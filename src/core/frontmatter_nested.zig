@@ -342,7 +342,7 @@ test "blockToJson converts a nested mapping with a flow sequence and an env bloc
     );
 
     // And it really parses.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("github") != null);
 }
@@ -408,7 +408,7 @@ test "blockToJson escapes a value that would otherwise break the JSON" {
     const fm = "mcpServers:\n  a:\n    command: \"say \\\"hi\\\"\"\n";
     const json = (try blockToJson(testing.allocator, fm, "mcpServers")).?;
     defer testing.allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("a").?.object.get("command") != null);
 }

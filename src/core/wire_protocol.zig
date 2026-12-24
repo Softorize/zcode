@@ -189,9 +189,9 @@ const testing = std.testing;
 
 fn expectJsonEqlStructural(allocator: std.mem.Allocator, got: []const u8, want: []const u8) !void {
     // Structural equality: parse both and compare as Values (key-reorder tolerant).
-    var got_parsed = try std.json.parseFromSlice(std.json.Value, allocator, got, .{});
+    var got_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, got, .{});
     defer got_parsed.deinit();
-    var want_parsed = try std.json.parseFromSlice(std.json.Value, allocator, want, .{});
+    var want_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, want, .{});
     defer want_parsed.deinit();
     try testing.expect(jsonValuesEql(got_parsed.value, want_parsed.value));
 }
@@ -335,7 +335,7 @@ test "parseMessage round-trips a user text message" {
     const json_str =
         \\{"role":"user","content":[{"type":"text","text":"hello"}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_str, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json_str, .{});
     defer parsed.deinit();
 
     const msg = try parseMessage(testing.allocator, parsed.value);
@@ -369,7 +369,7 @@ test "parseMessage round-trips a user text message" {
 
 test "parseMessage handles content as a plain string (Anthropic allows this)" {
     const json_str = "{\"role\":\"user\",\"content\":\"hi\"}";
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_str, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json_str, .{});
     defer parsed.deinit();
 
     const msg = try parseMessage(testing.allocator, parsed.value);

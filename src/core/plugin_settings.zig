@@ -27,6 +27,7 @@
 //! may only ever DISABLE such a plugin. See `workspaceTrustIsACeiling`.
 
 const std = @import("std");
+const state_file = @import("state_file.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
 const clock = @import("clock.zig");
@@ -270,14 +271,24 @@ pub fn setEnabled(
     const path = try settingsPath(allocator, cwd, scope);
     defer allocator.free(path);
 
-    try paths.ensureDir(std.fs.path.dirname(path) orelse return error.InvalidPath);
-
-    const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(max_settings_bytes)) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, ""),
-        else => return err,
+    // OPS-05: re-read and rewrite under the file's lock (`state_file.update`),
+    // so two `plugins enable/disable` runs cannot drop each other's entry.
+    const Edit = struct {
+        plugin_id: []const u8,
+        enabled: bool,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            return try withPluginEnabled(a, current orelse "", e.plugin_id, e.enabled);
+        }
     };
-    defer allocator.free(existing);
+    try state_file.update(allocator, path, .{ .create_mode = 0o600, .max_bytes = max_settings_bytes }, Edit{
+        .plugin_id = plugin_id,
+        .enabled = enabled,
+    }, Edit.modify);
+}
 
+/// `existing` with `enabledPlugins[plugin_id] = enabled`, every other entry
+/// carried forward. Caller owns the result.
+fn withPluginEnabled(allocator: std.mem.Allocator, existing: []const u8, plugin_id: []const u8, enabled: bool) ![]u8 {
     // Parse the existing doc (if any). The parsed arena owns the strings we copy
     // forward, so it is held alive until after the new document is rendered. A
     // missing/malformed/non-object file degrades to a fresh document.
@@ -323,8 +334,7 @@ pub fn setEnabled(
     defer out.deinit();
     try std.json.Stringify.value(std.json.Value{ .object = root_map }, .{ .whitespace = .indent_2 }, out.writer());
     try out.writer().writeByte('\n');
-
-    try writeAtomic(allocator, path, out.items());
+    return out.toOwnedSlice();
 }
 
 /// Disable every installed plugin at `scope`. Enumerates plugins via
@@ -350,21 +360,6 @@ pub fn disableAll(allocator: std.mem.Allocator, cwd: []const u8, scope: Scope) !
 pub fn pluginId(allocator: std.mem.Allocator, name: []const u8, marketplace: ?[]const u8) ![]u8 {
     const mkt = marketplace orelse "local";
     return std.fmt.allocPrint(allocator, "{s}@{s}", .{ name, mkt });
-}
-
-fn writeAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ path, clock.nowNanos() });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, data);
-        file.sync(rt.io) catch {};
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch {};
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
 }
 
 const testing = std.testing;

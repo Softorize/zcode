@@ -38,7 +38,10 @@ pub const MAX_SANITIZED_LENGTH: usize = 200;
 pub fn sanitizePath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     // First pass: build the naive sanitized form.
     var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
+    // `defer` (safe after `toOwnedSlice`, which leaves it empty): an
+    // errdefer plus the explicit deinit below deinit-ed it twice when the
+    // truncated copy's toOwnedSlice failed.
+    defer out.deinit();
     try out.ensureTotalCapacity(name.len);
     for (name) |c| {
         if (isAlphanumeric(c)) {
@@ -73,7 +76,6 @@ pub fn sanitizePath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     try truncated.appendSlice(out.items()[0..take]);
     try truncated.appendSlice(suffix);
 
-    out.deinit();
     return truncated.toOwnedSlice();
 }
 
@@ -247,4 +249,16 @@ test "mcpLogsDir for a plain server name keeps it intact" {
     const out = try mcpLogsDir(alloc, "/tmp/zcode-test-project", "filesystem");
     defer alloc.free(out);
     try testing.expect(std.mem.endsWith(u8, out, "/mcp-logs-filesystem"));
+}
+
+fn sanitizePathNoLeak(allocator: std.mem.Allocator, name: []const u8) !void {
+    const out = try sanitizePath(allocator, name);
+    allocator.free(out);
+}
+
+test "OPS-17 sweep: sanitizePath frees exactly once whichever allocation fails" {
+    // Long enough to take the truncate-and-hash path, which used to deinit
+    // the first buffer twice when the second toOwnedSlice failed.
+    const long = "/x/" ++ @import("comptime_str.zig").repeat("a", 400);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sanitizePathNoLeak, .{long});
 }

@@ -401,7 +401,7 @@ pub fn openRecord(allocator: std.mem.Allocator, kr_opt: ?*Keyring, obj: std.json
 /// Open a text envelope sealed with `sealText` under the same purpose and
 /// binding. `line` is the raw envelope JSON.
 pub fn openText(allocator: std.mem.Allocator, kr_opt: ?*Keyring, line: []const u8, purpose: Purpose, binding: []const []const u8) OpenError![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidEncryptedRecord,
     };
@@ -613,7 +613,7 @@ pub fn readIndex(allocator: std.mem.Allocator, zcode_home: []const u8) !Index {
     defer allocator.free(path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024));
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return error.InvalidKeyIndex;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return error.InvalidKeyIndex;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidKeyIndex;
     const obj = parsed.value.object;
@@ -1099,7 +1099,7 @@ test "at_rest: a bound record opens only for its own session and position" {
     const sealed = try sealRecord(a, &kr, "{\"type\":\"user\"}", "session-A", 3);
     defer a.free(sealed);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, sealed, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, a, sealed, .{});
     defer parsed.deinit();
     const opened = try openRecord(a, &kr, parsed.value.object);
     defer a.free(opened.plaintext);
@@ -1115,7 +1115,7 @@ test "at_rest: a bound record opens only for its own session and position" {
     }) |swap| {
         const forged = try std.mem.replaceOwned(u8, a, sealed, swap[0], swap[1]);
         defer a.free(forged);
-        var p2 = try std.json.parseFromSlice(std.json.Value, a, forged, .{});
+        var p2 = try rt.json_safe.parseFromSlice(std.json.Value, a, forged, .{});
         defer p2.deinit();
         try testing.expectError(error.InvalidEncryptedRecord, openRecord(a, &kr, p2.value.object));
     }
@@ -1123,7 +1123,7 @@ test "at_rest: a bound record opens only for its own session and position" {
     // Strip the version to pass it off as a legacy record: still refused.
     const stripped = try std.mem.replaceOwned(u8, a, sealed, "\"v\":2,", "");
     defer a.free(stripped);
-    var p3 = try std.json.parseFromSlice(std.json.Value, a, stripped, .{});
+    var p3 = try rt.json_safe.parseFromSlice(std.json.Value, a, stripped, .{});
     defer p3.deinit();
     try testing.expectError(error.InvalidEncryptedRecord, openRecord(a, &kr, p3.value.object));
 }
@@ -1137,7 +1137,7 @@ test "at_rest: legacy unbound records open under current or older keys, flagged 
 
     const legacy = try sealLegacyRecordForTest(a, old, "{\"type\":\"assistant\"}");
     defer a.free(legacy);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, legacy, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, a, legacy, .{});
     defer parsed.deinit();
     const opened = try openRecord(a, &kr, parsed.value.object);
     defer a.free(opened.plaintext);

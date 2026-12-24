@@ -316,7 +316,7 @@ pub fn signingMessage(allocator: std.mem.Allocator, kind: BundleKind, version: u
 /// required when `verify_hash` is set -- the legacy integrity check -- and the
 /// result is `.unsigned`. A `sha256` that is present is always checked.
 pub fn verifyBundle(allocator: std.mem.Allocator, kind: BundleKind, raw: []const u8, settings: Settings) !Bundle {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidControlPlaneBundle;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidControlPlaneBundle;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidControlPlaneBundle;
     const obj = parsed.value.object;
@@ -674,7 +674,7 @@ test "shipped audit record carries the hmac, the local ts and the redacted paylo
     const body = try buildAuditEventBody(testing.allocator, &entry);
     defer testing.allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings(entry.hmac, obj.get("hmac").?.string);
@@ -806,7 +806,7 @@ test "DATA-06: every audit line, session and chain records included, reaches the
     try testing.expectEqual(lines, collector.bodies.items.len);
     // In order, with consecutive sequence numbers: nothing dropped.
     for (collector.bodies.items, 0..) |body, k| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
         const seq = parsed.value.object.get("chain").?.object.get("seq").?.integer;
         try testing.expectEqual(@as(i64, @intCast(k + 1)), seq);

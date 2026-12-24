@@ -956,7 +956,7 @@ pub const DisclosedToolSet = struct {
     /// or one past `max_names`, and is idempotent.
     pub fn record(self: *DisclosedToolSet, name: []const u8) void {
         if (name.len == 0 or name.len > max_name_len) return;
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -970,7 +970,7 @@ pub const DisclosedToolSet = struct {
 
     pub fn has(self: *DisclosedToolSet, name: []const u8) bool {
         if (name.len == 0) return false;
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -2505,7 +2505,7 @@ test "WebFetch output_schema is non-empty and parses as valid JSON" {
         if (std.mem.eql(u8, schema.name, "WebFetch")) {
             saw_webfetch = true;
             try testing.expect(schema.output_schema.len > 0);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try rt.json_safe.parseFromSlice(
                 std.json.Value,
                 testing.allocator,
                 schema.output_schema,

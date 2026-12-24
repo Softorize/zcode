@@ -2692,7 +2692,7 @@ fn contextUsedTokens(metrics: anytype) usize {
     const M = @TypeOf(metrics);
     const cache_read = if (@hasField(M, "last_cache_read_tokens")) metrics.last_cache_read_tokens else @as(usize, 0);
     const cache_creation = if (@hasField(M, "last_cache_creation_tokens")) metrics.last_cache_creation_tokens else @as(usize, 0);
-    const reported = metrics.last_input_tokens + cache_read + cache_creation;
+    const reported = metrics.last_input_tokens +| cache_read +| cache_creation;
     if (reported > 0) return reported;
     return metrics.last_prompt_tokens;
 }

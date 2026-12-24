@@ -123,7 +123,7 @@ fn migrateLegacyHistoryIfNeededInner(allocator: std.mem.Allocator, home_dir: []c
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
@@ -335,7 +335,7 @@ pub fn rewriteEntries(
             continue;
         };
         defer allocator.free(opened.entry_json);
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
             try out.appendSlice(line);
             try out.append('\n');
             continue;
@@ -435,7 +435,7 @@ pub fn pruneOlderThan(allocator: std.mem.Allocator, home_dir: []const u8, kr: ?*
 }
 
 fn entryTimestamp(allocator: std.mem.Allocator, entry_json: []const u8) ?i64 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, entry_json, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, entry_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const v = parsed.value.object.get("timestamp") orelse return null;
@@ -516,7 +516,7 @@ fn removeLastForWorkspaceInHomeDir(
                 continue;
             };
             defer allocator.free(opened.entry_json);
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
                 end = next_end;
                 continue;
             };
@@ -685,7 +685,7 @@ fn loadWorkspaceHistoryFromHomeDir(
         const opened = openLine(allocator, kr, line) orelse continue;
         defer allocator.free(opened.entry_json);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch continue;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch continue;
         defer parsed.deinit();
 
         const obj = switch (parsed.value) {
@@ -866,7 +866,7 @@ test "appendPromptInHomeDir writes the reference-shaped record (display/pastedCo
     defer testing.allocator.free(bytes);
 
     const line = std.mem.trim(u8, bytes, " \t\r\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 

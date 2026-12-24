@@ -254,8 +254,8 @@ fn checkProviderConfigured(allocator: std.mem.Allocator, cfg: *const config_mod.
             return;
         }
     }
-    if (cfg.provider_api_key.len > 0) {
-        try add(checks, allocator, "provider_configured", .pass, "an API key is configured for '{s}'", .{cfg.default_provider});
+    if (try credentialSource(allocator, cfg)) |source| {
+        try add(checks, allocator, "provider_configured", .pass, "an API key for '{s}' is available from {s}", .{ cfg.default_provider, source });
         return;
     }
     try add(
@@ -266,6 +266,51 @@ fn checkProviderConfigured(allocator: std.mem.Allocator, cfg: *const config_mod.
         "no API key configured for '{s}' -- run `zcode keychain set {s} <key>` or set the provider's *_API_KEY env var",
         .{ cfg.default_provider, cfg.default_provider },
     );
+}
+
+/// Where a run would get the default provider's credential, in the order
+/// `providers/mod.zig`'s `makeProviderConfig` resolves it: the provider's
+/// environment variable, the credential helper, the OS keychain, then the
+/// plaintext config. Null when none of them has one.
+///
+/// OPS-20: this check used to look at the plaintext config alone, so the
+/// two RECOMMENDED setups -- `zcode keychain set` and an exported
+/// `*_API_KEY` -- both got "no API key configured". The keychain is probed
+/// for presence only; the secret is freed unread.
+fn credentialSource(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !?[]const u8 {
+    const provider = cfg.default_provider;
+    for (provider_key_env) |entry| {
+        if (!std.ascii.eqlIgnoreCase(provider, entry[0])) continue;
+        if (envSet(entry[1])) return "the environment";
+        if (entry[2].len > 0 and envSet(entry[2])) return "the environment";
+    }
+    if (@import("credential_helper.zig").configured(allocator)) return "the credential helper";
+    if (keychain.get(allocator, provider)) |secret| {
+        allocator.free(secret);
+        return "the keychain";
+    } else |_| {}
+    if (cfg.provider_api_key.len > 0) return "the config file";
+    return null;
+}
+
+/// provider, API key variable, alternative variable (or "").
+const provider_key_env = [_][3][]const u8{
+    .{ "openai", "OPENAI_API_KEY", "" },
+    .{ "openai-compatible", "OPENAI_COMPAT_API_KEY", "" },
+    .{ "deepseek", "DEEPSEEK_API_KEY", "" },
+    .{ "anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN" },
+    .{ "gemini", "GEMINI_API_KEY", "" },
+    .{ "groq", "GROQ_API_KEY", "" },
+    .{ "openrouter", "OPENROUTER_API_KEY", "" },
+    .{ "azure", "AZURE_OPENAI_API_KEY", "" },
+    .{ "azure-openai", "AZURE_OPENAI_API_KEY", "" },
+};
+
+/// Set and not blank -- an exported empty variable is not a credential
+/// (`providers/mod.zig` `envCredential`).
+fn envSet(name: []const u8) bool {
+    const v = env.getenv(name) orelse return false;
+    return std.mem.trim(u8, v, " \t\r\n").len > 0;
 }
 
 /// Say what the egress policy will make of the provider base URL this
@@ -409,7 +454,7 @@ fn checkWorkspaceSettingsFiles(allocator: std.mem.Allocator, cwd: []const u8, ch
             },
         };
         defer allocator.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
             try add(checks, allocator, "workspace_settings", .fail, "{s} does not contain valid JSON", .{rel});
             continue;
         };
@@ -1452,6 +1497,43 @@ fn writeJson(writer: anytype, checks: []const Check, pass_count: usize, warn_cou
     try writer.writeAll("]}\n");
 }
 
+test "OPS-20: provider_configured passes for a key in the environment or the keychain" {
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    allocator_free_and_set(alloc, &cfg.default_provider, "anthropic");
+    try env.setOverride("ANTHROPIC_API_KEY", "");
+    try env.setOverride("ANTHROPIC_AUTH_TOKEN", "");
+    try env.setOverride("ZCODE_API_KEY_HELPER", "");
+
+    var checks = std.array_list.Managed(Check).init(alloc);
+    defer {
+        for (checks.items) |c| alloc.free(c.message);
+        checks.deinit();
+    }
+
+    // Nothing anywhere (the test runner's home has an empty file keychain).
+    try checkProviderConfigured(alloc, &cfg, &checks);
+    try testing.expectEqual(Status.warn, checks.items[0].status);
+
+    // The exported key alone.
+    try env.setOverride("ANTHROPIC_API_KEY", "sk-ant-test-not-real");
+    try checkProviderConfigured(alloc, &cfg, &checks);
+    try testing.expectEqual(Status.pass, checks.items[1].status);
+    try testing.expect(std.mem.indexOf(u8, checks.items[1].message, "environment") != null);
+    try testing.expect(std.mem.indexOf(u8, checks.items[1].message, "sk-ant") == null);
+    try env.setOverride("ANTHROPIC_API_KEY", "");
+
+    // The keychain alone (file backend, inside the throwaway home).
+    try keychain.set(alloc, "anthropic", "sk-ant-test-not-real");
+    defer _ = keychain.delete(alloc, "anthropic") catch false;
+    try checkProviderConfigured(alloc, &cfg, &checks);
+    try testing.expectEqual(Status.pass, checks.items[2].status);
+    try testing.expect(std.mem.indexOf(u8, checks.items[2].message, "keychain") != null);
+}
+
 test "runGeneral passes on a default config with a local provider" {
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
@@ -2087,7 +2169,7 @@ test "OPS-10: doctor enterprise --json still prints JSON when the config cannot 
     defer out.deinit();
     const ok = try reportUnloadableConfig(testing.allocator, error.UnknownManagedConfigKey, "unknown key 'x' in /etc/zcode/managed.toml (zcode 0.12.0 does not know it)", true, out.writer());
     try testing.expect(!ok);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, out.items(), .{});
     defer parsed.deinit();
     try testing.expect(!parsed.value.object.get("ok").?.bool);
     var saw = false;
@@ -2229,7 +2311,7 @@ test "the doctor fails an unmanaged machine and a widening user setting, and pas
     const ok = try run(alloc, home, &cfg, true, out.writer());
     try testing.expect(!ok);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, out.items(), .{});
     defer parsed.deinit();
     try testing.expect(!parsed.value.object.get("ok").?.bool);
     var saw_managed = false;

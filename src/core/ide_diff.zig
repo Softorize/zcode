@@ -142,7 +142,7 @@ fn parseOutcome(
     new_contents: []const u8,
     old_contents: []const u8,
 ) !DiffResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_result, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw_result, .{}) catch
         return error.NotAccepted;
     defer parsed.deinit();
 

@@ -9,6 +9,7 @@ const streaming_child = @import("core/streaming_child.zig");
 const detached_commands = @import("core/detached_commands.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const stdio_servers = @import("core/stdio_servers.zig");
+const exit_children = @import("core/exit_children.zig");
 const terminate = @import("core/terminate.zig");
 const http_common = @import("providers/common.zig");
 
@@ -224,6 +225,8 @@ comptime {
     _ = @import("core/hook_exec_mcp_tool.zig");
     _ = @import("core/permission_rule_validation.zig");
     _ = @import("core/async_hook_registry.zig");
+    _ = @import("core/exit_children.zig");
+    _ = @import("core/state_file.zig");
     _ = @import("core/hooks_snapshot.zig");
     _ = @import("core/session_hooks.zig");
     _ = @import("core/hook_events.zig");
@@ -557,6 +560,10 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
         detached_commands.killAdoptedGroups();
         return;
     }
+    // Every tracked process group, taken before the SIGTERM sweeps below:
+    // two of them empty their tables as they signal, and a child that ignores
+    // SIGTERM/SIGHUP still has to be found for the SIGKILL at the end.
+    var exit_groups = exit_children.snapshot();
     // reliability-03: the full restore -- `tcsetattr` back to the saved
     // termios plus the reset string for mouse reporting, bracketed paste,
     // the alt screen, the cursor, SGR attributes and the Kitty keyboard
@@ -602,23 +609,36 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // that is a convention, and a wrapper (`npx`, `uvx`, `docker run`) that
     // honours it while its own child does not is the shape that survived.
     stdio_servers.killTrackedGroups();
-    // Exit via the default signal action would be cleaner (preserves
-    // WIFSIGNALED for parent shells), but that requires un-installing
-    // the handler and re-raising - enough complexity that a direct
-    // exit with the conventional code is preferable here.
-    std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
+    // SIGTERM is a request. A command, hook or server that ignores it (`trap
+    // '' TERM HUP`, or a wrapper whose child does) used to outlive the
+    // session under pid 1. Give the groups `exit_children.grace_ns` to go,
+    // then SIGKILL whatever is left. Returns at once when nothing is running.
+    _ = exit_children.escalate(&exit_groups, exit_children.grace_ns);
+    // `_exit`, not `exit`: libc `exit` runs the `atexit` handlers and stdio
+    // teardown, which are not async-signal-safe and may race other live
+    // threads. Everything the `atexit` sweep would do has been done above.
+    // The status stays the documented 128+signo.
+    std.c._exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
 
 /// The fault signals this process installs a terminal-restoring handler for.
 /// SEGV/ILL/BUS/FPE are the ones `std.debug` also owns whenever
 /// `runtime_safety` is on -- which includes the shipped `-Doptimize=ReleaseSafe`
 /// build -- so the previous action for each is captured and chained back to.
+///
+/// TRAP is a crash signal too: on arm64 macOS a libmalloc corruption check, a
+/// stack-protector failure and `@trap()` all end in SIGTRAP, and without it a
+/// ReleaseFast double free left the terminal raw with mouse reporting and the
+/// alt screen still on. SYS (bad system call) is the remaining core-dumping
+/// signal a program can raise on itself by accident.
 const fault_signals = [_]std.posix.SIG{
     std.posix.SIG.SEGV,
     std.posix.SIG.BUS,
     std.posix.SIG.ILL,
     std.posix.SIG.ABRT,
     std.posix.SIG.FPE,
+    std.posix.SIG.TRAP,
+    std.posix.SIG.SYS,
 };
 
 /// The disposition each entry of `fault_signals` had before
@@ -707,19 +727,89 @@ fn faultSigaction() std.posix.Sigaction {
 /// process survives that first one. The handed-back action takes the next.
 /// `abort()` is unaffected -- libc re-raises SIGABRT itself once a handler
 /// returns.
+///
+/// Between the restore and the hand-back the handler writes ONE line to
+/// stderr naming the signal and where to report it (`writeCrashNotice`), so a
+/// crash is never silent -- a ReleaseFast double free used to exit 133 with
+/// nothing printed at all.
+///
+/// When nobody owned the signal before us (`SIG_DFL`), the handler re-raises
+/// it explicitly instead of relying on the re-executed instruction: a signal
+/// sent with `kill -SEGV`/`kill -TRAP`, or an x86 `int3` trap whose saved PC is
+/// past the instruction, would otherwise return into code that keeps running.
+/// Unblocked and raised under `SIG_DFL`, it terminates the process with the
+/// signal's own status. Core dumps are off anyway (`RLIMIT_CORE=0`), so the
+/// raise frame costs nothing. The owned case (`std.debug`'s reporter) keeps
+/// the return-and-refault path described above for its trace's sake.
 fn restoreTermAndReraise(signo: std.posix.SIG) callconv(.c) void {
     term_restore.restore();
     if (@import("builtin").os.tag == .windows) return;
-    handOffFaultSignal(signo);
+    writeCrashNotice(std.posix.STDERR_FILENO, signo);
+    if (handOffFaultSignal(signo)) reraiseUnblocked(signo);
 }
 
 /// Install the action that should handle `signo` from here on. Split out of
 /// the handler so a test can exercise the hand-back without going through
-/// `term_restore`.
-fn handOffFaultSignal(signo: std.posix.SIG) void {
+/// `term_restore`. Returns true when that action is `SIG_DFL`.
+fn handOffFaultSignal(signo: std.posix.SIG) bool {
     const idx = if (prev_fault_actions_captured) faultSignalIndex(signo) else null;
     const handoff = if (idx) |i| faultHandoffAction(prev_fault_actions[i]) else defaultFaultAction();
     std.posix.sigaction(signo, &handoff, null);
+    return handoff.handler.handler == std.posix.SIG.DFL;
+}
+
+/// Unblock `signo` (it is blocked while its own handler runs) and raise it, so
+/// the `SIG_DFL` just installed terminates the process now. `sigprocmask` and
+/// `raise` are async-signal-safe.
+fn reraiseUnblocked(signo: std.posix.SIG) void {
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, signo);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+    _ = std.c.raise(signo);
+}
+
+/// Where a crash is reported. Same address `/feedback` and `/bug` print.
+const crash_report_url = "https://github.com/Softorize/zcode/issues";
+
+/// Set by the first crash notice, so a fault inside the reporter (or a second
+/// fault signal on its heels) does not print a second line.
+var crash_notice_written: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+fn crashSignalName(signo: std.posix.SIG) []const u8 {
+    const n = @backingInt(signo);
+    const S = std.posix.SIG;
+    if (n == @backingInt(S.SEGV)) return "SIGSEGV (invalid memory access)";
+    if (n == @backingInt(S.BUS)) return "SIGBUS (bus error)";
+    if (n == @backingInt(S.ILL)) return "SIGILL (illegal instruction)";
+    if (n == @backingInt(S.ABRT)) return "SIGABRT (aborted)";
+    if (n == @backingInt(S.FPE)) return "SIGFPE (arithmetic error)";
+    if (n == @backingInt(S.TRAP)) return "SIGTRAP (trap, e.g. a memory-corruption check)";
+    if (n == @backingInt(S.SYS)) return "SIGSYS (bad system call)";
+    return "a fatal signal";
+}
+
+/// The one line a crash prints. Assembled into a stack buffer and written
+/// with a single `write(2)`: no allocation, no formatting machinery, no locks.
+fn crashNotice(buf: []u8, signo: std.posix.SIG) []const u8 {
+    const parts = [_][]const u8{
+        "\nzcode crashed: ",
+        crashSignalName(signo),
+        ". The terminal has been restored. Please report this at " ++ crash_report_url ++ "\n",
+    };
+    var len: usize = 0;
+    for (parts) |part| {
+        const take = @min(part.len, buf.len - len);
+        @memcpy(buf[len..][0..take], part[0..take]);
+        len += take;
+    }
+    return buf[0..len];
+}
+
+fn writeCrashNotice(fd: std.posix.fd_t, signo: std.posix.SIG) void {
+    if (crash_notice_written.swap(true, .acq_rel)) return;
+    var buf: [256]u8 = undefined;
+    const line = crashNotice(&buf, signo);
+    _ = std.c.write(fd, line.ptr, line.len);
 }
 
 /// reliability-03: a Zig panic also skips every `defer`. Put the terminal back
@@ -779,10 +869,17 @@ fn c_atexit(f: *const fn () callconv(.c) void) c_int {
 /// `deinit` that would close an MCP or LSP server's stdin and reap it, and a
 /// server behind a wrapper does not die of EOF.
 fn sweepBackgroundWorkAtExit() callconv(.c) void {
+    // Snapshot first: `killTrackedGroups` empties the async-hook and
+    // stdio-server tables, and a server that ignores SIGTERM must still be
+    // found for the SIGKILL. `stopAdopted` does its own TERM/grace/KILL for
+    // the `run_in_background` kind; `escalate` returns at once when the rest
+    // are already gone.
+    var exit_groups = exit_children.snapshot();
     streaming_child.killDetachedGroups();
     _ = detached_commands.stopAdopted();
     async_hook_registry.killTrackedGroups();
     stdio_servers.killTrackedGroups();
+    _ = exit_children.escalate(&exit_groups, exit_children.grace_ns);
 }
 
 fn installInterruptHandlers() void {
@@ -3312,15 +3409,90 @@ pub fn main(init: std.process.Init) !void {
         // a model/provider failure. Treat it like standard Unix tools:
         // stop writing and exit cleanly without the provider envelope.
         if (err == error.BrokenPipe) return;
-        const common = @import("providers/common.zig");
-        const stderr = std_io.stderrWriter();
-        const provider = loaded_cfg.config.default_provider;
-        const model = loaded_cfg.config.default_model;
-        const description = common.describeProviderError(err);
-        try stderr.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, description });
+        try writeRunError(std_io.stderrWriter(), err, loaded_cfg.config.default_provider, loaded_cfg.config.default_model);
         requestExitCode(1);
         return;
     };
+}
+
+/// OPS-19: what failed, in the right words. Only an error the provider layer
+/// raises gets the `(provider=..., model=...)` envelope and its advice; a
+/// local failure (disk full, read-only home, a locked state file, a closed
+/// output) is named as one and never blamed on the model -- `session export`
+/// of a large session used to print "An unexpected error occurred while
+/// calling the model" for a local `WriteFailed`. Anything else is reported
+/// as an internal error with where to report it. Exit status stays 1 (a
+/// runtime error) in every case, as documented in `--help`.
+fn writeRunError(writer: anytype, err: anyerror, provider: []const u8, model: []const u8) !void {
+    if (isProviderError(err)) {
+        const common = @import("providers/common.zig");
+        try writer.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, common.describeProviderError(err) });
+        return;
+    }
+    try writer.print("\nerror: {s}\n\n{s}\n", .{ @errorName(err), localErrorDescription(err) });
+}
+
+/// The error kinds the provider/transport layer reports, i.e. the ones
+/// `common.describeProviderError` has specific advice for.
+fn isProviderError(err: anyerror) bool {
+    return switch (err) {
+        error.UserCancelled,
+        error.ConnectionRefused,
+        error.ConnectionTimeout,
+        error.DnsResolutionFailed,
+        error.SslError,
+        error.ModelNotFound,
+        error.AuthenticationFailed,
+        error.RateLimited,
+        error.ServerOverloaded,
+        error.RequestTooLarge,
+        error.MaxTokensOverflow,
+        error.InsufficientBalance,
+        error.MissingApiKey,
+        error.HttpTransport,
+        error.UrlPolicyDenied,
+        error.HttpStatusCode,
+        error.CircuitBreakerOpen,
+        error.BadRequest,
+        => true,
+        else => false,
+    };
+}
+
+fn localErrorDescription(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota => "The disk is full (or over quota), so zcode could not write a file it needs.\n" ++
+            "  - Free space on the volume holding ~/.zcode (or $XDG_CONFIG_HOME/zcode) and the current directory, then retry.",
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => "zcode was not allowed to read or write a file it needs (permission denied or a read-only filesystem).\n" ++
+            "  - Check the owner and mode of ~/.zcode and of the current directory; zcode does not elevate.",
+        error.WriteFailed => "Writing zcode's output failed (the output was closed or is not writable).",
+        error.StateFileLocked => "Another zcode process kept a state file locked; nothing was changed.\n" ++
+            "  - Retry, or check for a stuck zcode process.",
+        error.StateFileTooLarge, error.FileTooBig, error.StreamTooLong => "A file zcode had to read is larger than its size limit.",
+        error.FileNotFound, error.NotDir, error.IsDir => "A file or directory zcode needed is missing, or is not the kind of entry expected.",
+        error.OutOfMemory => "zcode ran out of memory.",
+        error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
+        else => "An internal error stopped zcode. This is not a model or provider failure.\n" ++
+            "  - Run with --verbose for details, and report it at https://github.com/Softorize/zcode/issues",
+    };
+}
+
+/// OPS-19: a text-mode headless run that failed prints its failure as the
+/// result on stdout (the documented Claude Code behaviour, and what the
+/// exit status 1 accompanies). When stdout is NOT a terminal -- captured by
+/// `out=$(zcode -p ...)` or piped -- that text would otherwise never reach
+/// anyone reading the log, so the one-line reason also goes to stderr.
+/// On a terminal both streams are on screen and the line would only repeat.
+fn reportHeadlessFailure(reason: @import("agent_runtime.zig").TerminalReason, body: []const u8) void {
+    if (!sdk_headless.mapTerminalReason(reason).subtype.isError()) return;
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return;
+    const stderr = std_io.stderrWriter();
+    const first_line = std.mem.sliceTo(std.mem.trim(u8, body, " \t\r\n"), '\n');
+    if (reason == .api_error and first_line.len > 0) {
+        stderr.print("error: {f}\n", .{@import("core/display_safe.zig").text(first_line)}) catch {};
+        return;
+    }
+    for (sdk_headless.terminalReasonErrors(reason)) |line| stderr.print("error: {s}\n", .{line}) catch {};
 }
 
 /// The session id the pre-session lifecycle hooks report. `--session-id` pins
@@ -3492,6 +3664,7 @@ fn dispatch(
             // emit no SDK `result` message, so the turn's terminal reason is
             // the only exit-code signal. A run that never reached the model
             // must fail the step that invoked it.
+            reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
             if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .exec => {
@@ -3835,6 +4008,7 @@ fn dispatch(
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
+                reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
                 if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
                 break :blk;
             }
@@ -5649,7 +5823,7 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     // ...and the hand-back puts the real crash reporter in charge again, so
     // the re-executed faulting instruction lands in it instead of in a
     // `process.exit`.
-    handOffFaultSignal(std.posix.SIG.SEGV);
+    try testing.expect(!handOffFaultSignal(std.posix.SIG.SEGV));
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.SEGV, null, &after);
     try testing.expect(after.handler.handler == @as(
@@ -5675,7 +5849,7 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     prev_fault_actions_captured = false;
     const bus_act = faultSigaction();
     std.posix.sigaction(std.posix.SIG.BUS, &bus_act, null);
-    handOffFaultSignal(std.posix.SIG.BUS);
+    try testing.expect(handOffFaultSignal(std.posix.SIG.BUS));
     var bus_after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.BUS, null, &bus_after);
     try testing.expect(bus_after.handler.handler == std.posix.SIG.DFL);
@@ -5683,6 +5857,67 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     // Every signal the installer covers must be resolvable by the handler.
     for (fault_signals) |signo| try testing.expect(faultSignalIndex(signo) != null);
     try testing.expect(faultSignalIndex(std.posix.SIG.INT) == null);
+}
+
+extern "c" fn fork() c_int;
+
+// OPS-12: SIGTRAP was not in `fault_signals`, so a libmalloc corruption trap
+// (arm64 macOS), a stack-protector failure or `@trap()` left the terminal raw
+// with mouse reporting and the alt screen on, and printed nothing. A forked
+// child installs the real handlers and raises SIGTRAP: it must print the one
+// crash line (the handler ran, so `term_restore.restore` ran first) and still
+// die BY the signal, not survive it or exit normally.
+test "OPS-12: a crash signal prints one line and still kills the process by that signal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try testing.expect(faultSignalIndex(std.posix.SIG.TRAP) != null);
+
+    for ([_]std.posix.SIG{ std.posix.SIG.TRAP, std.posix.SIG.SEGV }) |signo| {
+        var fds: [2]std.c.fd_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        const pid = fork();
+        try testing.expect(pid >= 0);
+        if (pid == 0) {
+            // Child: async-signal-safe calls only (the parent has threads).
+            _ = std.c.dup2(fds[1], std.posix.STDERR_FILENO);
+            // Nobody owns the signal before us, whatever the build mode.
+            const dfl = defaultFaultAction();
+            std.posix.sigaction(signo, &dfl, null);
+            installFaultHandlers();
+            _ = std.c.raise(signo);
+            // Reaching this line means the process survived the signal.
+            std.c._exit(77);
+        }
+        _ = std.c.close(fds[1]);
+        var out: [512]u8 = undefined;
+        var len: usize = 0;
+        while (len < out.len) {
+            const n = std.c.read(fds[0], out[len..].ptr, out.len - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        _ = std.c.close(fds[0]);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        const st: u32 = @bitCast(status);
+        try testing.expect(std.c.W.IFSIGNALED(st));
+        try testing.expectEqual(@backingInt(signo), @backingInt(std.c.W.TERMSIG(st)));
+        const text = out[0..len];
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "zcode crashed: "));
+        try testing.expect(std.mem.indexOf(u8, text, crash_report_url) != null);
+        try testing.expect(std.mem.endsWith(u8, text, "\n"));
+    }
+}
+
+test "OPS-12: the crash notice names the signal and fits its buffer" {
+    var buf: [256]u8 = undefined;
+    const line = crashNotice(&buf, std.posix.SIG.TRAP);
+    try testing.expect(std.mem.indexOf(u8, line, "SIGTRAP") != null);
+    try testing.expect(std.mem.indexOf(u8, line, crash_report_url) != null);
+    try testing.expect(std.mem.endsWith(u8, line, "\n"));
+    for (fault_signals) |signo| {
+        try testing.expect(!std.mem.eql(u8, crashSignalName(signo), "a fatal signal"));
+        try testing.expect(std.mem.endsWith(u8, crashNotice(&buf, signo), "\n"));
+    }
 }
 
 test "the retention sweep summary is visible in the deleted=0 errors=0 case" {
@@ -6143,4 +6378,45 @@ test "a --settings value carrying a widening key is refused under the matching l
 
     settings_sources.installFlagSource("{\"env\":{\"FOO\":\"1\"}}");
     try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+}
+
+test "OPS-19: a local failure is not blamed on the model; a provider failure keeps its envelope" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try writeRunError(buf.writer(), error.NoSpaceLeft, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "error: NoSpaceLeft") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "disk is full") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "model") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.WriteFailed, "anthropic", "claude-opus-4-6");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "calling the model") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.SomethingNobodyClassified, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "not a model or provider failure") != null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.AuthenticationFailed, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "(provider=mock, model=m1)") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "API key") != null);
+}
+
+test "OPS-19: a failed headless text run also names the failure on stderr when stdout is captured" {
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try @import("core/test_helpers.zig").FdCapture.begin(&tmp, std.posix.STDERR_FILENO, "stderr.txt");
+    defer cap.abandon();
+    reportHeadlessFailure(.api_error, "Model error: AuthenticationFailed (provider=mock, model=m1)\n\nAuthentication failed.");
+    reportHeadlessFailure(.completed, "a normal answer");
+    reportHeadlessFailure(.max_turns, "");
+    const got = try cap.finish(testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(
+        "error: Model error: AuthenticationFailed (provider=mock, model=m1)\nerror: max_turns: the turn reached its agentic-turn budget before producing a final answer.\n",
+        got,
+    );
 }

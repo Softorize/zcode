@@ -175,6 +175,19 @@ OpenAI-compatible endpoint over plain HTTP needs the `openai-compatible`
 provider, which permits it when the host resolves to loopback or a private LAN
 address. See [reference/providers.md](reference/providers.md).
 
+## Reading an error
+
+- `error: <Name> (provider=..., model=...)` followed by advice is a provider or
+  network failure: the model request did not succeed.
+- `error: <Name>` with no provider is a local failure (disk full, permission
+  denied or a read-only home, another zcode process holding a state file
+  locked, a closed output pipe), or an internal error, which the message says
+  is not a model failure and asks you to report.
+- Both exit with status 1. Errors go to stderr. A failed `--print` run in text
+  mode also prints the failure as its result on stdout (as Claude Code does);
+  when stdout is captured or piped, the one-line reason is repeated on stderr
+  so a script's log shows it.
+
 ## Provider key not picked up
 
 Resolution order is **environment variable** (e.g. `ANTHROPIC_API_KEY`) →
@@ -193,6 +206,21 @@ These fail closed with a targeted message rather than silently resetting:
 - An oversize (over 256 KiB) or unparseable `settings.json` is skipped rather
   than fatal, so a single bad file cannot stop a session starting - but it also
   will not take effect. `zcode config show` is how you notice.
+
+## zcode crashed, or a command outlived it
+
+- A crash signal (SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS)
+  first puts the terminal back (cooked mode, mouse reporting, bracketed paste
+  and the alternate screen off), then prints one line,
+  `zcode crashed: <signal> ... Please report this at
+  https://github.com/Softorize/zcode/issues`, and the process then dies by
+  that signal, so a shell sees status 128 + the signal number (139 for
+  SIGSEGV, 133 for SIGTRAP on macOS).
+- SIGINT, SIGHUP, SIGQUIT and SIGTERM end the session with status 130, 129,
+  131 and 143. The tool commands, hooks and MCP/LSP servers zcode started are
+  sent SIGTERM, and any still running half a second later are sent SIGKILL.
+  `kill -9` of zcode itself cannot be caught, so after one its children are
+  not cleaned up.
 
 ## Nothing above matches
 

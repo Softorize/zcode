@@ -156,7 +156,7 @@ pub fn isWatchedPath(cwd: []const u8, path: []const u8) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const abs = normalizeInto(&buf, cwd, path) orelse return false;
 
-    g_live_lock.lock(rt.io) catch {};
+    g_live_lock.lockUncancelable(rt.io);
     defer g_live_lock.unlock(rt.io);
     for (g_live) |maybe| {
         const w = maybe orelse continue;
@@ -168,7 +168,7 @@ pub fn isWatchedPath(cwd: []const u8, path: []const u8) bool {
 /// Add `self` to the set `isWatchedPath` consults. Called once the poll loop
 /// is actually running, so the set means "watchers that will report".
 fn registerLive(self: *Watcher) void {
-    g_live_lock.lock(rt.io) catch {};
+    g_live_lock.lockUncancelable(rt.io);
     defer g_live_lock.unlock(rt.io);
     for (&g_live) |*slot| {
         if (slot.* == null) {
@@ -179,7 +179,7 @@ fn registerLive(self: *Watcher) void {
 }
 
 fn unregisterLive(self: *Watcher) void {
-    g_live_lock.lock(rt.io) catch {};
+    g_live_lock.lockUncancelable(rt.io);
     defer g_live_lock.unlock(rt.io);
     for (&g_live) |*slot| {
         if (slot.* == self) slot.* = null;
@@ -395,7 +395,7 @@ pub const Watcher = struct {
     /// are always watched."
     pub fn setDynamicPaths(self: *Watcher, abs_paths: []const []const u8) !void {
         {
-            self.lock.lock(rt.io) catch {};
+            self.lock.lockUncancelable(rt.io);
             defer self.lock.unlock(rt.io);
             var i: usize = 0;
             while (i < self.entries.items.len) {
@@ -428,7 +428,7 @@ pub const Watcher = struct {
     /// and `agent_runtime` swallows the error, so the corruption would have
     /// surfaced somewhere else entirely.
     fn addAbsolute(self: *Watcher, abs: []u8, dynamic: bool, file_changed: bool, config_source: ?[]u8) !void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         for (self.entries.items) |*e| {
             if (!std.mem.eql(u8, e.path, abs)) continue;
@@ -473,7 +473,7 @@ pub const Watcher = struct {
     /// "yes" would silence FileChanged for every `Write` to a settings file in
     /// a session that merely audits its configuration.
     fn watches(self: *Watcher, abs: []const u8) bool {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         for (self.entries.items) |e| {
             if (!e.file_changed) continue;
@@ -486,7 +486,7 @@ pub const Watcher = struct {
     /// thread ("Claude Code starts the watcher only when something names a
     /// file to watch").
     pub fn count(self: *Watcher) usize {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         return self.entries.items.len;
     }
@@ -561,7 +561,7 @@ pub const Watcher = struct {
             var fire_source_len: usize = 0;
 
             {
-                self.lock.lock(rt.io) catch {};
+                self.lock.lockUncancelable(rt.io);
                 defer self.lock.unlock(rt.io);
                 if (idx >= self.entries.items.len) return reported;
                 const entry = &self.entries.items[idx];
@@ -642,7 +642,7 @@ pub const Watcher = struct {
     /// index because `setDynamicPaths` can have reordered `entries` while the
     /// lock was released for the hook.
     fn resnapshot(self: *Watcher, path: []const u8) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         for (self.entries.items) |*e| {
             if (!std.mem.eql(u8, e.path, path)) continue;

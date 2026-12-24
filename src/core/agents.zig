@@ -807,7 +807,7 @@ fn appendCliAgents(allocator: std.mem.Allocator, out: *std.array_list.Managed(Ag
     defer allocator.free(raw);
     if (raw.len == 0) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
 
@@ -1047,7 +1047,7 @@ fn loadFile(allocator: std.mem.Allocator, path: []const u8, scope: AgentScope) !
     // PowerShell 5.x or notepad parses cleanly. Without this the
     // first byte (0xEF) makes std.json reject the file with a
     // SyntaxError, even though the JSON content is otherwise valid.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(data), .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(data), .{}) catch |err| switch (err) {
         // A malformed agent definition used to leak
         // `error.SyntaxError (provider=..., model=...)` through the
         // agent-runtime envelope on `zcode agents list`. Name the
@@ -1190,7 +1190,7 @@ fn parseExperimentalCacheTtlFrontmatter(allocator: std.mem.Allocator, fm: []cons
         return allocator.dupe(u8, "");
     defer allocator.free(json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, json, .{}) catch
         return allocator.dupe(u8, "");
     defer parsed.deinit();
     if (parsed.value != .object) return allocator.dupe(u8, "");
@@ -1387,7 +1387,7 @@ fn parseAgentMcpServersFrontmatter(
     const json = (try frontmatter_nested.blockToJson(allocator, fm, "mcpServers")) orelse return &.{};
     defer allocator.free(json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return &.{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, json, .{}) catch return &.{};
     defer parsed.deinit();
 
     switch (parsed.value) {

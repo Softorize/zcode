@@ -1426,7 +1426,7 @@ test "parseSseToolCalls keys parallel OpenAI tool calls on the stream index" {
     const out = parseSseToolCalls(allocator, raw);
     defer allocator.free(out);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     const arr = parsed.value.array.items;
     try testing.expectEqual(@as(usize, 2), arr.len);
@@ -1453,7 +1453,7 @@ test "parseSseToolCalls reassembles Anthropic tool_use blocks by index" {
     const out = parseSseToolCalls(allocator, raw);
     defer allocator.free(out);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     const arr = parsed.value.array.items;
     try testing.expectEqual(@as(usize, 1), arr.len);
@@ -1476,7 +1476,7 @@ test "parseSseToolCalls keeps a single call whose name frame carried no index" {
     const out = parseSseToolCalls(allocator, raw);
     defer allocator.free(out);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     const arr = parsed.value.array.items;
     try testing.expectEqual(@as(usize, 1), arr.len);
@@ -1514,7 +1514,7 @@ test "provider-3: a tool call whose arguments never finished is not emitted" {
         "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/src/main.zig\\\"}\"}}\n";
     const out_complete = parseSseToolCalls(allocator, complete);
     defer allocator.free(out_complete);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out_complete, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out_complete, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
 
@@ -1923,7 +1923,7 @@ test "extractNativeToolCalls carries the Anthropic tool_use id through" {
 
     // The id is what pairs the follow-up tool_result to this call; dropping it
     // left the request unanswerable.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, result, .{});
     defer parsed.deinit();
     const entry = parsed.value.array.items[0].object;
     try testing.expectEqualStrings("toolu_stream_1", entry.get("id").?.string);
@@ -2062,7 +2062,7 @@ test "writeJsonEscapedString escapes C0 control bytes so the result reparses" {
 
     const doc = try std.fmt.allocPrint(testing.allocator, "{{\"v\":{s}}}", .{value});
     defer testing.allocator.free(doc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(raw, parsed.value.object.get("v").?.string);
 }

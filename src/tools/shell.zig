@@ -219,7 +219,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch {
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, arena, raw, .{}) catch {
         std.log.warn("{s} is not valid JSON; no script caps are in force", .{SCRIPT_CAPS_ENV});
         return .allowed;
     };
@@ -246,7 +246,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
     if (matched_len == 0) return .allowed;
     const matches = matched[0..matched_len];
 
-    script_cap_mutex.lock(rt.io) catch {};
+    script_cap_mutex.lockUncancelable(rt.io);
     defer script_cap_mutex.unlock(rt.io);
 
     for (matches) |m| {
@@ -270,7 +270,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
 /// Drop the session's cap counters. Only tests call it -- a real session's
 /// counters are meant to last exactly as long as the session.
 pub fn resetScriptCapCountsForTest() void {
-    script_cap_mutex.lock(rt.io) catch {};
+    script_cap_mutex.lockUncancelable(rt.io);
     defer script_cap_mutex.unlock(rt.io);
     var it = script_cap_counts.keyIterator();
     while (it.next()) |key| rt.gpa.free(key.*);
@@ -1482,7 +1482,7 @@ test "bench-r16: a shell_result field that is NOT at its default is still writte
     // Parses as one JSON object, so the hand-rolled commas are balanced.
     const marker = "[shell_result] ";
     const body = std.mem.trimEnd(u8, line[std.mem.indexOf(u8, line, marker).? + marker.len ..], "\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }
@@ -1556,7 +1556,7 @@ pub fn statusFromOutput(allocator: std.mem.Allocator, text: []const u8) RunStatu
     const idx = std.mem.lastIndexOf(u8, text, marker) orelse return .{};
     const rest = text[idx + marker.len ..];
     const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
     defer parsed.deinit();
     if (parsed.value != .object) return .{};
     const obj = parsed.value.object;

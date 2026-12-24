@@ -91,7 +91,7 @@ pub fn validate(
 ) !ValidationResult {
     // Parse the candidate first; an unparseable candidate is always a failure.
     const cand_trimmed = std.mem.trim(u8, candidate_json, " \t\r\n");
-    var cand_parsed = std.json.parseFromSlice(
+    var cand_parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         cand_trimmed,
@@ -113,7 +113,7 @@ pub fn validate(
         return ValidationResult{ .ok = true };
     }
 
-    var schema_parsed = std.json.parseFromSlice(
+    var schema_parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         schema_trimmed,
@@ -289,7 +289,7 @@ pub fn extractFinalResult(
     candidate_json: []const u8,
 ) ![]u8 {
     const trimmed = std.mem.trim(u8, candidate_json, " \t\r\n");
-    var parsed = std.json.parseFromSlice(
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         trimmed,

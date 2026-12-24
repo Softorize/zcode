@@ -180,7 +180,7 @@ const OkReason = struct { ok: bool, reason: ?[]u8 };
 /// is not a JSON object with a boolean `ok`. The `reason` (if present and a
 /// string) is duped onto `allocator`.
 fn parseOkReason(allocator: std.mem.Allocator, text: []const u8) !OkReason {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, text, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.NotAnObject;
     const ok_val = parsed.value.object.get("ok") orelse return error.MissingOk;

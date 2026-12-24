@@ -102,7 +102,7 @@ pub const BrowserBridge = struct {
         self.shutdown.store(true, .release);
 
         // Close any active connection
-        self.conn_mutex.lock(rt.io) catch {};
+        self.conn_mutex.lockUncancelable(rt.io);
         if (self.conn) |conn| {
             websocket.writeCloseFrame(conn) catch {};
             conn.close(rt.io);
@@ -132,14 +132,14 @@ pub const BrowserBridge = struct {
     }
 
     pub fn isConnected(self: *BrowserBridge) bool {
-        self.conn_mutex.lock(rt.io) catch {};
+        self.conn_mutex.lockUncancelable(rt.io);
         defer self.conn_mutex.unlock(rt.io);
         return self.conn != null and self.initialized;
     }
 
     /// Discover tools from the Chrome extension via MCP tools/list.
     pub fn listTools(self: *BrowserBridge) ![]mcp_client.ToolInfo {
-        self.conn_mutex.lock(rt.io) catch {};
+        self.conn_mutex.lockUncancelable(rt.io);
         defer self.conn_mutex.unlock(rt.io);
 
         const conn = self.conn orelse return error.NotConnected;
@@ -170,7 +170,7 @@ pub const BrowserBridge = struct {
 
     /// Invoke a tool on the Chrome extension via MCP tools/call.
     pub fn invoke(self: *BrowserBridge, tool_name: []const u8, args_json: []const u8) ![]u8 {
-        self.conn_mutex.lock(rt.io) catch {};
+        self.conn_mutex.lockUncancelable(rt.io);
         defer self.conn_mutex.unlock(rt.io);
 
         const conn = self.conn orelse return self.allocator.dupe(u8, "Chrome bridge: not connected");
@@ -295,7 +295,7 @@ pub const BrowserBridge = struct {
             var release = true;
             defer if (release) self.allocator.free(payload);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
             defer parsed.deinit();
 
             if (parsed.value == .object) {
@@ -359,7 +359,7 @@ pub const BrowserBridge = struct {
                 continue;
             }
 
-            self.conn_mutex.lock(rt.io) catch {};
+            self.conn_mutex.lockUncancelable(rt.io);
             if (self.conn) |old_conn| {
                 websocket.writeCloseFrame(old_conn) catch {};
                 old_conn.close(rt.io);
@@ -419,7 +419,7 @@ pub const BrowserBridge = struct {
             const payload = self.readTextMessage(stream, 10_000) catch return false;
             defer self.allocator.free(payload);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
             defer parsed.deinit();
 
             if (parsed.value == .object) {

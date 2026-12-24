@@ -25,11 +25,31 @@ fn writeAllTo(file: std.Io.File, bytes: []const u8) !void {
     try file.writeStreamingAll(rt.io, bytes);
 }
 
+/// Formatted print of any length. Output up to `print_buf_size` bytes still
+/// reaches the file as ONE write (so concurrent writers to a terminal do not
+/// interleave mid-line); longer output is drained in buffer-sized chunks.
+///
+/// This used to format into a fixed 4 KiB buffer and fail with
+/// `error.WriteFailed` once the formatted text was longer, which made
+/// `zcode session export` (one `print("{s}", .{whole_export})`) fail for any
+/// real session. The underlying file error (e.g. `BrokenPipe`) is returned
+/// as itself, not as the writer's generic `WriteFailed`.
 fn printTo(file: std.Io.File, comptime fmt: []const u8, args: anytype) !void {
     var buf: [print_buf_size]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try w.print(fmt, args);
-    try file.writeStreamingAll(rt.io, w.buffered());
+    var fw = file.writerStreaming(rt.io, &buf);
+    fw.interface.print(fmt, args) catch |err| return fw.err orelse err;
+    fw.interface.flush() catch |err| return fw.err orelse err;
+}
+
+fn splatTo(file: std.Io.File, b: u8, n: usize) !void {
+    var chunk: [256]u8 = @splat(0);
+    @memset(&chunk, b);
+    var left = n;
+    while (left > 0) {
+        const take = @min(left, chunk.len);
+        try file.writeStreamingAll(rt.io, chunk[0..take]);
+        left -= take;
+    }
 }
 
 pub const StderrWriter = struct {
@@ -49,8 +69,8 @@ pub const StderrWriter = struct {
         return bytes.len;
     }
     pub fn splatByteAll(self: StderrWriter, b: u8, n: usize) !void {
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.writeByte(b);
+        _ = self;
+        try splatTo(std.Io.File.stderr(), b, n);
     }
 };
 
@@ -71,8 +91,8 @@ pub const StdoutWriter = struct {
         return bytes.len;
     }
     pub fn splatByteAll(self: StdoutWriter, b: u8, n: usize) !void {
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.writeByte(b);
+        _ = self;
+        try splatTo(std.Io.File.stdout(), b, n);
     }
 };
 
@@ -91,6 +111,9 @@ pub const FileWriter = struct {
     pub fn write(self: FileWriter, bytes: []const u8) !usize {
         try self.writeAll(bytes);
         return bytes.len;
+    }
+    pub fn splatByteAll(self: FileWriter, b: u8, n: usize) !void {
+        try splatTo(self.file, b, n);
     }
 };
 
@@ -265,6 +288,10 @@ pub const StringBuilder = struct {
 
     pub fn toOwnedSlice(self: *StringBuilder) ![]u8 {
         var list = self.inner.toArrayList();
+        // `toArrayList` has already emptied the builder, so if the final
+        // shrink-to-fit fails the buffer would belong to nobody: free it
+        // here (the builder stays empty and its own deinit stays harmless).
+        errdefer list.deinit(self.allocator);
         return list.toOwnedSlice(self.allocator);
     }
 };
@@ -346,6 +373,30 @@ pub fn openFlagsAlloc(allocator: std.mem.Allocator, path: []const u8, flags: std
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     return openFlags(path_z.ptr, flags, mode);
+}
+
+/// Open `path` for appending, creating it with `mode` if it does not exist.
+///
+/// `createFile(.{ .truncate = false })` is NOT an append: the new descriptor
+/// starts at offset 0, so every streaming write through it overwrites the
+/// start of the file (two "appends" of `first-event-line-is-long\n` and
+/// `second\n` left `second\nvent-line-is-long\n`). On POSIX this opens with
+/// `O_APPEND`, so each write lands at the current end even with several
+/// writers. Windows has no `O_APPEND` through this API and no seek in 0.17,
+/// so there it is still a plain create-without-truncate (zcode's test and
+/// release targets are macOS and Linux).
+pub fn openAppend(path: []const u8, mode: u16) !std.Io.File {
+    if (@import("builtin").os.tag == .windows) {
+        return std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false });
+    }
+    const flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    };
+    const fd = try openFlagsAlloc(rt.gpa, path, flags, mode);
+    return std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
 /// streamUntilDelimiter shim: read from stdin into a writer until a delimiter byte.
@@ -440,4 +491,47 @@ test "NET-05: streamRead returns a short read at once and loses no bytes across 
 
     // Nothing sent: the timeout fires instead of blocking.
     try testing.expectError(error.Timeout, streamReadTimeout(conn, &buf, 50));
+}
+
+test "FileWriter.print writes output longer than the internal buffer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(rt.io, "out.txt", .{ .read = true });
+    defer file.close(rt.io);
+
+    // 10 KiB, well past `print_buf_size`: a fixed-buffer print used to fail
+    // here with error.WriteFailed and write nothing at all.
+    const big = try testing.allocator.alloc(u8, 10 * 1024 + 7);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+
+    const w = fileWriter(file);
+    try w.print("<{s}>{d}\n", .{ big, 42 });
+    try w.splatByteAll('z', 600);
+
+    const got = try tmp.dir.readFileAlloc(rt.io, "out.txt", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(got);
+    try testing.expectEqual(big.len + 5 + 600, got.len);
+    try testing.expectEqual(@as(u8, '<'), got[0]);
+    try testing.expectEqualStrings(big, got[1 .. 1 + big.len]);
+    try testing.expectEqualStrings(">42\n", got[1 + big.len .. 5 + big.len]);
+    for (got[5 + big.len ..]) |c| try testing.expectEqual(@as(u8, 'z'), c);
+}
+
+test "openAppend appends instead of overwriting from offset 0" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir_path);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir_path, "log.txt" });
+    defer testing.allocator.free(path);
+
+    for ([_][]const u8{ "first-event-line-is-long\n", "second\n" }) |line| {
+        const f = try openAppend(path, 0o600);
+        defer f.close(rt.io);
+        try fileWriter(f).writeAll(line);
+    }
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(4096));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("first-event-line-is-long\nsecond\n", got);
 }

@@ -359,8 +359,8 @@ pub fn warnIfCrossProjectResume(
     const o = origin orelse return;
     if (cwd.len == 0 or o.len == 0 or std.mem.eql(u8, o, cwd)) return;
     try writer.print(
-        "note: session {s} was started from a different project ({s}); resuming it from {s}.\n",
-        .{ session_id, o, cwd },
+        "note: session {f} was started from a different project ({f}); resuming it from {f}.\n",
+        .{ display_safe.text(session_id), display_safe.text(o), display_safe.text(cwd) },
     );
 }
 

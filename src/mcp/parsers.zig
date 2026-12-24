@@ -1209,12 +1209,12 @@ fn maybeSpillResult(allocator: std.mem.Allocator, text: []u8, ctx: TransformCont
 
 const testing = std.testing;
 test "getString extracts string" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"k\":\"v\"}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"k\":\"v\"}", .{});
     defer p.deinit();
     try testing.expectEqualStrings("v", getString(p.value.object, "k").?);
 }
 test "getInteger extracts int" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"n\":42}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"n\":42}", .{});
     defer p.deinit();
     try testing.expectEqual(@as(?i64, 42), getInteger(p.value.object, "n"));
 }
@@ -1501,7 +1501,7 @@ test "transform formats a resource_link without a description" {
 }
 
 test "inferCompactSchema renders nested objects and arrays" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"title\":\"x\",\"items\":[{\"id\":1}]}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"title\":\"x\",\"items\":[{\"id\":1}]}", .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);
@@ -1512,7 +1512,7 @@ test "inferCompactSchema truncates objects past 10 keys with a comma-ellipsis" {
     const json =
         \\{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1,"k":1,"l":1}
     ;
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);
@@ -1520,7 +1520,7 @@ test "inferCompactSchema truncates objects past 10 keys with a comma-ellipsis" {
 }
 
 test "inferCompactSchema collapses at the depth cutoff" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"deep\":{\"x\":1}}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"deep\":{\"x\":1}}", .{});
     defer p.deinit();
     // depth 1: top object expands, nested object collapses to {...}.
     const schema = try inferCompactSchema(testing.allocator, p.value, 1);
@@ -1529,7 +1529,7 @@ test "inferCompactSchema collapses at the depth cutoff" {
 }
 
 test "inferCompactSchema scalars and empty array" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"s\":\"a\",\"n\":2,\"b\":true,\"z\":null,\"arr\":[]}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"s\":\"a\",\"n\":2,\"b\":true,\"z\":null,\"arr\":[]}", .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);

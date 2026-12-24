@@ -174,7 +174,7 @@ fn parseSingleNumber(s: []const u8) ?u32 {
     var value: u32 = 0;
     for (s) |ch| {
         if (ch < '0' or ch > '9') return null;
-        value = value * 10 + (ch - '0');
+        value = value *| 10 +| (ch - '0');
     }
     return value;
 }
@@ -185,6 +185,11 @@ fn parseTwoNumbers(s: []const u8) ?[2]u32 {
     const a = parseSingleNumber(s[0..semi]) orelse return null;
     const b = parseSingleNumber(s[semi + 1 ..]) orelse return null;
     return .{ a, b };
+}
+
+test "an overlong numeric field saturates instead of overflowing u32" {
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseSingleNumber("99999999999999999999"));
+    try std.testing.expectEqual(@as(?[2]u32, .{ std.math.maxInt(u32), 1 }), parseTwoNumbers("99999999999;1"));
 }
 
 test "parse DECRPM" {

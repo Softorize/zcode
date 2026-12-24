@@ -214,7 +214,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !SessionIndex {
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return index;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return index;
     defer parsed.deinit();
     if (parsed.value != .object) return index;
 
@@ -297,7 +297,7 @@ fn getInteger(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
     const value = obj.get(key) orelse return null;
     return switch (value) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         else => null,
     };
 }

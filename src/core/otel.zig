@@ -25,7 +25,7 @@ var session_id_len: usize = 0;
 
 pub fn setSessionId(id: []const u8) void {
     const n = @min(id.len, session_id_storage.len);
-    session_id_mutex.lock(rt.io) catch {};
+    session_id_mutex.lockUncancelable(rt.io);
     defer session_id_mutex.unlock(rt.io);
     @memcpy(session_id_storage[0..n], id[0..n]);
     session_id_len = n;
@@ -39,7 +39,7 @@ pub fn setSessionId(id: []const u8) void {
 /// value -- which is two independent chances to observe two different
 /// sessions.
 fn sessionIdSnapshot(buf: *[session_id_storage.len]u8) []const u8 {
-    session_id_mutex.lock(rt.io) catch {};
+    session_id_mutex.lockUncancelable(rt.io);
     defer session_id_mutex.unlock(rt.io);
     const n = session_id_len;
     @memcpy(buf[0..n], session_id_storage[0..n]);
@@ -370,7 +370,7 @@ test "enterprise-ops-003: the OTLP renderer does not race a concurrent writer" {
     while (round < 200) : (round += 1) {
         const json = try renderMetricsOtlpJson(testing.allocator, &m);
         defer testing.allocator.free(json);
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
         try testing.expect(parsed.value.object.get("resourceMetrics") != null);
@@ -414,7 +414,7 @@ test "render empty metrics produces valid JSON" {
     defer m.deinit();
     const json = try renderMetricsOtlpJson(testing.allocator, &m);
     defer testing.allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     try testing.expect(parsed.value.object.get("resourceMetrics") != null);
@@ -449,7 +449,7 @@ test "OTLP output is valid JSON with mixed metrics" {
     m.setGauge("zcode_latency_ms", 123.456);
     const json = try renderMetricsOtlpJson(testing.allocator, &m);
     defer testing.allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     try testing.expect(std.mem.indexOf(u8, json, "\"service.name\"") != null);
@@ -468,7 +468,7 @@ test "OTLP resource block carries version, os, arch and session id" {
     const json = try renderMetricsOtlpJson(testing.allocator, &m);
     defer testing.allocator.free(json);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
 
     try testing.expect(std.mem.indexOf(u8, json, "\"service.name\"") != null);
@@ -506,7 +506,7 @@ test "line counters are also exported under the documented OTel name" {
 
     const json = try renderMetricsOtlpJson(testing.allocator, &m);
     defer testing.allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
 
     // The zcode Prometheus names stay, so /metrics consumers are unaffected.

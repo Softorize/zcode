@@ -169,8 +169,9 @@ pub fn analyze(
                 out.tool_result_tokens += tokens;
                 const tool_name = extractField(turn.content, "tool=") orelse "tool";
                 if (tokens > out.largest_tool_result_tokens) {
+                    const name = try allocator.dupe(u8, tool_name);
                     if (out.largest_tool_result_name.len > 0) allocator.free(out.largest_tool_result_name);
-                    out.largest_tool_result_name = try allocator.dupe(u8, tool_name);
+                    out.largest_tool_result_name = name;
                     out.largest_tool_result_tokens = tokens;
                 }
 

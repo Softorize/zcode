@@ -284,7 +284,7 @@ test "writeRawJsonUtf8 keeps the document's shape and fixes only its bytes" {
     try writeRawJsonUtf8(&out.writer, "{\"path\":\"a\xe6b\",\"n\":1}");
     try testing.expectEqualStrings("{\"path\":\"a\u{FFFD}b\",\"n\":1}", out.written());
     // Still parses, and still has the keys it had.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 1), parsed.value.object.get("n").?.integer);
 }
@@ -293,7 +293,7 @@ test "the {f} formatters are drop-in for std.json.fmt" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try out.writer.print("{{\"a\":{f},\"b\":{f}}}", .{ fmt("x\xffy"), fmtRaw("[1,\"q\xffr\"]") });
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("x\u{FFFD}y", parsed.value.object.get("a").?.string);
 }
@@ -314,7 +314,7 @@ pub fn assertEncodesToAValidBody(input: []const u8) !void {
     const body = out.written();
 
     // 1. It is valid JSON...
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |e| {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, body, .{}) catch |e| {
         std.debug.print("unparseable body for input {any}: {t}\n", .{ input, e });
         return e;
     };

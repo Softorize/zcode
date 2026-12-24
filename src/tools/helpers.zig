@@ -388,7 +388,7 @@ test "jsonEscapeAlloc escapes C0 control bytes so the result is valid JSON" {
 
     const doc = try std.fmt.allocPrint(testing.allocator, "{{\"v\":\"{s}\"}}", .{esc});
     defer testing.allocator.free(doc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(raw, parsed.value.object.get("v").?.string);
 }

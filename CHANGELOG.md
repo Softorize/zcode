@@ -88,7 +88,20 @@ found. Several defaults changed; read "What behaves differently" first.
 - Added: checksums, signatures, SBOMs and build provenance in the release
   workflow; third-party actions pinned to commits.
 
-@@OPS@@
+#### Reliability
+
+- Fixed: deeply nested JSON from a model, a server or a session file crashed
+  zcode; it is refused past 256 levels.
+- Fixed: concurrent zcode processes no longer lose each other's changes to MCP
+  servers, trust, settings, prompt history or plugin state.
+- Fixed: `zcode session export` failed for sessions over about 4 KiB.
+- Fixed: a saved setting could land in the wrong table of `config.toml` or
+  replace a symlinked file. zcode also says when a saved value will not apply.
+- Fixed: a crash restores the terminal and prints one line saying so. Children
+  that ignore SIGTERM are killed on exit.
+- Fixed: projects with non-ASCII paths shared one session folder.
+- Fixed: local failures, such as a full disk, were reported as model errors.
+- Fixed: several double frees that untrusted input could reach.
 
 ### Terminal interface (0.12.110 to 0.12.117)
 

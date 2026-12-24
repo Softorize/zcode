@@ -58,7 +58,7 @@ pub fn parseAtMentioned(
     allocator: std.mem.Allocator,
     params_json: []const u8,
 ) !AtMention {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
         return error.InvalidAtMention;
     defer parsed.deinit();
 
@@ -142,7 +142,7 @@ fn asInt(v: ?std.json.Value) ?i64 {
     const val = v orelse return null;
     return switch (val) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         else => null,
     };
 }

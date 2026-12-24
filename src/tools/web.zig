@@ -533,7 +533,7 @@ pub fn parseDomainList(allocator: std.mem.Allocator, raw: ?[]const u8) ![]const 
     }
 
     if (trimmed[0] == '[') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
             // Malformed JSON -> fall back to delimited parsing of the raw text.
             try appendDelimitedDomains(allocator, &out, trimmed);
             return out.toOwnedSlice();
@@ -675,7 +675,7 @@ fn summarizeInstantAnswer(
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return allocator.dupe(u8, raw);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch
         return searchGuidance(allocator, query);
     defer parsed.deinit();
     const root = parsed.value;

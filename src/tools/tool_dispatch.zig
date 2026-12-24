@@ -890,7 +890,9 @@ fn parsePageRange(raw: []const u8) ?PageRange {
         const start = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[0..dash], " \t"), 10) catch return null;
         const end = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[dash + 1 ..], " \t"), 10) catch return null;
         if (end < start) return null;
-        return .{ .start = start, .count = end - start + 1 };
+        // Saturating: `pages: "0-18446744073709551615"` from a model used to
+        // overflow usize here (a panic in ReleaseSafe).
+        return .{ .start = start, .count = (end - start) +| 1 };
     }
     const page = std.fmt.parseInt(usize, trimmed, 10) catch return null;
     return .{ .start = page, .count = 1 };
@@ -2893,7 +2895,9 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
     if (std.mem.startsWith(u8, query, "select:")) {
         const names_csv = query["select:".len..];
         var out = std_io.StringBuilder.init(allocator);
-        errdefer out.deinit();
+        // `defer` (safe after `toOwnedSlice`): errdefer plus the explicit
+        // deinit on the no-match path deinit-ed it twice if allocPrint failed.
+        defer out.deinit();
         const w = out.writer();
         try w.writeAll("<functions>\n");
         var found: usize = 0;
@@ -2910,7 +2914,6 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
         }
         try w.writeAll("</functions>\n");
         if (found == 0) {
-            out.deinit();
             return std.fmt.allocPrint(allocator, "No tools matched the query: {s}", .{query});
         }
         return out.toOwnedSlice();
@@ -3231,7 +3234,7 @@ fn findingsStrField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// of crashing.
 fn handleReportFindings(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const findings_json = getArg(req.args, "findings") orelse return missingArg(allocator, "findings");
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, findings_json, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, findings_json, .{}) catch {
         return allocator.dupe(u8, "error: 'findings' must be a JSON array");
     };
     defer parsed.deinit();
@@ -3379,7 +3382,7 @@ test "bench-r1 headless-contract: StructuredOutput reads its kv args as the JSON
 
     const from_kv = try structuredOutputCandidate(alloc, "functions=[\"alpha\",\"beta\"]");
     defer alloc.free(from_kv);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, from_kv, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, from_kv, .{});
     defer parsed.deinit();
     const arr = parsed.value.object.get("functions").?.array;
     try testing.expectEqual(@as(usize, 2), arr.items.len);
@@ -3510,7 +3513,7 @@ test "bench-r9: every ToolSearch function entry is parseable JSON" {
         const after = rest[open + "<function>".len ..];
         const close = std.mem.indexOf(u8, after, "</function>") orelse break;
         const body = after[0..close];
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
         try testing.expect(parsed.value.object.get("name") != null);
@@ -5009,7 +5012,7 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
         return error.WorktreeCreateHookDidNotRun;
     };
     defer testing.allocator.free(create_data);
-    var create_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, create_data, .{});
+    var create_parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, create_data, .{});
     defer create_parsed.deinit();
     try testing.expectEqualStrings("feature-y", create_parsed.value.object.get("name").?.string);
 
@@ -5028,7 +5031,7 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(remove_data);
-    var remove_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
+    var remove_parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
     defer remove_parsed.deinit();
     try testing.expect(std.mem.indexOf(u8, remove_parsed.value.object.get("worktree_path").?.string, "hook-made-y") != null);
 }
@@ -5185,7 +5188,7 @@ test "bench-r18: a hook-created worktree is released through WorktreeRemove, not
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings(wt, parsed.value.object.get("worktree_path").?.string);
@@ -5347,7 +5350,7 @@ test "bench-r18-r2: a relative path to the session's own hook worktree still fir
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
 
@@ -6241,4 +6244,11 @@ test "spawn audit: ExitWorktree runs no git inside a directory this repository n
     try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "FSMONITOR_RAN", .{}));
     try testing.expect(std.mem.indexOf(u8, out, "not a worktree of this repository") != null);
     try tmp.dir.access(rt.io, "repo/planted/.git", .{});
+}
+
+test "parsePageRange with an end at maxInt(usize) saturates instead of overflowing" {
+    const r = parsePageRange("0-18446744073709551615").?;
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(std.math.maxInt(usize), r.count);
+    try testing.expectEqual(@as(usize, 5), parsePageRange("1-5").?.count);
 }

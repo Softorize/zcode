@@ -292,7 +292,7 @@ fn eraseSharesOf(allocator: std.mem.Allocator, store: *Store, session_id: []cons
 fn bundleNamesSource(allocator: std.mem.Allocator, path: []const u8, session_id: []const u8) bool {
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024 * 1024)) catch return false;
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const v = parsed.value.object.get("source_session_id") orelse return false;
@@ -534,7 +534,7 @@ fn pruneCostLog(allocator: std.mem.Allocator, home: []const u8, cutoff_s: i64, r
 }
 
 fn lineTs(allocator: std.mem.Allocator, line: []const u8) ?i64 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const v = parsed.value.object.get("ts") orelse return null;

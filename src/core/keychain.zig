@@ -64,16 +64,26 @@ pub const Backend = enum {
     windows_dpapi,
     file_fallback,
 
+    /// The backend a `ZCODE_KEYCHAIN_BACKEND` value names; null for a value
+    /// zcode does not know, which falls back to OS detection.
+    pub fn fromName(name: []const u8) ?Backend {
+        if (std.mem.eql(u8, name, "file")) return .file_fallback;
+        if (std.mem.eql(u8, name, "macos")) return .macos_security;
+        if (std.mem.eql(u8, name, "linux")) return .linux_secret_tool;
+        if (std.mem.eql(u8, name, "windows")) return .windows_dpapi;
+        return null;
+    }
+
     pub fn detect() Backend {
         // Operator-forced override lets CI and locked-down environments
         // skip the OS keychain entirely.
         if (@import("env.zig").getenv("ZCODE_KEYCHAIN_BACKEND")) |raw| {
             const v = std.mem.trim(u8, raw, " \t\r\n");
-            if (std.mem.eql(u8, v, "file")) return .file_fallback;
-            // A unit test must never reach the developer's login keychain.
-            if (std.mem.eql(u8, v, "macos")) return if (builtin.is_test) .file_fallback else .macos_security;
-            if (std.mem.eql(u8, v, "linux")) return .linux_secret_tool;
-            if (std.mem.eql(u8, v, "windows")) return .windows_dpapi;
+            if (fromName(v)) |backend| {
+                // A unit test must never reach the developer's login keychain.
+                if (builtin.is_test and backend == .macos_security) return .file_fallback;
+                return backend;
+            }
         }
         // Nor, by default, any OS keychain: tests that exercise the Linux
         // backend's failure path ask for it explicitly, with no secret-tool

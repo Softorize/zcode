@@ -208,7 +208,7 @@ fn jsonHex(comptime n: usize, obj: std.json.ObjectMap, key: []const u8) ?[n]u8 {
 }
 
 fn parseHeadBytes(allocator: std.mem.Allocator, bytes: []const u8) ?HeadFile {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, bytes, " \t\r\n"), .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, bytes, " \t\r\n"), .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;
@@ -1810,7 +1810,7 @@ const redacted_body_sentinel = "[REDACTED-BODY]";
 /// Parse `payload`, blank every body-bearing value at any depth and any
 /// JSON type, and re-serialise. Caller owns the result.
 fn redactBodiesStructural(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{ .parse_numbers = false, .duplicate_field_behavior = .use_last });
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{ .parse_numbers = false, .duplicate_field_behavior = .use_last });
     defer parsed.deinit();
     if (parsed.value != .object) return error.NotAnObject;
 
@@ -1886,7 +1886,7 @@ pub fn redactSecrets(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
 }
 
 fn redactJsonStructural(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{ .parse_numbers = false, .duplicate_field_behavior = .use_last });
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{ .parse_numbers = false, .duplicate_field_behavior = .use_last });
     defer parsed.deinit();
     const arena = parsed.arena.allocator();
 
@@ -2917,7 +2917,7 @@ const ParsedLine = struct {
 };
 
 fn parseLine(allocator: std.mem.Allocator, raw: []const u8) ?ParsedLine {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     errdefer parsed.deinit();
     if (parsed.value != .object) {
         parsed.deinit();
@@ -2982,7 +2982,7 @@ fn lineHash(raw: []const u8) [32]u8 {
 }
 
 fn parseLinkPayload(allocator: std.mem.Allocator, payload: []const u8) ?struct { link: LinkSeen, reset: bool } {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;
@@ -3098,7 +3098,7 @@ fn verifyContent(allocator: std.mem.Allocator, key: [32]u8, content: []const u8,
             var kind: []const u8 = "unknown";
             var detail_buf: [256]u8 = undefined;
             var detail: []const u8 = "";
-            if (std.json.parseFromSlice(std.json.Value, allocator, line.payload, .{})) |p| {
+            if (rt.json_safe.parseFromSlice(std.json.Value, allocator, line.payload, .{})) |p| {
                 defer p.deinit();
                 if (p.value == .object) {
                     if (jsonString(p.value.object, "kind")) |k| {
@@ -3137,7 +3137,7 @@ fn verifyContent(allocator: std.mem.Allocator, key: [32]u8, content: []const u8,
 }
 
 fn callIdOf(allocator: std.mem.Allocator, payload: []const u8) ?[16]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const v = jsonString(parsed.value.object, "call_id") orelse return null;
@@ -3359,7 +3359,7 @@ test "logEntry returns the redacted payload, ts, hmac and chain position that we
     // reconstructible from the shipped record.
     try testing.expect(std.mem.indexOf(u8, raw, entry.hmac) != null);
     const last = testLastLine(raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, last, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, last, .{});
     defer parsed.deinit();
     try testing.expectEqual(entry.ts, parsed.value.object.get("ts").?.integer);
     try testing.expectEqualStrings(entry.payload, parsed.value.object.get("payload").?.string);
@@ -3786,7 +3786,7 @@ test "DATA-07: redaction output always parses and none of the corpus secrets sur
         const red = try redactSecrets(allocator, payload);
         defer allocator.free(red);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, red, .{}) catch |err| {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, red, .{}) catch |err| {
             std.debug.print("redacted payload no longer parses ({s}): {s}\n", .{ @errorName(err), red });
             return err;
         };
@@ -3809,7 +3809,7 @@ test "DATA-07: a secret right after an escaped newline keeps the payload valid J
     const red = try redactSecrets(allocator, payload);
     defer allocator.free(red);
     try testing.expect(std.mem.indexOf(u8, red, "\\[REDACTED]") == null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, red, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, red, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("MEDIUM", obj.get("risk_tier").?.string);

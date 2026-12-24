@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const std_io = @import("core/std_io.zig");
+const rt = @import("zcode_runtime");
 const termios_safe = @import("core/termios_safe.zig");
 const keychain = @import("core/keychain.zig");
 const config_mod = @import("core/config.zig");
@@ -298,7 +299,7 @@ fn exchangeCodeForKey(allocator: std.mem.Allocator, code: []const u8, verifier: 
     );
     defer allocator.free(raw);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch
         return error.OAuthMalformedTokenResponse;
     defer parsed.deinit();
 
@@ -382,7 +383,7 @@ fn setupLocal(allocator: std.mem.Allocator, cfg: *const config_mod.Config, write
 /// Pull the model names out of an Ollama `/api/tags` payload.
 /// Caller owns both the slice and every name in it.
 fn parseOllamaModels(allocator: std.mem.Allocator, raw: []const u8) ![][]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return &[_][]const u8{};
@@ -432,6 +433,16 @@ fn applyDefaults(
         try writer.print("Default is now {s}/{s}.\n", .{ provider, model });
     } else {
         try writer.print("Default is now {s}/{s} (model unchanged).\n", .{ provider, cfg.default_model });
+    }
+    // A managed or (trusted) workspace config that sets the same key wins at
+    // start-up; say so instead of promising a default that will not apply.
+    const cwd = std.process.currentPathAlloc(rt.io, allocator) catch null;
+    defer if (cwd) |c| allocator.free(c);
+    for ([_][]const u8{ "default_provider", "default_model" }) |key| {
+        if (config_parse.overrideNote(allocator, cwd orelse "", key)) |note| {
+            defer allocator.free(note);
+            try writer.print("note: {s}.\n", .{note});
+        }
     }
 }
 

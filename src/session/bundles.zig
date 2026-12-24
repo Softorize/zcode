@@ -1064,7 +1064,7 @@ fn readBundleMetadata(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path:
     const bytes = try readCheckpointFile(allocator, kr, path, 64 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -1093,7 +1093,7 @@ fn parseBundleFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path: []
     const bytes = try readCheckpointFile(allocator, kr, path, 64 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -1162,7 +1162,7 @@ fn loadWorkspaceState(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, works
     const bytes = try readCheckpointFile(allocator, kr, state_path, 16 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;

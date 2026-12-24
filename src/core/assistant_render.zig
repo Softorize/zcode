@@ -47,7 +47,7 @@ pub fn cleanAssistantText(allocator: std.mem.Allocator, text: []const u8) ![]u8 
     // JSON object or array with no surrounding prose, the model
     // emitted only protocol bytes for this turn. Drop it.
     if (content[0] == '{' or content[0] == '[') {
-        var probe = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch {
+        var probe = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, content, .{}) catch {
             // Not valid JSON - keep as-is.
             return stripped;
         };

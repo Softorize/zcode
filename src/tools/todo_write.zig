@@ -29,7 +29,7 @@ const TodoItem = struct {
 /// Parse the `todos` argument (a JSON array string) into TodoItem slice.
 /// Returns owned slices; caller frees via the allocator.
 fn parseTodos(allocator: std.mem.Allocator, todos_json: []const u8) ![]TodoItem {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, todos_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, todos_json, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return error.TodosNotArray;
 

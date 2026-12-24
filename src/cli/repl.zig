@@ -744,7 +744,7 @@ fn liveScrollRedraw(ctx: *anyopaque, delta: i32) void {
         _ = std.c.write(std.Io.File.stderr().handle, (msg).ptr, (msg).len);
     }
 
-    lsc.write_mutex.lock(rt.io) catch {};
+    lsc.write_mutex.lockUncancelable(rt.io);
     defer lsc.write_mutex.unlock(rt.io);
 
     // Apply the delta. Positive = user scrolled UP (see older
@@ -3191,7 +3191,7 @@ fn snapshotQueuedPromptPreview(
     out: *QueuePreviewSnapshot,
 ) void {
     out.* = .{};
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     defer state.mutex.unlock(rt.io);
 
     const count = @min(state.prompt_queue_count, out.items.len);
@@ -7212,7 +7212,9 @@ fn buildReleaseNotesOnStartup(allocator: std.mem.Allocator, current_version: []c
     // Always stamp the current version as seen (best-effort) so the surface
     // appears at most once per upgrade.
     runtime_state_mod.setLastReleaseNotesSeen(&state, current_base);
-    runtime_state_mod.save(&state);
+    // A locked update of the one field, not a save of the whole document
+    // loaded above (which would undo another process's changes since).
+    runtime_state_mod.recordReleaseNotesSeen(allocator, current_base);
 
     if (first_run) return null;
 
@@ -9829,9 +9831,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             }
                         } else {
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            // Dupe before dropping the old stash: the `defer`
+                            // on `stashed_prompt` deinit-ed it again if this
+                            // allocation failed after the deinit.
+                            const stash_text = try allocator.dupe(u8, input_buf.items());
                             if (stashed_prompt) |*stash| stash.deinit(allocator);
                             stashed_prompt = .{
-                                .text = try allocator.dupe(u8, input_buf.items()),
+                                .text = stash_text,
                                 .cursor = input_cursor,
                             };
                             input_buf.clearRetainingCapacity();
@@ -11599,7 +11605,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         }
         {
-            spinner_state.mutex.lock(rt.io) catch {};
+            spinner_state.mutex.lockUncancelable(rt.io);
             defer spinner_state.mutex.unlock(rt.io);
             const qlen = spinner_state.queued_input_len;
             if (qlen > 0 and queued_prompt == null) {

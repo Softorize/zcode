@@ -108,7 +108,7 @@ pub const ClassifiedLine = struct {
 /// error.MissingType when the object lacks a string `type`. The dispatcher
 /// converts these into a diverted error envelope rather than crashing.
 pub fn classifyLine(allocator: std.mem.Allocator, line: []const u8) !ClassifiedLine {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
         return error.MalformedLine;
     };
     errdefer parsed.deinit();
@@ -747,7 +747,7 @@ pub fn applyEnvUpdates(
     line: []const u8,
     log_writer: anytype,
 ) !usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
         return 0;
     };
     defer parsed.deinit();
@@ -1039,7 +1039,7 @@ test "sdk-headless-12: --replay-user-messages re-emits an accepted user message 
     // The accepted user message is re-emitted as a parseable `user` NDJSON line.
     try testing.expect(out.items.len > 0 and out.items[out.items.len - 1] == '\n');
     const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("user", obj.get("type").?.string);
@@ -1133,7 +1133,7 @@ test "buildCanUseToolRequest carries the reference fields as parseable JSON" {
     );
     defer allocator.free(req);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, req, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, req, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqualStrings("can_use_tool", obj.get("subtype").?.string);
@@ -1149,7 +1149,7 @@ test "buildCanUseToolRequest defaults empty input to {} and omits empty optional
     const req = try buildCanUseToolRequest(allocator, "Read", "", "", "", "");
     defer allocator.free(req);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, req, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, req, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqual(std.json.Value.object, std.meta.activeTag(obj.get("input").?));
@@ -1276,7 +1276,7 @@ test "InitState.dispatchInitialize: first call succeeds and flips the flag; seco
     defer allocator.free(out1);
     try testing.expect(state.initialized);
     {
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, out1, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, out1, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
     }
@@ -1287,7 +1287,7 @@ test "InitState.dispatchInitialize: first call succeeds and flips the flag; seco
     defer allocator.free(out2);
     try testing.expect(state.initialized); // still set
     {
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, out2, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, out2, "\n"), .{});
         defer p.deinit();
         const resp = p.value.object.get("response").?.object;
         try testing.expectEqualStrings("error", resp.get("subtype").?.string);

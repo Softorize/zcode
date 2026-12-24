@@ -24,6 +24,7 @@
 //!   leaves a torn config.
 
 const std = @import("std");
+const state_file = @import("state_file.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
 
@@ -105,14 +106,35 @@ pub fn renameTomlKey(
     old_key: []const u8,
     new_key: []const u8,
 ) !bool {
-    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, config_path, allocator, .limited(MAX_CONFIG_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => return false,
+    // Under config.toml's lock (`state_file.update`), the same one
+    // `config_parse.persistUserConfigField` takes, so a migration and a
+    // setting save in another zcode process cannot undo each other.
+    var changed = false;
+    const Edit = struct {
+        old_key: []const u8,
+        new_key: []const u8,
+        changed: *bool,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            const data = current orelse return null;
+            const out = try renamedKeyText(a, data, e.old_key, e.new_key) orelse return null;
+            e.changed.* = true;
+            return out;
+        }
+    };
+    state_file.update(allocator, config_path, .{ .create_mode = 0o600, .max_bytes = MAX_CONFIG_BYTES }, Edit{
+        .old_key = old_key,
+        .new_key = new_key,
+        .changed = &changed,
+    }, Edit.modify) catch |err| switch (err) {
         // Treat an over-cap file as untouchable rather than failing startup.
-        error.StreamTooLong => return false,
+        error.StateFileTooLarge => return false,
         else => return err,
     };
-    defer allocator.free(data);
+    return changed;
+}
 
+/// `data` with `old_key` renamed to `new_key`, or null when nothing changed.
+fn renamedKeyText(allocator: std.mem.Allocator, data: []const u8, old_key: []const u8, new_key: []const u8) !?[]u8 {
     const new_key_present = tomlHasKey(data, new_key);
 
     var out: std.ArrayList(u8) = .empty;
@@ -141,10 +163,8 @@ pub fn renameTomlKey(
         }
     }
 
-    if (!changed) return false;
-
-    try writeFileAtomic(allocator, config_path, out.items);
-    return true;
+    if (!changed) return null;
+    return try out.toOwnedSlice(allocator);
 }
 
 /// True when `line` is a `<key> = ...` assignment for `key` (ignoring leading
@@ -183,23 +203,6 @@ fn rewriteKeyLine(
     // Everything after the old key token (the inter-token whitespace, the
     // `=`, the value, and any inline comment) is preserved verbatim.
     try out.appendSlice(allocator, line[lead + old_key.len ..]);
-}
-
-/// Atomic write: temp file + rename, mode 0600. Mirrors the helper in
-/// permission_rules.zig so a crash mid-write never tears the config.
-fn writeFileAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
 }
 
 const testing = std.testing;

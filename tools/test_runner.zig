@@ -84,7 +84,137 @@ fn getenv(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(ptr);
 }
 
+/// No test may read or write the real user's state. Before the first test
+/// runs, the runner points every user-state location zcode consults at a
+/// throwaway directory, and it puts those values back before EVERY test:
+/// over a hundred tests end with `defer unsetenv("HOME")` (or the keychain
+/// backend), and without the re-assert the next test would fall back to the
+/// passwd home, the shared `/tmp/.zcode`, or the OS keychain.
+///
+/// What a developer's own `~/.claude/settings.json` (`disableAllHooks`) or
+/// trust store (`trust allow` on the checkout) used to do to the suite --
+/// three `core.hooks_snapshot` and four `mcp.client` tests failed only on
+/// machines with that state -- is exactly what this closes.
+const Sandbox = struct {
+    root: [:0]const u8,
+    home: [:0]const u8,
+
+    /// Variables set to a sandbox value before every test.
+    fn setList(s: *const Sandbox) [3][2][*:0]const u8 {
+        return .{
+            .{ "HOME", s.home.ptr },
+            // Windows resolves the profile from USERPROFILE; harmless on POSIX.
+            .{ "USERPROFILE", s.home.ptr },
+            // Never the login keychain / Secret Service / DPAPI from a test.
+            .{ "ZCODE_KEYCHAIN_BACKEND", "file" },
+        };
+    }
+
+    /// Variables removed before every test. The XDG base directories are
+    /// cleared rather than pointed into the sandbox: unset, every one of them
+    /// falls back under `$HOME` (`~/.zcode`, `~/.local/state`, ...), which is
+    /// both inside the sandbox and the layout tests that override only HOME
+    /// (`test_helpers.HomeOverride`, an `env.setOverride("HOME", ...)`)
+    /// expect. The rest relocate user state away from HOME.
+    const unset_list = [_][*:0]const u8{
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "ZCODE_SESSIONS_DIR",
+        "ZCODE_MANAGED_CONFIG",
+        "ZCODE_MANAGED_SETTINGS_JSON",
+        "ZCODE_MEMORY_PATH_OVERRIDE",
+    };
+
+    fn apply(s: *const Sandbox) void {
+        for (s.setList()) |kv| _ = setenv(kv[0], kv[1], 1);
+        for (unset_list) |name| _ = unsetenv(name);
+    }
+};
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+fn sandboxFatal(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("test_runner: cannot isolate tests from the real home: " ++ fmt ++ "\n", args);
+    std.process.exit(2);
+}
+
+fn sandboxSubdir(root: []const u8, name: []const u8) [:0]const u8 {
+    const path = std.fmt.allocPrintSentinel(std.heap.page_allocator, "{s}/{s}", .{ root, name }, 0) catch
+        sandboxFatal("out of memory", .{});
+    if (std.c.mkdir(path.ptr, 0o700) != 0) sandboxFatal("mkdir {s} failed", .{path});
+    return path;
+}
+
+fn createSandbox() Sandbox {
+    if (builtin.os.tag == .windows) {
+        // No mkdtemp/setenv in the Windows CRT; the suite is not run there
+        // (see .github/workflows). Refuse rather than run unisolated.
+        sandboxFatal("unsupported on Windows", .{});
+    }
+    const base = getenv("TMPDIR") orelse "/tmp";
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const template = std.fmt.allocPrintSentinel(
+        std.heap.page_allocator,
+        "{s}/zcode-test-home-XXXXXX",
+        .{if (trimmed.len == 0) "/tmp" else trimmed},
+        0,
+    ) catch sandboxFatal("out of memory", .{});
+    const made = mkdtemp(template.ptr) orelse sandboxFatal("mkdtemp {s} failed", .{template});
+
+    // Canonical path (macOS: /var -> /private/var) so tests that compare a
+    // resolved path against HOME see the same spelling.
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_ptr = std.c.realpath(made, &real_buf) orelse sandboxFatal("realpath {s} failed", .{std.mem.span(made)});
+    const root = std.heap.page_allocator.dupeSentinel(u8, std.mem.span(real_ptr), 0) catch
+        sandboxFatal("out of memory", .{});
+
+    const sandbox: Sandbox = .{
+        .root = root,
+        .home = sandboxSubdir(root, "home"),
+    };
+    sandbox.apply();
+
+    // Self-check: the variable every path helper reads now names the
+    // sandbox, and it is not the account's real home from the passwd
+    // database (which is what code that ignores HOME would reach).
+    const home_now = getenv("HOME") orelse sandboxFatal("HOME did not stick", .{});
+    if (!std.mem.eql(u8, home_now, sandbox.home)) sandboxFatal("HOME is {s}, wanted {s}", .{ home_now, sandbox.home });
+    if (std.c.getpwuid(std.c.getuid())) |pw| {
+        if (pw.dir) |dir| {
+            if (std.mem.eql(u8, std.mem.span(dir), home_now)) sandboxFatal("HOME equals the passwd home {s}", .{home_now});
+        }
+    }
+    return sandbox;
+}
+
+/// A private copy of the (sandboxed) process environment for
+/// `std.testing.environ` / `std.testing.io`, so a child spawned through them
+/// inherits the sandbox HOME, not the one the binary was started with. A copy,
+/// because `setenv` may reallocate libc's own `environ` array.
+fn snapshotEnviron(fallback: std.process.Environ) std.process.Environ {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return fallback;
+    const gpa = std.heap.page_allocator;
+    var count: usize = 0;
+    while (std.c.environ[count] != null) count += 1;
+    const slice = gpa.allocSentinel(?[*:0]const u8, count, null) catch sandboxFatal("out of memory", .{});
+    for (0..count) |i| {
+        const entry = std.mem.span(std.c.environ[i].?);
+        slice[i] = (gpa.dupeSentinel(u8, entry, 0) catch sandboxFatal("out of memory", .{})).ptr;
+    }
+    return .{ .block = .{ .slice = slice } };
+}
+
 pub fn main(init: std.process.Init.Minimal) void {
+    // Isolate before anything (including the IO backends below) reads the
+    // environment.
+    const sandbox = createSandbox();
+    const environ = snapshotEnviron(init.environ);
+
     // 0.17: `std.testing.allocator_instance` is a `SafeAllocator` left
     // `undefined` for the runner to initialise -- in 0.16 it was a
     // `DebugAllocator` with a default `.init` value, so a runner that never
@@ -100,9 +230,9 @@ pub fn main(init: std.process.Init.Minimal) void {
     std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
     std.testing.io_instance = .init(std.testing.allocator, .{
         .argv0 = .init(init.args),
-        .environ = init.environ,
+        .environ = environ,
     });
-    std.testing.environ = init.environ;
+    std.testing.environ = environ;
 
     rt.installForTest();
 
@@ -141,6 +271,7 @@ pub fn main(init: std.process.Init.Minimal) void {
             fuzz_seed = seed_base +% i;
         }
 
+        sandbox.apply();
         std.debug.print("RUN: {s}\n", .{t.name});
         t.func() catch |err| switch (err) {
             error.SkipZigTest => {
@@ -157,5 +288,10 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
 
     std.debug.print("\n{d} passed, {d} skipped, {d} failed\n", .{ passed, skipped, failed });
+    if (getenv("ZCODE_TEST_KEEP_HOME") == null) {
+        std.Io.Dir.cwd().deleteTree(rt.io, sandbox.root) catch {};
+    } else {
+        std.debug.print("test home kept at {s}\n", .{sandbox.root});
+    }
     if (failed > 0) std.process.exit(1);
 }

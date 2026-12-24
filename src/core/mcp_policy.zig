@@ -844,7 +844,7 @@ test "filterMcpServersByPolicy: drops blocked, keeps allowed, exempts sdk" {
 
 test "parseEntry: rejects multi-field and zero-field entries" {
     const allocator = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator,
         \\[
         \\  { "serverName": "ok" },
         \\  { "serverName": "x", "serverUrl": "https://y" },

@@ -513,7 +513,7 @@ fn httpProbeUrlForTransport(allocator: std.mem.Allocator, transport_url: []const
 }
 
 fn parseProtectedResourceMetadata(allocator: std.mem.Allocator, raw: []const u8) !ProtectedResourceMetadata {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidResponse;
@@ -552,7 +552,7 @@ fn parseProtectedResourceMetadata(allocator: std.mem.Allocator, raw: []const u8)
 }
 
 fn parseAuthorizationServerMetadata(allocator: std.mem.Allocator, raw: []const u8) !AuthorizationServerMetadata {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidResponse;
@@ -592,7 +592,7 @@ fn registerPublicClient(allocator: std.mem.Allocator, registration_endpoint: []c
     if (response.status_code == 403) return error.McpOAuthRegistrationDenied;
     if (response.status_code >= 400) return error.McpOAuthRegistrationFailed;
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, response.body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidResponse;
 
@@ -702,7 +702,7 @@ fn appendFormParam(allocator: std.mem.Allocator, out: *std_io.StringBuilder, key
 }
 
 fn parseTokenResponse(allocator: std.mem.Allocator, raw: []const u8) !OAuthRefreshResult {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidResponse;
 

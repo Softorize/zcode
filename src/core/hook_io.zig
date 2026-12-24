@@ -600,7 +600,7 @@ fn writeToolInput(allocator: std.mem.Allocator, w: *std.Io.Writer, tool_input_ra
 pub fn toolInputObject(allocator: std.mem.Allocator, tool_input_raw: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, tool_input_raw, " \t\r\n");
     if (trimmed.len > 0) {
-        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+        if (@import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
             var p = parsed;
             defer p.deinit();
             // Valid JSON: the object is the answer, and a non-object scalar is
@@ -688,7 +688,7 @@ fn writeRawJsonOrString(allocator: std.mem.Allocator, w: *std.Io.Writer, raw: []
 pub fn isValidJson(allocator: std.mem.Allocator, bytes: []const u8) bool {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return false;
-    var p = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    var p = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
     p.deinit();
     return true;
 }
@@ -734,7 +734,7 @@ fn captureRaw(result: *Result, allocator: std.mem.Allocator, v: std.json.Value) 
 pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Result {
     const trimmed = std.mem.trim(u8, stdout_bytes, " \t\r\n");
     if (trimmed.len == 0) return .{};
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return .{};
+    const parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return .{};
 
     var result: Result = .{ .parsed = parsed, .allocator = allocator };
     var out: Output = .{};
@@ -879,7 +879,7 @@ test "buildToolEventPayload embeds object input as raw json" {
     const p = try buildToolEventPayload(testing.allocator, "PreToolUse", "Bash", "{\"command\":\"ls\"}", "/repo");
     defer testing.allocator.free(p);
     // round-trips as valid JSON with the command nested as an object
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Bash", parsed.value.object.get("tool_name").?.string);
     try testing.expectEqualStrings("ls", parsed.value.object.get("tool_input").?.object.get("command").?.string);
@@ -888,7 +888,7 @@ test "buildToolEventPayload embeds object input as raw json" {
 test "buildToolEventPayload embeds non-json input as a string" {
     const p = try buildToolEventPayload(testing.allocator, "PreToolUse", "Bash", "ls -la", "/repo");
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
 }
@@ -900,7 +900,7 @@ test "toolInputObject agrees with the tool_input a command hook reads from stdin
     // stdin payload shows under `tool_input`.
     const flat = (try toolInputObject(alloc, "file_path=/a/b.txt;content=ok")).?;
     defer alloc.free(flat);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, flat, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, flat, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/a/b.txt", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("ok", parsed.value.object.get("content").?.string);
@@ -931,7 +931,7 @@ test "buildToolEventPayloadFull PostToolUse embeds json tool_response as object"
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolUse", parsed.value.object.get("hook_event_name").?.string);
     const resp = parsed.value.object.get("tool_response").?;
@@ -954,7 +954,7 @@ test "buildToolEventPayloadFull PostToolUse embeds plain-string tool_response as
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("drwxr-xr-x  total 0", parsed.value.object.get("tool_response").?.string);
 }
@@ -972,7 +972,7 @@ test "buildToolEventPayloadFull PostToolUseFailure embeds error and interrupt fl
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolUseFailure", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("command failed", parsed.value.object.get("tool_response").?.string);
@@ -994,7 +994,7 @@ test "buildToolEventPayloadFull PreToolUse with null response omits tool_respons
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("tool_response") == null);
     try testing.expect(parsed.value.object.get("error") == null);
@@ -1005,7 +1005,7 @@ test "buildToolEventPayload 5-arg form still omits tool_response" {
     // even for PostToolUse.
     const p = try buildToolEventPayload(testing.allocator, "PostToolUse", "Bash", "ls", "/repo");
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("tool_response") == null);
 }
@@ -1013,7 +1013,7 @@ test "buildToolEventPayload 5-arg form still omits tool_response" {
 test "buildLifecycleEventPayload SessionStart includes source not tool_name" {
     const p = try buildLifecycleEventPayload(testing.allocator, "SessionStart", "/repo", .{ .source = "startup" }, .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SessionStart", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("startup", parsed.value.object.get("source").?.string);
@@ -1036,7 +1036,7 @@ test "hooks-permissions-09: buildToolEventPayloadFull emits base fields and tool
         .{ .tool_use_id = "tu-1", .duration_ms = 42 },
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("sess-1", parsed.value.object.get("session_id").?.string);
     try testing.expectEqualStrings("/repo/.zcode/sessions/sess-1.jsonl", parsed.value.object.get("transcript_path").?.string);
@@ -1050,7 +1050,7 @@ test "hooks-permissions-09: buildToolEventPayloadFull emits base fields and tool
 test "hooks-permissions-09: empty base/extra fields are omitted, not emitted blank" {
     const p = try buildToolEventPayloadFull(testing.allocator, "PreToolUse", "Bash", "ls", "/repo", null, true, .{}, .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("session_id") == null);
     try testing.expect(parsed.value.object.get("transcript_path") == null);
@@ -1071,7 +1071,7 @@ test "hooks-permissions-09: buildLifecycleEventPayload emits base fields alongsi
         .{ .session_id = "sess-9", .permission_mode = "plan" },
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("do the thing", parsed.value.object.get("prompt").?.string);
     try testing.expectEqualStrings("sess-9", parsed.value.object.get("session_id").?.string);
@@ -1087,7 +1087,7 @@ test "buildLifecycleEventPayload emits agent_type, and omits it when empty" {
         .{ .agent_id = "agent_1f", .agent_type = "security-reviewer" },
     );
     defer testing.allocator.free(with);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, with, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, with, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("agent_1f", parsed.value.object.get("agent_id").?.string);
@@ -1103,7 +1103,7 @@ test "buildLifecycleEventPayload emits agent_type, and omits it when empty" {
         .{ .agent_id = "agent_1f" },
     );
     defer testing.allocator.free(without);
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, testing.allocator, without, .{});
+    var parsed2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, without, .{});
     defer parsed2.deinit();
     try testing.expect(parsed2.value.object.get("agent_type") == null);
 }
@@ -1117,7 +1117,7 @@ test "hooks-permissions-10: buildLifecycleEventPayload emits notification_type" 
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("idle for a while", parsed.value.object.get("message").?.string);
     try testing.expectEqualStrings("idle", parsed.value.object.get("notification_type").?.string);
@@ -1131,7 +1131,7 @@ test "hooks-permissions-04: buildPostToolBatchPayload embeds the tool_calls arra
         .{ .session_id = "sess-batch" },
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolBatch", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("/repo", parsed.value.object.get("cwd").?.string);
@@ -1145,7 +1145,7 @@ test "hooks-permissions-04: buildPostToolBatchPayload embeds the tool_calls arra
 test "hooks-permissions-04: buildPostToolBatchPayload falls back to an empty array for invalid input" {
     const p = try buildPostToolBatchPayload(testing.allocator, "/repo", "not valid json", .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 0), parsed.value.object.get("tool_calls").?.array.items.len);
 }
@@ -1153,7 +1153,7 @@ test "hooks-permissions-04: buildPostToolBatchPayload falls back to an empty arr
 test "buildLifecycleEventPayload UserPromptSubmit emits prompt only" {
     const p = try buildLifecycleEventPayload(testing.allocator, "UserPromptSubmit", "/repo", .{ .prompt = "do the thing" }, .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("UserPromptSubmit", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("do the thing", parsed.value.object.get("prompt").?.string);
@@ -1304,7 +1304,7 @@ test "parseOutput reads an Elicitation hook's action and content" {
     var r = parseOutput(testing.allocator, json);
     defer r.deinit();
     try testing.expectEqualStrings("accept", r.output.action.?);
-    var content = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.content.?, .{});
+    var content = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, r.output.content.?, .{});
     defer content.deinit();
     try testing.expectEqualStrings("alice", content.value.object.get("username").?.string);
     // The elicitation answer is a reply the MCP server receives, never a
@@ -1334,7 +1334,7 @@ test "buildLifecycleEventPayload emits the documented Elicitation input fields" 
     }, .{});
     defer allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Elicitation", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("issue-tracker", parsed.value.object.get("mcp_server_name").?.string);
@@ -1357,7 +1357,7 @@ test "buildLifecycleEventPayload emits the documented ElicitationResult input fi
     }, .{});
     defer allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
     try testing.expectEqualStrings("alice", parsed.value.object.get("content").?.object.get("username").?.string);
@@ -1373,7 +1373,7 @@ test "parseOutput reads the PermissionRequest decision object" {
     var r = parseOutput(testing.allocator, json);
     defer r.deinit();
     try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
-    var ui = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_input.?, .{});
+    var ui = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_input.?, .{});
     defer ui.deinit();
     try testing.expectEqualStrings("npm run lint", ui.value.object.get("command").?.string);
     // The nested spelling must not leak into PreToolUse's flat carriers.
@@ -1399,7 +1399,7 @@ test "parseOutput captures the decision's updatedPermissions array verbatim" {
     var r = parseOutput(testing.allocator, json);
     defer r.deinit();
     try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
-    var entries = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_permissions.?, .{});
+    var entries = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_permissions.?, .{});
     defer entries.deinit();
     try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
     try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
@@ -1434,10 +1434,10 @@ test "parseOutput re-serializes updatedInput and updatedMCPToolOutput objects" {
     var r = parseOutput(testing.allocator, json);
     defer r.deinit();
     // The re-serialized slices stay valid after parse and round-trip as JSON.
-    var ui = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.updated_input.?, .{});
+    var ui = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, r.output.updated_input.?, .{});
     defer ui.deinit();
     try testing.expectEqualStrings("ls -la", ui.value.object.get("command").?.string);
-    var mo = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.updated_mcp_tool_output.?, .{});
+    var mo = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, r.output.updated_mcp_tool_output.?, .{});
     defer mo.deinit();
     try testing.expectEqual(true, mo.value.object.get("ok").?.bool);
 }
@@ -1470,7 +1470,7 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits CwdChanged old_cwd/
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo", parsed.value.object.get("old_cwd").?.string);
     // The "new" cwd is the event's own top-level `cwd`, not a duplicated field.
@@ -1486,7 +1486,7 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits FileChanged file_pa
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo/a.zig", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("add", parsed.value.object.get("event").?.string);
@@ -1501,7 +1501,7 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits InstructionsLoaded 
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo/ZCODE.md", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("Project", parsed.value.object.get("memory_type").?.string);
@@ -1517,7 +1517,7 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits TeammateIdle teamma
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("worker", parsed.value.object.get("teammate_name").?.string);
     try testing.expectEqualStrings("alpha", parsed.value.object.get("team_name").?.string);
@@ -1526,13 +1526,13 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits TeammateIdle teamma
 test "hooks-permissions-03: buildLifecycleEventPayload emits WorktreeCreate name and WorktreeRemove worktree_path" {
     const create = try buildLifecycleEventPayload(testing.allocator, "WorktreeCreate", "/repo", .{ .worktree_name = "feature-x" }, .{});
     defer testing.allocator.free(create);
-    var parsed_create = try std.json.parseFromSlice(std.json.Value, testing.allocator, create, .{});
+    var parsed_create = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, create, .{});
     defer parsed_create.deinit();
     try testing.expectEqualStrings("feature-x", parsed_create.value.object.get("name").?.string);
 
     const remove = try buildLifecycleEventPayload(testing.allocator, "WorktreeRemove", "/repo", .{ .worktree_path = "/repo/../feature-x" }, .{});
     defer testing.allocator.free(remove);
-    var parsed_remove = try std.json.parseFromSlice(std.json.Value, testing.allocator, remove, .{});
+    var parsed_remove = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, remove, .{});
     defer parsed_remove.deinit();
     try testing.expectEqualStrings("/repo/../feature-x", parsed_remove.value.object.get("worktree_path").?.string);
 }
@@ -1546,7 +1546,7 @@ test "hooks-permissions-03: buildLifecycleEventPayload emits ConfigChange source
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("skills", parsed.value.object.get("source").?.string);
     try testing.expect(parsed.value.object.get("file_path") == null);
@@ -1564,7 +1564,7 @@ test "hooks-permissions-02 (corrected): buildLifecycleEventPayload emits StopFai
         .{},
     );
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
     try testing.expectEqualStrings("Rate limited by the API provider.", parsed.value.object.get("error_details").?.string);
@@ -1595,7 +1595,7 @@ test "tool_input is rebuilt as a JSON object from the flattened arg blob" {
     );
     defer testing.allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
     defer parsed.deinit();
     const input = parsed.value.object.get("tool_input").?;
     try testing.expect(input == .object);
@@ -1613,7 +1613,7 @@ test "a length-prefixed flat value survives into tool_input byte-for-byte" {
     );
     defer testing.allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
     defer parsed.deinit();
     const input = parsed.value.object.get("tool_input").?;
     try testing.expectEqualStrings("/a.txt", input.object.get("file_path").?.string);
@@ -1630,7 +1630,7 @@ test "a flat value that spells a JSON literal keeps its type in tool_input" {
     );
     defer testing.allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
     defer parsed.deinit();
     const input = parsed.value.object.get("tool_input").?;
     try testing.expectEqual(@as(i64, 100), input.object.get("limit").?.integer);
@@ -1642,7 +1642,7 @@ test "a non-pair-shaped tool_input still comes through as a string" {
     // the argument text from the hook entirely.
     const payload = try buildToolEventPayload(testing.allocator, "PreToolUse", "Bash", "ls -la", "/repo");
     defer testing.allocator.free(payload);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
 }
@@ -1677,7 +1677,7 @@ test "bench-r23: stop_hook_active is a JSON boolean and both transcripts coexist
     // `jq -e .stop_hook_active` must see `false`, not the truthy string
     // `"false"`.
     try testing.expect(std.mem.indexOf(u8, payload, "\"stop_hook_active\":false") != null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer parsed.deinit();
     try testing.expectEqual(false, parsed.value.object.get("stop_hook_active").?.bool);
     try testing.expectEqualStrings("done", parsed.value.object.get("last_assistant_message").?.string);

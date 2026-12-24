@@ -258,6 +258,27 @@ pub fn killActiveGroup() void {
     killDetachedGroups();
 }
 
+/// Copy the process groups `killActiveGroup` would signal into `out` and
+/// return how many were written. Atomic loads only, so the signal handler can
+/// take this snapshot before it sends SIGTERM and still know whom to SIGKILL
+/// once the grace runs out (`core/exit_children.zig`).
+pub fn snapshotGroups(out: []i32) usize {
+    var n: usize = 0;
+    const active = active_pgid.load(.acquire);
+    if (active > 0 and n < out.len) {
+        out[n] = active;
+        n += 1;
+    }
+    for (&detached_pgids) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0 and n < out.len) {
+            out[n] = pid;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 // --- Detached children -----------------------------------------------------
 //
 // A child moved to the background at its timeout still owns two pipes we

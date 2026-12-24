@@ -164,7 +164,7 @@ pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
 /// (lazy capture, like the reference's snapshot-on-first-read). Subsequent
 /// calls return the same frozen value until `refresh()` or `resetForTest()`.
 pub fn get(allocator: std.mem.Allocator, cwd: []const u8) Gate {
-    g_mutex.lock(rt.io) catch {};
+    g_mutex.lockUncancelable(rt.io);
     defer g_mutex.unlock(rt.io);
 
     if (g_gate) |g| {
@@ -195,7 +195,7 @@ fn rememberCwd(cwd: []const u8) void {
 /// user edits settings via `/hooks` or a settings file-watch fires. Returns the
 /// freshly computed gate.
 pub fn refresh(allocator: std.mem.Allocator, cwd: []const u8) Gate {
-    g_mutex.lock(rt.io) catch {};
+    g_mutex.lockUncancelable(rt.io);
     defer g_mutex.unlock(rt.io);
 
     const gate = computeGate(allocator, cwd);
@@ -208,7 +208,7 @@ pub fn refresh(allocator: std.mem.Allocator, cwd: []const u8) Gate {
 /// process-global mutable state needs the same install-once discipline as
 /// `rt.io`; tests must reset it between cases to stay independent.
 pub fn resetForTest() void {
-    g_mutex.lock(rt.io) catch {};
+    g_mutex.lockUncancelable(rt.io);
     defer g_mutex.unlock(rt.io);
     g_gate = null;
     g_gate_cwd = null;

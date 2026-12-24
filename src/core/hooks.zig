@@ -2087,7 +2087,7 @@ pub const StopLatch = struct {
     /// First writer wins: the reason the user is shown is the one that
     /// actually stopped the run, not a later hook's.
     fn note(self: *StopLatch, reason: []const u8) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (self.requested) return;
         self.requested = true;
@@ -2099,7 +2099,7 @@ pub const StopLatch = struct {
 
     /// Has a hook of THIS run asked it to stop?
     pub fn get(self: *StopLatch) ?StopRequest {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (!self.requested) return null;
         return .{ .reason = self.reason_buf[0..self.reason_len] };
@@ -2107,7 +2107,7 @@ pub const StopLatch = struct {
 
     /// Drop a recorded stop so the owner's next turn starts clean.
     pub fn clear(self: *StopLatch) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.requested = false;
         self.reason_len = 0;
@@ -2414,8 +2414,11 @@ fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         defer plugin_res.deinit(allocator);
         if (plugin_res.ran) {
             ran = true;
+            // Allocate, then free: an errdefer frees `last_output`, so a failed
+            // allocation after the free freed it twice.
+            const next_output_1 = try allocator.dupe(u8, plugin_res.output);
             allocator.free(last_output);
-            last_output = try allocator.dupe(u8, plugin_res.output);
+            last_output = next_output_1;
             if (plugin_res.blocked) {
                 return .{ .ran = true, .blocked = true, .output = last_output };
             }
@@ -2496,7 +2499,7 @@ var untrusted_hook_warned_lock: std.Io.Mutex = .init;
 fn warnUntrustedWorkspaceHooks(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, def_count: usize) void {
     if (def_count == 0) return;
 
-    untrusted_hook_warned_lock.lock(rt.io) catch {};
+    untrusted_hook_warned_lock.lockUncancelable(rt.io);
     defer untrusted_hook_warned_lock.unlock(rt.io);
     for (untrusted_hook_warned_lens[0..untrusted_hook_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, untrusted_hook_warned_bufs[i][0..len], path)) return;
@@ -2841,7 +2844,7 @@ var user_config_warned_lock: std.Io.Mutex = .init;
 /// tell that the guard they wrote never fired. The line names the plugin, the
 /// file and the fix (exec-form `args`, where no shell re-parses the value).
 fn warnUserConfigInShellForm(plugin_id: []const u8, hooks_path: []const u8) void {
-    user_config_warned_lock.lock(rt.io) catch {};
+    user_config_warned_lock.lockUncancelable(rt.io);
     defer user_config_warned_lock.unlock(rt.io);
     for (user_config_warned_lens[0..user_config_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, user_config_warned_bufs[i][0..len], hooks_path)) return;
@@ -3303,8 +3306,11 @@ fn processDef(
             // continues to the next hook.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_2 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_2;
                 // hooks-permissions-08: `continueOnBlock` (prompt hooks only)
                 // says what an `ok: false` COSTS. See `promptBlockDelivery` for
                 // the documented table and for why "continue" is not the same
@@ -3395,8 +3401,11 @@ fn processDef(
             }
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_3 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_3;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3406,8 +3415,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_4 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_4;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3456,8 +3468,11 @@ fn processDef(
             // additionalContext (or a non-blocking error) just continues.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_5 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_5;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3467,8 +3482,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_6 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_6;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3700,8 +3718,11 @@ fn processDef(
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
         (if (plain_stdout.len > 0 or run_res.exit_code == 0) plain_stdout else stderr_text);
+    // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+    // allocation after the free freed it twice.
+    const next_output_7 = try allocator.dupe(u8, text);
     allocator.free(last_output.*);
-    last_output.* = try allocator.dupe(u8, text);
+    last_output.* = next_output_7;
 
     // hooks-04: honor the full sync contract. `decision == "block"`
     // blocks even at exit 0 (the reference treats it independent of exit
@@ -6315,7 +6336,7 @@ test "a PermissionRequest allow carries its updatedPermissions entries" {
     );
     defer result.deinit(alloc);
     try testing.expectEqual(HookPermission.allow, result.permission);
-    var entries = try std.json.parseFromSlice(std.json.Value, alloc, result.permission_updates.?, .{});
+    var entries = try rt.json_safe.parseFromSlice(std.json.Value, alloc, result.permission_updates.?, .{});
     defer entries.deinit();
     try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
     try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
@@ -7149,7 +7170,7 @@ test "hooks-permissions-03: ConfigChange carries source and matches on it" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("skills", parsed.value.object.get("source").?.string);
@@ -7192,7 +7213,7 @@ test "PostCompact carries trigger and compact_summary and matches on the trigger
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostCompact", parsed.value.object.get("hook_event_name").?.string);
     // "In addition to the common input fields, PostCompact hooks receive
@@ -7330,7 +7351,7 @@ test "hooks-permissions-03: InstructionsLoaded carries file_path/memory_type/loa
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo/ZCODE.md", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("Project", parsed.value.object.get("memory_type").?.string);
@@ -7363,7 +7384,7 @@ test "hooks-permissions-03: CwdChanged carries old_cwd and the current cwd as ne
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo", parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(cwd, parsed.value.object.get("new_cwd").?.string);
@@ -7415,7 +7436,7 @@ test "CwdChanged still finds the project's own hook after the shell moves into a
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(cwd, parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(sub, parsed.value.object.get("new_cwd").?.string);
@@ -7489,7 +7510,7 @@ test "bench-r19: a hook's cwd follows the session into a worktree while CLAUDE_P
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(wt, parsed.value.object.get("cwd").?.string);
 
@@ -7509,7 +7530,7 @@ test "bench-r19: a hook's cwd follows the session into a worktree while CLAUDE_P
     defer back.deinit(alloc);
     const data2 = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data2);
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, data2, .{});
+    var parsed2 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data2, .{});
     defer parsed2.deinit();
     try testing.expectEqualStrings(cwd, parsed2.value.object.get("cwd").?.string);
 }
@@ -7567,7 +7588,7 @@ test "UserPromptExpansion carries expansion_type/command_name/command_args and m
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("UserPromptExpansion", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("slash_command", parsed.value.object.get("expansion_type").?.string);
@@ -7773,7 +7794,7 @@ test "hooks-permissions-03: FileChanged carries file_path/event and matches on f
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("src/a.zig", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("add", parsed.value.object.get("event").?.string);
@@ -7816,7 +7837,7 @@ test "hooks: a FileChanged matcher selects on the changed file's BASENAME, not t
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     // The payload still carries the absolute path -- only the MATCH is on the
     // basename.
@@ -7922,7 +7943,7 @@ test "hooks: a FileChanged matcher with a directory component selects the change
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(changed, parsed.value.object.get("file_path").?.string);
 
@@ -8033,7 +8054,7 @@ test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries 
     try testing.expect(create_result.ran);
     const create_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, create_sentinel, alloc, .limited(4096));
     defer alloc.free(create_data);
-    var create_parsed = try std.json.parseFromSlice(std.json.Value, alloc, create_data, .{});
+    var create_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, create_data, .{});
     defer create_parsed.deinit();
     try testing.expectEqualStrings("feature-x", create_parsed.value.object.get("name").?.string);
 
@@ -8042,7 +8063,7 @@ test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries 
     try testing.expect(remove_result.ran);
     const remove_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, remove_sentinel, alloc, .limited(4096));
     defer alloc.free(remove_data);
-    var remove_parsed = try std.json.parseFromSlice(std.json.Value, alloc, remove_data, .{});
+    var remove_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, remove_data, .{});
     defer remove_parsed.deinit();
     try testing.expectEqualStrings("/repo/../feature-x", remove_parsed.value.object.get("worktree_path").?.string);
 }
@@ -8073,7 +8094,7 @@ test "hooks-permissions-03: TeammateIdle carries teammate_name/team_name" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("worker", parsed.value.object.get("teammate_name").?.string);
     try testing.expectEqualStrings("alpha", parsed.value.object.get("team_name").?.string);
@@ -8112,7 +8133,7 @@ test "SubagentStart/SubagentStop select on agent_type and carry it on the payloa
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("doc-writer", parsed.value.object.get("agent_type").?.string);
@@ -8177,7 +8198,7 @@ test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
@@ -8221,7 +8242,7 @@ test "MessageDisplay carries one final batch with the whole message in delta" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("MessageDisplay", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("5b2a9c8e-1f63-4d8a-b7c4-9e0d2a6f1c3b", parsed.value.object.get("message_id").?.string);
@@ -8239,7 +8260,7 @@ test "a non-MessageDisplay event emits no index/final/delta keys" {
     // must not be satisfiable by a Stop payload.
     const p = try hook_io.buildLifecycleEventPayload(testing.allocator, "Stop", "/repo", .{}, .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("index") == null);
     try testing.expect(parsed.value.object.get("final") == null);
@@ -8909,7 +8930,7 @@ test "a Setup hook's documented init/maintenance matcher selects it, and the pay
     }
     const bytes = try tmp.dir.readFileAlloc(rt.io, "setup-payload.json", alloc, .limited(64 * 1024));
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Setup", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("init", parsed.value.object.get("trigger").?.string);
@@ -10185,7 +10206,7 @@ test "bench-r23: a Stop hook's payload carries last_assistant_message and stop_h
 
         const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
         defer alloc.free(data);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings("Stop", parsed.value.object.get("hook_event_name").?.string);
         try testing.expectEqualStrings(
@@ -10209,7 +10230,7 @@ test "bench-r23: a Stop hook's payload carries last_assistant_message and stop_h
         defer result.deinit(alloc);
         const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
         defer alloc.free(data);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
         defer parsed.deinit();
         try testing.expectEqual(true, parsed.value.object.get("stop_hook_active").?.bool);
     }
@@ -10260,7 +10281,7 @@ test "bench-r23: a SubagentStop hook's payload carries the subagent's reply and 
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SubagentStop", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("BENCH-SUBREPORT-UNIT", parsed.value.object.get("last_assistant_message").?.string);

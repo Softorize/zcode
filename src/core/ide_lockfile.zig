@@ -230,7 +230,7 @@ pub fn readOne(allocator: std.mem.Allocator, path: []const u8) !?Lockfile {
     const path_owned = try allocator.dupe(u8, path);
     errdefer allocator.free(path_owned);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
         // Older format: newline-separated workspace folder paths.
         const folders = try parseNewlineWorkspaces(allocator, bytes);
         return Lockfile{
@@ -386,7 +386,7 @@ fn parseOptionalI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |i| std.math.cast(i32, i),
-        .float => |f| std.math.cast(i32, @as(i64, @intFromFloat(f))),
+        .float => |f| std.math.cast(i32, std.math.lossyCast(i64, f)),
         else => null,
     };
 }

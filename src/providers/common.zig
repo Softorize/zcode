@@ -2877,7 +2877,7 @@ pub const ErrorBodyKind = enum {
 /// or for a body that doesn't parse / has no `error` field. Pure
 /// function -- caller still owns the input slice.
 pub fn classifyErrorBody(allocator: std.mem.Allocator, response_json: []const u8) ErrorBodyKind {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return .none;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return .none;
     defer parsed.deinit();
 
     if (parsed.value != .object) return .none;
@@ -3169,7 +3169,7 @@ pub fn appendModelInfoOwnedWithWindowAuthority(
 /// Check if the API response was truncated due to hitting max_output_tokens.
 /// Returns true if any choice has finish_reason "length".
 pub fn isResponseTruncated(allocator: std.mem.Allocator, response_json: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return false;
     defer parsed.deinit();
 
     if (parsed.value != .object) return false;
@@ -4046,7 +4046,7 @@ test "NET-18: a provider error body is stashed without terminal escape sequences
     const alloc = testing.allocator;
     defer clearLastErrorBody();
     setLastErrorBody(alloc, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad \\u001b]0;PWNED-TITLE\\u0007 \\u001b[2J\\u001b[31mRED\\u001b[0m \\u001b]52;c;ZXZpbA==\\u0007 end\"}}");
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, lastErrorBody(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lastErrorBody(), .{});
     defer parsed.deinit();
     const msg = parsed.value.object.get("error").?.object.get("message").?.string;
     try testing.expectEqualStrings("bad  RED  end", msg);
@@ -4248,7 +4248,7 @@ test "bench-r16: a tool result with a stray byte still makes a valid request bod
     try testing.expect(std.mem.indexOf(u8, body, "[65,230,66") == null);
 
     // And the whole body is valid JSON and valid UTF-8, which is the contract.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(std.unicode.utf8ValidateSlice(body));
 }
@@ -4288,7 +4288,7 @@ test "bench-r16: every tricky byte class leaves both provider shapes with a vali
                 std.log.err("body is not valid UTF-8 (openai_shape={}): {any}", .{ openai_shape, tool_output });
                 return error.TestUnexpectedResult;
             }
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
                 std.log.err("body does not parse (openai_shape={}): {any} -> {t}", .{ openai_shape, tool_output, e });
                 return error.TestUnexpectedResult;
             };
@@ -4325,7 +4325,7 @@ test "bench-r16: a tool call whose arguments carry a stray byte stays a valid bo
         try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = shape });
         const body = buf.items();
         try testing.expect(std.unicode.utf8ValidateSlice(body));
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
         defer parsed.deinit();
     }
 }
@@ -5708,7 +5708,7 @@ test "appendResponseSchemaToBody emits OpenAI response_format" {
     try testing.expect(std.mem.indexOf(u8, body3.items(), "\"response_format\"") == null);
 
     // Verify the emitted body is valid JSON round-trip.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }
@@ -5760,7 +5760,7 @@ test "appendToolsToBody escapes tool names" {
     }};
     appendToolsToBody(&body, schemas[0..]);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
 
     const tools = parsed.value.object.get("tools") orelse return error.TestUnexpectedResult;
@@ -6007,7 +6007,7 @@ test "bench-r12 (r2): the OpenAI-shaped tools array carries no usage_hint" {
     }};
     appendToolsAndChoiceToBody(&body, &schemas, null);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
     const fn_obj = parsed.value.object.get("tools").?.array.items[0].object.get("function").?.object;
     try testing.expect(fn_obj.get("description") != null);

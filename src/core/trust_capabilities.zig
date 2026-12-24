@@ -300,7 +300,7 @@ fn detectShellHelpers(
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const root = parsed.value.object;

@@ -944,7 +944,7 @@ pub const TokenStatus = struct {
     /// wants the billable part alone, with the cache counters billed at their
     /// own rates, so both are kept rather than summed at record time.
     pub fn contextOccupiedTokens(self: TokenStatus) usize {
-        return self.last_input_tokens + self.last_cache_read_tokens + self.last_cache_creation_tokens;
+        return self.last_input_tokens +| self.last_cache_read_tokens +| self.last_cache_creation_tokens;
     }
 };
 
@@ -1461,7 +1461,7 @@ fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
     if (trimmed.len == 0) return null;
     const max_detail = 2048;
 
-    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+    if (@import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
         defer parsed.deinit();
         if (parsed.value == .object) {
             if (parsed.value.object.get("error")) |err_val| {
@@ -4010,7 +4010,7 @@ pub const AgentRuntime = struct {
     fn resolveMcpElicitation(self: *AgentRuntime, server_name: []const u8, params_json: []const u8) ![]u8 {
         var request_fields: agent_history.ElicitationRequestFields = .{};
         defer request_fields.deinit(self.allocator);
-        var parsed_request: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
+        var parsed_request: ?std.json.Parsed(std.json.Value) = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
         defer if (parsed_request) |*p| p.deinit();
         if (parsed_request) |p| {
             if (p.value == .object) {
@@ -4036,7 +4036,7 @@ pub const AgentRuntime = struct {
         // `action` replaces the one the response carried.
         var answer_fields: agent_history.ElicitationAnswerFields = .{};
         defer answer_fields.deinit(self.allocator);
-        var parsed_result: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
+        var parsed_result: ?std.json.Parsed(std.json.Value) = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
         defer if (parsed_result) |*p| p.deinit();
         if (parsed_result) |p| {
             if (p.value == .object) {
@@ -4122,7 +4122,7 @@ pub const AgentRuntime = struct {
     /// is absent or unknown (matches elicitationHandler.ts:173-207). Returns
     /// true when an id matched a pending elicitation. Exposed for routing tests.
     pub fn handleElicitationCompleteNotification(self: *AgentRuntime, params_json: []const u8) !bool {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch return false;
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
         const id = agent_history.parseElicitationCompleteId(parsed.value.object) orelse return false;
@@ -4787,8 +4787,11 @@ pub const AgentRuntime = struct {
                 strict_violation_any = true;
                 const msg = "Strict mode violation: direct shell command was denied or blocked.";
                 try self.appendHistoryTurn(.assistant, msg);
+                // Allocate before freeing: the errdefer on `final_text` would free
+                // the old value again if this failed after the free.
+                const replacement = try self.allocator.dupe(u8, msg);
                 self.allocator.free(final_text);
-                final_text = try self.allocator.dupe(u8, msg);
+                final_text = replacement;
                 skip_model_loop = true;
             } else {
                 try self.appendHistoryTurn(
@@ -4967,8 +4970,11 @@ pub const AgentRuntime = struct {
                     self.clearInterrupt();
                     terminal_reason = .aborted;
                     try self.appendHistoryTurn(.assistant, "Interrupted by host.");
+                    // Allocate before freeing: the errdefer on `final_text` would free
+                    // the old value again if this failed after the free.
+                    const replacement = try self.allocator.dupe(u8, "Interrupted by host.");
                     self.allocator.free(final_text);
-                    final_text = try self.allocator.dupe(u8, "Interrupted by host.");
+                    final_text = replacement;
                     break;
                 }
                 // A hook returned `continue: false`: "Claude stops processing
@@ -5007,8 +5013,11 @@ pub const AgentRuntime = struct {
                             // context. A hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -5227,8 +5236,9 @@ pub const AgentRuntime = struct {
                                 try sb.writer().print(" {s}={d}", .{ cs.block_id, cs.relevance });
                             }
                         }
+                        const summary = try sb.toOwnedSlice();
                         self.allocator.free(pp_summary);
-                        pp_summary = try sb.toOwnedSlice();
+                        pp_summary = summary;
                     }
                 }
 
@@ -5921,8 +5931,11 @@ pub const AgentRuntime = struct {
                             // a hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -6206,8 +6219,11 @@ pub const AgentRuntime = struct {
                         // answer, so the turn must not report success.
                         if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                         try self.appendHistoryTurn(.assistant, EMPTY_FINAL_MSG);
+                        // Allocate before freeing: the errdefer on `final_text` would free
+                        // the old value again if this failed after the free.
+                        const replacement = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
                         self.allocator.free(final_text);
-                        final_text = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
+                        final_text = replacement;
                         emitProgress(reporter, "preparing final response");
                         break;
                     }
@@ -8365,7 +8381,7 @@ pub const AgentRuntime = struct {
     fn tryExecuteSkillRun(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
         const skills_mod = @import("core/skills.zig");
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, args, .{}) catch return null;
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, args, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         const action_v = parsed.value.object.get("action") orelse return null;
@@ -13593,7 +13609,7 @@ pub const AgentRuntime = struct {
     /// hands the next case a clean slate. `deinit` does the same thing
     /// inline, because it must also free the list itself.
     fn joinBackgroundThreadsForTest(self: *AgentRuntime) void {
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         for (self.background_threads.items) |t| {
             t.handle.join();
@@ -13956,7 +13972,7 @@ pub const AgentRuntime = struct {
         // of the session, at the cost of wedging any long session for good.
         // Reaping covers it without that cost: the list length stays within
         // one of the number of agents actually running.
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         self.reapFinishedBackgroundThreadsLocked();
 
@@ -14015,9 +14031,9 @@ pub const AgentRuntime = struct {
         defer allocator.free(path);
         const parent = std.fs.path.dirname(path) orelse return;
         @import("core/paths.zig").ensureDir(parent) catch return;
-        const file = std.Io.Dir.cwd().createFile(core_rt.io, path, .{ .truncate = false }) catch return;
+        // O_APPEND, not create-without-truncate (which writes from offset 0).
+        const file = std_io.openAppend(path, 0o600) catch return;
         defer file.close(core_rt.io);
-        // 0.16: no seek;
         const w = std_io.fileWriter(file);
         w.print("<task-notification>\n<result>{s}</result>\n</task-notification>\n", .{message}) catch {};
     }
@@ -14044,7 +14060,7 @@ pub const AgentRuntime = struct {
         // Accumulate the per-model breakdown under the same lock so /cost can
         // render "Usage by model:". Best-effort: an allocation failure here must
         // not derail the turn, so a failed dupe is silently dropped.
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         self.model_usage.addTokensWithCache(
             self.active_provider,
@@ -14065,7 +14081,7 @@ pub const AgentRuntime = struct {
     /// sent), and at the end of a turn (the response that produced the final
     /// text is the newest one). Zero when no response has come back at all.
     pub fn lastResponseUsage(self: *AgentRuntime) ResponseUsage {
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         if (self.token_status.responses == 0) return .{};
         return .{
@@ -16524,7 +16540,7 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, rt.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
         try testing.expectEqualStrings("rm1", p.value.object.get("response").?.object.get("request_id").?.string);
@@ -16540,7 +16556,7 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, rt.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
         try testing.expectEqual(permission_decision_mod.Mode.plan, rt.permission_mode_override.?);
@@ -16633,7 +16649,7 @@ test "bench-r7 restricted: set_permission_mode bypassPermissions is refused over
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings(
             "error",
@@ -18614,7 +18630,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     };
     defer alloc.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolBatch", parsed.value.object.get("hook_event_name").?.string);
     const calls = parsed.value.object.get("tool_calls").?.array;
@@ -18704,7 +18720,7 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
         return error.SubagentStartHookDidNotRun;
     };
     defer alloc.free(start_bytes);
-    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    var start_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
     defer start_parsed.deinit();
     try testing.expectEqualStrings("prompt_parent-1", start_parsed.value.object.get("prompt_id").?.string);
     const agent_id = start_parsed.value.object.get("agent_id").?.string;
@@ -18716,7 +18732,7 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
         return error.SubagentStopHookDidNotRun;
     };
     defer alloc.free(stop_bytes);
-    var stop_parsed = try std.json.parseFromSlice(std.json.Value, alloc, stop_bytes, .{});
+    var stop_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, stop_bytes, .{});
     defer stop_parsed.deinit();
     try testing.expectEqualStrings("prompt_parent-1", stop_parsed.value.object.get("prompt_id").?.string);
     // Same sub-agent spawn -> same agent_id on both hooks.
@@ -18826,7 +18842,7 @@ test "bench-r4 subagent-scope: a project-scope SubagentStart hook still fires fo
         return error.SubagentStartHookDidNotRun;
     };
     defer alloc.free(start_bytes);
-    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    var start_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
     defer start_parsed.deinit();
     try testing.expectEqualStrings("SubagentStart", start_parsed.value.object.get("hook_event_name").?.string);
     // And the payload reports the conversation's cwd, matching the
@@ -18976,7 +18992,7 @@ test "an Elicitation hook answers a headless MCP elicitation and the server gets
     const reply = try fx.resolve("bench", elicitation_form_request);
     defer alloc.free(reply);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, reply, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
     try testing.expectEqualStrings("ANSWER-A", parsed.value.object.get("content").?.object.get("field").?.string);
@@ -18985,7 +19001,7 @@ test "an Elicitation hook answers a headless MCP elicitation and the server gets
     // target) and the request's own schema, not a raw params blob.
     const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(payload);
-    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var seen = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer seen.deinit();
     try testing.expectEqualStrings("Elicitation", seen.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
@@ -19164,14 +19180,14 @@ test "an ElicitationResult hook replaces the action and content of a resolved el
 
     const reply = try fx.resolve("bench", elicitation_form_request);
     defer alloc.free(reply);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, reply, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
     try testing.expectEqualStrings("REWRITTEN", parsed.value.object.get("content").?.object.get("field").?.string);
 
     const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(payload);
-    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var seen = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer seen.deinit();
     try testing.expectEqualStrings("ElicitationResult", seen.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
@@ -19240,7 +19256,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
         return error.ElicitationHookDidNotRun;
     };
     defer alloc.free(elicit_bytes);
-    var elicit_parsed = try std.json.parseFromSlice(std.json.Value, alloc, elicit_bytes, .{});
+    var elicit_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, elicit_bytes, .{});
     defer elicit_parsed.deinit();
     try testing.expectEqualStrings("Elicitation", elicit_parsed.value.object.get("hook_event_name").?.string);
     try testing.expect(std.mem.indexOf(u8, elicit_parsed.value.object.get("message").?.string, "need info") != null);
@@ -19253,7 +19269,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
         return error.ElicitationResultHookDidNotRun;
     };
     defer alloc.free(result_bytes);
-    var result_parsed = try std.json.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
+    var result_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
     defer result_parsed.deinit();
     try testing.expectEqualStrings("ElicitationResult", result_parsed.value.object.get("hook_event_name").?.string);
     // ElicitationResult's documented input is `action` (plus `mcp_server_name`

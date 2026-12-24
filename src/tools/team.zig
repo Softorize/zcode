@@ -40,7 +40,7 @@ fn registryList() *std.array_list.Managed([]u8) {
 /// `registerTeamForSessionCleanup` (teamHelpers.ts:560). Idempotent: a name
 /// already present is not added twice. The stored copy is owned by `rt.gpa`.
 fn registerTeamForSessionCleanup(team_name: []const u8) !void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |existing| {
@@ -53,7 +53,7 @@ fn registerTeamForSessionCleanup(team_name: []const u8) !void {
 /// so shutdown does not try to delete it again). Mirrors
 /// `unregisterTeamForSessionCleanup` (teamHelpers.ts:568).
 fn unregisterTeamForSessionCleanup(team_name: []const u8) void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     var i: usize = 0;
@@ -82,7 +82,7 @@ pub fn cleanupRegisteredTeams(allocator: std.mem.Allocator, cwd: []const u8) voi
         names.deinit();
     }
     {
-        registry_mutex.lock(rt.io) catch {};
+        registry_mutex.lockUncancelable(rt.io);
         defer registry_mutex.unlock(rt.io);
         const list = registryList();
         for (list.items) |item| {
@@ -388,7 +388,7 @@ pub fn parseTeamFileBytes(allocator: std.mem.Allocator, data: []const u8, fallba
 }
 
 fn parseJsonTeamFile(allocator: std.mem.Allocator, data: []const u8, fallback_name: []const u8) !TeamFile {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTeamFile;
     // CLAUDE.md ObjectMap rule: take the object by pointer; do not value-copy it
@@ -423,8 +423,9 @@ fn parseJsonTeamFile(allocator: std.mem.Allocator, data: []const u8, fallback_na
                 const member = try parseMember(allocator, &item.object);
                 try list.append(member);
             }
+            const reassigned_1 = try list.toOwnedSlice();
             allocator.free(team_file.members);
-            team_file.members = try list.toOwnedSlice();
+            team_file.members = reassigned_1;
         }
     }
 
@@ -455,8 +456,9 @@ fn parseMember(allocator: std.mem.Allocator, obj: *const std.json.ObjectMap) !Te
     if (jsonGetInt(obj, "joined_ts")) |n| member.joined_ts = n;
 
     if (obj.get("subscriptions")) |subs_val| {
+        const reassigned_2 = try jsonStringArray(allocator, subs_val);
         allocator.free(member.subscriptions);
-        member.subscriptions = try jsonStringArray(allocator, subs_val);
+        member.subscriptions = reassigned_2;
     }
 
     return member;
@@ -598,7 +600,7 @@ fn jsonGetInt(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };
@@ -811,7 +813,7 @@ test "legacy key=value team file still parses with an empty member list" {
 // asserts on registry contents is not polluted by names registered by other
 // teamCreate tests running earlier in the same process.
 fn resetRegistryForTest() void {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |item| rt.gpa.free(item);
@@ -819,7 +821,7 @@ fn resetRegistryForTest() void {
 }
 
 fn registryContains(team_name: []const u8) bool {
-    registry_mutex.lock(rt.io) catch {};
+    registry_mutex.lockUncancelable(rt.io);
     defer registry_mutex.unlock(rt.io);
     const list = registryList();
     for (list.items) |item| {

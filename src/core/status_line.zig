@@ -307,7 +307,7 @@ test "buildStdinPayload emits the reference's documented statusLine JSON contrac
     });
     defer testing.allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 

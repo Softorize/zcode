@@ -106,7 +106,7 @@ var read_recency_counter: u64 = 0;
 
 pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
     _ = alloc;
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
 
     const owner = std.heap.page_allocator;
@@ -157,7 +157,7 @@ pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
 /// `max_bytes`. Called only from the full-file success path of
 /// `readRange`, right before the content is returned.
 fn trackerRecordCompleteDelivery(abs_path: []const u8, bytes: u64, max_bytes: usize) void {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return;
     const slot = read_tracker.?.getPtr(abs_path) orelse return;
@@ -165,7 +165,7 @@ fn trackerRecordCompleteDelivery(abs_path: []const u8, bytes: u64, max_bytes: us
 }
 
 fn trackerWasRead(abs_path: []const u8) bool {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return false;
     return read_tracker.?.contains(abs_path);
@@ -177,7 +177,7 @@ fn trackerWasRead(abs_path: []const u8) bool {
 /// seen this session and nothing on disk has changed, we return a
 /// stub instead of re-streaming the whole content.
 fn trackerMtimeMatches(abs_path: []const u8, current_mtime: i128) bool {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return false;
     const recorded = read_tracker.?.get(abs_path) orelse return false;
@@ -204,7 +204,7 @@ fn trackerCompleteDeliveryMatches(
     current_size: u64,
     max_bytes: usize,
 ) bool {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return false;
     const recorded = read_tracker.?.get(abs_path) orelse return false;
@@ -224,7 +224,7 @@ fn trackerCompleteDeliveryMatches(
 const FreshnessCheck = enum { fresh, stale, unknown };
 
 fn trackerIsFresh(abs_path: []const u8) FreshnessCheck {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     const recorded: ?i128 = blk: {
         if (read_tracker == null) break :blk null;
         if (read_tracker.?.get(abs_path)) |v| break :blk v.mtime;
@@ -253,7 +253,7 @@ fn trackerIsFresh(abs_path: []const u8) FreshnessCheck {
 /// (e.g. a CLI display) should sort by the returned byte order
 /// themselves.
 pub fn readTrackerSnapshot(out_allocator: std.mem.Allocator) ![][]const u8 {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return out_allocator.alloc([]const u8, 0);
 
@@ -287,7 +287,7 @@ pub fn freeReadTrackerSnapshot(out_allocator: std.mem.Allocator, snapshot: [][]c
 /// accumulating reads, which is the correct behaviour -- every
 /// read-before-edit pair stays valid.
 pub fn resetReadTrackerForTesting() void {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null) return;
     const owner = std.heap.page_allocator;
@@ -308,7 +308,7 @@ pub fn resetReadTrackerForTesting() void {
 /// `readTrackerSnapshot`: each path string is heap-owned by the same
 /// allocator). An empty result is a zero-length slice, not an error.
 pub fn recentReadPaths(out_allocator: std.mem.Allocator, max: usize) ![][]const u8 {
-    read_tracker_mutex.lock(rt.io) catch {};
+    read_tracker_mutex.lockUncancelable(rt.io);
     defer read_tracker_mutex.unlock(rt.io);
     if (read_tracker == null or max == 0) return out_allocator.alloc([]const u8, 0);
 
@@ -555,7 +555,7 @@ fn readPdfAsText(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         if (page_count > 0) {
             argv_buf[argc] = "-l";
             argc += 1;
-            argv_buf[argc] = std.fmt.bufPrint(&last_buf, "{d}", .{page_start + page_count - 1}) catch "999";
+            argv_buf[argc] = std.fmt.bufPrint(&last_buf, "{d}", .{(page_start +| page_count) - 1}) catch "999";
             argc += 1;
         }
     }
@@ -3040,7 +3040,7 @@ pub fn multiEditApproved(
         );
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, edits_json, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, edits_json, .{}) catch {
         return std.fmt.allocPrint(
             allocator,
             "multi_edit failed: `edits` must be a JSON array like [{{\"old_string\":...,\"new_string\":...}}]. Got: {s}",
@@ -3183,8 +3183,9 @@ pub fn multiEditApproved(
             );
         }
 
+        const next_buffer_1 = try out.toOwnedSlice();
         allocator.free(buffer);
-        buffer = try out.toOwnedSlice();
+        buffer = next_buffer_1;
         total_replacements += replaced;
     }
 

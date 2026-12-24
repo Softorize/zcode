@@ -120,8 +120,9 @@ pub fn parseCandidateJson(allocator: std.mem.Allocator, candidate: []const u8, f
     // the original text as the reply instead.
     const has_text_key = obj.get("assistant") != null or obj.get("text") != null;
     if (!has_text_key and tool_calls.len == 0 and assistant_text.len == 0) {
+        const reassigned_1 = try allocator.dupe(u8, fallback_text);
         allocator.free(assistant_text);
-        assistant_text = try allocator.dupe(u8, fallback_text);
+        assistant_text = reassigned_1;
     }
 
     return .{
@@ -317,12 +318,12 @@ pub fn looksLikePureToolPayload(trimmed: []const u8) bool {
 
 const testing = std.testing;
 test "hasProtocolSignalKeys detects keys" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
     defer parsed.deinit();
     try testing.expect(hasProtocolSignalKeys(parsed.value.object));
 }
 test "hasProtocolSignalKeys rejects unrelated object" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"error\":\"boom\",\"code\":42}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"error\":\"boom\",\"code\":42}", .{});
     defer parsed.deinit();
     try testing.expect(!hasProtocolSignalKeys(parsed.value.object));
 }
@@ -337,7 +338,7 @@ test "looksLikePureToolPayload identifies payloads" {
 }
 
 test "parseControl reads every supported boolean key from object form" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":{\"compact\":true,\"resume\":true,\"escalate\":true,\"continue\":true}}",
@@ -352,7 +353,7 @@ test "parseControl reads every supported boolean key from object form" {
 }
 
 test "parseControl accepts resume_requested as an alias of resume" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":{\"resume_requested\":true}}",
@@ -367,7 +368,7 @@ test "parseControl accepts resume_requested as an alias of resume" {
 }
 
 test "parseControl returns empty when control is absent" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
     defer parsed.deinit();
     const ctrl = parseControl(parsed.value.object);
     try testing.expect(!ctrl.compact);
@@ -377,7 +378,7 @@ test "parseControl returns empty when control is absent" {
 }
 
 test "parseControl accepts string form with mixed case and delimiters" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":\"Continue, ESCALATE | compact\"}",
@@ -392,7 +393,7 @@ test "parseControl accepts string form with mixed case and delimiters" {
 }
 
 test "parseControl ignores unrecognised tokens in string form" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":\"continue abort nuke\"}",
