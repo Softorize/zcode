@@ -1,4 +1,11 @@
-# Code Audit Report — zcode
+# Structure review of zcode v0.6.37 (historical)
+
+> **Superseded. Not a security audit.** An internal, AI-assisted review of
+> code structure from early 2026, kept for history. Its status columns were
+> never re-checked and some are now wrong: CI does not run on Windows, which
+> is not a supported platform, and the fuzz target count is out of date. For
+> the current position see [the threat model](../THREAT_MODEL.md) and
+> [enterprise readiness](../enterprise/READINESS.md).
 
 **Initial audit:** 2026-02-28 (v0.4.11)
 **Last updated:** 2026-04-01 (v0.6.37)

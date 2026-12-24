@@ -166,10 +166,14 @@ build from source.
 
 `zcode` is now licensed under Apache-2.0.
 
-> **Open-source release status:** publication remains gated on the source
-> provenance review documented in [PROVENANCE.md](PROVENANCE.md). The presence
-> of an Apache-2.0 license is not a substitute for clearing third-party source
+> **Source provenance: not cleared.** The review described in
+> [PROVENANCE.md](PROVENANCE.md) has not been completed. The presence of an
+> Apache-2.0 license is not a substitute for clearing third-party source
 > provenance.
+
+zcode is an independent project. It is not affiliated with, endorsed by or
+sponsored by Anthropic. Claude and Claude Code are trademarks of Anthropic, and
+are named here only to describe compatibility.
 
 ## Run
 
@@ -304,7 +308,7 @@ zcode-native (`config.toml` layer):
 - Marketplace source registry: `~/.zcode/marketplace/sources.json`
 - Marketplace source cache: `~/.zcode/marketplace/cache/*.json`
 - Policy: `~/.zcode/policy/policy.toml`
-- Sessions: `~/.zcode/sessions/*.jsonl`
+- Sessions: `~/.zcode/projects/<project>/<session_id>.jsonl`
 - Checkpoints: `~/.zcode/checkpoints/<session_id>/*.json`
 - Share bundles: `~/.zcode/shares/*.json`
 - Remote daemon state: `~/.zcode/daemon/state.json`
@@ -425,15 +429,15 @@ preprocessor_api_key = ""
 
 ### Session encryption
 
-- Set `session_encryption_enabled = true` in config to encrypt session records at rest.
-- Provide a 32-byte key via `ZCODE_SESSION_KEY`.
+- Session records are encrypted at rest by default (AES-256-GCM). The key is created on first use and stored in the OS keychain; there is nothing to set up.
+- `ZCODE_SESSION_KEY` supplies your own 32-byte key instead.
 - Supported key formats:
   - raw hex (64 hex chars)
   - `hex:<64-hex-chars>`
   - base64 (44 chars for 32 bytes)
   - `base64:<value>`
 
-If encryption is enabled and no valid key is provided, zcode fails fast instead of writing plaintext session data.
+If encryption is on and no usable key can be loaded or stored, zcode stops instead of writing plaintext session data.
 
 ### Update integrity checks
 

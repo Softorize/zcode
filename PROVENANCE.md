@@ -1,18 +1,24 @@
 # Source provenance
 
-`zcode` is intended for release under Apache-2.0. Before the repository is made
-public, maintainers must be able to establish that every distributed source and
+`zcode` is published under Apache-2.0. For that licence to be reliable,
+maintainers must be able to establish that every distributed source and
 documentation file is either original work, used under a compatible license, or
 reimplemented solely from permitted public behavior and documentation.
 
 ## Current review status
 
-Publication is blocked pending review. The tree contains many comments and
-internal audit records describing code, prompts, word lists, schemas, and
-behavior as "ported" or "verbatim" from Claude Code. Historical planning
-material also records use of a leaked source-map artifact. Those statements are
-provenance evidence; removing the wording does not establish independent
-authorship.
+**Not cleared.** The repository has been public since 2026-08-20, and the
+review described below has not been completed. This file originally made that
+review a condition of publication.
+
+The tree contains many comments and internal audit records describing code,
+prompts, word lists, schemas, and behavior as "ported" or "verbatim" from
+Claude Code. Historical planning material also records use of a leaked
+source-map artifact. Those statements are provenance evidence; removing the
+wording does not establish independent authorship.
+
+Anyone evaluating zcode for redistribution or commercial use should treat the
+review clusters listed at the end of this file as unresolved.
 
 ## Required clearance process
 
@@ -43,4 +49,5 @@ history rewrite and force-push. Do not reuse the current history by default.
 - The `docs/parity-audit-2026-05-29/` corpus and related gap matrices.
 - Captured reference fixtures under `scenarios/` and capture tooling.
 
-This file is a release gate, not a claim that the current tree has been cleared.
+This file records an open question. It is not a claim that the tree has been
+cleared, and it is not legal advice.
