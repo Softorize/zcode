@@ -29,7 +29,11 @@ const ApiCapabilities = struct {
     profile: ApiCapabilityProfile,
     role: ?rbac.Role = null,
 
-    fn fromConfigAndEnvironment(cfg: *const config_mod.Config) ApiCapabilities {
+    /// `error.InvalidApiRole` when `api_role` / `ZCODE_API_ROLE` is set to
+    /// something that is not a role. That used to parse to "no role", which
+    /// switched role checks off entirely: `api_role = "veiwer"` meant every
+    /// method the profile allowed.
+    fn fromConfigAndEnvironment(cfg: *const config_mod.Config) error{InvalidApiRole}!ApiCapabilities {
         const profile_raw: ?[]const u8 = if (cfg.api_profile.len > 0)
             cfg.api_profile
         else if (!cfg.isManagedLocked("api_profile"))
@@ -37,17 +41,7 @@ const ApiCapabilities = struct {
         else
             null;
         const profile = resolveApiCapabilityProfile(profile_raw);
-        const role_raw: ?[]const u8 = if (cfg.api_role.len > 0)
-            cfg.api_role
-        else if (!cfg.isManagedLocked("api_role"))
-            @import("core/env.zig").getenv("ZCODE_API_ROLE")
-        else
-            null;
-        const role = if (role_raw) |raw|
-            parseApiRole(raw)
-        else
-            null;
-        return .{ .profile = profile, .role = role };
+        return .{ .profile = profile, .role = try resolveApiRole(configuredApiRoleRaw(cfg)) };
     }
 
     fn fromProfile(profile: ApiCapabilityProfile) ApiCapabilities {
@@ -184,7 +178,38 @@ const ApiAuthSettings = struct {
     fn oidcRs256Configured(self: ApiAuthSettings) bool {
         return self.oidc_jwks_json.len > 0 or self.oidc_jwks_file.len > 0 or self.oidc_jwks_url.len > 0;
     }
+
+    /// The one algorithm ID tokens are checked with, decided by which key
+    /// material is configured and never by the token's own header. Both kinds
+    /// at once is refused: the token's `alg` used to pick between them.
+    fn oidcVerifier(self: ApiAuthSettings) error{OidcAlgorithmAmbiguous}!?OidcVerifier {
+        const hs = self.oidcHs256Configured();
+        const rs = self.oidcRs256Configured();
+        if (hs and rs) return error.OidcAlgorithmAmbiguous;
+        if (hs) return .hs256;
+        if (rs) return .rs256;
+        return null;
+    }
+
+    /// A configuration under which some or all credentials are refused, said
+    /// in words for the startup log. Null when there is nothing to report.
+    fn configProblem(self: ApiAuthSettings) ?[]const u8 {
+        if (self.oidcHs256Configured() and self.oidcRs256Configured()) {
+            return "api_oidc_hs256_secret and an api_oidc_jwks_* source are both set; every ID token is refused until only one remains, because the configuration, not the token, decides the algorithm";
+        }
+        if (self.oidcHs256Configured() and !oidc.hs256SecretStrongEnough(self.oidc_hs256_secret)) {
+            return "api_oidc_hs256_secret is shorter than 32 bytes; HS256 ID tokens are refused until it is at least 32 bytes (for example `openssl rand -base64 48`)";
+        }
+        const any_oidc = self.oidc_issuer.len > 0 or self.oidc_audience.len > 0 or
+            self.oidcHs256Configured() or self.oidcRs256Configured();
+        if (any_oidc and !self.oidcConfigured()) {
+            return "OIDC is only partly configured (it needs api_oidc_issuer, api_oidc_audience and a key); every ID token is refused";
+        }
+        return null;
+    }
 };
+
+const OidcVerifier = enum { hs256, rs256 };
 
 const ApiCredential = union(enum) {
     bearer: []const u8,
@@ -250,11 +275,34 @@ fn parseApiCapabilityProfile(raw: []const u8) ?ApiCapabilityProfile {
 }
 
 fn parseApiRole(raw: []const u8) ?rbac.Role {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const role = rbac.Role.fromString(trimmed);
-    if (role == .none and !std.ascii.eqlIgnoreCase(trimmed, "none")) return null;
-    return role;
+    return rbac.Role.parse(raw);
+}
+
+/// The raw operator role: `api_role` from config, else `ZCODE_API_ROLE`
+/// unless the key is managed-locked. Null when neither is set.
+fn configuredApiRoleRaw(cfg: *const config_mod.Config) ?[]const u8 {
+    if (cfg.api_role.len > 0) return cfg.api_role;
+    if (cfg.isManagedLocked("api_role")) return null;
+    const raw = @import("core/env.zig").getenv("ZCODE_API_ROLE") orelse return null;
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+    return raw;
+}
+
+/// Unset means no role ceiling (the profile alone decides); set means it
+/// must name a role.
+fn resolveApiRole(raw: ?[]const u8) error{InvalidApiRole}!?rbac.Role {
+    const value = raw orelse return null;
+    return parseApiRole(value) orelse error.InvalidApiRole;
+}
+
+/// What an identity provider's role becomes once the operator's configured
+/// role is applied as a ceiling: the token can narrow it, never widen it.
+/// With no configured role the token's role stands (the profile still caps
+/// it). The old rule replaced the operator's role with the token's, so a
+/// fleet pinned at `api_role = "viewer"` gave an `owner` token everything.
+fn narrowRole(ceiling: ?rbac.Role, identity: rbac.Role) rbac.Role {
+    const configured = ceiling orelse return identity;
+    return rbac.Role.min(configured, identity);
 }
 
 fn requiredRoleForApiMethod(method: []const u8) rbac.Role {
@@ -320,9 +368,13 @@ pub fn cmdApiServe(
     browser: ?*browser_bridge_mod.BrowserBridge,
     writer: anytype,
 ) !void {
-    const stdin = std_io.stdinReader();
-    var reader = stdin;
-    const capabilities = ApiCapabilities.fromConfigAndEnvironment(cfg);
+    const capabilities = ApiCapabilities.fromConfigAndEnvironment(cfg) catch |err| {
+        std.log.err(
+            "api serve: api_role / ZCODE_API_ROLE '{s}' is not a role; use one of {s}, or leave it unset",
+            .{ configuredApiRoleRaw(cfg) orelse "", rbac.Role.names },
+        );
+        return err;
+    };
     const auth_settings = ApiAuthSettings.fromConfigAndEnvironment(cfg);
 
     // Loud startup warning when the endpoint is open. With no credential
@@ -337,22 +389,68 @@ pub fn cmdApiServe(
             .{capabilities.name()},
         );
     }
+    if (auth_settings.configProblem()) |problem| {
+        std.log.warn("api serve: {s}", .{problem});
+    }
 
-    // Per-line cap (1 MiB) keeps a single malformed JSON-RPC request
-    // bounded; total_cap (10 MiB) caps the whole stream so a hostile
-    // client cannot stream many max-sized lines to drive memory use
-    // arbitrarily high. On cap hit we emit a terminating error
-    // envelope and close the loop rather than silently accepting or
-    // crashing.
-    const LINE_CAP: usize = 1024 * 1024;
-    const TOTAL_CAP: usize = 10 * 1024 * 1024;
+    const ctx = RequestContext{
+        .cwd = cwd,
+        .cfg = cfg,
+        .policy = policy,
+        .audit = audit,
+        .store = store,
+        .mcp = mcp,
+        .browser = browser,
+        .capabilities = capabilities,
+        .auth_settings = auth_settings,
+    };
+    try serveLines(allocator, std_io.stdinReader(), writer, &ctx);
+}
+
+/// Everything a request handler reads, passed as one value.
+const RequestContext = struct {
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    policy: *policy_mod.Policy,
+    audit: *logger_mod.AuditLogger,
+    store: *session_store.Store,
+    mcp: *mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+    capabilities: ApiCapabilities,
+    auth_settings: ApiAuthSettings,
+};
+
+/// Per-line cap (1 MiB) keeps a single request bounded; the total cap
+/// (10 MiB) bounds the whole stream so a client cannot stream many
+/// max-sized lines to drive memory use arbitrarily high.
+const LINE_CAP: usize = 1024 * 1024;
+const TOTAL_CAP: usize = 10 * 1024 * 1024;
+
+/// The request loop, over any reader with `readUntilDelimiterOrEofAlloc`.
+///
+/// One bad line no longer ends the bridge. A malformed line, a request
+/// whose handler fails (an unknown session id, a provider error) and an
+/// oversized line each get a structured `{"id":..,"ok":false,"error":..}`
+/// reply, and the next line is served. Only the total-stream cap, end of
+/// input, or a failure to read stdin or write stdout stops the loop. It used
+/// to `try` both the parse and the handler, so an editor that sent one
+/// partial line or a stale session id lost every request queued after it.
+fn serveLines(allocator: std.mem.Allocator, reader: anytype, writer: anytype, ctx: *const RequestContext) !void {
     var total_bytes: usize = 0;
 
     while (true) {
         const line_opt = reader.readUntilDelimiterOrEofAlloc(allocator, '\n', LINE_CAP) catch |err| switch (err) {
             error.StreamTooLong => {
-                try writer.writeAll("{\"error\":\"RequestTooLarge\",\"limit_bytes\":1048576}\n");
-                break;
+                // The first LINE_CAP bytes are gone; drop the rest of the
+                // line so the next request starts on a line boundary.
+                total_bytes += LINE_CAP;
+                total_bytes += try discardRestOfLine(allocator, reader, TOTAL_CAP -| total_bytes);
+                if (total_bytes > TOTAL_CAP) {
+                    try writer.writeAll(total_cap_error_line);
+                    break;
+                }
+                try writer.writeAll("{\"id\":\"0\",\"ok\":false,\"error\":\"RequestTooLarge\",\"limit_bytes\":1048576}\n");
+                continue;
             },
             else => return err,
         };
@@ -361,7 +459,7 @@ pub fn cmdApiServe(
 
         total_bytes += line.len + 1; // +1 for the delimiter
         if (total_bytes > TOTAL_CAP) {
-            try writer.writeAll("{\"error\":\"RequestTooLarge\",\"reason\":\"per-connection total exceeded\",\"limit_bytes\":10485760}\n");
+            try writer.writeAll(total_cap_error_line);
             break;
         }
 
@@ -370,14 +468,41 @@ pub fn cmdApiServe(
 
         const event_method = requestMethodName(allocator, trimmed) catch null;
         defer if (event_method) |method_name| allocator.free(method_name);
-        const response = try handleRequest(allocator, cwd, cfg, policy, audit, store, mcp, browser, capabilities, auth_settings, trimmed);
-        defer allocator.free(response);
-        try writer.writeAll(response);
-        try writer.writeByte('\n');
+        // `handleRequest` turns every handler failure into an error reply
+        // carrying the request's id; what can still escape is running out of
+        // memory while building that reply. Answer with a fixed line then.
+        if (handleRequest(allocator, ctx, trimmed)) |response| {
+            defer allocator.free(response);
+            try writer.writeAll(response);
+            try writer.writeByte('\n');
+        } else |err| {
+            try writer.print("{{\"id\":\"0\",\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+        }
         if (event_method) |method_name| {
             try writeApiEvent(writer, "request.completed", method_name);
         }
     }
+}
+
+const total_cap_error_line = "{\"id\":\"0\",\"ok\":false,\"error\":\"RequestTooLarge\",\"reason\":\"per-connection total exceeded\",\"limit_bytes\":10485760}\n";
+
+/// Read and drop the remainder of an over-long line, at most `budget + 1`
+/// bytes' worth of whole chunks. Returns how many bytes were consumed.
+fn discardRestOfLine(allocator: std.mem.Allocator, reader: anytype, budget: usize) !usize {
+    var consumed: usize = 0;
+    while (consumed <= budget) {
+        const chunk = reader.readUntilDelimiterOrEofAlloc(allocator, '\n', LINE_CAP) catch |err| switch (err) {
+            error.StreamTooLong => {
+                consumed += LINE_CAP;
+                continue;
+            },
+            else => return err,
+        };
+        const rest = chunk orelse return consumed;
+        defer allocator.free(rest);
+        return consumed + rest.len + 1;
+    }
+    return consumed;
 }
 
 fn writeApiEvent(writer: anytype, event: []const u8, method: []const u8) !void {
@@ -398,20 +523,11 @@ fn requestMethodName(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
     return duped;
 }
 
-fn handleRequest(
-    allocator: std.mem.Allocator,
-    cwd: []const u8,
-    cfg: *const config_mod.Config,
-    policy: *policy_mod.Policy,
-    audit: *logger_mod.AuditLogger,
-    store: *session_store.Store,
-    mcp: *mcp_client.Client,
-    browser: ?*browser_bridge_mod.BrowserBridge,
-    capabilities: ApiCapabilities,
-    auth_settings: ApiAuthSettings,
-    raw: []const u8,
-) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+fn handleRequest(allocator: std.mem.Allocator, ctx: *const RequestContext, raw: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return encodeErrorResponse(allocator, "0", "invalid JSON request"),
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return encodeErrorResponse(allocator, "0", "invalid request object");
 
@@ -427,19 +543,42 @@ fn handleRequest(
     };
     defer if (id_value != null and id_value.? == .integer) allocator.free(id);
 
-    var effective_capabilities = capabilities;
-    const principal_role = authenticateApiRequest(allocator, auth_settings, obj) catch {
-        logApiSecurityEvent(allocator, audit, "api.auth.denied", method, capabilities, null, "unauthorized");
+    var effective_capabilities = ctx.capabilities;
+    const principal_role = authenticateApiRequest(allocator, ctx.auth_settings, obj) catch {
+        logApiSecurityEvent(allocator, ctx.audit, "api.auth.denied", method, ctx.capabilities, null, "unauthorized");
         return encodeErrorResponse(allocator, id, "unauthorized");
     };
-    if (principal_role) |role| effective_capabilities.role = role;
+    if (principal_role) |role| effective_capabilities.role = narrowRole(ctx.capabilities.role, role);
 
     if (!effective_capabilities.allows(method)) {
-        logApiSecurityEvent(allocator, audit, "api.method.denied", method, effective_capabilities, effective_capabilities.role, "capability_or_role_denied");
+        logApiSecurityEvent(allocator, ctx.audit, "api.method.denied", method, effective_capabilities, effective_capabilities.role, "capability_or_role_denied");
         const message = try std.fmt.allocPrint(allocator, "method not allowed by API capability profile '{s}'", .{effective_capabilities.name()});
         defer allocator.free(message);
         return encodeErrorResponse(allocator, id, message);
     }
+
+    return dispatchMethod(allocator, ctx, id, method, params) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The handler failed (an unknown session id, a provider error, a
+        // patch that does not apply): say which, under the caller's id.
+        else => return encodeErrorResponse(allocator, id, @errorName(err)),
+    };
+}
+
+fn dispatchMethod(
+    allocator: std.mem.Allocator,
+    ctx: *const RequestContext,
+    id: []const u8,
+    method: []const u8,
+    params: ?std.json.Value,
+) ![]u8 {
+    const cwd = ctx.cwd;
+    const cfg = ctx.cfg;
+    const policy = ctx.policy;
+    const audit = ctx.audit;
+    const store = ctx.store;
+    const mcp = ctx.mcp;
+    const browser = ctx.browser;
 
     if (std.mem.eql(u8, method, "status")) {
         var trust_status = try trust_mod.status(allocator, cwd);
@@ -626,32 +765,80 @@ fn verifyOidcRole(
         .now_unix = clock.nowSeconds(),
     };
 
-    const hs_role: ?rbac.Role = hs: {
-        if (!settings.oidcHs256Configured()) break :hs null;
-        var claims = oidc.verifyHS256(allocator, token, expect, settings.oidc_hs256_secret) catch |err| switch (err) {
-            error.UnsupportedAlg => break :hs null,
-            else => return err,
-        };
-        defer claims.deinit(allocator);
-        break :hs claims.role;
-    };
-    if (hs_role) |role| return role;
-
-    if (settings.oidcRs256Configured()) {
-        var jwks = try jwks_cache.loadEffective(
-            allocator,
-            settings.oidc_jwks_json,
-            settings.oidc_jwks_file,
-            settings.oidc_jwks_url,
-            settings.oidc_jwks_cache_ttl_seconds,
-        );
-        defer jwks.deinit(allocator);
-        var claims = try oidc.verifyRS256(allocator, token, expect, jwks.json);
-        defer claims.deinit(allocator);
-        return claims.role;
+    // The configuration picks the verifier. This used to try HS256 and, when
+    // the token's header said otherwise, fall through to RS256, so with both
+    // configured the token chose how it was checked.
+    const verifier = (try settings.oidcVerifier()) orelse return error.ApiUnauthorized;
+    switch (verifier) {
+        .hs256 => {
+            var claims = try oidc.verifyHS256(allocator, token, expect, settings.oidc_hs256_secret);
+            defer claims.deinit(allocator);
+            return claims.role;
+        },
+        .rs256 => {
+            var jwks = try loadJwks(allocator, settings);
+            defer jwks.deinit(allocator);
+            var claims = oidc.verifyRS256(allocator, token, expect, jwks.json) catch |err| switch (err) {
+                // An IdP that rotated its signing key issues tokens whose
+                // `kid` the cached JWKS does not have yet; they used to fail
+                // until the cache TTL (an hour by default) ran out. Fetch
+                // once, then try again. Rate limited, so unknown-kid tokens
+                // cannot turn every request into a fetch.
+                error.KeyNotFound => blk: {
+                    if (!refetchJwksForUnknownKid(allocator, settings, clock.nowSeconds())) return err;
+                    var fresh = try loadJwks(allocator, settings);
+                    defer fresh.deinit(allocator);
+                    break :blk try oidc.verifyRS256(allocator, token, expect, fresh.json);
+                },
+                else => return err,
+            };
+            defer claims.deinit(allocator);
+            return claims.role;
+        },
     }
+}
 
-    return error.ApiUnauthorized;
+fn loadJwks(allocator: std.mem.Allocator, settings: ApiAuthSettings) !jwks_cache.LoadedJwks {
+    return jwks_cache.loadEffective(
+        allocator,
+        settings.oidc_jwks_json,
+        settings.oidc_jwks_file,
+        settings.oidc_jwks_url,
+        settings.oidc_jwks_cache_ttl_seconds,
+    );
+}
+
+/// At most one unknown-`kid` refetch per this many seconds.
+const jwks_refetch_min_interval_seconds: i64 = 60;
+
+/// When the last unknown-`kid` refetch was attempted. `api serve` handles one
+/// request at a time, so a plain variable is enough.
+var last_jwks_refetch_s: ?i64 = null;
+
+/// Whether an unknown-`kid` refetch may run now; claims the slot if so,
+/// whether or not the fetch then succeeds, so a failing IdP is not retried
+/// on every request either.
+fn claimJwksRefetch(now: i64) bool {
+    if (last_jwks_refetch_s) |last| {
+        if (now >= last and now - last < jwks_refetch_min_interval_seconds) return false;
+    }
+    last_jwks_refetch_s = now;
+    return true;
+}
+
+/// Refresh the URL-sourced JWKS cache after a token named a key it lacks.
+/// Pinned JWKS (inline or file) is never refetched: there is nothing to
+/// fetch, and pinning means the operator decides when keys change.
+fn refetchJwksForUnknownKid(allocator: std.mem.Allocator, settings: ApiAuthSettings, now: i64) bool {
+    if (settings.oidc_jwks_json.len > 0 or settings.oidc_jwks_file.len > 0) return false;
+    if (settings.oidc_jwks_url.len == 0) return false;
+    if (!claimJwksRefetch(now)) return false;
+    var refreshed = jwks_cache.refreshUrl(allocator, settings.oidc_jwks_url, settings.oidc_jwks_cache_ttl_seconds) catch |err| {
+        std.log.warn("api serve: JWKS refetch for an unknown key id failed: {s}", .{@errorName(err)});
+        return false;
+    };
+    refreshed.deinit(allocator);
+    return true;
 }
 
 fn logApiSecurityEvent(
@@ -700,11 +887,16 @@ fn extractApiCredential(obj: std.json.ObjectMap) ?ApiCredential {
     return null;
 }
 
+/// Compares the SHA-256 digests of both sides in constant time, so neither
+/// the position of the first differing byte nor the secret's length shows in
+/// the timing.
 fn constantTimeBytesEql(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    return diff == 0;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var da: [Sha256.digest_length]u8 = undefined;
+    var db: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(a, &da, .{});
+    Sha256.hash(b, &db, .{});
+    return std.crypto.timing_safe.eql([Sha256.digest_length]u8, da, db);
 }
 
 fn encodeSuccessResponse(allocator: std.mem.Allocator, id: []const u8, result: anytype) ![]u8 {
@@ -941,7 +1133,7 @@ test "api auth accepts configured bearer token and rejects missing credentials" 
 test "api auth derives role from HS256 OIDC token" {
     const token = try makeTestHS256Jwt(testing.allocator,
         \\{"sub":"alice","iss":"https://issuer.example","aud":"zcode","exp":9999999999,"role":"viewer"}
-    , "shared-secret");
+    , test_hs256_secret);
     defer testing.allocator.free(token);
 
     const request = try std.fmt.allocPrint(testing.allocator,
@@ -957,7 +1149,7 @@ test "api auth derives role from HS256 OIDC token" {
         .bearer_token = "",
         .oidc_issuer = "https://issuer.example",
         .oidc_audience = "zcode",
-        .oidc_hs256_secret = "shared-secret", // sast: allow - test fixture, not a real credential
+        .oidc_hs256_secret = test_hs256_secret,
         .oidc_jwks_json = "",
         .oidc_jwks_file = "",
         .oidc_jwks_url = "",
@@ -1033,6 +1225,9 @@ test "api security audit event excludes credential material" {
     try testing.expect(std.mem.indexOf(u8, raw, "id_token") == null);
 }
 
+/// 32+ bytes, as `oidc.min_hs256_secret_bytes` requires. sast: allow - test fixture, not a real credential
+const test_hs256_secret = "test-shared-secret-of-thirty-two-bytes!";
+
 fn staticRS256Jwt() []const u8 {
     return "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtcnNhLTEifQ." ++
         "eyJzdWIiOiJhbGljZSIsImlzcyI6Imh0dHBzOi8vaXNzdWVyLmV4YW1wbGUiLCJhdWQiOlsib3RoZXIiLCJ6Y29kZSJdLCJleHAiOjk5OTk5OTk5OTksInJvbGUiOiJvd25lciJ9." ++
@@ -1066,4 +1261,356 @@ fn testBase64UrlEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     const out = try allocator.alloc(u8, encoded_len);
     _ = encoder.encode(out, input);
     return out;
+}
+
+fn oidcSettings(hs256_secret: []const u8, jwks_json: []const u8) ApiAuthSettings {
+    return .{
+        .required = true,
+        .bearer_token = "",
+        .oidc_issuer = "https://issuer.example",
+        .oidc_audience = "zcode",
+        .oidc_hs256_secret = hs256_secret,
+        .oidc_jwks_json = jwks_json,
+        .oidc_jwks_file = "",
+        .oidc_jwks_url = "",
+        .oidc_jwks_cache_ttl_seconds = 3600,
+    };
+}
+
+/// A real `RequestContext` rooted in a temp dir, with the mock provider.
+const ApiHarness = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    logs_dir: []u8,
+    sessions_dir: []u8,
+    registry_path: []u8,
+    cfg: config_mod.Config,
+    policy: policy_mod.Policy,
+    audit: logger_mod.AuditLogger,
+    store: session_store.Store,
+    mcp: mcp_client.Client,
+
+    fn init(self: *ApiHarness, allocator: std.mem.Allocator) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &self.tmp);
+        self.logs_dir = try std.fs.path.join(allocator, &.{ self.root, "logs" });
+        self.sessions_dir = try std.fs.path.join(allocator, &.{ self.root, "sessions" });
+        self.registry_path = try std.fs.path.join(allocator, &.{ self.root, "mcp", "registry.json" });
+        self.cfg = try config_mod.Config.init(allocator);
+        allocator.free(self.cfg.default_provider);
+        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.policy = try policy_mod.Policy.init(allocator);
+        self.audit = try logger_mod.AuditLogger.init(allocator, self.logs_dir);
+        self.store = try session_store.Store.init(allocator, self.sessions_dir, false);
+        self.mcp = try mcp_client.Client.init(allocator, self.registry_path);
+    }
+
+    fn context(self: *ApiHarness, capabilities: ApiCapabilities, auth: ApiAuthSettings) RequestContext {
+        return .{
+            .cwd = self.root,
+            .cfg = &self.cfg,
+            .policy = &self.policy,
+            .audit = &self.audit,
+            .store = &self.store,
+            .mcp = &self.mcp,
+            .browser = null,
+            .capabilities = capabilities,
+            .auth_settings = auth,
+        };
+    }
+
+    fn deinit(self: *ApiHarness, allocator: std.mem.Allocator) void {
+        self.mcp.deinit();
+        self.store.deinit();
+        self.audit.deinit();
+        self.policy.deinit();
+        self.cfg.deinit(allocator);
+        allocator.free(self.root);
+        allocator.free(self.logs_dir);
+        allocator.free(self.sessions_dir);
+        allocator.free(self.registry_path);
+        self.tmp.cleanup();
+    }
+};
+
+/// Line reader over a byte slice that behaves like `StdinReader`: an over-long
+/// line consumes `max` bytes and reports `StreamTooLong`.
+const SliceLineReader = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn readUntilDelimiterOrEofAlloc(self: *SliceLineReader, allocator: std.mem.Allocator, delim: u8, max: usize) !?[]u8 {
+        if (self.pos >= self.data.len) return null;
+        const rest = self.data[self.pos..];
+        const idx = std.mem.indexOfScalar(u8, rest, delim);
+        const line_len = idx orelse rest.len;
+        if (line_len >= max) {
+            self.pos += max;
+            return error.StreamTooLong;
+        }
+        self.pos += line_len + @intFromBool(idx != null);
+        return try allocator.dupe(u8, rest[0..line_len]);
+    }
+};
+
+fn responseLines(allocator: std.mem.Allocator, out: []const u8) ![]std.json.Parsed(std.json.Value) {
+    var list: std.ArrayList(std.json.Parsed(std.json.Value)) = .empty;
+    errdefer {
+        for (list.items) |*p| p.deinit();
+        list.deinit(allocator);
+    }
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        // Skip `request.completed` notifications; keep replies.
+        if (parsed.value.object.get("event") != null) {
+            parsed.deinit();
+            continue;
+        }
+        try list.append(allocator, parsed);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeResponseLines(allocator: std.mem.Allocator, lines: []std.json.Parsed(std.json.Value)) void {
+    for (lines) |*p| p.deinit();
+    allocator.free(lines);
+}
+
+test "api serve answers a malformed line and a failing request, then keeps serving" {
+    // NET-14: `try std.json.parseFromSlice` and `try handleRequest` ended the
+    // bridge on the first bad line; every request queued behind it was lost.
+    rt.installForTest();
+    const allocator = testing.allocator;
+    var h: ApiHarness = undefined;
+    try h.init(allocator);
+    defer h.deinit(allocator);
+    const ctx = h.context(ApiCapabilities.fromProfile(.full), oidcSettings("", ""));
+    var open_ctx = ctx;
+    open_ctx.auth_settings.required = false;
+    open_ctx.auth_settings.oidc_issuer = "";
+    open_ctx.auth_settings.oidc_audience = "";
+
+    var reader = SliceLineReader{ .data = "this is not json\n" ++
+        "{\"id\":\"2\",\"method\":\"status\"}\n" ++
+        "{\"id\":\"3\",\"method\":\"session.export\",\"params\":{\"session_id\":\"no-such-session\"}}\n" ++
+        "[1,2]\n" ++
+        "{\"id\":7,\"method\":\"status\"}\n" };
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try serveLines(allocator, &reader, out.writer(), &open_ctx);
+
+    const lines = try responseLines(allocator, out.items());
+    defer freeResponseLines(allocator, lines);
+    try testing.expectEqual(@as(usize, 5), lines.len);
+    try testing.expectEqual(false, lines[0].value.object.get("ok").?.bool);
+    try testing.expectEqualStrings("invalid JSON request", lines[0].value.object.get("error").?.string);
+    try testing.expectEqualStrings("2", lines[1].value.object.get("id").?.string);
+    try testing.expectEqual(true, lines[1].value.object.get("ok").?.bool);
+    // The failing handler answers under its own id, with the error's name.
+    try testing.expectEqualStrings("3", lines[2].value.object.get("id").?.string);
+    try testing.expectEqual(false, lines[2].value.object.get("ok").?.bool);
+    try testing.expectEqualStrings("SessionNotFound", lines[2].value.object.get("error").?.string);
+    try testing.expectEqualStrings("invalid request object", lines[3].value.object.get("error").?.string);
+    try testing.expectEqualStrings("7", lines[4].value.object.get("id").?.string);
+    try testing.expectEqual(true, lines[4].value.object.get("ok").?.bool);
+}
+
+test "api serve skips an oversized line and answers the next request" {
+    rt.installForTest();
+    const allocator = testing.allocator;
+    var h: ApiHarness = undefined;
+    try h.init(allocator);
+    defer h.deinit(allocator);
+    var ctx = h.context(ApiCapabilities.fromProfile(.read_only), oidcSettings("", ""));
+    ctx.auth_settings.required = false;
+    ctx.auth_settings.oidc_issuer = "";
+    ctx.auth_settings.oidc_audience = "";
+
+    const big = try allocator.alloc(u8, LINE_CAP + LINE_CAP / 2);
+    defer allocator.free(big);
+    @memset(big, 'x');
+    const data = try std.mem.concat(allocator, u8, &.{ big, "\n{\"id\":\"9\",\"method\":\"status\"}\n" });
+    defer allocator.free(data);
+    var reader = SliceLineReader{ .data = data };
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try serveLines(allocator, &reader, out.writer(), &ctx);
+
+    const lines = try responseLines(allocator, out.items());
+    defer freeResponseLines(allocator, lines);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings("RequestTooLarge", lines[0].value.object.get("error").?.string);
+    try testing.expectEqualStrings("9", lines[1].value.object.get("id").?.string);
+    try testing.expectEqual(true, lines[1].value.object.get("ok").?.bool);
+}
+
+test "an identity provider's role only narrows the configured api_role" {
+    // NET-09: `api_role = "viewer"` plus a token whose role claim says owner
+    // used to export raw sessions; the token's role replaced the operator's.
+    rt.installForTest();
+    const allocator = testing.allocator;
+    var h: ApiHarness = undefined;
+    try h.init(allocator);
+    defer h.deinit(allocator);
+    const ctx = h.context(ApiCapabilities.fromProfileAndRole(.full, .viewer), oidcSettings(test_hs256_secret, ""));
+
+    const owner_token = try makeTestHS256Jwt(allocator,
+        \\{"sub":"mallory","iss":"https://issuer.example","aud":"zcode","exp":9999999999,"role":"owner"}
+    , test_hs256_secret);
+    defer allocator.free(owner_token);
+    const request = try std.fmt.allocPrint(allocator,
+        \\{{"id":"x","method":"session.export","params":{{"session_id":"s"}},"auth":{{"id_token":"{s}"}}}}
+    , .{owner_token});
+    defer allocator.free(request);
+    const response = try handleRequest(allocator, &ctx, request);
+    defer allocator.free(response);
+    try testing.expect(std.mem.indexOf(u8, response, "\"ok\":false") != null);
+    try testing.expect(std.mem.indexOf(u8, response, "method not allowed") != null);
+
+    // The same owner token still gets what the viewer ceiling allows.
+    const status_request = try std.fmt.allocPrint(allocator,
+        \\{{"id":"y","method":"status","auth":{{"id_token":"{s}"}}}}
+    , .{owner_token});
+    defer allocator.free(status_request);
+    const status_response = try handleRequest(allocator, &ctx, status_request);
+    defer allocator.free(status_response);
+    try testing.expect(std.mem.indexOf(u8, status_response, "\"ok\":true") != null);
+
+    try testing.expectEqual(rbac.Role.viewer, narrowRole(.viewer, .owner));
+    try testing.expectEqual(rbac.Role.none, narrowRole(.owner, .none));
+    try testing.expectEqual(rbac.Role.auditor, narrowRole(null, .auditor));
+}
+
+test "a misspelled api_role is refused instead of switching role checks off" {
+    try testing.expectError(error.InvalidApiRole, resolveApiRole("veiwer"));
+    try testing.expectError(error.InvalidApiRole, resolveApiRole("admin"));
+    try testing.expectEqual(@as(?rbac.Role, null), try resolveApiRole(null));
+    try testing.expectEqual(rbac.Role.viewer, (try resolveApiRole(" viewer ")).?);
+}
+
+test "the configuration, not the token, picks the OIDC algorithm" {
+    const allocator = testing.allocator;
+    // HS-only configuration: an RS256 token is refused even though it is
+    // validly signed for the configured issuer and audience.
+    const hs_only = oidcSettings(test_hs256_secret, "");
+    try testing.expectEqual(OidcVerifier.hs256, (try hs_only.oidcVerifier()).?);
+    try testing.expectError(error.UnsupportedAlg, verifyOidcRole(allocator, hs_only, staticRS256Jwt()));
+
+    // Both kinds of key material: refused outright, and said at startup.
+    const both = oidcSettings(test_hs256_secret, staticRS256Jwks());
+    try testing.expectError(error.OidcAlgorithmAmbiguous, both.oidcVerifier());
+    try testing.expectError(error.OidcAlgorithmAmbiguous, verifyOidcRole(allocator, both, staticRS256Jwt()));
+    try testing.expect(both.configProblem() != null);
+
+    // A short HS256 secret is named at startup too.
+    try testing.expect(oidcSettings("too-short", "").configProblem() != null);
+    try testing.expect(hs_only.configProblem() == null);
+}
+
+test "bearer comparison is constant-time over digests and still exact" {
+    try testing.expect(constantTimeBytesEql("secret-token", "secret-token"));
+    try testing.expect(!constantTimeBytesEql("secret-token", "secret-tokem"));
+    try testing.expect(!constantTimeBytesEql("secret-token", "secret-token-longer"));
+    try testing.expect(!constantTimeBytesEql("", "x"));
+}
+
+/// One-request-at-a-time HTTP stub on 127.0.0.1 that answers every request
+/// with `body`, for the JWKS refetch test. Reads with libc directly, so it
+/// does not depend on `std_io.streamRead`.
+const JwksStub = struct {
+    server: std.Io.net.Server,
+    port: u16,
+    body: []const u8,
+    hits: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *JwksStub) void {
+        while (!self.stop.load(.acquire)) {
+            const conn = self.server.accept(rt.io) catch return;
+            defer conn.close(rt.io);
+            if (self.stop.load(.acquire)) return;
+            var buf: [4096]u8 = undefined;
+            var got: usize = 0;
+            while (got < buf.len) {
+                const n = std.c.read(conn.socket.handle, buf[got..].ptr, buf.len - got);
+                if (n <= 0) break;
+                got += @intCast(n);
+                if (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") != null) break;
+            }
+            _ = self.hits.fetchAdd(1, .acq_rel);
+            var head_buf: [256]u8 = undefined;
+            const head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.body.len}) catch return;
+            std_io.streamWriteAll(conn, head) catch {};
+            std_io.streamWriteAll(conn, self.body) catch {};
+        }
+    }
+};
+
+test "an unknown kid refetches the JWKS once, rate limited" {
+    rt.installForTest();
+    const allocator = testing.allocator;
+    const env = @import("core/env.zig");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(home);
+    try tmp.dir.createDirPath(rt.io, ".zcode/cache");
+    try env.setOverride("HOME", home);
+
+    const listen_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var stub = JwksStub{ .server = try listen_addr.listen(rt.io, .{ .reuse_address = true }), .port = 0, .body = staticRS256Jwks() };
+    defer stub.server.deinit(rt.io);
+    {
+        var addr_buf: std.posix.sockaddr.storage = undefined;
+        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        _ = std.c.getsockname(stub.server.socket.handle, @ptrCast(&addr_buf), &addr_len);
+        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&addr_buf));
+        stub.port = std.mem.bigToNative(u16, sin.port);
+    }
+    const thread = try std.Thread.spawn(.{}, JwksStub.serve, .{&stub});
+    defer {
+        stub.stop.store(true, .release);
+        // Wake the accept with one last connection.
+        const wake: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = stub.port } };
+        if (wake.connect(rt.io, .{ .mode = .stream })) |c| c.close(rt.io) else |_| {}
+        thread.join();
+    }
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/jwks", .{stub.port});
+    defer allocator.free(url);
+
+    // A fresh cache that predates the IdP's key rotation: it lacks `test-rsa-1`.
+    const old_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"retired\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/cache/api-oidc-jwks.json", .data = old_jwks });
+    const meta = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(.{
+        .schema_version = @as(u8, 1),
+        .url = url,
+        .fetched_at = clock.nowSeconds(),
+        .ttl_seconds = @as(u32, 3600),
+        .key_count = @as(usize, 1),
+    }, .{})});
+    defer allocator.free(meta);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/cache/api-oidc-jwks.json.meta.json", .data = meta });
+
+    var settings = oidcSettings("", "");
+    settings.oidc_jwks_url = url;
+    last_jwks_refetch_s = null;
+    defer last_jwks_refetch_s = null;
+
+    // The token's key is not in the cache: one refetch, then it verifies.
+    try testing.expectEqual(rbac.Role.owner, try verifyOidcRole(allocator, settings, staticRS256Jwt()));
+    try testing.expectEqual(@as(u32, 1), stub.hits.load(.acquire));
+
+    // Put the stale cache back. Within the interval an unknown kid is not
+    // fetched again, so a stream of junk kids cannot drive one fetch each.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/cache/api-oidc-jwks.json", .data = old_jwks });
+    try testing.expectError(error.KeyNotFound, verifyOidcRole(allocator, settings, staticRS256Jwt()));
+    try testing.expectEqual(@as(u32, 1), stub.hits.load(.acquire));
+    try testing.expect(!claimJwksRefetch(clock.nowSeconds() + 1));
+    try testing.expect(claimJwksRefetch(clock.nowSeconds() + jwks_refetch_min_interval_seconds));
 }
