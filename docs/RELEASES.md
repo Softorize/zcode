@@ -111,17 +111,28 @@ Install the latest release with:
 curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | sh
 ```
 
-Pin a specific version with:
+Pin a specific version by setting `ZCODE_VERSION` for `sh`, not for `curl`
+(written in front of `curl`, the assignment applies to curl only and the
+latest release is installed):
 
 ```bash
-ZCODE_VERSION=0.6.37 curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | ZCODE_VERSION=X.Y.Z sh
 ```
 
-Sigstore bundle verification is **required by default**: the installer
-refuses to install when `cosign` is missing or the release published no
-bundle, and says which of the two it hit. `SHA256SUMS` is verified as well,
-but it is published from the same release as the binary, so it establishes
-integrity, not authenticity -- only the bundle does that.
+The installer resolves the version first (for "latest", from GitHub's
+`/releases/latest` redirect), prints it, and then requires:
+
+- `cosign` 2.4 or newer;
+- the binary's Sigstore bundle (`zcode-<os>-<arch>.sigstore.json`) to verify
+  as exactly
+  `https://github.com/Softorize/zcode/.github/workflows/release.yml@refs/tags/v<that version>`;
+- the binary's SHA-256 to match `SHA256SUMS`.
+
+When the release publishes `SHA256SUMS.sigstore.json`, `SHA256SUMS` itself is
+verified the same way before any line of it is trusted; a signature that does
+not verify aborts the install. The man page has no signature of its own, so it
+is installed only when `SHA256SUMS` verified. The installer ends with a
+summary that says what was verified and what was not.
 
 For an environment that genuinely cannot run `cosign`:
 
@@ -131,7 +142,9 @@ curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh \
 ```
 
 `ZCODE_INSTALL_REQUIRE_SIGNATURE=0` has the same effect, for existing
-automation. Both print a warning naming what was not verified.
+automation. Both print a warning, and the summary lists the binary and
+`SHA256SUMS` signatures as not verified; only the same-release checksum was
+checked.
 
 ## Homebrew
 

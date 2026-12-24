@@ -352,7 +352,8 @@ make_install_fixture() {
 # documented message" / "ZCODE_ALLOW_UNSIGNED_INSTALL=1 installs with a
 # warning"). The man-page checksum gate is independent of this flag: a
 # mismatching page still aborts the install, which is what the tampered
-# fixture asserts.
+# fixture asserts. ZCODE_VERSION pins the release, so the stub never has to
+# answer install.sh's "which tag is latest" redirect lookup.
 run_install_fixture() {
   local dir="$1" rc=0
   (
@@ -361,6 +362,7 @@ run_install_fixture() {
     ZCODE_INSTALL_DIR="$dir/dest/bin" \
     ZCODE_MAN_DIR="$dir/man" \
     ZCODE_ALLOW_UNSIGNED_INSTALL=1 \
+    ZCODE_VERSION=1.2.3 \
       bash "$repo_root/install.sh" >"$dir/out" 2>"$dir/err"
   ) || rc=$?
   printf '%s\n' "$rc" > "$dir/rc"
@@ -666,6 +668,18 @@ check "release audit fails a binary carrying an Anthropic key shape" audit_fail 
 cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/pem/zcode-linux-x86_64"
 printf '\n-----BEGIN %s-----\n' "PRIVATE KEY" >> "$audit_root/pem/zcode-linux-x86_64"
 check "release audit fails a binary carrying a PEM private key" audit_fail "$audit_root/pem/zcode-linux-x86_64"
+
+# --- 3f. documented install commands --------------------------------
+# docs/RELEASES.md documented the version pin as `ZCODE_VERSION=X curl ... |
+# sh`, which sets the variable for curl and installs latest.
+docs_lint="$repo_root/scripts/ci/check_docs_commands.sh"
+mkdir -p "$tmp/docs-bad" "$tmp/docs-good"
+printf '```bash\nZCODE_VERSION=1.2.3 curl -fsSL https://example.invalid/install.sh | sh\n```\n' > "$tmp/docs-bad/x.md"
+printf '```bash\ncurl -fsSL https://example.invalid/install.sh | ZCODE_VERSION=1.2.3 sh\n```\n' > "$tmp/docs-good/x.md"
+check "docs lint rejects an env var set for curl instead of sh" \
+  bash -c "! bash '$docs_lint' --lint-only '$tmp/docs-bad' >/dev/null 2>&1"
+check "docs lint accepts the variable set for sh" \
+  bash -c "bash '$docs_lint' --lint-only '$tmp/docs-good' >/dev/null"
 
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist
