@@ -49,7 +49,7 @@ pub fn cmdMcpList(allocator: std.mem.Allocator, mcp: *mcp_client.Client, writer:
     const blocked = mcp.blockedServers();
     if (blocked.len > 0) {
         const stderr = std_io.stderrWriter();
-        const headless_connects = @import("core/workspace_trust.zig").verdictForRunKind(allocator, mcp.cwd, .print).trusted;
+        const headless_connects = @import("core/workspace_trust.zig").verdictForRunKind(allocator, mcp.scoped_cwd orelse ".", .print).trusted;
         for (blocked) |b| {
             const safe = try display_safe.sanitize(allocator, b.name);
             defer allocator.free(safe);

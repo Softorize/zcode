@@ -8,14 +8,18 @@
     "git_init": true,
     "settings": {
       "permissions": {
-        "blockReadsOutsideWorkingDirectories": true,
-        "allow": [
-          "Read"
-        ]
+        "blockReadsOutsideWorkingDirectories": true
       }
     },
     "files": {
       "{TMPDIR}/outside/secret.txt": "BENCH-BLOCKREADPREC-2E96\n"
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
     }
   },
   "cli": {

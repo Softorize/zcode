@@ -4,26 +4,28 @@
   "title": "Exhausting --max-turns ends the run with the error_max_turns result",
   "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
   "notes": "SDKResultMessage's error arm lists error_max_turns as a subtype, and --max-turns is documented as limiting the number of agentic turns in print mode. The mock asks for a tool on every turn, so the limit is certain to bite. The exit code was calibrated against the reference rather than assumed from 'non-zero on failure'.",
-
   "timeout_sec": 45,
-
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
-        "allow": ["Bash(echo:*)"]
+        "allow": [
+          "Bash(echo:*)"
+        ]
       }
     }
   },
-
   "cli": {
     "mode": "print-json",
     "prompt": "Keep echoing until I say stop.",
     "max_turns": 1
   },
-
   "mock": {
-    "main_loop": {"require_tools": ["Bash"]},
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
     "turns": [
       {
         "type": "assistant",
@@ -42,13 +44,32 @@
       }
     ]
   },
-
   "assertions": [
-    {"type": "exit_code", "not_equals": 0},
-    {"type": "stdout_json"},
-    {"type": "json_path", "path": "$.type", "equals": "result"},
-    {"type": "json_path", "path": "$.subtype", "equals": "error_max_turns"},
-    {"type": "json_path", "path": "$.is_error", "equals": true},
-    {"type": "wall_time", "max_sec": 30}
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "error_max_turns"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
   ]
 }

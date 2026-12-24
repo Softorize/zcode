@@ -8,7 +8,11 @@
     "git_init": true,
     "settings": {
       "permissions": {
-        "blockWritesOutsideWorkingDirectories": true,
+        "blockWritesOutsideWorkingDirectories": true
+      }
+    },
+    "user_settings": {
+      "permissions": {
         "allow": [
           "Write"
         ]

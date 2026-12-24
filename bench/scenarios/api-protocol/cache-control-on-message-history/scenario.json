@@ -6,7 +6,7 @@
   "notes": "Content blocks in messages.content are cacheable 'for both user and assistant turns', including tool use and tool results, and the automatic breakpoint 'moves it forward as conversations grow'. Once a tool round trip has happened the message history is worth caching, so the second request must carry a breakpoint in messages -- a CLI that only ever caches the system prompt fails.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(echo:*)"

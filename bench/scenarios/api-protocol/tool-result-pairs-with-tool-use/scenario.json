@@ -6,7 +6,7 @@
   "notes": "The documented reply shape for a client tool: 'Add a user message with one tool_result block for each tool_use block in that content' and 'In the user message containing tool results, the tool_result blocks must come FIRST in the content array.' The assertion pins role, id, position and the non-error flag, so a CLI that answers out of band -- a text message, a tool_result after its own preamble text, or no result at all -- fails.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(echo:*)"
