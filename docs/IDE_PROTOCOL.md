@@ -171,10 +171,15 @@ speaks this protocol.
 
 `session.handoff` (like `zcode daemon handoff <id>`) saves a share bundle
 and, when the local share daemon is running (`zcode daemon start`), returns
-`url=`, `web=` and `import=` lines for it. Those links carry a handoff token
-(`?token=zh1....`) that opens that one bundle only and stops working after
-15 minutes; run the handoff again for new links. They never carry the
-daemon's own token.
+`url=`, `web=` and `import=` lines for it. The `url=` and `web=` links carry
+a handoff token (`?token=zh1....`) that opens that one bundle only and stops
+working after 15 minutes; run the handoff again for new links. They never
+carry the daemon's own token. The `import=` command carries no token at all:
+run on the same machine, `zcode session import` mints a handoff token itself
+from the 0600 state file and sends it as an `Authorization` header from a 0600
+curl config file, so neither shell history nor `ps` sees a credential. Given a
+link that does carry a token, it moves that token into the header the same
+way.
 
 The daemon's token lives in `~/.zcode/daemon/state.json` (mode 0600);
 `daemon start` prints that path, not the token. Every route except `/status`

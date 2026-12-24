@@ -242,8 +242,10 @@ fn daemonLogPath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 /// True when something on 127.0.0.1:`port` answers `GET /status` the way
-/// this daemon does. The write side is shut after the request so the
-/// server's read ends at EOF whatever its reader does with a short read.
+/// this daemon does. The connection stays open after the request, as a real
+/// client's would (`std_io.streamRead` is a true short read, so the server
+/// answers without waiting for EOF); the reply is read until the daemon
+/// closes, the buffer fills, or two seconds pass.
 fn probeStatus(port: u16) bool {
     const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
     const conn = addr.connect(rt.io, .{ .mode = .stream }) catch return false;
@@ -251,11 +253,16 @@ fn probeStatus(port: u16) bool {
     var req_buf: [128]u8 = undefined;
     const req = std.fmt.bufPrint(&req_buf, "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port}) catch return false;
     std_io.streamWriteAll(conn, req) catch return false;
-    _ = std.c.shutdown(conn.socket.handle, std.posix.SHUT.WR);
-    armReadDeadline(conn.socket.handle, clock.monotonicNanos() + 2 * std.time.ns_per_s) catch return false;
+    const deadline = clock.monotonicNanos() + 2 * std.time.ns_per_s;
     var buf: [1024]u8 = undefined;
-    const n = std_io.streamRead(conn, &buf) catch return false;
-    const reply = buf[0..n];
+    var len: usize = 0;
+    while (len < buf.len) {
+        armReadDeadline(conn.socket.handle, deadline) catch break;
+        const n = std_io.streamRead(conn, buf[len..]) catch break;
+        if (n == 0) break;
+        len += n;
+    }
+    const reply = buf[0..len];
     return std.mem.startsWith(u8, reply, "HTTP/1.1 200") and
         std.mem.indexOf(u8, reply, "zcode-share-daemon") != null;
 }
@@ -317,10 +324,14 @@ pub fn handoff(
     const file_name = std.fs.path.basename(saved.path);
     var token_buf: [handoff_token_max_len]u8 = undefined;
     const link_token = mintHandoffToken(&token_buf, state.token, file_name, clock.nowSeconds() + handoff_token_ttl_seconds);
+    // The `import=` line carries no token: on this machine
+    // `zcode session import` mints its own from the 0600 state file
+    // (`localShareFetch`) and sends it as a header, so a copied command line
+    // puts no credential in shell history or `ps`.
     return std.fmt.allocPrint(
         allocator,
-        "share bundle saved\tid={s}\tlabel={s}\tpath={s}\nurl=http://127.0.0.1:{d}/share/{s}?token={s}\nweb=http://127.0.0.1:{d}/view/{s}?token={s}\nimport=zcode session import http://127.0.0.1:{d}/share/{s}?token={s}\nexpires_in={d}m (these links open this bundle only; run `zcode daemon handoff` again for new ones)",
-        .{ saved.id, saved.label, saved.path, state.port, file_name, link_token, state.port, file_name, link_token, state.port, file_name, link_token, @divTrunc(handoff_token_ttl_seconds, 60) },
+        "share bundle saved\tid={s}\tlabel={s}\tpath={s}\nurl=http://127.0.0.1:{d}/share/{s}?token={s}\nweb=http://127.0.0.1:{d}/view/{s}?token={s}\nimport=zcode session import http://127.0.0.1:{d}/share/{s}\nexpires_in={d}m (these links open this bundle only; run `zcode daemon handoff` again for new ones)",
+        .{ saved.id, saved.label, saved.path, state.port, file_name, link_token, state.port, file_name, link_token, state.port, file_name, @divTrunc(handoff_token_ttl_seconds, 60) },
     );
 }
 
@@ -2043,8 +2054,9 @@ const TestDaemon = struct {
         const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port } };
         const client = try addr.connect(rt.io, .{ .mode = .stream });
         defer client.close(rt.io);
+        // No half-close: the worker reads the request head as a real client
+        // sends it, with the connection left open.
         try std_io.streamWriteAll(client, request);
-        _ = std.c.shutdown(client.socket.handle, std.posix.SHUT.WR);
 
         const accepted = try self.server.accept(rt.io);
         const ctx = try allocator.create(ClientContext);

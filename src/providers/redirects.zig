@@ -445,6 +445,14 @@ pub const GetOptions = struct {
     /// the caller's egress check already approved (loopback) through; a
     /// cross-origin hop must be https either way.
     https_only: bool = true,
+    /// Headers that are credentials (`Authorization: Bearer ...`). They never
+    /// go on argv, where `ps` would show them: each hop writes them, with the
+    /// URL, to a 0600 curl config file in `config_dir` and passes `-K`. Sent
+    /// only while the request has not left its original origin.
+    secret_headers: []const []const u8 = &.{},
+    /// A private (0700) directory for that config file. Required when
+    /// `secret_headers` is non-empty.
+    config_dir: ?[]const u8 = null,
 };
 
 pub const GetResult = struct {
@@ -478,6 +486,30 @@ pub const RefusalReport = struct {
 
 const get_status_marker = "\n__ZCODE_GET_STATUS__:";
 
+/// `url = "..."` and one `header = "..."` per entry, escaped for curl's
+/// config syntax (`common.escapeCurlConfigQuoted`, which also refuses a
+/// value with a byte the syntax cannot carry), in a file created exclusively
+/// with mode 0600 under `dir`. Caller deletes and frees the returned path.
+fn writeSecretConfig(allocator: std.mem.Allocator, dir: []const u8, url: []const u8, headers: []const []const u8, hop: u8) ![]u8 {
+    const common = @import("common.zig");
+    var body = std.Io.Writer.Allocating.init(allocator);
+    defer body.deinit();
+    const escaped_url = try common.escapeCurlConfigQuoted(allocator, url);
+    defer allocator.free(escaped_url);
+    try body.writer.print("url = \"{s}\"\n", .{escaped_url});
+    for (headers) |h| {
+        const escaped = try common.escapeCurlConfigQuoted(allocator, h);
+        defer allocator.free(escaped);
+        try body.writer.print("header = \"{s}\"\n", .{escaped});
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/fetch-{d}.conf", .{ std.mem.trimEnd(u8, dir, "/"), hop });
+    errdefer allocator.free(path);
+    const file = try std.Io.Dir.createFileAbsolute(rt.io, path, .{ .exclusive = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, body.written());
+    return path;
+}
+
 /// A curl GET under the redirect rules above, for the callers that only
 /// fetch a document or a file: the updater (manifest, GitHub API, release
 /// asset, checksum, signature), a marketplace catalog or archive, a shared
@@ -507,7 +539,21 @@ pub fn curlGet(allocator: std.mem.Allocator, url: []const u8, opts: GetOptions, 
             if (hops.carryCredentials() or headerSurvivesOriginChange(h)) try argv.appendSlice(&.{ "-H", h });
         }
         if (opts.output_path) |path| try argv.appendSlice(&.{ "-o", path });
-        try argv.appendSlice(&.{ "--write-out", redirect_marker ++ "%{redirect_url}" ++ get_status_marker ++ "%{http_code}", "--", hops.url() });
+        try argv.appendSlice(&.{ "--write-out", redirect_marker ++ "%{redirect_url}" ++ get_status_marker ++ "%{http_code}" });
+
+        // Credentials go through a 0600 config file, never argv.
+        var config_path: ?[]u8 = null;
+        defer if (config_path) |path| {
+            std.Io.Dir.deleteFileAbsolute(rt.io, path) catch {};
+            allocator.free(path);
+        };
+        if (opts.secret_headers.len > 0) {
+            const dir = opts.config_dir orelse return error.MissingConfigDir;
+            config_path = try writeSecretConfig(allocator, dir, hops.url(), if (hops.carryCredentials()) opts.secret_headers else &.{}, hops.count);
+            try argv.appendSlice(&.{ "-K", config_path.? });
+        } else {
+            try argv.appendSlice(&.{ "--", hops.url() });
+        }
 
         const limit = (if (opts.output_path == null) opts.stdout_limit else 0) + 8 * 1024;
         const result = std.process.run(allocator, rt.io, .{
@@ -745,4 +791,41 @@ test "curlGet returns the final body" {
     defer testing.allocator.free(got.body);
     try testing.expectEqualStrings("{}{}", got.body);
     try testing.expectEqual(@as(u16, 200), got.status);
+}
+
+test "curlGet sends a secret header from a 0600 config file, not argv, and removes the file" {
+    const Stub = @import("loopback_stub.zig").Stub;
+    var a: Stub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nBUNDLE", .{});
+    try a.start();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/share/x.json", .{a.port});
+    defer testing.allocator.free(url);
+    const got = try curlGet(testing.allocator, url, .{
+        .max_time = "10",
+        .https_only = false,
+        .secret_headers = &.{"Authorization: Bearer zh1.SECRET\"quoted"},
+        .config_dir = dir,
+    }, null);
+    defer testing.allocator.free(got.body);
+    try testing.expectEqualStrings("BUNDLE", got.body);
+    a.deinit(testing.allocator);
+    // The header arrived intact (quote escaping round-trips through curl's
+    // config syntax) and the config file is gone.
+    try testing.expect(std.mem.indexOf(u8, a.seenText(), "Authorization: Bearer zh1.SECRET\"quoted\r\n") != null);
+    var it = tmp.dir.iterate();
+    try testing.expect((try it.next(rt.io)) == null);
+    // A header value curl's config syntax cannot carry is refused, not sent.
+    try testing.expectError(error.CurlConfigValueUnescapable, curlGet(testing.allocator, url, .{
+        .max_time = "10",
+        .https_only = false,
+        .secret_headers = &.{"Authorization: Bearer a\x01b"},
+        .config_dir = dir,
+    }, null));
 }

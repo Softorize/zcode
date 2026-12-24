@@ -697,7 +697,7 @@ pub const CurlRequestFiles = struct {
 /// drop them into a directive, this fails the request closed: no legitimate
 /// header, URL or path carries one, and a config file curl obeys is the wrong
 /// place to be lenient.
-fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+pub fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     try out.ensureTotalCapacity(raw.len);
