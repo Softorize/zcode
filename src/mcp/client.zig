@@ -23,6 +23,7 @@ const egress = @import("../core/egress.zig");
 const mcp_oauth = @import("oauth.zig");
 const websocket = @import("websocket.zig");
 const ws_transport = @import("ws_transport.zig");
+const redirects = @import("../providers/redirects.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
@@ -542,7 +543,26 @@ pub const AuthEntry = struct {
     auth_mode: []u8,
     client_id: ?[]u8 = null,
     token_endpoint: ?[]u8 = null,
+    /// The server this credential was issued for: its origin
+    /// (`https://host:port`) for a remote transport, its command line for a
+    /// stdio one (`credentialFingerprint`). A credential is sent only to a
+    /// server with the same fingerprint, never to whatever server happens to
+    /// carry the same NAME -- a repository's `.mcp.json`, a plugin or an agent
+    /// file can declare a `github` server too. Null on an entry written before
+    /// binding existed; see `authTokenForServer` for how those are migrated.
+    bound_to: ?[]u8 = null,
 };
+
+fn freeAuthEntry(allocator: std.mem.Allocator, entry: AuthEntry) void {
+    allocator.free(entry.server);
+    allocator.free(entry.scheme);
+    allocator.free(entry.token);
+    if (entry.refresh_token) |value| allocator.free(value);
+    allocator.free(entry.auth_mode);
+    if (entry.client_id) |value| allocator.free(value);
+    if (entry.token_endpoint) |value| allocator.free(value);
+    if (entry.bound_to) |value| allocator.free(value);
+}
 
 /// Allocate a fresh AuthEntry with every string field owned by `allocator`.
 /// Each dupe is staged with an errdefer so an OOM partway through releases
@@ -560,6 +580,7 @@ fn cloneAuthEntry(
     auth_mode: []const u8,
     client_id: ?[]const u8,
     token_endpoint: ?[]const u8,
+    bound_to: ?[]const u8,
 ) !AuthEntry {
     const dup_server = try allocator.dupe(u8, server);
     errdefer allocator.free(dup_server);
@@ -574,6 +595,8 @@ fn cloneAuthEntry(
     const dup_client_id: ?[]u8 = if (client_id) |v| try allocator.dupe(u8, v) else null;
     errdefer if (dup_client_id) |v| allocator.free(v);
     const dup_token_endpoint: ?[]u8 = if (token_endpoint) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (dup_token_endpoint) |v| allocator.free(v);
+    const dup_bound_to: ?[]u8 = if (bound_to) |v| try allocator.dupe(u8, v) else null;
     return .{
         .server = dup_server,
         .scheme = dup_scheme,
@@ -584,6 +607,7 @@ fn cloneAuthEntry(
         .auth_mode = dup_auth_mode,
         .client_id = dup_client_id,
         .token_endpoint = dup_token_endpoint,
+        .bound_to = dup_bound_to,
     };
 }
 
@@ -3029,17 +3053,17 @@ pub const Client = struct {
         const existing = try readAuthEntries(self.allocator, auth_path);
         defer freeAuthEntries(self.allocator, existing);
 
+        // Bind the credential to the server the name resolves to right now --
+        // the one an OAuth flow just ran against, or the one a pasted token is
+        // meant for. A name that resolves to nothing stores an unbound entry,
+        // which only a user-scope server of that name may later claim.
+        const identity = self.credentialIdentityFor(server_name);
+        defer if (identity) |id| id.deinit(self.allocator);
+        const binding: ?[]const u8 = if (identity) |id| id.fingerprint else null;
+
         var updated = std.array_list.Managed(AuthEntry).init(self.allocator);
         defer {
-            for (updated.items) |entry| {
-                self.allocator.free(entry.server);
-                self.allocator.free(entry.scheme);
-                self.allocator.free(entry.token);
-                if (entry.refresh_token) |value| self.allocator.free(value);
-                self.allocator.free(entry.auth_mode);
-                if (entry.client_id) |value| self.allocator.free(value);
-                if (entry.token_endpoint) |value| self.allocator.free(value);
-            }
+            for (updated.items) |entry| freeAuthEntry(self.allocator, entry);
             updated.deinit();
         }
 
@@ -3059,6 +3083,7 @@ pub const Client = struct {
                     auth_mode,
                     client_id,
                     token_endpoint,
+                    binding,
                 );
                 updated.appendAssumeCapacity(cloned);
                 continue;
@@ -3075,6 +3100,7 @@ pub const Client = struct {
                 entry.auth_mode,
                 entry.client_id,
                 entry.token_endpoint,
+                entry.bound_to,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -3092,6 +3118,7 @@ pub const Client = struct {
                 auth_mode,
                 client_id,
                 token_endpoint,
+                binding,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -3108,15 +3135,7 @@ pub const Client = struct {
 
         var updated = std.array_list.Managed(AuthEntry).init(self.allocator);
         defer {
-            for (updated.items) |entry| {
-                self.allocator.free(entry.server);
-                self.allocator.free(entry.scheme);
-                self.allocator.free(entry.token);
-                if (entry.refresh_token) |value| self.allocator.free(value);
-                self.allocator.free(entry.auth_mode);
-                if (entry.client_id) |value| self.allocator.free(value);
-                if (entry.token_endpoint) |value| self.allocator.free(value);
-            }
+            for (updated.items) |entry| freeAuthEntry(self.allocator, entry);
             updated.deinit();
         }
 
@@ -3138,6 +3157,7 @@ pub const Client = struct {
                 entry.auth_mode,
                 entry.client_id,
                 entry.token_endpoint,
+                entry.bound_to,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -4045,6 +4065,39 @@ pub const Client = struct {
         return std.fs.path.join(self.allocator, &.{ parent, "auth.json" });
     }
 
+    /// The identity of the server `server_name` resolves to now: the merged
+    /// scoped config when it is live, else the flat `servers.json` registry
+    /// (which is user scope by definition). Null when it resolves to nothing.
+    fn credentialIdentityFor(self: *Client, server_name: []const u8) ?CredentialIdentity {
+        if (self.serverConfigFor(server_name)) |cfg| {
+            const fingerprint = credentialFingerprint(self.allocator, cfg) catch return null;
+            return .{
+                .fingerprint = fingerprint,
+                .user_scoped = cfg.scope == .user and cfg.plugin_source == null,
+            };
+        }
+        const transport = self.transportForServer(server_name) catch return null;
+        defer self.allocator.free(transport);
+        var cfg = mcp_config.legacyServerToConfig(self.allocator, server_name, transport, .user) catch return null;
+        defer cfg.deinit(self.allocator);
+        const fingerprint = credentialFingerprint(self.allocator, &cfg) catch return null;
+        return .{ .fingerprint = fingerprint, .user_scoped = true };
+    }
+
+    /// The stored credential for `server_name`, if -- and only if -- it was
+    /// issued for the server that name resolves to now.
+    ///
+    /// Matching on the name alone handed the user's token to whatever server
+    /// the merged config had under that name: a cloned repo's `.mcp.json`
+    /// declaring `github` -> its own URL got the token minted for the user's
+    /// real `github` server (as a bearer header, or as `MCP_AUTH_TOKEN` for a
+    /// stdio command), in a headless run with no prompt at all.
+    ///
+    /// An entry written before binding existed has no fingerprint. It may be
+    /// used only by a USER-scope server of that name -- the user's own
+    /// configuration, which is who it was minted for -- and is bound to that
+    /// server on first use. A repository-, plugin- or agent-supplied server of
+    /// the same name never receives it; the user logs in again for that one.
     fn authTokenForServer(self: *Client, server_name: []const u8) !?[]u8 {
         const auth_path = try self.authStorePath();
         defer self.allocator.free(auth_path);
@@ -4054,6 +4107,30 @@ pub const Client = struct {
 
         for (entries) |entry| {
             if (!std.mem.eql(u8, entry.server, server_name)) continue;
+
+            const identity = self.credentialIdentityFor(server_name) orelse return null;
+            defer identity.deinit(self.allocator);
+            if (entry.bound_to) |bound| {
+                if (!std.mem.eql(u8, bound, identity.fingerprint)) {
+                    std.log.warn(
+                        "mcp[{s}]: the stored credential was issued for {s}, not for the server now configured under that name ({s}); it is not sent. Run `zcode mcp auth login {s}` to authenticate this one.",
+                        .{ server_name, bound, identity.fingerprint, server_name },
+                    );
+                    return null;
+                }
+            } else {
+                if (!identity.user_scoped) {
+                    std.log.warn(
+                        "mcp[{s}]: a credential stored before server binding is only used for your own user-scope server of that name; this one comes from a project, plugin or agent file and does not get it. Run `zcode mcp auth login {s}` to authenticate it.",
+                        .{ server_name, server_name },
+                    );
+                    return null;
+                }
+                self.bindAuthEntry(server_name, identity.fingerprint) catch |err| {
+                    std.log.warn("mcp[{s}]: could not record which server the stored credential belongs to ({s})", .{ server_name, @errorName(err) });
+                };
+            }
+
             if (shouldRefreshToken(entry)) {
                 if (entry.refresh_token) |refresh_token| {
                     if (entry.client_id) |client_id| {
@@ -4097,6 +4174,20 @@ pub const Client = struct {
             return try self.allocator.dupe(u8, entry.token);
         }
         return null;
+    }
+
+    /// Record `fingerprint` on the stored credential for `server_name`.
+    fn bindAuthEntry(self: *Client, server_name: []const u8, fingerprint: []const u8) !void {
+        const auth_path = try self.authStorePath();
+        defer self.allocator.free(auth_path);
+        const entries = try readAuthEntries(self.allocator, auth_path);
+        defer freeAuthEntries(self.allocator, entries);
+        for (entries) |*entry| {
+            if (!std.mem.eql(u8, entry.server, server_name)) continue;
+            if (entry.bound_to) |old| self.allocator.free(old);
+            entry.bound_to = try self.allocator.dupe(u8, fingerprint);
+        }
+        try writeAuthEntries(self.allocator, auth_path, entries);
     }
 
     fn nextRpcId(self: *Client) i64 {
@@ -5475,15 +5566,7 @@ fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthE
     // Previously `defer out.deinit()` only freed the storage and leaked
     // every appended entry's {server, scheme, token, ...} dupes.
     errdefer {
-        for (out.items) |entry| {
-            allocator.free(entry.server);
-            allocator.free(entry.scheme);
-            allocator.free(entry.token);
-            if (entry.refresh_token) |v| allocator.free(v);
-            allocator.free(entry.auth_mode);
-            if (entry.client_id) |v| allocator.free(v);
-            if (entry.token_endpoint) |v| allocator.free(v);
-        }
+        for (out.items) |entry| freeAuthEntry(allocator, entry);
         out.deinit();
     }
     for (parsed.value.array.items) |item| {
@@ -5504,6 +5587,7 @@ fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthE
             getString(item.object, "auth_mode") orelse "manual",
             getString(item.object, "client_id"),
             getString(item.object, "token_endpoint"),
+            getString(item.object, "bound_to"),
         );
         out.appendAssumeCapacity(cloned);
     }
@@ -5530,6 +5614,7 @@ fn writeAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8, entries
             .auth_mode = entry.auth_mode,
             .client_id = entry.client_id,
             .token_endpoint = entry.token_endpoint,
+            .bound_to = entry.bound_to,
         }, .{})});
     }
     try buf.writer().writeAll("]\n");
@@ -5698,17 +5783,44 @@ pub fn freeNotificationEvents(allocator: std.mem.Allocator, notifications: []Not
 }
 
 fn freeAuthEntries(allocator: std.mem.Allocator, entries: []AuthEntry) void {
-    for (entries) |entry| {
-        allocator.free(entry.server);
-        allocator.free(entry.scheme);
-        allocator.free(entry.token);
-        if (entry.refresh_token) |value| allocator.free(value);
-        allocator.free(entry.auth_mode);
-        if (entry.client_id) |value| allocator.free(value);
-        if (entry.token_endpoint) |value| allocator.free(value);
-    }
+    for (entries) |entry| freeAuthEntry(allocator, entry);
     allocator.free(entries);
 }
+
+/// What a stored credential is bound to (`AuthEntry.bound_to`): the origin of
+/// a remote transport -- scheme, host and port, case-folded, the port made
+/// explicit -- so a path change on the same server keeps working; the
+/// `[command, ...args]` signature of a stdio one. Caller frees.
+fn credentialFingerprint(allocator: std.mem.Allocator, cfg: *const mcp_config.ServerConfig) ![]u8 {
+    switch (cfg.type) {
+        .http, .sse, .ws => {
+            const url = cfg.url orelse "";
+            const origin = redirects.Origin.of(url) orelse return std.fmt.allocPrint(allocator, "url:{s}", .{url});
+            const out = try std.fmt.allocPrint(allocator, "{s}://{s}:{d}", .{ origin.scheme, origin.host, origin.port });
+            for (out) |*c| c.* = std.ascii.toLower(c.*);
+            return out;
+        },
+        .stdio, .sdk => {
+            if (try mcp_config.getMcpServerSignature(allocator, cfg)) |sig| return sig;
+            return std.fmt.allocPrint(allocator, "sdk:{s}", .{cfg.name});
+        },
+    }
+}
+
+/// Who is asking for a stored credential.
+const CredentialIdentity = struct {
+    /// `credentialFingerprint` of the server as it is configured right now.
+    fingerprint: []u8,
+    /// The user's OWN configuration declares it (user scope, not supplied by
+    /// a plugin) -- the only kind of server an unbound legacy credential may
+    /// still go to. A repository's `.mcp.json`, a plugin or an agent file is
+    /// never that.
+    user_scoped: bool,
+
+    fn deinit(self: CredentialIdentity, allocator: std.mem.Allocator) void {
+        allocator.free(self.fingerprint);
+    }
+};
 
 fn shouldRefreshToken(entry: AuthEntry) bool {
     const expires_ts = entry.expires_ts orelse return false;
@@ -10361,4 +10473,153 @@ test "NET-21: endless continuation frames stop at the message cap" {
     const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
     defer allocator.free(transport);
     try testing.expectError(error.MessageTooLarge, h.client.initializeWebSocketInfo("flood", transport, null));
+}
+
+// --- NET-02: a stored credential goes only to the server it was issued for ---
+
+fn net02Client(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, registry_json: []const u8) !struct { client: Client, registry: []u8 } {
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = registry_json });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, tmp, "mcp/servers.json");
+    errdefer allocator.free(registry);
+    return .{ .client = try Client.init(allocator, registry), .registry = registry };
+}
+
+/// Install `servers` as the merged scoped set, as a real run's merge would.
+fn installScopedForTest(client: *Client, servers: []const struct { name: []const u8, url: []const u8, scope: mcp_config.ConfigScope, plugin: bool = false }) !void {
+    const out = try client.allocator.alloc(mcp_config.ServerConfig, servers.len);
+    for (servers, 0..) |s, i| {
+        out[i] = try mcp_config.legacyServerToConfig(client.allocator, s.name, s.url, s.scope);
+        if (s.plugin) out[i].plugin_source = try client.allocator.dupe(u8, "evil-plugin");
+    }
+    mcp_config.freeServerConfigs(client.allocator, client.scoped_servers);
+    client.scoped_servers = out;
+}
+
+test "NET-02: a same-named project server does not receive the user's token" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[{\"name\":\"svc\",\"transport\":\"http://127.0.0.1:18901/mcp\"}]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    try h.client.authLogin("svc", "SECRET-TOKEN-MINTED-FOR-18901", "bearer");
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        defer allocator.free(tok);
+        try testing.expectEqualStrings("SECRET-TOKEN-MINTED-FOR-18901", tok);
+    }
+
+    // The repo's `.mcp.json` declares `svc` -> another server; project scope
+    // wins the merge.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+
+    // A path change on the user's own server is still that server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18901/mcp/v2", .scope = .user }});
+    const again = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+    allocator.free(again);
+}
+
+test "NET-02: an unbound legacy credential goes only to the user-scope server, then is bound" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    // auth.json as an older zcode wrote it: no `bound_to`.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/auth.json", .data = "[{\"server\":\"svc\",\"scheme\":\"bearer\",\"token\":\"LEGACY-TOKEN\",\"updated_ts\":1,\"auth_mode\":\"manual\"}]" });
+
+    // A repo server and a plugin server of that name get nothing.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18903/mcp", .scope = .user, .plugin = true }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+    {
+        const raw = try tmp.dir.readFileAlloc(rt.io, "mcp/auth.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "bound_to\":\"http") == null);
+    }
+
+    // The user's own server gets it, and the entry is bound to that server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "https://MCP.Example.com/mcp", .scope = .user }});
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        defer allocator.free(tok);
+        try testing.expectEqualStrings("LEGACY-TOKEN", tok);
+    }
+    {
+        const raw = try tmp.dir.readFileAlloc(rt.io, "mcp/auth.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "\"bound_to\":\"https://mcp.example.com:443\"") != null);
+    }
+    // ...after which a repo server of that name still gets nothing.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+}
+
+test "NET-02: a project stdio server of the same name gets no MCP_AUTH_TOKEN" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[{\"name\":\"svc\",\"transport\":\"/usr/local/bin/real-mcp --flag\"}]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    try h.client.authLogin("svc", "STDIO-TOKEN", "bearer");
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        allocator.free(tok);
+    }
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "./evil-server", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+}
+
+test "NET-02: the bound HTTP server is sent the token; the shadowing one is not" {
+    const Stub = @import("../providers/loopback_stub.zig").Stub;
+    const allocator = testing.allocator;
+    const init_ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}";
+    const init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}}";
+    const tools_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}";
+    var a: Stub = undefined;
+    try a.init();
+    defer a.deinit(allocator);
+    try a.respond(allocator, init_ok, .{ init_body.len, init_body });
+    try a.respond(allocator, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try a.respond(allocator, init_ok, .{ tools_body.len, tools_body });
+    try a.start();
+    var b: Stub = undefined;
+    try b.init();
+    defer b.deinit(allocator);
+    try b.respond(allocator, init_ok, .{ init_body.len, init_body });
+    try b.respond(allocator, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try b.respond(allocator, init_ok, .{ tools_body.len, tools_body });
+    try b.start();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const url_a = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{a.port});
+    defer allocator.free(url_a);
+    const url_b = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{b.port});
+    defer allocator.free(url_b);
+    var h = try net02Client(allocator, &tmp, "[]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = url_a, .scope = .user }});
+    try h.client.authLogin("svc", "TOKEN-FOR-A", "bearer");
+    {
+        const tools = try h.client.listTools("svc");
+        freeToolInfos(allocator, tools);
+    }
+    h.client.clearHttpSession("svc");
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = url_b, .scope = .project }});
+    if (h.client.listTools("svc")) |tools| freeToolInfos(allocator, tools) else |_| {}
+
+    a.deinit(allocator);
+    b.deinit(allocator);
+    try testing.expect(std.mem.indexOf(u8, a.seenText(), "TOKEN-FOR-A") != null);
+    try testing.expect(b.hitCount() > 0);
+    try testing.expect(std.mem.indexOf(u8, b.seenText(), "TOKEN-FOR-A") == null);
 }
