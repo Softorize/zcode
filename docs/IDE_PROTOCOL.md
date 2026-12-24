@@ -148,6 +148,32 @@ zcode api serve
 - CI or daemon-side orchestration
 - inline review tools that need `review` output without screen scraping
 
+## Share daemon (`session.handoff`)
+
+`session.handoff` (like `zcode daemon handoff <id>`) saves a share bundle
+and, when the local share daemon is running (`zcode daemon start`), returns
+`url=`, `web=` and `import=` lines for it. Those links carry a handoff token
+(`?token=zh1....`) that opens that one bundle only and stops working after
+15 minutes; run the handoff again for new links. They never carry the
+daemon's own token.
+
+The daemon's token lives in `~/.zcode/daemon/state.json` (mode 0600);
+`daemon start` prints that path, not the token. Every route except `/status`
+and the landing page needs it as `Authorization: Bearer <token>`. It is not
+accepted in a query string. Handoff tokens are accepted on `/share/<bundle>`
+and `/view/<bundle>`, in the query or as a bearer header. A request whose
+`Host` is not `127.0.0.1`, `localhost` or `[::1]` with the daemon's port is
+answered 421, and one with a foreign `Origin` 403, so a DNS-rebound web page
+cannot use the daemon.
+
+`ZCODE_DAEMON_ROLE` sets the bearer token's role (`owner` when unset): `/metrics`
+and `/otel` need `auditor`, `POST /sessions` and the session stream need
+`editor`, and a session with `dangerously_skip_permissions` needs `owner`. A
+value that is not a role stops the daemon at startup. Unauthenticated requests
+are rate limited separately from authenticated ones, at most 32 connections
+are served at once (more get 503), and each request has 10 seconds to arrive.
+The daemon's output goes to `~/.zcode/daemon/daemon.log`.
+
 ## Notes
 
 - `session.list` returns both a rendered `output` string and a structured `sessions` array with `id` and `updated_ts`.

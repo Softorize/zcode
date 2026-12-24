@@ -3735,17 +3735,9 @@ fn dispatch(
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
             else => return err,
         },
-        .daemon_serve => blk: {
-            const port_str = opts.subject orelse return error.MissingToolArg;
-            const port = try std.fmt.parseInt(u16, port_str, 10);
-            // Token is passed via ZCODE_DAEMON_TOKEN env var by `daemon start`
-            // so it does not appear in process listings. Fall back to the
-            // deprecated argv form for backward-compatible invocations.
-            const env_token = @import("core/env.zig").getOwned(allocator, "ZCODE_DAEMON_TOKEN") catch null;
-            defer if (env_token) |t| allocator.free(t);
-            const token = env_token orelse opts.prompt orelse return error.MissingToolArg;
-            break :blk try remote_daemon.serve(allocator, store, port, token);
-        },
+        // The token comes from ZCODE_DAEMON_TOKEN only (set by `daemon
+        // start`); a token on the command line is refused, not honoured.
+        .daemon_serve => try remote_daemon.serveFromCli(allocator, store, opts.subject, opts.prompt),
         .kairos_start => {
             const msg = try kairos.start(allocator, cwd);
             defer allocator.free(msg);

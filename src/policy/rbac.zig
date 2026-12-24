@@ -1,10 +1,11 @@
 //! Role-based access control for the remote daemon / API surface.
 //!
-//! Roles are a linear hierarchy (owner > editor > viewer > auditor > none).
-//! Each tool or daemon endpoint declares a minimum required role. When
-//! the daemon is protected only by a bearer token, that principal is
-//! implicitly `owner` (matches pre-RBAC behaviour). Once OIDC ID-token
-//! verification is wired in, the role is derived from a claim.
+//! Roles are a linear hierarchy (owner > editor > auditor > viewer > none).
+//! Each tool or daemon endpoint declares a minimum required role. The
+//! daemon's bearer-token principal is `owner` unless `ZCODE_DAEMON_ROLE`
+//! names another role (an unknown name stops the daemon). For `api serve`,
+//! an OIDC token's `role` claim is the principal's role, capped by the
+//! operator's `api_role` (`Role.min`).
 //!
 //! The auditor role sits just above viewer: it inherits read-only
 //! session access and adds the exclusive ability to read the audit
