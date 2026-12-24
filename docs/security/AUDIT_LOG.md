@@ -130,7 +130,7 @@ place), `head_missing`, `head_seal_broken`, `head_rolled_back`,
 | `credential_change` | `zcode keychain set` / `keychain delete`, `zcode login`, `providers login` / `logout` | `command`, `subject` (the provider or account name; never the secret) |
 | `trust_change` | `zcode trust allow` / `revoke`, `trust hook-allow` / `hook-revoke`, `trust marketplace allow` / `block` / `unblock` | `command`, `subject` (the path or prefix) |
 | `key_rotation` | `zcode session rotate-key` | `command` |
-| `policy_sync` | A policy bundle or managed settings were fetched from the control plane and applied | `kind`, `path`, `sha256` of what was applied, `hash_verified` |
+| `policy_sync` | A policy bundle or managed settings were fetched from the control plane and applied | `kind`, `path` of the verified cache, `sha256` of the payload, `version`, `signature_verified` |
 | `api.auth.denied` | The local API refused a request | `protocol`, `method`, `profile`, `role`, `reason` |
 | `mcp_notification`, `mcp_instructions_delta`, `preprocessor_result` | As named | server/method, counts |
 

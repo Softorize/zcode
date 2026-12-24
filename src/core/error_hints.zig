@@ -25,7 +25,7 @@ pub fn describeUiError(err: anyerror) ?[]const u8 {
         error.InvalidSessionKey => "ZCODE_SESSION_KEY is missing, wrong length, or all-zero — generate a fresh 32-byte key",
         error.SessionKeyRequired => "session encryption is on but ZCODE_SESSION_KEY is not set",
         error.RipgrepUnavailable => "ripgrep not on PATH — install `rg` or zcode will fall back to the in-process grep",
-        error.MarketplaceSourceDenied => "marketplace source not in the allow-list — edit ~/.zcode/marketplace-policy.json",
+        error.MarketplaceSourceDenied => "plugin source refused by policy: your list is ~/.zcode/trust/marketplace-policy.json, and managed config can narrow it (plugin_marketplace_*)",
         error.CircuitBreakerOpen => "provider circuit breaker is open — wait for the cooldown, or /model to switch",
         error.StreamTooLong => "request exceeded the per-line size cap",
         error.RequestTooLarge => "request exceeded the per-connection size cap",

@@ -106,7 +106,7 @@ Flags:
       --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
       --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
       --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
-      --plugin-url <url>          Fetch a plugin .zip for this session only (repeatable)
+      --plugin-url <url>          Not supported: zcode refuses to start (use --plugin-dir)
       --session-id <uuid>         Pin the session identifier for this run
       --system-prompt <text>      Full replacement for the default system prompt
       --system-prompt-file <path> Read --system-prompt from a file

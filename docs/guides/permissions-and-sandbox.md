@@ -834,7 +834,7 @@ cannot switch it off.
 | **Settings files** | No user, project or local `settings.json`. Managed/policy settings and the `--settings` a launcher passes are the only settings sources, so their `permissions`, `env`, `hooks` and helper keys all still apply. |
 | **Hooks** | Nothing from a scope that is not loaded — which is every scope except policy and `--settings`. The legacy `.zcode/hooks/*.sh` files are not discovered either, user or workspace. |
 | **MCP servers** | No project `.mcp.json`, no user/workspace scoped registry (neither `{zcode_home}/mcp/servers.json`, the file `zcode mcp add` writes, nor `~/.claude.json`), no plugin-contributed server. `--mcp-config` still connects, and the enterprise managed MCP file and its `allowedMcpServers` / `deniedMcpServers` policy still apply to what does — a restricted session is narrowed, not ungoverned. A server name that is not in the narrowed set is refused at connect time, never looked up in the registry instead. |
-| **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` / `--plugin-url` still load. |
+| **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` still loads. |
 | **Commands, subagents, skills** | No disk scan: not `.claude/commands`, not `.claude/agents`, not `.claude/skills`, nor their `~/.claude` and `~/.zcode` counterparts. The built-in agents and bundled skills (compiled into the binary) and `--agents` still load. |
 | **Repo-supplied zcode config** | `<cwd>/.zcode/config.toml` and `.zcode/settings.local.toml` merge with **restricted authority** even in a directory the trust store approves: project preferences apply, the privileged half (`provider_base_url`, credentials, `[env]`, policy and permission keys) is dropped with a warning. |
 | **`bypassPermissions`** | Refused, never downgraded. |
@@ -871,7 +871,7 @@ unusable rather than safe:
 - managed/policy settings, including policy-configured hooks and the
   enterprise MCP allow/deny policy — the lockdown removes the repository's
   tooling, it does not remove the administrator's say over the rest;
-- `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`/`--plugin-url`;
+- `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`;
 - `~/.zcode/config.toml`, which is how the machine is pointed at a provider
   and a credential;
 - `--tools <name>`, the documented escape hatch: naming a removed tool there

@@ -7,6 +7,9 @@
 
 Workspace plugins are intended for trusted repos. Use `zcode trust allow` before enabling repo-local automation.
 
+`zcode plugins install` copies a plugin into one of these from a
+[marketplace catalog](#marketplace-catalogs).
+
 ## Manifest
 
 Each plugin directory must contain a `plugin.json` manifest.
@@ -141,6 +144,77 @@ Current runtime execution:
 - `ZCODE_TOOL_ARGS`
 - `ZCODE_TOOL_OUTPUT`
 - `ZCODE_TOOL_SUCCESS`
+
+## Marketplace catalogs
+
+A catalog is a JSON array of entries:
+
+```json
+[
+  {
+    "name": "review-plus",
+    "kind": "plugin",
+    "description": "Extra review heuristics",
+    "source": "https://plugins.company.internal/review-plus-1.2.0.tar.gz",
+    "source_sha256": "<hex SHA-256 of the archive>",
+    "version": "1.2.0",
+    "dependencies": ["review-core"]
+  }
+]
+```
+
+`kind` is `plugin` or `command`. `name` is a plain identifier (letters, digits,
+`.`, `_`, `-`). `source` is a URL, an absolute path, a `file://` URL, or a path
+relative to the catalog.
+
+zcode reads three kinds of catalog, each under its own catalog name:
+
+| Catalog | Name | Installs into |
+|---|---|---|
+| `~/.zcode/marketplace.json` | `user` | `~/.zcode/plugins/`, `~/.zcode/commands/` |
+| `<repo>/.zcode/marketplace.json` | `workspace` | `<repo>/.zcode/plugins/`, `<repo>/.zcode/commands/` |
+| Registry sources (`zcode marketplace add <name> <url> <sha256>`) | the source's name | `~/.zcode/plugins/`, `~/.zcode/commands/` |
+
+A repository's catalog is **ignored until the repository is trusted** with
+`zcode trust allow`, and even then its entries install into that repository
+only, never into your user directories that every other project shares.
+
+`zcode plugins marketplace` lists entries as `name@catalog`. When two catalogs
+list the same name, a bare name is an error that lists the candidates; name the
+one you mean, e.g. `zcode plugins install corp-lint@user`. `plugins update`
+follows the same rule and only touches the copy in the chosen entry's own
+install directory. Dependencies resolve inside the root entry's catalog.
+
+Every source passes the source policy and an integrity check before a byte is
+copied:
+
+- a remote URL, or a local `.tar.gz`/`.tgz`, needs `source_sha256` and is
+  unpacked in-process: only plain files and directories, no absolute or `..`
+  member names, no links, at most 4096 entries and 64 MiB unpacked, a 32 MiB
+  archive;
+- a local directory or `.md` file inside the user or workspace catalog's own
+  directory is vouched for by that catalog while no allow prefix is configured.
+  Any other local path must match an allow prefix
+  (`zcode trust marketplace-allow`). No source may match a block prefix
+  (`zcode trust marketplace-block`);
+- on a managed machine `plugin_marketplace_allowlist`,
+  `plugin_marketplace_blocklist` and `plugin_marketplace_managed_only` in
+  managed config outrank the user's prefixes, and every entry must carry
+  `source_sha256` (a plugin directory has to be shipped as a `.tar.gz`). See
+  the [fleet README](fleet/README.md#plugin-sources).
+
+Each installed plugin gets a `.zcode-install.json` recording its source and
+catalog. `zcode plugins uninstall <name>` removes the user-scope copy, or else a
+copy zcode installed into the current workspace (one with that record); it
+never deletes a plugin the repository ships itself. Under a managed source allowlist, a plugin whose recorded source is
+not allowed, or that has none, loads disabled; so does a `--plugin-dir`
+directory outside the allowlist. An administrator's `policy_plugins.json`
+force-disables plugins by `name@local` (and `name@<catalog>`); while that file
+is present but not valid JSON, every plugin loads disabled and installs are
+refused.
+
+`--plugin-url` is not supported: zcode refuses to start when it is given,
+rather than run without the plugin.
 
 ## Compatibility goals
 

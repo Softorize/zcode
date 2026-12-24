@@ -2068,7 +2068,7 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
         policy_id_buf[1] = l;
         policy_id_count = 2;
     }
-    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch false) {
+    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch true) {
         try std_io.stderrWriter().print(
             "error: plugins enable: '{s}' is force-disabled by org policy and cannot be enabled.\n",
             .{id},

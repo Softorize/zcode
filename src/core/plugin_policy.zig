@@ -20,7 +20,11 @@
 //!   {"enabledPlugins": {"evil@market": false, "blessed@market": true}}
 //! Deriving the path from the managed-config path means it inherits the same
 //! deployment surface (MDM/Jamf/Ansible) and the same `ZCODE_MANAGED_CONFIG`
-//! override used for CI/testing, with no new env var to register.
+//! override used for CI/testing, with no new env var to register. Like every
+//! managed file, its presence alone counts as a deployment
+//! (`config_parse.managedFileDeployed`), so that override cannot move it once
+//! an administrator has put it in place. A file that is present but broken
+//! fails closed; see `readPolicy`.
 //!
 //! This is a SEPARATE mechanism from `config.zig:managed_locked_keys`
 //! (config-key locking). They happen to share a deployment directory but mean
@@ -28,11 +32,12 @@
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
+const std_io = @import("std_io.zig");
 const config_parse = @import("config_parse.zig");
 const parse_helpers = @import("parse_helpers.zig");
 
 const enabled_plugins_key = "enabledPlugins";
-const policy_file_name = "policy_plugins.json";
+const policy_file_name = config_parse.plugin_policy_file_name;
 
 /// Cap for the policy file. A real policy map is a handful of short keys;
 /// 1 MiB is far larger than any legitimate map and guards against a hostile
@@ -54,11 +59,15 @@ fn policyPath(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 /// Read the managed `enabledPlugins` map. Returns the parsed JSON handle (the
-/// caller must `deinit` it) or null when no policy file is present/readable or
-/// it is malformed. A malformed policy file degrades to "no policy" rather than
-/// crashing install/enable - failing closed here would brick every plugin
-/// operation on a single typo in the admin file, which is worse than the
-/// fail-closed posture managed *config* uses (there the whole config is gated).
+/// caller must `deinit` it), or null when no policy file is deployed.
+///
+/// A file that IS deployed but cannot be used -- unreadable, oversized, not
+/// JSON, not an object, or an `enabledPlugins` that is not an object -- is
+/// `error.PluginPolicyInvalid`, and every caller fails CLOSED on it: installs
+/// are refused and plugins load disabled until the file is fixed (NET-22,
+/// POLICY-13). This used to degrade to "no policy", so one stray comma in the
+/// administrator's block-list re-enabled every plugin it blocked, silently.
+/// The file and the reason are printed once per process.
 const ParsedPolicy = struct {
     parsed: std.json.Parsed(std.json.Value),
 
@@ -80,14 +89,61 @@ fn readPolicy(allocator: std.mem.Allocator) !?ParsedPolicy {
 
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(max_policy_bytes)) catch |err| switch (err) {
         error.FileNotFound => return null,
-        // Oversized/truncated file: treat as no policy (degrade, do not crash).
-        error.StreamTooLong => return null,
-        else => return err,
+        error.StreamTooLong => return invalidPolicy(path, "it exceeds the 1 MiB size limit"),
+        else => return invalidPolicy(path, @errorName(err)),
     };
     defer allocator.free(bytes);
 
-    const parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(bytes)) catch return null;
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(bytes)) catch
+        return invalidPolicy(path, "it is not valid JSON");
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return invalidPolicy(path, "the top level is not a JSON object");
+    if (parsed.value.object.get(enabled_plugins_key)) |ep| {
+        if (ep != .object) return invalidPolicy(path, "\"enabledPlugins\" is not an object");
+    }
     return .{ .parsed = parsed };
+}
+
+var invalid_policy_reported: bool = false;
+
+fn invalidPolicy(path: []const u8, reason: []const u8) error{PluginPolicyInvalid} {
+    if (!invalid_policy_reported) {
+        invalid_policy_reported = true;
+        std_io.stderrWriter().print(
+            "error: the managed plugin policy {s} cannot be used: {s}.\n  - Until it is fixed, plugins load disabled and installs are refused (fail closed).\n  - Ask whoever manages this machine to fix the file; `zcode doctor enterprise` reports it as plugin_policy.\n",
+            .{ path, reason },
+        ) catch {};
+    }
+    return error.PluginPolicyInvalid;
+}
+
+/// What `zcode doctor enterprise` reports: the resolved path and whether the
+/// file is absent, usable, or broken (with the reason). Caller owns `path`.
+pub const Status = struct {
+    path: ?[]u8,
+    state: enum { absent, ok, invalid },
+    blocked: usize = 0,
+};
+
+pub fn status(allocator: std.mem.Allocator) !Status {
+    const path = try policyPath(allocator);
+    errdefer if (path) |p| allocator.free(p);
+    var policy = readPolicy(allocator) catch |err| switch (err) {
+        error.PluginPolicyInvalid => return .{ .path = path, .state = .invalid },
+        else => return err,
+    } orelse return .{ .path = path, .state = .absent };
+    defer policy.deinit();
+    var blocked: usize = 0;
+    if (policy.enabledMap()) |map| {
+        var it = map.iterator();
+        while (it.next()) |kv| switch (kv.value_ptr.*) {
+            .bool => |b| if (!b) {
+                blocked += 1;
+            },
+            else => {},
+        };
+    }
+    return .{ .path = path, .state = .ok, .blocked = blocked };
 }
 
 /// True when org policy force-disables `plugin_id` (`enabledPlugins[id] ===
@@ -332,4 +388,58 @@ test "Task 17.7: no policy file means nothing is blocked or managed" {
     const names = try managedPluginNames(allocator);
     defer freeNames(allocator, names);
     try testing.expectEqual(@as(usize, 0), names.len);
+}
+
+test "NET-22: a malformed policy_plugins.json fails closed instead of meaning no policy" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+
+    // The exact typo from the finding: one trailing comma.
+    const managed_path = try writePolicyFile(allocator, dir, "{\"enabledPlugins\":{\"corp-lint@local\":false,}}");
+    defer allocator.free(managed_path);
+    var pin = try ManagedPin.set(allocator, managed_path);
+    defer pin.deinit(allocator);
+
+    try testing.expectError(error.PluginPolicyInvalid, isBlockedByPolicy(allocator, "corp-lint@local"));
+    try testing.expectError(error.PluginPolicyInvalid, isBlockedByPolicy(allocator, "anything@local"));
+    const st = try status(allocator);
+    defer if (st.path) |p| allocator.free(p);
+    try testing.expect(st.state == .invalid);
+
+    // The other broken shapes are refused the same way.
+    for ([_][]const u8{ "[]", "{\"enabledPlugins\":[\"x\"]}", "not json" }) |body| {
+        const p = try writePolicyFile(allocator, dir, body);
+        allocator.free(p);
+        try testing.expectError(error.PluginPolicyInvalid, isBlockedByPolicy(allocator, "x@local"));
+    }
+
+    // A well-formed file is read normally again.
+    const ok_path = try writePolicyFile(allocator, dir, "{\"enabledPlugins\":{\"corp-lint@local\":false}}");
+    allocator.free(ok_path);
+    try testing.expect(try isBlockedByPolicy(allocator, "corp-lint@local"));
+    const ok_st = try status(allocator);
+    defer if (ok_st.path) |p| allocator.free(p);
+    try testing.expect(ok_st.state == .ok);
+    try testing.expectEqual(@as(usize, 1), ok_st.blocked);
+}
+
+test "POLICY-13: a deployed policy_plugins.json alone pins the managed directory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+    // The "system" directory holds ONLY the plugin policy, no managed.toml.
+    const default_managed = try writePolicyFile(allocator, dir, "{\"enabledPlugins\":{\"evil@local\":false}}");
+    defer allocator.free(default_managed);
+    try testing.expect(config_parse.managedFileDeployed(default_managed));
+
+    var pin = try ManagedPin.set(allocator, "/tmp/zcode-user-chosen/managed.toml");
+    defer pin.deinit(allocator);
+    const resolved = (try config_parse.resolveManagedConfigPathWithDefault(allocator, default_managed)).?;
+    defer allocator.free(resolved);
+    try testing.expectEqualStrings(default_managed, resolved);
 }

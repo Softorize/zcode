@@ -6,6 +6,25 @@ const tool_name_map = @import("../core/tool_name_map.zig");
 const mcp_name = @import("../core/mcp_name.zig");
 const bash_read_only = @import("../core/bash_read_only.zig");
 
+/// How much a policy layer may change when it is folded into the effective
+/// policy with `Policy.absorb`. The tiers, in the order `policy_load.zig`
+/// applies them:
+///
+///   1. the administrator's `policy.toml` beside `managed.toml` -- `.floor`;
+///   2. a control-plane bundle -- `.floor` when its ed25519 signature verifies
+///      against the managed `control_plane_bundle_pubkey`, `.restrict_only`
+///      otherwise;
+///   3. the user's own `<zcode_home>/policy/policy.toml` -- `.user`.
+///
+/// Block lists always union: no layer can remove a blocked tool or pattern a
+/// previous layer added. For the two booleans and the approval mode, a
+/// restrictive value from a `.floor` or `.restrict_only` layer is PINNED and no
+/// later layer can loosen it. A `.floor` or `.user` layer may still loosen a
+/// built-in default nobody pinned (an administrator who sets
+/// `block_destructive_shell = false` gets that); a `.restrict_only` layer
+/// cannot, because nothing vouches for it.
+pub const LayerMode = enum { floor, restrict_only, user };
+
 pub const Policy = struct {
     allocator: std.mem.Allocator,
     default_approval_mode: []u8,
@@ -14,6 +33,16 @@ pub const Policy = struct {
     blocked_tools: std.StringHashMap(void),
     blocked_shell_patterns: std.StringHashMap(void),
     unknown_keys: std.StringHashMap(void),
+    /// Which scalar keys this file actually wrote. `absorb` needs the
+    /// difference between "the file said true" and "the built-in default is
+    /// true": only the former may pin or loosen anything.
+    default_approval_mode_set: bool = false,
+    allow_network_set: bool = false,
+    block_destructive_shell_set: bool = false,
+    /// Set by `absorb` when a floor or restrict-only layer pinned the value.
+    default_approval_mode_pinned: bool = false,
+    allow_network_pinned: bool = false,
+    block_destructive_shell_pinned: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Policy {
         return .{
@@ -25,6 +54,52 @@ pub const Policy = struct {
             .blocked_shell_patterns = std.StringHashMap(void).init(allocator),
             .unknown_keys = std.StringHashMap(void).init(allocator),
         };
+    }
+
+    /// Parse a whole policy body (the same line grammar `loadFromFile` uses).
+    /// Used for control-plane bundles, which never touch the disk as TOML.
+    pub fn loadFromBytes(self: *Policy, bytes: []const u8) !void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw_line| {
+            try self.parseLine(raw_line);
+        }
+    }
+
+    /// Fold one validated layer into this (effective) policy. See `LayerMode`
+    /// for what each mode may change.
+    pub fn absorb(self: *Policy, layer: *const Policy, mode: LayerMode) !void {
+        var tool_it = layer.blocked_tools.keyIterator();
+        while (tool_it.next()) |k| try putUniqueKey(self.allocator, &self.blocked_tools, k.*);
+        var shell_it = layer.blocked_shell_patterns.keyIterator();
+        while (shell_it.next()) |k| try putUniqueKey(self.allocator, &self.blocked_shell_patterns, k.*);
+
+        const pins = mode != .user;
+        if (layer.allow_network_set) {
+            if (!layer.allow_network) {
+                self.allow_network = false;
+                if (pins) self.allow_network_pinned = true;
+            } else if (mode != .restrict_only and !self.allow_network_pinned) {
+                self.allow_network = true;
+            }
+        }
+        if (layer.block_destructive_shell_set) {
+            if (layer.block_destructive_shell) {
+                self.block_destructive_shell = true;
+                if (pins) self.block_destructive_shell_pinned = true;
+            } else if (mode != .restrict_only and !self.block_destructive_shell_pinned) {
+                self.block_destructive_shell = false;
+            }
+        }
+        // The approval mode has no "more restrictive" order the policy file can
+        // reason about, so the first layer with authority to pin it keeps it
+        // and an unvouched bundle never sets it.
+        if (layer.default_approval_mode_set and mode != .restrict_only and !self.default_approval_mode_pinned) {
+            const next_mode = try self.allocator.dupe(u8, layer.default_approval_mode);
+            self.allocator.free(self.default_approval_mode);
+            self.default_approval_mode = next_mode;
+            self.default_approval_mode_set = true;
+            if (pins) self.default_approval_mode_pinned = true;
+        }
     }
 
     pub fn deinit(self: *Policy) void {
@@ -83,10 +158,13 @@ pub const Policy = struct {
             const next_mode = try self.allocator.dupe(u8, value);
             self.allocator.free(self.default_approval_mode);
             self.default_approval_mode = next_mode;
+            self.default_approval_mode_set = true;
         } else if (std.mem.eql(u8, key, "allow_network")) {
             self.allow_network = try parseBoolStrict(value);
+            self.allow_network_set = true;
         } else if (std.mem.eql(u8, key, "block_destructive_shell")) {
             self.block_destructive_shell = try parseBoolStrict(value);
+            self.block_destructive_shell_set = true;
         } else if (std.mem.eql(u8, key, "blocked_tool")) {
             if (value.len == 0) return error.InvalidBlockedTool;
             // Stored canonical, and `classifyTool` canonicalizes the call name

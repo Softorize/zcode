@@ -161,7 +161,13 @@ pub const keys = [_]KeySpec{
     .{ .name = "control_plane_policy_verify_hash", .kind = .boolean },
     .{ .name = "control_plane_managed_settings_sync", .kind = .boolean },
     .{ .name = "control_plane_managed_settings_verify_hash", .kind = .boolean },
+    .{ .name = "control_plane_bundle_pubkey", .kind = .string },
+    .{ .name = "control_plane_policy_sync_required", .kind = .boolean },
     .{ .name = "cloud_telemetry_opt_in", .kind = .boolean },
+    // Plugin and marketplace sources
+    .{ .name = "plugin_marketplace_allowlist", .kind = .string },
+    .{ .name = "plugin_marketplace_blocklist", .kind = .string },
+    .{ .name = "plugin_marketplace_managed_only", .kind = .boolean },
     // Egress
     .{ .name = "egress_allowlist", .kind = .string },
     .{ .name = "egress_denylist", .kind = .string },
@@ -526,7 +532,14 @@ test "config schema: every listed key is accepted by applyKeyValue" {
         // takes anything. "1" satisfies both bool ("1" -> true) and integer
         // parsers. A closed-set string key (enum_values) may validate its value
         // (e.g. reasoning_effort rejects "1"), so feed the first accepted value.
-        const value: []const u8 = if (spec.enum_values) |vals| vals[0] else "1";
+        // A free-form key whose VALUE is validated (a pinned public key) gets a
+        // well-formed sample instead.
+        const value: []const u8 = if (spec.enum_values) |vals|
+            vals[0]
+        else if (std.mem.eql(u8, spec.name, "control_plane_bundle_pubkey"))
+            "rtyO5ugWxRe4mT6CFxpetwAa8chsYFwxgsSsSW1yt98="
+        else
+            "1";
         config_parse.applyKeyValue(allocator, &cfg, spec.name, value) catch |err| {
             std.debug.print("key '{s}' rejected by applyKeyValue: {s}\n", .{ spec.name, @errorName(err) });
             return err;

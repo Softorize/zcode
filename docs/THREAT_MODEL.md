@@ -97,7 +97,8 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 
 **Mitigations:**
 - Hook fingerprinting with SHA-256 and interactive trust prompts
-- Marketplace allow/block policy for plugin sources
+- Marketplace allow/block policy for plugin sources, which managed config can lock (`plugin_marketplace_allowlist`, `_blocklist`, `_managed_only`)
+- A repository's own plugin catalog is used only once that repository is trusted
 - SHA-256 integrity verification for marketplace downloads
 - User-scope hooks are auto-trusted; workspace hooks require explicit trust
 
@@ -124,12 +125,14 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - False audit events that mask real activity
 
 **Mitigations:**
-- SHA-256 hash verification for policy bundles
+- Policy and managed-settings bundles are ed25519-signed and checked against a public key pinned in managed config; a version number and an expiry stop replay
+- With no pinned key, a bundle can only add restrictions. Its `sha256` field detects a damaged transfer, not a forged bundle
+- If the control plane is unreachable, the last verified bundle stays in force; `control_plane_policy_sync_required` stops zcode instead
 - Policy file permissions restricted to 0o600
 - Policy validation rejects unknown keys and invalid values
 - Audit sync failures are logged but do not block operations
 
-**Residual risk:** If both the control plane and the hash are compromised, a malicious policy could be accepted.
+**Residual risk:** Whoever holds the bundle signing key can push any policy. Keep it offline and separate from the control-plane server.
 
 ---
 

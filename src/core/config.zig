@@ -220,7 +220,26 @@ pub const Config = struct {
     control_plane_policy_verify_hash: bool,
     control_plane_managed_settings_sync: bool,
     control_plane_managed_settings_verify_hash: bool,
+    /// ed25519 public key (base64 or hex of the 32 raw bytes) that signs
+    /// control-plane bundles. Honoured only from managed config: a bundle
+    /// that verifies against it gets managed authority, anything else may only
+    /// add restrictions. See `core/control_plane.zig`.
+    control_plane_bundle_pubkey: []u8,
+    /// When true, a run whose policy bundle could not be fetched and verified
+    /// fresh refuses to start (fail closed) instead of warning and using the
+    /// last verified bundle.
+    control_plane_policy_sync_required: bool,
     cloud_telemetry_opt_in: bool,
+    /// Managed ceiling on where plugins and marketplace catalogs may come from:
+    /// comma-separated URL or path prefixes (`https://plugins.corp.example`,
+    /// `file:///opt/zcode-plugins`, `/opt/zcode-plugins`). Empty = no ceiling.
+    plugin_marketplace_allowlist: []u8,
+    /// Comma-separated URL or path prefixes no plugin source may match.
+    plugin_marketplace_blocklist: []u8,
+    /// When true, only sources under `plugin_marketplace_allowlist` count:
+    /// the user's own `zcode trust marketplace-allow` prefixes are ignored,
+    /// and a plugin with no recorded allowed source does not load.
+    plugin_marketplace_managed_only: bool,
     egress_allowlist: []u8,
     /// Comma-separated explicit deny list of hosts, same entry syntax as
     /// `egress_allowlist` (bare host or "*.example.com"). Hosts matching
@@ -970,7 +989,12 @@ pub const Config = struct {
             .control_plane_policy_verify_hash = true,
             .control_plane_managed_settings_sync = false,
             .control_plane_managed_settings_verify_hash = true,
+            .control_plane_bundle_pubkey = try allocator.dupe(u8, ""),
+            .control_plane_policy_sync_required = false,
             .cloud_telemetry_opt_in = false,
+            .plugin_marketplace_allowlist = try allocator.dupe(u8, ""),
+            .plugin_marketplace_blocklist = try allocator.dupe(u8, ""),
+            .plugin_marketplace_managed_only = false,
             .egress_allowlist = try allocator.dupe(u8, ""),
             .egress_denylist = try allocator.dupe(u8, ""),
             .egress_allow_private_network_plaintext = false,
@@ -1096,6 +1120,9 @@ pub const Config = struct {
         allocator.free(self.append_subagent_system_prompt);
         allocator.free(self.control_plane_url);
         allocator.free(self.control_plane_token);
+        allocator.free(self.control_plane_bundle_pubkey);
+        allocator.free(self.plugin_marketplace_allowlist);
+        allocator.free(self.plugin_marketplace_blocklist);
         allocator.free(self.egress_allowlist);
         allocator.free(self.egress_denylist);
         allocator.free(self.preprocessor_provider);

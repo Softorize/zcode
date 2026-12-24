@@ -127,7 +127,12 @@ or a user can override them.
 | `cloud_telemetry_opt_in` | `false` | Leave off unless remote audit shipping is actually deployed. |
 | `control_plane_url`, `control_plane_token` | empty | Audit sync and policy-bundle endpoint. |
 | `control_plane_policy_sync` | `false` | Pull policy bundles from the control plane. |
-| `control_plane_policy_verify_hash` | `true` | Require a SHA-256 match on a pulled bundle. |
+| `control_plane_policy_verify_hash` | `true` | Require a matching `sha256` on an unsigned bundle. It detects a damaged transfer, not a forged bundle; pin a key for that. |
+| `control_plane_managed_settings_sync` | `false` | Pull managed settings from the control plane. Like policy sync, it counts only when set in managed config. |
+| `control_plane_bundle_pubkey` | empty | ed25519 public key (base64 or hex) that bundles must be signed with. Managed config only. Without it, a bundle can only add restrictions. |
+| `control_plane_policy_sync_required` | `false` | Refuse to run when a freshly verified policy bundle cannot be fetched, instead of using the last verified one. |
+| `plugin_marketplace_allowlist`, `plugin_marketplace_blocklist` | empty | Source prefixes plugins may, or may never, come from. |
+| `plugin_marketplace_managed_only` | `false` | Ignore the user's own source list and allow only the managed one. |
 | `api_auth_required`, `api_bearer_token` | `false` / empty | Required only when exposing the API, IDE bridge or daemon surfaces beyond the local user. |
 | `api_oidc_issuer`, `api_oidc_audience`, `api_oidc_jwks_*` | empty | OIDC verification for those surfaces. |
 
@@ -150,6 +155,12 @@ Policy parsing is **strict**: unknown keys, invalid booleans, empty blocks and
 control bytes all fail closed with a targeted startup error rather than being
 ignored. Inspect the effective policy with `zcode policy show` and check a file
 with `zcode policy validate`.
+
+Three tiers can supply policy, in this order: the administrator's `policy.toml`
+beside the managed config (`/etc/zcode/policy.toml` on Linux), a signed
+control-plane bundle, and the user's file above. The first two are a floor: the
+user's file can tighten them and never loosen them. See
+[fleet deployment](../fleet/README.md).
 
 ## Instruction files
 

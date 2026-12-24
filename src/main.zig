@@ -1377,8 +1377,26 @@ fn appendEnvPluginDirs(
 /// separates on, but never a newline: `args.zig` rejects control characters in
 /// the flag value, and `appendEnvPluginDirs` drops an env entry that carries
 /// one rather than letting it split into two roots.
+/// NET-24: `--plugin-url` used to parse and then do nothing, so a launcher
+/// that injects a guard plugin that way ran without it and nobody noticed.
+/// zcode does not fetch plugin archives from the command line, so the flag is
+/// refused outright -- before anything runs -- rather than accepted silently.
+/// Returns true (and writes why) when the invocation must stop.
+fn refusePluginUrls(opts: *const cli.CliOptions, writer: anytype) bool {
+    if (opts.plugin_urls.len == 0) return false;
+    writer.print(
+        "error: --plugin-url is not supported by zcode, so {s} was not loaded.\n" ++
+            "  - zcode stops here rather than start a session without a plugin it was asked to load.\n" ++
+            "  - Download the plugin, check it, and pass its directory with --plugin-dir <path>,\n" ++
+            "    or install it from a hash-pinned marketplace catalog (`zcode plugins install`).\n",
+        .{opts.plugin_urls[0]},
+    ) catch {};
+    return true;
+}
+
 fn applyPluginDirSources(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !void {
     const env_mod = @import("core/env.zig");
+    if (refusePluginUrls(opts, std_io.stderrWriter())) std.process.exit(2);
 
     var dirs = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -2216,6 +2234,26 @@ pub fn main(init: std.process.Init) !void {
     @import("core/sandbox_settings.zig").install(cwd);
 
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
+        // OPS-10: `doctor enterprise` is how a fleet finds out WHY zcode will
+        // not start, so it must still answer -- with valid JSON under --json
+        // -- when the configuration itself cannot be loaded.
+        if (opts.command == .doctor_enterprise) {
+            const ok = enterprise_doctor.reportUnloadableConfig(allocator, err, @import("core/config_parse.zig").lastManagedLoadProblem(), opts.json, std_io.stdoutWriter()) catch false;
+            std.process.exit(if (ok) 0 else 1);
+        }
+        // A managed file failed closed. Name it, and do not send the user to
+        // their own config or suggest deleting anything: they cannot fix this
+        // file and it is not theirs.
+        if (@import("core/config_parse.zig").lastManagedLoadProblem()) |problem| {
+            const stderr = std_io.stderrWriter();
+            try stderr.print(
+                "error: failed to load config: {s}.\n" ++
+                    "  - This is the administrator's managed config; it fails closed, so zcode does not run until it is fixed.\n" ++
+                    "  - Ask whoever manages this machine. `zcode doctor enterprise --json` reports the same problem.\n",
+                .{problem},
+            );
+            std.process.exit(2);
+        }
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
         // targeted line naming the offending file and the 1 MiB limit.
@@ -2661,32 +2699,15 @@ pub fn main(init: std.process.Init) !void {
         ));
     }
 
-    if (loaded_cfg.config.control_plane_policy_sync) {
-        _ = try control_plane.syncPolicyBundle(
-            allocator,
-            loaded_cfg.config.control_plane_url,
-            loaded_cfg.config.control_plane_token,
-            loaded_cfg.paths.policy_path,
-            loaded_cfg.config.control_plane_policy_verify_hash,
-        );
-    }
-
-    var policy = try policy_mod.Policy.init(allocator);
+    // The policy step: administrator floor, control-plane bundle, user file
+    // (src/policy/policy_load.zig). A control plane that cannot be reached
+    // warns and uses the last verified bundle rather than stopping every run;
+    // `doctor enterprise` is told to report a broken tier instead of exiting,
+    // because it is the command that explains what is broken.
+    var policy = try @import("policy/policy_load.zig").loadForRun(allocator, &loaded_cfg, .{
+        .tolerate_errors = opts.command == .doctor_enterprise,
+    });
     defer policy.deinit();
-    _ = file_integrity.verifySha256Sidecar(allocator, loaded_cfg.paths.policy_path) catch |err| {
-        const stderr = std_io.stderrWriter();
-        try stderr.print("error: policy integrity check failed for {s}: {s}\n", .{ loaded_cfg.paths.policy_path, @errorName(err) });
-        try stderr.writeAll("  - Fix the .sha256 sidecar or remove it if this policy is intentionally unsigned.\n");
-        std.process.exit(2);
-    };
-    _ = policy.loadFromFile(loaded_cfg.paths.policy_path) catch |err| {
-        try printPolicyErrorAndExit(err, loaded_cfg.paths.policy_path);
-        unreachable;
-    };
-    policy.validate() catch |err| {
-        try printPolicyErrorAndExit(err, loaded_cfg.paths.policy_path);
-        unreachable;
-    };
 
     // The sealed head's mirror lives in zcode_home, outside the log
     // directory, so removing the directory (log and key together) is
@@ -4615,6 +4636,7 @@ comptime {
     _ = @import("mcp/headers_helper.zig");
     _ = @import("mcp/fuzz_tests.zig");
     _ = @import("policy/policy.zig");
+    _ = @import("policy/policy_load.zig");
     _ = @import("session_cmds.zig");
     _ = @import("provider_cmds.zig");
     _ = @import("mcp_cmds.zig");
@@ -4703,6 +4725,11 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("control_plane_token = {s}\n", .{redactedSecretMarker(cfg.control_plane_token)});
     try writer.print("control_plane_managed_settings_sync = {}\n", .{cfg.control_plane_managed_settings_sync});
     try writer.print("control_plane_managed_settings_verify_hash = {}\n", .{cfg.control_plane_managed_settings_verify_hash});
+    try writer.print("control_plane_policy_sync_required = {}\n", .{cfg.control_plane_policy_sync_required});
+    try writer.print("control_plane_bundle_pubkey = \"{s}\"\n", .{cfg.control_plane_bundle_pubkey});
+    try writer.print("plugin_marketplace_allowlist = \"{s}\"\n", .{cfg.plugin_marketplace_allowlist});
+    try writer.print("plugin_marketplace_blocklist = \"{s}\"\n", .{cfg.plugin_marketplace_blocklist});
+    try writer.print("plugin_marketplace_managed_only = {}\n", .{cfg.plugin_marketplace_managed_only});
     try writer.print("api_profile = \"{s}\"\n", .{cfg.api_profile});
     try writer.print("api_role = \"{s}\"\n", .{cfg.api_role});
     try writer.print("api_auth_required = {}\n", .{cfg.api_auth_required});
@@ -4734,7 +4761,7 @@ fn printConfigPaths(allocator: std.mem.Allocator, writer: anytype) !void {
     try writer.writeAll("# Config sources, highest precedence last:\n");
     try writer.writeAll("# (Each file is optional; missing files are silently skipped.)\n");
     try writer.print("user_config      = {s}\n", .{resolved.user_config_path});
-    try writer.print("policy           = {s}\n", .{resolved.policy_path});
+    try writer.print("policy           = {s}  (user tier: can only add restrictions)\n", .{resolved.policy_path});
     try writer.print("permission_rules = {s}\n", .{resolved.permission_rules_path});
     try writer.print("sessions_dir     = {s}\n", .{resolved.sessions_dir});
     try writer.print("logs_dir         = {s}\n", .{resolved.logs_dir});
@@ -4748,16 +4775,49 @@ fn printConfigPaths(allocator: std.mem.Allocator, writer: anytype) !void {
         defer allocator.free(managed_dropins);
         try writer.print("managed_config   = {s}  (strict, highest precedence when readable)\n", .{p});
         try writer.print("managed_dropins  = {s}  (sorted *.toml, later files win)\n", .{managed_dropins});
+        // DOCS-17: every other administrator file zcode reads, so a fleet
+        // operator does not have to know them from the source.
+        const cp = @import("core/config_parse.zig");
+        const admin_policy = try cp.managedSiblingPath(allocator, p, cp.admin_policy_file_name);
+        defer allocator.free(admin_policy);
+        const plugin_policy = try cp.managedSiblingPath(allocator, p, cp.plugin_policy_file_name);
+        defer allocator.free(plugin_policy);
+        try writer.print("admin_policy     = {s}  (tool-policy floor; strict)\n", .{admin_policy});
+        try writer.print("plugin_policy    = {s}  (managed plugin block-list)\n", .{plugin_policy});
     } else {
         try writer.writeAll("managed_config   = (none)\n");
         try writer.writeAll("managed_dropins  = (none)\n");
     }
+    const managed_mcp = try @import("core/paths.zig").enterpriseMcpPath(allocator);
+    defer allocator.free(managed_mcp);
+    try writer.print("managed_mcp      = {s}  (replaces every other MCP server list when present)\n", .{managed_mcp});
+    if (@import("core/paths.zig").defaultManagedSettingsJsonPath()) |settings_json| {
+        try writer.print("managed_settings = {s}  (shared with Claude Code)\n", .{settings_json});
+    }
+    const cp_cache = try control_plane.cacheDirFor(allocator, resolved.zcode_home);
+    defer allocator.free(cp_cache);
+    try writer.print("control_plane    = {s}  (verified bundle cache)\n", .{cp_cache});
 }
 
 const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "NET-24: --plugin-url is refused with a reason instead of accepted and ignored" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    const none = cli.CliOptions{};
+    try testing.expect(!refusePluginUrls(&none, out.writer()));
+    try testing.expectEqual(@as(usize, 0), out.items().len);
+
+    const urls = [_][]const u8{"http://127.0.0.1:18777/x.zip"};
+    const with_url = cli.CliOptions{ .plugin_urls = &urls };
+    try testing.expect(refusePluginUrls(&with_url, out.writer()));
+    try testing.expect(std.mem.indexOf(u8, out.items(), "--plugin-url is not supported") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "http://127.0.0.1:18777/x.zip") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "--plugin-dir") != null);
 }
 
 test "bench-r26: a SIGTERM with a run loop watching returns from the handler instead of exiting" {
