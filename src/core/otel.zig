@@ -565,6 +565,9 @@ test "ops-mcp-5: the session id is never read half-written" {
     // `session.id` resource attribute spliced from two UUIDs, silently
     // mis-attributing an entire metrics batch in the collector.
     SessionIdFlipper.stop.store(false, .release);
+    // Start from one of the two ids: a runtime test that ran earlier leaves
+    // its own (whole) UUID here, which the check below would call torn.
+    setSessionId(&SessionIdFlipper.a);
     const writer_thread = try std.Thread.spawn(.{}, SessionIdFlipper.run, .{});
     defer {
         SessionIdFlipper.stop.store(true, .release);

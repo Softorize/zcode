@@ -94,11 +94,13 @@ When a host answers with both a private and a public address — which an
 ordinary home or office IPv6 network does routinely — zcode uses the private
 one and **pins the connection to it** (`curl --resolve`), so the request cannot
 quietly take the public route the permission was never granted for. For the
-same reason a plain-HTTP LAN request **does not follow redirects**: a 3xx would
-send the next request, `Authorization` header included, to a host nothing
-classified. The chat-completions endpoints this grant exists for do not
-redirect. (Plaintext loopback is unchanged and still follows them, because
-local MCP servers rely on same-host redirects.)
+same reason a plain-HTTP LAN request **does not follow redirects** at all: a
+3xx would send the next request, `Authorization` header included, to a host
+nothing classified. The chat-completions endpoints this grant exists for do not
+redirect. Every other provider request follows a redirect only within the same
+origin (scheme, host and port) -- a local MCP server's `/mcp` -> `/mcp/` still
+works -- and fails with `RedirectRefused` for any other, so the API key and the
+prompt are never re-sent to a host the base URL did not name.
 
 A plain-HTTP request also **ignores your proxy variables**. `http_proxy`,
 `https_proxy` and `ALL_PROXY` are normally set on an on-prem enterprise

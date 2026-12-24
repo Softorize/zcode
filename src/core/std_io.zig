@@ -298,11 +298,39 @@ pub fn streamWriteAll(stream: std.Io.net.Stream, bytes: []const u8) !void {
     try w.interface.flush();
 }
 
-/// Read from std.Io.net.Stream into dst.
+/// One read from `stream` into `dst`: returns as soon as ANY bytes are
+/// available (at most `dst.len`), 0 at end of stream. Never loses a byte.
+///
+/// It used to build a fresh buffered `Reader` per call and call
+/// `readSliceShort`, which Zig documents as returning less than `dst.len`
+/// "if and only if the stream reached the end": every call blocked until
+/// `dst` was FULL or the peer half-closed, and whatever the reader buffered
+/// past `dst` was thrown away with it. A browser, curl or zcode's own client
+/// keeps the connection open after a short request, so the share daemon
+/// never answered one, the OAuth callback could wait forever, and two
+/// WebSocket frames sent in one write lost the second.
+///
+/// A socket with `SO_RCVTIMEO` set reports its timeout as
+/// `error.WouldBlock` here rather than as the "programmer bug" the `Io`
+/// layer turns `EAGAIN` into.
 pub fn streamRead(stream: std.Io.net.Stream, dst: []u8) !usize {
-    var buf: [4096]u8 = undefined;
-    var r = stream.reader(rt.io, &buf);
-    return r.interface.readSliceShort(dst);
+    if (dst.len == 0) return 0;
+    if (@import("builtin").os.tag == .windows) {
+        var bufs = [_][]u8{dst};
+        return stream.read(rt.io, &bufs);
+    }
+    return std.posix.read(stream.socket.handle, dst);
+}
+
+/// `streamRead`, but waiting at most `timeout_ms` for the first byte.
+/// `error.Timeout` when nothing arrived in time, so a peer that connects and
+/// then says nothing cannot hold the caller.
+pub fn streamReadTimeout(stream: std.Io.net.Stream, dst: []u8, timeout_ms: i32) !usize {
+    if (dst.len == 0) return 0;
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, timeout_ms) catch return error.Timeout;
+    if (ready == 0) return error.Timeout;
+    return streamRead(stream, dst);
 }
 
 /// Compatibility: open a file path with libc open(). Used where the
@@ -373,4 +401,43 @@ pub fn readUntilDelimiterOrEofAlloc(_: StdinReader, allocator: std.mem.Allocator
         try buf.append(b[0]);
     }
     return error.StreamTooLong;
+}
+
+const testing = std.testing;
+
+test "NET-05: streamRead returns a short read at once and loses no bytes across calls" {
+    const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try any.listen(rt.io, .{ .reuse_address = true });
+    defer server.deinit(rt.io);
+    const addr = server.socket.address;
+    const client = try std.Io.net.IpAddress.connect(&addr, rt.io, .{ .mode = .stream });
+    defer client.close(rt.io);
+    const conn = try server.accept(rt.io);
+    defer conn.close(rt.io);
+
+    // Two messages in one write, the connection left OPEN (no half-close):
+    // the old reader blocked here until 1024 bytes or EOF.
+    const sent = "GET /status HTTP/1.1\r\n\r\nSECOND";
+    try streamWriteAll(client, sent);
+    var buf: [1024]u8 = undefined;
+    var got: usize = 0;
+    while (got < sent.len) {
+        const n = try streamReadTimeout(conn, buf[got..], 2_000);
+        if (n == 0) break;
+        got += n;
+    }
+    try testing.expectEqualStrings(sent, buf[0..got]);
+
+    // Byte-at-a-time reads see every byte: nothing is buffered and dropped.
+    try streamWriteAll(client, "abc");
+    var one: [1]u8 = undefined;
+    var collected: [3]u8 = undefined;
+    for (&collected) |*c| {
+        try testing.expectEqual(@as(usize, 1), try streamReadTimeout(conn, &one, 2_000));
+        c.* = one[0];
+    }
+    try testing.expectEqualStrings("abc", &collected);
+
+    // Nothing sent: the timeout fires instead of blocking.
+    try testing.expectError(error.Timeout, streamReadTimeout(conn, &buf, 50));
 }

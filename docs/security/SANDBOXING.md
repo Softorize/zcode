@@ -45,10 +45,19 @@ looks like.
    installers, etc., before the child ever spawns.
 4. **SSRF guard** (`src/core/ssrf_guard.zig`). URL-level check
    that refuses RFC1918, link-local, loopback (where not allowed),
-   and AWS/GCP metadata endpoints.
+   and AWS/GCP metadata endpoints, in every IP spelling curl accepts
+   (`inet_aton` forms, zone ids, NAT64 / IPv4-compatible / 6to4) and
+   by the metadata names. URLs the model chooses are resolved, every
+   address checked, and the connection pinned to those addresses;
+   behind a proxy the proxy resolves, so only the literal and
+   metadata-name checks apply.
 5. **Egress chokepoint** (`src/core/egress.zig`). Central policy
    decision combining scheme checks, SSRF defense, managed-config
-   allowlists, and private-LAN plaintext opt-in.
+   allow/deny lists (case-insensitive, trailing dot ignored, IP entries
+   compared as addresses), and private-LAN plaintext opt-in. curl
+   follows no redirect: every hop passes this check again
+   (`src/providers/redirects.zig`), and credentials, custom headers,
+   the client certificate and the body never cross to another origin.
 6. **Resource caps** (`src/core/resource_limits.zig`). `setrlimit`
    wrapper that caps memory, CPU seconds, file descriptors, and
    child process count for spawned tools on macOS/Linux.
@@ -88,7 +97,9 @@ Current profile is coarse. Refinement plan:
   already in place.
 - Egress allowlists are process-wide managed policy; include every
   provider, update, MCP, marketplace, and internal control-plane host
-  needed by the fleet before enforcing a non-empty list.
+  needed by the fleet before enforcing a non-empty list. A redirect
+  hop is checked against the list too, so `zcode update` also needs
+  GitHub's release asset hosts (`*.githubusercontent.com`).
 
 ## For operators
 

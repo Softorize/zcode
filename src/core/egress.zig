@@ -38,6 +38,7 @@
 const std = @import("std");
 const ssrf_guard = @import("ssrf_guard.zig");
 const private_net = @import("private_net.zig");
+const proxy_env = @import("proxy_env.zig");
 
 pub const Decision = enum {
     allow,
@@ -278,11 +279,24 @@ fn decideAfterScheme(
         return .deny_ssrf;
     }
 
+    return listsDecision(ssrf_guard.extractHost(url), policy);
+}
+
+/// The managed allow/deny lists alone, for a connection zcode starts that is
+/// not an http(s)/ws(s) URL -- a `git fetch` of the repository's `origin`
+/// over ssh, say -- and so has no scheme gate or SSRF classification to go
+/// through, but must still be one the operator's lists decide. `host` is a
+/// bare host (no port, no brackets).
+pub fn checkHostLists(host: []const u8, policy: Policy) Decision {
+    return listsDecision(host, policy);
+}
+
+fn listsDecision(host_opt: ?[]const u8, policy: Policy) Decision {
     const have_denylist = policy.denylist.len > 0 or policy.denylist_csv.len > 0 or runtime_denylist_csv.len > 0;
     const have_allowlist = policy.allowlist.len > 0 or policy.allowlist_csv.len > 0 or runtime_allowlist_csv.len > 0;
 
     if (have_denylist or have_allowlist) {
-        const host = ssrf_guard.extractHost(url) orelse {
+        const host = host_opt orelse {
             // No parseable host. A configured allowlist defaults to
             // deny (existing behavior); a denylist alone cannot match,
             // so fall through to allow when no allowlist is set.
@@ -437,49 +451,177 @@ fn defaultPort(url: []const u8) ?u16 {
 
 // Returns true when `host` matches any entry in `list`. Used for both
 // the allow list (match => allowed) and the deny list (match => denied),
-// since both share the bare-host / wildcard-suffix entry syntax.
+// since both share the bare-host / wildcard-suffix entry syntax. `host` is
+// what `ssrf_guard.extractHost` returns: no port, no brackets.
 fn hostMatchesList(host: []const u8, list: []const []const u8) bool {
-    const bare = bareHost(host);
     for (list) |entry| {
-        if (hostMatchesEntry(bare, std.mem.trim(u8, entry, " \t\r\n"))) return true;
+        if (hostMatchesEntry(host, std.mem.trim(u8, entry, " \t\r\n"))) return true;
     }
     return false;
 }
 
 fn hostMatchesCsv(host: []const u8, list_csv: []const u8) bool {
-    const bare = bareHost(host);
     var it = std.mem.splitScalar(u8, list_csv, ',');
     while (it.next()) |raw_entry| {
         const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
         if (entry.len == 0) continue;
-        if (hostMatchesEntry(bare, entry)) return true;
+        if (hostMatchesEntry(host, entry)) return true;
     }
     return false;
 }
 
-fn bareHost(host: []const u8) []const u8 {
-    // Strip optional port suffix from host.
-    const colon = std.mem.lastIndexOfScalar(u8, host, ':');
-    const bracket = std.mem.lastIndexOfScalar(u8, host, ']');
-    const bare_end = if (colon) |c| blk: {
-        if (bracket) |b| {
-            // Ambiguous: IPv6 bracketed form with port. Trim nothing
-            // (host still embeds the bracketed IPv6 representation).
-            if (c < b) break :blk host.len;
-            break :blk c;
-        }
-        break :blk c;
-    } else host.len;
-    return host[0..bare_end];
+/// The form a host and a list entry are compared in. DNS names are
+/// case-insensitive and `evil.example.` (root-anchored) is the same host as
+/// `evil.example`, so both are folded away; brackets around an IPv6 entry
+/// are dropped because `extractHost` never returns them.
+///
+/// Matching exactly on the spelling made every deny-list entry bypassable:
+/// `LOCALHOST`, `localhost.` and `EVIL.example` each reached a host the list
+/// named, while curl connected to the same place. (The allowlist failed
+/// closed on the same bug, so there it only caused spurious denials.)
+fn listHostForm(raw: []const u8) []const u8 {
+    var host = raw;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+    if (host.len > 1 and host[host.len - 1] == '.') host = host[0 .. host.len - 1];
+    return host;
 }
 
-fn hostMatchesEntry(bare: []const u8, entry: []const u8) bool {
-    if (entry.len == 0) return false;
-    if (std.mem.startsWith(u8, entry, "*.")) {
-        const suffix = entry[1..]; // includes leading '.'
-        return std.mem.endsWith(u8, bare, suffix) and bare.len > suffix.len;
+fn hostMatchesEntry(host_raw: []const u8, entry_raw: []const u8) bool {
+    if (entry_raw.len == 0) return false;
+    const host = listHostForm(host_raw);
+    if (std.mem.startsWith(u8, entry_raw, "*.")) {
+        const suffix = listHostForm(entry_raw[1..]); // keeps the leading '.'
+        if (suffix.len < 2) return false;
+        return host.len > suffix.len and std.ascii.endsWithIgnoreCase(host, suffix);
     }
-    return std.mem.eql(u8, bare, entry);
+    const entry = listHostForm(entry_raw);
+    // IP literals compare as ADDRESSES: `10.1.2.3` on the deny list also
+    // refuses `0x0a010203`, `167838211` and `[::ffff:10.1.2.3]`, which curl
+    // connects to as the same address.
+    if (private_net.parseLiteral(host)) |host_addr| {
+        const entry_addr = private_net.parseLiteral(entry) orelse return false;
+        return sameAddress(host_addr, entry_addr);
+    }
+    return std.ascii.eqlIgnoreCase(host, entry);
+}
+
+fn sameAddress(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
+    const a16 = addressBytes16(a);
+    const b16 = addressBytes16(b);
+    return std.mem.eql(u8, &a16, &b16);
+}
+
+/// An address as 16 bytes, IPv4 in its IPv4-mapped form, so `10.1.2.3` and
+/// `::ffff:10.1.2.3` compare equal.
+fn addressBytes16(addr: std.Io.net.IpAddress) [16]u8 {
+    return switch (addr) {
+        .ip4 => |ip4| .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] },
+        .ip6 => |ip6| ip6.bytes,
+    };
+}
+
+// --- Model-chosen URLs -------------------------------------------------
+
+/// `<host>:<port>:` plus up to `private_net.max_pinned_addresses` bracketed
+/// IPv6 addresses and their separators, twice (a root-anchored host is pinned
+/// under both spellings).
+const max_model_pin_len = 2 * (private_net.max_host_len + 1 + 5 + 1 +
+    private_net.max_pinned_addresses * (private_net.max_address_text + 3)) + 1;
+
+/// What `checkModelUrl` decided, plus what the transport must do to keep the
+/// connection on the addresses that were checked.
+pub const ModelUrlVerdict = struct {
+    decision: Decision,
+    /// The host is a NAME the resolver could not answer for. There is no
+    /// address to check, so the caller must not connect: a second lookup by
+    /// curl is exactly the answer this check did not see.
+    unresolved: bool = false,
+    /// A proxy applies to this URL, so the proxy resolves the name and this
+    /// process never sees the address. Only the literal and metadata-name
+    /// checks applied. See `checkModelUrl`.
+    via_proxy: bool = false,
+    pin_buf: [max_model_pin_len]u8 = undefined,
+    pin_len: usize = 0,
+
+    /// One or two curl `--resolve` entries (`host:port:addr[,addr...]`),
+    /// newline-separated when there are two, or null when nothing needs
+    /// pinning (an IP literal, a proxied request, a refusal).
+    pub fn pins(self: *const ModelUrlVerdict) ?[]const u8 {
+        if (self.pin_len == 0) return null;
+        return self.pin_buf[0..self.pin_len];
+    }
+};
+
+/// The egress check for a URL the MODEL chose (WebFetch, HttpRequest): the
+/// whole `checkUrl` decision, and then, for a host NAME, a real resolution
+/// in which EVERY address must pass the SSRF classification, with the
+/// connection pinned to exactly those addresses.
+///
+/// `checkUrl` alone judges a name from its spelling, so over https any
+/// internal DNS name -- or a public name an attacker points at 10.0.0.5 or at
+/// 169.254.169.254 -- reached the transport. Resolving here without pinning
+/// would not help either: curl would look the name up a second time and DNS
+/// rebinding decides that answer. So the addresses checked here are handed
+/// to curl as `--resolve`, and curl connects to nothing else.
+///
+/// Plaintext keeps `checkUrl`'s narrow grant (an IP literal or `localhost`);
+/// this function adds refusals, never permissions.
+///
+/// THE PROXY LIMIT. When `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` applies to
+/// the URL, the proxy resolves the name, `--resolve` is not consulted, and no
+/// address is ever seen here; resolving anyway would also refuse every name
+/// on a network where only the proxy can resolve public names. So a proxied
+/// request gets the literal and metadata-name checks only, and the proxy is
+/// where an operator enforces destination policy. A proxy configured only in
+/// `~/.curlrc` is invisible to this process and behaves the same way.
+pub fn checkModelUrl(allocator: std.mem.Allocator, url: []const u8, policy: Policy) ModelUrlVerdict {
+    const decision = checkUrl(allocator, url, policy);
+    if (decision != .allow) return .{ .decision = decision };
+
+    const host = ssrf_guard.extractHost(url) orelse return .{ .decision = .allow };
+    if (private_net.parseLiteral(host) != null) return .{ .decision = .allow };
+    if (proxy_env.resolve(url).proxy != null) return .{ .decision = .allow, .via_proxy = true };
+
+    const set = private_net.resolveAll(host);
+    const allow_private = policy.allow_private_network_plaintext or runtime_allow_private_network_plaintext;
+    switch (set.class) {
+        .unresolved => return .{ .decision = .allow, .unresolved = true },
+        .blocked => return .{ .decision = .deny_ssrf },
+        .private => if (!allow_private) return .{ .decision = .deny_ssrf },
+        .loopback, .public => {},
+    }
+
+    var verdict = ModelUrlVerdict{ .decision = .allow };
+    if (set.count == 0) return verdict; // localhost with a silent resolver
+    const port = portForUrl(url) orelse return .{ .decision = .deny_scheme };
+    verdict.pin_len = formatModelPins(&verdict.pin_buf, host, port, &set) orelse return .{ .decision = .deny_ssrf };
+    return verdict;
+}
+
+fn formatModelPins(buf: []u8, host: []const u8, port: u16, set: *const private_net.AddressSet) ?usize {
+    var w: std.Io.Writer = .fixed(buf);
+    writeOnePin(&w, host, port, set) catch return null;
+    // curl keys its DNS cache on the host as written; pin the root-anchored
+    // spelling and the bare one so neither falls through to a fresh lookup.
+    if (host.len > 1 and host[host.len - 1] == '.') {
+        w.writeByte('\n') catch return null;
+        writeOnePin(&w, host[0 .. host.len - 1], port, set) catch return null;
+    }
+    return w.end;
+}
+
+fn writeOnePin(w: *std.Io.Writer, host: []const u8, port: u16, set: *const private_net.AddressSet) !void {
+    try w.print("{s}:{d}:", .{ host, port });
+    var i: usize = 0;
+    while (i < set.count) : (i += 1) {
+        if (i > 0) try w.writeByte(',');
+        const addr = set.address(i);
+        if (std.mem.indexOfScalar(u8, addr, ':') != null) {
+            try w.print("[{s}]", .{addr});
+        } else {
+            try w.writeAll(addr);
+        }
+    }
 }
 
 // --- Tests ------------------------------------------------------------
@@ -502,10 +644,6 @@ test "loopback http allowed" {
 }
 
 test "the decision-only gate refuses a plaintext host NAME, whatever it resolves to" {
-    // `2130706433` and `127.1` are both 127.0.0.1 to libc's resolver,
-    // and neither is an IP literal `std.Io.net.IpAddress.parse` accepts,
-    // so they exercise the NAME path with no DNS and no network at all.
-    //
     // The hole this pins: `checkUrl`'s caller connects to the URL as
     // written, which means it resolves the host a SECOND time at connect
     // time. Allowing plaintext on the strength of the first answer hands
@@ -515,28 +653,31 @@ test "the decision-only gate refuses a plaintext host NAME, whatever it resolves
     // model. So a name is refused here; only `checkUrlVerdict`, whose
     // caller takes the pin with it, may resolve one.
     const urls = [_][]const u8{
-        "http://2130706433:8080/v1",
-        "http://127.1:8080/v1",
+        "http://vllm.no-such-tld.invalid:8080/v1",
+        "http://my-nas.invalid/v1",
     };
     const opt_in: Policy = .{ .allow_private_network_plaintext = true };
     for (urls) |url| {
         try testing.expectEqual(Decision.deny_scheme, checkUrl(testing.allocator, url, .{}));
         try testing.expectEqual(Decision.deny_scheme, checkUrl(testing.allocator, url, opt_in));
     }
+}
 
-    // The pinnable form does take them, which is what makes the lines
-    // above a restriction rather than a tautology: same URL, same
-    // resolver answer, different caller contract. Guarded on the probe
-    // so a resolver that rejects the short spelling does not fail the
-    // half of the test that is not the security assertion.
-    for (urls) |url| {
-        const host = ssrf_guard.extractHost(url).?;
-        if (private_net.classifyLiteral(host) != null) return error.TestUnexpectedResult;
-        if (private_net.classifyHost(host) != .loopback) continue;
-        const verdict = checkUrlVerdict(testing.allocator, url, .{});
-        try testing.expectEqual(Decision.allow, verdict.decision);
-        try testing.expect(verdict.pin() != null);
-    }
+test "numeric IPv4 spellings are literals: classified by address, no resolver, no pin" {
+    // `2130706433` and `127.1` are 127.0.0.1 to curl's URL parser, which
+    // connects there without a lookup, so they are judged as that address
+    // and need nothing pinned.
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://2130706433:8080/v1", .{}));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://127.1:8080/v1", .{}));
+    const v = checkUrlVerdict(testing.allocator, "http://127.1:8080/v1", .{});
+    try testing.expectEqual(Decision.allow, v.decision);
+    try testing.expect(v.pin() == null);
+    // 3232235777 is 192.168.1.1: LAN plaintext needs the opt-in like any
+    // other spelling of it.
+    try testing.expectEqual(Decision.deny_scheme, checkUrl(testing.allocator, "http://3232235777/v1", .{}));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://3232235777/v1", .{ .allow_private_network_plaintext = true }));
+    // and the metadata address in hex is refused over https, opt-in or not.
+    try testing.expectEqual(Decision.deny_ssrf, checkUrl(testing.allocator, "https://0xa9fea9fe/latest/meta-data/", .{ .allow_private_network_plaintext = true }));
 }
 
 test "localhost is the one plaintext name the decision-only gate still accepts" {
@@ -829,4 +970,101 @@ test "runtime denylist is enforced by default policy and wins over allowlist" {
     try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "https://api.anthropic.com/v1", .{}));
     // On the allowlist AND the denylist -> deny wins.
     try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "https://evil.com/v1", .{}));
+}
+
+test "EXEC-08: list entries match whatever the case and a trailing dot, on both lists" {
+    const deny = "localhost,evil.example,*.bad.example";
+    const urls_denied = [_][]const u8{
+        "http://localhost:47102/x",
+        "http://LOCALHOST:47102/x",
+        "http://localhost.:47102/x",
+        "http://LocalHost.:47102/x",
+        "https://evil.example/x",
+        "https://EVIL.example/x",
+        "https://evil.example./x",
+        "https://a.BAD.example./x",
+    };
+    for (urls_denied) |url| {
+        try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, url, .{ .denylist_csv = deny }));
+    }
+    // Entries are folded too, so an operator's capitalised or root-anchored
+    // entry still matches.
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "https://evil.example/x", .{ .denylist_csv = "EVIL.Example." }));
+    const list = [_][]const u8{" Evil.Example. "};
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "https://evil.example/x", .{ .denylist = &list }));
+    // The allowlist no longer refuses the same host spelled differently.
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "https://API.Anthropic.com./v1", .{ .allowlist_csv = "api.anthropic.com" }));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "https://api.anthropic.com/v1", .{ .allowlist_csv = "*.ANTHROPIC.COM." }));
+    // and still refuses a different host.
+    try testing.expectEqual(Decision.deny_allowlist, checkUrl(testing.allocator, "https://api.anthropic.com.evil.example/v1", .{ .allowlist_csv = "api.anthropic.com" }));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "https://good.example/x", .{ .denylist_csv = deny }));
+}
+
+test "EXEC-08: IP-literal list entries match every spelling of the same address" {
+    const deny = "127.0.0.1,::1";
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://127.0.0.1:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://2130706433:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://127.1:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://[::ffff:127.0.0.1]:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://[0:0:0:0:0:0:0:1]:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.deny_denylist, checkUrl(testing.allocator, "http://[::1]:1/x", .{ .denylist_csv = "[::1]" }));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://127.0.0.2:1/x", .{ .denylist_csv = deny }));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://127.1:1/x", .{ .allowlist_csv = "127.0.0.1" }));
+}
+
+test "checkModelUrl pins a resolved name to every address it checked" {
+    const v = checkModelUrl(testing.allocator, "http://localhost:47102/x", .{});
+    try testing.expectEqual(Decision.allow, v.decision);
+    try testing.expect(!v.unresolved);
+    if (v.pins()) |pins| {
+        try testing.expect(std.mem.startsWith(u8, pins, "localhost:47102:"));
+        var it = std.mem.splitScalar(u8, pins["localhost:47102:".len..], ',');
+        while (it.next()) |addr| {
+            try testing.expectEqual(private_net.Class.loopback, private_net.classifyHost(std.mem.trim(u8, addr, "[]")));
+        }
+    }
+    // A root-anchored name is pinned under both spellings.
+    const dotted = checkModelUrl(testing.allocator, "http://localhost.:47102/x", .{});
+    if (dotted.pins()) |pins| {
+        try testing.expect(std.mem.indexOf(u8, pins, "localhost.:47102:") != null);
+        try testing.expect(std.mem.indexOf(u8, pins, "\nlocalhost:47102:") != null);
+    }
+}
+
+test "checkModelUrl refuses what checkUrl refuses and reports a name that does not resolve" {
+    try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://169.254.169.254/x", .{}).decision);
+    try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://metadata.google.internal/x", .{}).decision);
+    try testing.expectEqual(Decision.deny_scheme, checkModelUrl(testing.allocator, "http://example.com/x", .{}).decision);
+    const literal = checkModelUrl(testing.allocator, "https://8.8.8.8/x", .{});
+    try testing.expectEqual(Decision.allow, literal.decision);
+    try testing.expect(literal.pins() == null);
+    const nx = checkModelUrl(testing.allocator, "https://no-such-host.invalid/x", .{});
+    try testing.expectEqual(Decision.allow, nx.decision);
+    try testing.expect(nx.unresolved);
+}
+
+test "checkModelUrl leaves name resolution to a configured proxy, keeping the literal and metadata checks" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HTTPS_PROXY", "http://127.0.0.1:3128");
+    const v = checkModelUrl(testing.allocator, "https://no-such-host.invalid/x", .{});
+    try testing.expectEqual(Decision.allow, v.decision);
+    try testing.expect(v.via_proxy);
+    try testing.expect(!v.unresolved);
+    try testing.expect(v.pins() == null);
+    try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://metadata.google.internal/x", .{}).decision);
+    try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://0xa9fea9fe/x", .{}).decision);
+}
+
+test "checkHostLists applies only the managed lists" {
+    configureRuntimePolicy("github.com,*.corp.example", "evil.example", false);
+    defer resetRuntimePolicyForTesting();
+    try testing.expectEqual(Decision.allow, checkHostLists("github.com", .{}));
+    try testing.expectEqual(Decision.allow, checkHostLists("git.corp.example", .{}));
+    try testing.expectEqual(Decision.deny_allowlist, checkHostLists("gitlab.com", .{}));
+    try testing.expectEqual(Decision.deny_denylist, checkHostLists("EVIL.example.", .{}));
+    // No scheme gate or SSRF classification: a LAN git server is the lists' call.
+    try testing.expectEqual(Decision.deny_allowlist, checkHostLists("10.0.0.5", .{}));
+    resetRuntimePolicyForTesting();
+    try testing.expectEqual(Decision.allow, checkHostLists("10.0.0.5", .{}));
 }

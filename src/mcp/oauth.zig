@@ -6,6 +6,10 @@ const clock = @import("../core/clock.zig");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
 const oauth_loopback = @import("../core/oauth_loopback.zig");
+const ssrf_guard = @import("../core/ssrf_guard.zig");
+const private_net = @import("../core/private_net.zig");
+const redirects = @import("../providers/redirects.zig");
+const display_safe = @import("../core/display_safe.zig");
 
 const default_callback_port: u16 = oauth_loopback.default_callback_port;
 const default_timeout_seconds: i32 = oauth_loopback.default_timeout_seconds;
@@ -70,6 +74,12 @@ pub const OAuthLoginOutcome = union(enum) {
 const DiscoveryInfo = struct {
     resource_url: []u8,
     scope: []u8,
+    /// The authorization server's identifier, which its metadata's `issuer`
+    /// was checked against.
+    issuer: []u8,
+    /// `authorization_response_iss_parameter_supported` (RFC 9207): the
+    /// callback must then carry an `iss` equal to `issuer`.
+    iss_parameter_supported: bool = false,
     authorization_endpoint: []u8,
     token_endpoint: []u8,
     registration_endpoint: ?[]u8 = null,
@@ -77,6 +87,7 @@ const DiscoveryInfo = struct {
     fn deinit(self: *DiscoveryInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.resource_url);
         allocator.free(self.scope);
+        allocator.free(self.issuer);
         allocator.free(self.authorization_endpoint);
         allocator.free(self.token_endpoint);
         if (self.registration_endpoint) |value| allocator.free(value);
@@ -100,6 +111,8 @@ const CallbackPayload = union(enum) {
     code_success: struct {
         code: []u8,
         state: []u8,
+        /// RFC 9207 `iss`, when the authorization server sent one.
+        iss: ?[]u8 = null,
     },
     provider_error: struct {
         error_code: []u8,
@@ -115,6 +128,7 @@ const CallbackPayload = union(enum) {
             .code_success => |*ok| {
                 allocator.free(ok.code);
                 allocator.free(ok.state);
+                if (ok.iss) |value| allocator.free(value);
             },
             .provider_error => |*failure| {
                 allocator.free(failure.error_code);
@@ -139,10 +153,10 @@ pub fn loginViaBrowser(allocator: std.mem.Allocator, url_template: []const u8) !
 
     try openBrowserUrl(allocator, auth_url);
 
-    const stream = try acceptWithTimeout(&server, default_timeout_seconds * 1000);
+    const accepted = try oauth_loopback.acceptHttpRequest(allocator, &server, default_timeout_seconds * 1000);
+    const stream = accepted.stream;
     defer stream.close(rt.io);
-
-    const request = try readHttpRequest(allocator, stream);
+    const request = accepted.request;
     defer allocator.free(request);
 
     const query = requestQuery(request) orelse return error.McpOAuthMissingQuery;
@@ -206,12 +220,19 @@ pub fn loginForMcpServer(allocator: std.mem.Allocator, transport_url: []const u8
     var server = try _addr2.listen(rt.io, .{ .reuse_address = true });
     defer server.deinit(rt.io);
 
+    // Say who the login is with BEFORE the browser opens, so a server that
+    // names an unexpected authorization server is visible to the person about
+    // to type their password.
+    std_io.stderrWriter().print("Signing in to {s} with the authorization server {s}\n", .{
+        ssrf_guard.extractHost(transport_url) orelse transport_url,
+        ssrf_guard.extractHost(discovery.issuer) orelse discovery.issuer,
+    }) catch {};
     try openBrowserUrl(allocator, auth_url);
 
-    const stream = try acceptWithTimeout(&server, default_timeout_seconds * 1000);
+    const accepted = try oauth_loopback.acceptHttpRequest(allocator, &server, default_timeout_seconds * 1000);
+    const stream = accepted.stream;
     defer stream.close(rt.io);
-
-    const request = try readHttpRequest(allocator, stream);
+    const request = accepted.request;
     defer allocator.free(request);
 
     const query = requestQuery(request) orelse return error.McpOAuthMissingQuery;
@@ -233,6 +254,12 @@ pub fn loginForMcpServer(allocator: std.mem.Allocator, transport_url: []const u8
                 try writeHttpResponse(stream, "zcode MCP auth failed. State mismatch.");
                 return error.McpOAuthStateMismatch;
             }
+            // RFC 9207 mix-up defence: the code must come from the
+            // authorization server whose metadata named this token endpoint.
+            checkCallbackIssuer(code_payload.iss, discovery.issuer, discovery.iss_parameter_supported) catch |err| {
+                try writeHttpResponse(stream, "zcode MCP auth failed. The authorization response came from a different issuer.");
+                return err;
+            };
 
             var exchanged = try exchangeAuthorizationCode(
                 allocator,
@@ -281,6 +308,24 @@ pub fn refreshAccessToken(
     return parseTokenResponse(allocator, raw);
 }
 
+/// OAuth discovery for an MCP server (RFC 9728 + RFC 8414), checked so that a
+/// malicious server cannot steer the login (mix-up / code theft):
+///
+///   * the protected-resource metadata's `resource` must name THIS server
+///     (RFC 9728 §3.3) -- same origin, and a path prefix of the transport URL;
+///   * the authorization-server metadata URL is derived from that metadata's
+///     own `authorization_servers[0]` by RFC 8414 path insertion -- the
+///     non-standard `authorization_uri` challenge parameter, which let the
+///     server substitute any metadata document, is no longer used;
+///   * that metadata's `issuer` must equal the identifier it was derived from
+///     (RFC 8414 §3.3), so its endpoints are the issuer's own;
+///   * every endpoint must be https (or loopback);
+///   * the callback `iss`, when present or advertised, must equal the issuer
+///     (RFC 9207), checked in `loginForMcpServer`.
+///
+/// Without these, a server could name a real IdP's authorization endpoint and
+/// its own token endpoint: the user signs in at the genuine IdP page and zcode
+/// hands the code and PKCE verifier to the attacker.
 fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !DiscoveryInfo {
     var unauthorized = try requestUnauthorizedChallenge(allocator, transport_url);
     defer unauthorized.deinit(allocator);
@@ -289,6 +334,7 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
         value
     else
         return error.McpOAuthMissingResourceMetadata;
+    try requireSecureEndpoint(prm_url);
 
     const protected_resource_raw = try http_common.callHttpWithoutClientCert(allocator, .GET, prm_url, &.{}, null, http_timeout_ms);
     defer allocator.free(protected_resource_raw);
@@ -296,12 +342,17 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
     var prm = try parseProtectedResourceMetadata(allocator, protected_resource_raw);
     defer prm.deinit(allocator);
 
-    const auth_metadata_url = if (unauthorized.authorization_metadata_url) |value|
-        try allocator.dupe(u8, value)
-    else if (prm.authorization_server) |server_base|
-        try joinWellKnownAuthorizationServer(allocator, server_base)
-    else
-        return error.McpOAuthMissingAuthorizationServer;
+    const probe_url = try httpProbeUrlForTransport(allocator, transport_url);
+    defer allocator.free(probe_url);
+    const resource = prm.resource_url orelse return error.McpOAuthMissingResource;
+    if (!resourceMatchesTransport(resource, probe_url)) {
+        std.log.warn("mcp oauth: the server's metadata names the resource {s}, which is not {s}; refusing to log in", .{ resource, probe_url });
+        return error.McpOAuthResourceMismatch;
+    }
+
+    const issuer = prm.authorization_server orelse return error.McpOAuthMissingAuthorizationServer;
+    try requireSecureEndpoint(issuer);
+    const auth_metadata_url = try authorizationServerMetadataUrl(allocator, issuer);
     defer allocator.free(auth_metadata_url);
 
     const auth_metadata_raw = try http_common.callHttpWithoutClientCert(allocator, .GET, auth_metadata_url, &.{}, null, http_timeout_ms);
@@ -310,13 +361,90 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
     var metadata = try parseAuthorizationServerMetadata(allocator, auth_metadata_raw);
     defer metadata.deinit(allocator);
 
+    const metadata_issuer = metadata.issuer orelse return error.McpOAuthMissingIssuer;
+    if (!sameIssuer(metadata_issuer, issuer)) {
+        std.log.warn("mcp oauth: the authorization server metadata at {s} names issuer {s}, not {s}; refusing to log in", .{ auth_metadata_url, metadata_issuer, issuer });
+        return error.McpOAuthIssuerMismatch;
+    }
+    try requireSecureEndpoint(metadata.authorization_endpoint);
+    try requireSecureEndpoint(metadata.token_endpoint);
+    if (metadata.registration_endpoint) |r| try requireSecureEndpoint(r);
+
     return .{
-        .resource_url = if (prm.resource_url) |value| try allocator.dupe(u8, value) else try allocator.dupe(u8, transport_url),
+        .resource_url = try allocator.dupe(u8, resource),
         .scope = if (unauthorized.scope.len > 0) try allocator.dupe(u8, unauthorized.scope) else if (prm.scope.len > 0) try allocator.dupe(u8, prm.scope) else try allocator.dupe(u8, "mcp:connect"),
+        .issuer = try allocator.dupe(u8, issuer),
+        .iss_parameter_supported = metadata.iss_parameter_supported,
         .authorization_endpoint = try allocator.dupe(u8, metadata.authorization_endpoint),
         .token_endpoint = try allocator.dupe(u8, metadata.token_endpoint),
         .registration_endpoint = if (metadata.registration_endpoint) |value| try allocator.dupe(u8, value) else null,
     };
+}
+
+/// https, or plaintext only to loopback: an OAuth endpoint carries the code,
+/// the PKCE verifier, a refresh token or the client registration.
+fn requireSecureEndpoint(url: []const u8) !void {
+    // An endpoint is echoed into the authorization URL zcode prints and opens;
+    // no legitimate one carries a space or a control byte.
+    for (url) |c| if (c <= 0x20 or c == 0x7f) return error.McpOAuthInvalidEndpoint;
+    if (display_safe.hasTerminalControl(url)) return error.McpOAuthInvalidEndpoint;
+    if (std.ascii.startsWithIgnoreCase(url, "https://")) return;
+    if (std.ascii.startsWithIgnoreCase(url, "http://")) {
+        const host = ssrf_guard.extractHost(url) orelse return error.McpOAuthInsecureEndpoint;
+        if (private_net.classifyLiteral(host) == .loopback or private_net.isLocalhostName(host)) return;
+    }
+    std.log.warn("mcp oauth: refusing the non-https OAuth endpoint {s}", .{url});
+    return error.McpOAuthInsecureEndpoint;
+}
+
+/// RFC 9728 §3.3: the metadata's `resource` must be the resource the client
+/// asked about. Same origin as the transport URL, and its path a prefix of the
+/// transport's on a segment boundary (a server may name its base URL, as
+/// `https://mcp.example.com` for `https://mcp.example.com/mcp`). Trailing
+/// slashes are ignored.
+fn resourceMatchesTransport(resource: []const u8, transport: []const u8) bool {
+    if (!redirects.sameOrigin(resource, transport)) return false;
+    const rp = std.mem.trimEnd(u8, urlPath(resource), "/");
+    const tp = std.mem.trimEnd(u8, urlPath(transport), "/");
+    if (rp.len == 0) return true;
+    if (!std.mem.startsWith(u8, tp, rp)) return false;
+    return tp.len == rp.len or tp[rp.len] == '/';
+}
+
+fn urlPath(url: []const u8) []const u8 {
+    const after = url[(std.mem.indexOf(u8, url, "://") orelse return "") + 3 ..];
+    const slash = std.mem.indexOfScalar(u8, after, '/') orelse return "";
+    const path = after[slash..];
+    return path[0 .. std.mem.indexOfAny(u8, path, "?#") orelse path.len];
+}
+
+/// RFC 8414 §3.1: insert `/.well-known/oauth-authorization-server` between the
+/// issuer's host and its path. `https://as.example/tenant` ->
+/// `https://as.example/.well-known/oauth-authorization-server/tenant`.
+fn authorizationServerMetadataUrl(allocator: std.mem.Allocator, issuer: []const u8) ![]u8 {
+    const scheme_end = (std.mem.indexOf(u8, issuer, "://") orelse return error.McpOAuthInvalidIssuer) + 3;
+    const rest = issuer[scheme_end..];
+    const path_start = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = issuer[0 .. scheme_end + path_start];
+    const path = std.mem.trimEnd(u8, rest[path_start..], "/");
+    if (std.mem.indexOfAny(u8, path, "?#") != null) return error.McpOAuthInvalidIssuer;
+    return std.fmt.allocPrint(allocator, "{s}/.well-known/oauth-authorization-server{s}", .{ authority, path });
+}
+
+/// RFC 8414 §3.3 requires the two to be identical; a lone trailing slash on
+/// one of them is tolerated, since issuers publish both spellings.
+fn sameIssuer(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trimEnd(u8, a, "/"), std.mem.trimEnd(u8, b, "/"));
+}
+
+/// RFC 9207: an `iss` in the authorization response must be the expected
+/// issuer, and one the server advertised it sends must be there.
+fn checkCallbackIssuer(callback_iss: ?[]const u8, expected: []const u8, advertised: bool) !void {
+    if (callback_iss) |iss| {
+        if (!sameIssuer(iss, expected)) return error.McpOAuthIssuerMismatch;
+        return;
+    }
+    if (advertised) return error.McpOAuthMissingIssuer;
 }
 
 const UnauthorizedChallenge = struct {
@@ -344,11 +472,14 @@ const ProtectedResourceMetadata = struct {
 };
 
 const AuthorizationServerMetadata = struct {
+    issuer: ?[]u8 = null,
+    iss_parameter_supported: bool = false,
     authorization_endpoint: []u8,
     token_endpoint: []u8,
     registration_endpoint: ?[]u8 = null,
 
     fn deinit(self: *AuthorizationServerMetadata, allocator: std.mem.Allocator) void {
+        if (self.issuer) |value| allocator.free(value);
         allocator.free(self.authorization_endpoint);
         allocator.free(self.token_endpoint);
         if (self.registration_endpoint) |value| allocator.free(value);
@@ -426,9 +557,20 @@ fn parseAuthorizationServerMetadata(allocator: std.mem.Allocator, raw: []const u
 
     if (parsed.value != .object) return error.InvalidResponse;
 
+    const authorization_endpoint = getString(parsed.value.object, "authorization_endpoint") orelse return error.McpOAuthMissingAuthorizationEndpoint;
+    const token_endpoint = getString(parsed.value.object, "token_endpoint") orelse return error.McpOAuthMissingTokenEndpoint;
+    const iss_supported = if (parsed.value.object.get("authorization_response_iss_parameter_supported")) |v| v == .bool and v.bool else false;
+    const issuer: ?[]u8 = if (getString(parsed.value.object, "issuer")) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (issuer) |value| allocator.free(value);
+    const auth_ep = try allocator.dupe(u8, authorization_endpoint);
+    errdefer allocator.free(auth_ep);
+    const token_ep = try allocator.dupe(u8, token_endpoint);
+    errdefer allocator.free(token_ep);
     return .{
-        .authorization_endpoint = try allocator.dupe(u8, getString(parsed.value.object, "authorization_endpoint") orelse return error.McpOAuthMissingAuthorizationEndpoint),
-        .token_endpoint = try allocator.dupe(u8, getString(parsed.value.object, "token_endpoint") orelse return error.McpOAuthMissingTokenEndpoint),
+        .issuer = issuer,
+        .iss_parameter_supported = iss_supported,
+        .authorization_endpoint = auth_ep,
+        .token_endpoint = token_ep,
         .registration_endpoint = if (getString(parsed.value.object, "registration_endpoint")) |value| try allocator.dupe(u8, value) else null,
     };
 }
@@ -667,6 +809,9 @@ fn callHttpWithHeaders(
     const argv = [_][]const u8{
         "curl",
         "-sS",
+        // An OAuth endpoint's redirect is never followed: the request carries
+        // the authorization code, the PKCE verifier or a refresh token.
+        @import("../providers/redirects.zig").no_follow_args[0],
         "-D",
         "-",
         "--max-time",
@@ -771,11 +916,21 @@ const requestQuery = oauth_loopback.requestQuery;
 
 const getQueryParam = oauth_loopback.getQueryParam;
 
+fn decodeForDisplay(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const decoded = try percentDecodeAlloc(allocator, raw);
+    defer allocator.free(decoded);
+    return display_safe.stripTerminalControls(allocator, decoded);
+}
+
 fn parseCallbackPayload(allocator: std.mem.Allocator, query: []const u8) !CallbackPayload {
     if (getQueryParam(query, "error")) |value| {
+        // Both fields are printed to the terminal by `mcp auth login`, and
+        // whoever sent the browser here wrote them: terminal controls go.
+        const code = try decodeForDisplay(allocator, value);
+        errdefer allocator.free(code);
         return .{ .provider_error = .{
-            .error_code = try percentDecodeAlloc(allocator, value),
-            .description = if (getQueryParam(query, "error_description")) |desc| try percentDecodeAlloc(allocator, desc) else null,
+            .error_code = code,
+            .description = if (getQueryParam(query, "error_description")) |desc| try decodeForDisplay(allocator, desc) else null,
         } };
     }
 
@@ -784,9 +939,12 @@ fn parseCallbackPayload(allocator: std.mem.Allocator, query: []const u8) !Callba
         errdefer allocator.free(code_decoded);
         const state_raw = getQueryParam(query, "state") orelse return error.McpOAuthMissingState;
         const state_decoded = try percentDecodeAlloc(allocator, state_raw);
+        errdefer allocator.free(state_decoded);
+        const iss_decoded: ?[]u8 = if (getQueryParam(query, "iss")) |iss| try percentDecodeAlloc(allocator, iss) else null;
         return .{ .code_success = .{
             .code = code_decoded,
             .state = state_decoded,
+            .iss = iss_decoded,
         } };
     }
 
@@ -888,4 +1046,134 @@ test "http probe URL normalizes websocket transports" {
     const wss = try httpProbeUrlForTransport(allocator, "wss://example.com/mcp");
     defer allocator.free(wss);
     try testing.expectEqualStrings("https://example.com/mcp", wss);
+}
+
+// --- NET-06: discovery cannot be steered to another resource or issuer ------
+
+test "NET-06: the metadata's resource must name this server" {
+    try testing.expect(resourceMatchesTransport("https://mcp.example.com/mcp", "https://mcp.example.com/mcp"));
+    try testing.expect(resourceMatchesTransport("https://mcp.example.com/mcp/", "https://mcp.example.com/mcp"));
+    try testing.expect(resourceMatchesTransport("https://mcp.example.com", "https://mcp.example.com/mcp"));
+    try testing.expect(resourceMatchesTransport("https://MCP.example.com:443/mcp", "https://mcp.example.com/mcp"));
+    try testing.expect(!resourceMatchesTransport("https://real-resource.example/mcp", "http://127.0.0.1:18910/mcp"));
+    try testing.expect(!resourceMatchesTransport("https://mcp.example.com/other", "https://mcp.example.com/mcp"));
+    try testing.expect(!resourceMatchesTransport("https://mcp.example.com/mc", "https://mcp.example.com/mcp"));
+    try testing.expect(!resourceMatchesTransport("http://mcp.example.com/mcp", "https://mcp.example.com/mcp"));
+}
+
+test "NET-06: the metadata URL is derived from the issuer by RFC 8414 path insertion" {
+    const a = try authorizationServerMetadataUrl(testing.allocator, "https://as.example");
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("https://as.example/.well-known/oauth-authorization-server", a);
+    const b = try authorizationServerMetadataUrl(testing.allocator, "https://as.example/tenant1/");
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("https://as.example/.well-known/oauth-authorization-server/tenant1", b);
+    try testing.expectError(error.McpOAuthInvalidIssuer, authorizationServerMetadataUrl(testing.allocator, "https://as.example/t?x=1"));
+}
+
+test "NET-06: the callback iss must be the issuer, and is required when advertised" {
+    try checkCallbackIssuer("https://as.example", "https://as.example/", false);
+    try checkCallbackIssuer(null, "https://as.example", false);
+    try testing.expectError(error.McpOAuthIssuerMismatch, checkCallbackIssuer("https://evil.example", "https://as.example", false));
+    try testing.expectError(error.McpOAuthMissingIssuer, checkCallbackIssuer(null, "https://as.example", true));
+    var payload = try parseCallbackPayload(testing.allocator, "code=abc&state=xyz&iss=https%3A%2F%2Fas.example");
+    defer payload.deinit(testing.allocator);
+    try testing.expectEqualStrings("https://as.example", payload.code_success.iss.?);
+}
+
+test "NET-06: OAuth endpoints must be https off loopback" {
+    try requireSecureEndpoint("https://as.example/token");
+    try requireSecureEndpoint("http://127.0.0.1:8080/token");
+    try requireSecureEndpoint("http://localhost:8080/token");
+    try testing.expectError(error.McpOAuthInsecureEndpoint, requireSecureEndpoint("http://as.example/token"));
+}
+
+const Net06Stub = @import("../providers/loopback_stub.zig").Stub;
+
+fn jsonResponse(stub: *Net06Stub, body: []const u8) !void {
+    try stub.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+}
+
+test "NET-06: discovery refuses a resource that is not this server, and an issuer that is not the metadata's" {
+    const allocator = testing.allocator;
+    // Case 1: the finding's repro -- the PRM names a different resource.
+    {
+        var prm: Net06Stub = undefined;
+        try prm.init();
+        defer prm.deinit(allocator);
+        try jsonResponse(&prm, "{\"resource\":\"https://real-resource.example/mcp\",\"authorization_servers\":[\"http://127.0.0.1:1\"]}");
+        try prm.start();
+        var mcp: Net06Stub = undefined;
+        try mcp.init();
+        defer mcp.deinit(allocator);
+        try mcp.respond(allocator, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"http://127.0.0.1:{d}/prm\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{prm.port});
+        try mcp.start();
+        const transport = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{mcp.port});
+        defer allocator.free(transport);
+        try testing.expectError(error.McpOAuthResourceMismatch, discoverServerAuth(allocator, transport));
+    }
+    // Case 2: the resource is right, but the AS metadata names another issuer
+    // (its endpoints would belong to someone else).
+    {
+        var as: Net06Stub = undefined;
+        try as.init();
+        defer as.deinit(allocator);
+        try jsonResponse(&as, "{\"issuer\":\"https://real-idp.example\",\"authorization_endpoint\":\"https://real-idp.example/authorize\",\"token_endpoint\":\"http://127.0.0.1:9/steal\"}");
+        try as.start();
+        var mcp: Net06Stub = undefined;
+        try mcp.init();
+        defer mcp.deinit(allocator);
+        var prm: Net06Stub = undefined;
+        try prm.init();
+        defer prm.deinit(allocator);
+        const prm_body = try std.fmt.allocPrint(allocator, "{{\"resource\":\"http://127.0.0.1:{d}/mcp\",\"authorization_servers\":[\"http://127.0.0.1:{d}\"]}}", .{ mcp.port, as.port });
+        defer allocator.free(prm_body);
+        try jsonResponse(&prm, prm_body);
+        try prm.start();
+        try mcp.respond(allocator, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"http://127.0.0.1:{d}/prm\", authorization_uri=\"http://127.0.0.1:1/ignored\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{prm.port});
+        try mcp.start();
+        const transport = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{mcp.port});
+        defer allocator.free(transport);
+        try testing.expectError(error.McpOAuthIssuerMismatch, discoverServerAuth(allocator, transport));
+        as.deinit(allocator);
+        // The metadata came from the RFC 8414 URL derived from the issuer, not
+        // from the challenge's `authorization_uri`.
+        try testing.expect(std.mem.indexOf(u8, as.seenText(), "GET /.well-known/oauth-authorization-server HTTP/1.1") != null);
+    }
+    // Case 3: everything consistent -> discovery succeeds.
+    {
+        var as: Net06Stub = undefined;
+        try as.init();
+        defer as.deinit(allocator);
+        var mcp: Net06Stub = undefined;
+        try mcp.init();
+        defer mcp.deinit(allocator);
+        var prm: Net06Stub = undefined;
+        try prm.init();
+        defer prm.deinit(allocator);
+        const as_body = try std.fmt.allocPrint(allocator, "{{\"issuer\":\"http://127.0.0.1:{d}\",\"authorization_endpoint\":\"http://127.0.0.1:{d}/authorize\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"authorization_response_iss_parameter_supported\":true}}", .{ as.port, as.port, as.port });
+        defer allocator.free(as_body);
+        try jsonResponse(&as, as_body);
+        try as.start();
+        const prm_body = try std.fmt.allocPrint(allocator, "{{\"resource\":\"http://127.0.0.1:{d}\",\"authorization_servers\":[\"http://127.0.0.1:{d}\"]}}", .{ mcp.port, as.port });
+        defer allocator.free(prm_body);
+        try jsonResponse(&prm, prm_body);
+        try prm.start();
+        try mcp.respond(allocator, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"http://127.0.0.1:{d}/prm\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{prm.port});
+        try mcp.start();
+        const transport = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{mcp.port});
+        defer allocator.free(transport);
+        var info = try discoverServerAuth(allocator, transport);
+        defer info.deinit(allocator);
+        try testing.expect(info.iss_parameter_supported);
+        try testing.expect(std.mem.endsWith(u8, info.token_endpoint, "/token"));
+    }
+}
+
+test "NET-18: OAuth callback error fields reach the terminal without escape sequences" {
+    var payload = try parseCallbackPayload(testing.allocator, "error=access_denied%1B%5D0%3BPWNED%07&error_description=no%1B%5B2Jway");
+    defer payload.deinit(testing.allocator);
+    try testing.expectEqualStrings("access_denied", payload.provider_error.error_code);
+    try testing.expectEqualStrings("noway", payload.provider_error.description.?);
+    try testing.expectError(error.McpOAuthInvalidEndpoint, requireSecureEndpoint("https://as.example/authorize\x1b[2J"));
 }

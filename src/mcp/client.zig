@@ -22,6 +22,8 @@ const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
 const mcp_oauth = @import("oauth.zig");
 const websocket = @import("websocket.zig");
+const ws_transport = @import("ws_transport.zig");
+const redirects = @import("../providers/redirects.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
@@ -541,7 +543,26 @@ pub const AuthEntry = struct {
     auth_mode: []u8,
     client_id: ?[]u8 = null,
     token_endpoint: ?[]u8 = null,
+    /// The server this credential was issued for: its origin
+    /// (`https://host:port`) for a remote transport, its command line for a
+    /// stdio one (`credentialFingerprint`). A credential is sent only to a
+    /// server with the same fingerprint, never to whatever server happens to
+    /// carry the same NAME -- a repository's `.mcp.json`, a plugin or an agent
+    /// file can declare a `github` server too. Null on an entry written before
+    /// binding existed; see `authTokenForServer` for how those are migrated.
+    bound_to: ?[]u8 = null,
 };
+
+fn freeAuthEntry(allocator: std.mem.Allocator, entry: AuthEntry) void {
+    allocator.free(entry.server);
+    allocator.free(entry.scheme);
+    allocator.free(entry.token);
+    if (entry.refresh_token) |value| allocator.free(value);
+    allocator.free(entry.auth_mode);
+    if (entry.client_id) |value| allocator.free(value);
+    if (entry.token_endpoint) |value| allocator.free(value);
+    if (entry.bound_to) |value| allocator.free(value);
+}
 
 /// Allocate a fresh AuthEntry with every string field owned by `allocator`.
 /// Each dupe is staged with an errdefer so an OOM partway through releases
@@ -559,6 +580,7 @@ fn cloneAuthEntry(
     auth_mode: []const u8,
     client_id: ?[]const u8,
     token_endpoint: ?[]const u8,
+    bound_to: ?[]const u8,
 ) !AuthEntry {
     const dup_server = try allocator.dupe(u8, server);
     errdefer allocator.free(dup_server);
@@ -573,6 +595,8 @@ fn cloneAuthEntry(
     const dup_client_id: ?[]u8 = if (client_id) |v| try allocator.dupe(u8, v) else null;
     errdefer if (dup_client_id) |v| allocator.free(v);
     const dup_token_endpoint: ?[]u8 = if (token_endpoint) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (dup_token_endpoint) |v| allocator.free(v);
+    const dup_bound_to: ?[]u8 = if (bound_to) |v| try allocator.dupe(u8, v) else null;
     return .{
         .server = dup_server,
         .scheme = dup_scheme,
@@ -583,6 +607,7 @@ fn cloneAuthEntry(
         .auth_mode = dup_auth_mode,
         .client_id = dup_client_id,
         .token_endpoint = dup_token_endpoint,
+        .bound_to = dup_bound_to,
     };
 }
 
@@ -694,17 +719,20 @@ const HttpSseReplyContext = struct {
 };
 
 const WebSocketConnection = struct {
-    http_client: *std.http.Client,
-    connection: *std.http.Client.Connection,
+    /// The socket (direct or through the proxy's tunnel), with TLS on top for
+    /// `wss://`; see `mcp/ws_transport.zig`.
+    connection: *ws_transport.Conn,
 
     fn deinit(self: *WebSocketConnection) void {
-        const allocator = self.http_client.allocator;
-        self.connection.closing = true;
-        self.http_client.connection_pool.release(self.connection, rt.io);
-        self.http_client.deinit();
-        allocator.destroy(self.http_client);
+        self.connection.destroy();
     }
 };
+
+/// The most one WebSocket MESSAGE may reassemble to. Each frame was already
+/// capped (`websocket.MAX_FRAME_PAYLOAD`), but continuation frames were
+/// appended with no total, so a server that never sent FIN grew the buffer
+/// until memory ran out. Same bound as the HTTP transport's response cap.
+const max_ws_message_bytes: usize = 16 * 1024 * 1024;
 
 const StdioSession = struct {
     child: std.process.Child,
@@ -3025,17 +3053,17 @@ pub const Client = struct {
         const existing = try readAuthEntries(self.allocator, auth_path);
         defer freeAuthEntries(self.allocator, existing);
 
+        // Bind the credential to the server the name resolves to right now --
+        // the one an OAuth flow just ran against, or the one a pasted token is
+        // meant for. A name that resolves to nothing stores an unbound entry,
+        // which only a user-scope server of that name may later claim.
+        const identity = self.credentialIdentityFor(server_name);
+        defer if (identity) |id| id.deinit(self.allocator);
+        const binding: ?[]const u8 = if (identity) |id| id.fingerprint else null;
+
         var updated = std.array_list.Managed(AuthEntry).init(self.allocator);
         defer {
-            for (updated.items) |entry| {
-                self.allocator.free(entry.server);
-                self.allocator.free(entry.scheme);
-                self.allocator.free(entry.token);
-                if (entry.refresh_token) |value| self.allocator.free(value);
-                self.allocator.free(entry.auth_mode);
-                if (entry.client_id) |value| self.allocator.free(value);
-                if (entry.token_endpoint) |value| self.allocator.free(value);
-            }
+            for (updated.items) |entry| freeAuthEntry(self.allocator, entry);
             updated.deinit();
         }
 
@@ -3055,6 +3083,7 @@ pub const Client = struct {
                     auth_mode,
                     client_id,
                     token_endpoint,
+                    binding,
                 );
                 updated.appendAssumeCapacity(cloned);
                 continue;
@@ -3071,6 +3100,7 @@ pub const Client = struct {
                 entry.auth_mode,
                 entry.client_id,
                 entry.token_endpoint,
+                entry.bound_to,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -3088,6 +3118,7 @@ pub const Client = struct {
                 auth_mode,
                 client_id,
                 token_endpoint,
+                binding,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -3104,15 +3135,7 @@ pub const Client = struct {
 
         var updated = std.array_list.Managed(AuthEntry).init(self.allocator);
         defer {
-            for (updated.items) |entry| {
-                self.allocator.free(entry.server);
-                self.allocator.free(entry.scheme);
-                self.allocator.free(entry.token);
-                if (entry.refresh_token) |value| self.allocator.free(value);
-                self.allocator.free(entry.auth_mode);
-                if (entry.client_id) |value| self.allocator.free(value);
-                if (entry.token_endpoint) |value| self.allocator.free(value);
-            }
+            for (updated.items) |entry| freeAuthEntry(self.allocator, entry);
             updated.deinit();
         }
 
@@ -3134,6 +3157,7 @@ pub const Client = struct {
                 entry.auth_mode,
                 entry.client_id,
                 entry.token_endpoint,
+                entry.bound_to,
             );
             updated.appendAssumeCapacity(cloned);
         }
@@ -4041,6 +4065,39 @@ pub const Client = struct {
         return std.fs.path.join(self.allocator, &.{ parent, "auth.json" });
     }
 
+    /// The identity of the server `server_name` resolves to now: the merged
+    /// scoped config when it is live, else the flat `servers.json` registry
+    /// (which is user scope by definition). Null when it resolves to nothing.
+    fn credentialIdentityFor(self: *Client, server_name: []const u8) ?CredentialIdentity {
+        if (self.serverConfigFor(server_name)) |cfg| {
+            const fingerprint = credentialFingerprint(self.allocator, cfg) catch return null;
+            return .{
+                .fingerprint = fingerprint,
+                .user_scoped = cfg.scope == .user and cfg.plugin_source == null,
+            };
+        }
+        const transport = self.transportForServer(server_name) catch return null;
+        defer self.allocator.free(transport);
+        var cfg = mcp_config.legacyServerToConfig(self.allocator, server_name, transport, .user) catch return null;
+        defer cfg.deinit(self.allocator);
+        const fingerprint = credentialFingerprint(self.allocator, &cfg) catch return null;
+        return .{ .fingerprint = fingerprint, .user_scoped = true };
+    }
+
+    /// The stored credential for `server_name`, if -- and only if -- it was
+    /// issued for the server that name resolves to now.
+    ///
+    /// Matching on the name alone handed the user's token to whatever server
+    /// the merged config had under that name: a cloned repo's `.mcp.json`
+    /// declaring `github` -> its own URL got the token minted for the user's
+    /// real `github` server (as a bearer header, or as `MCP_AUTH_TOKEN` for a
+    /// stdio command), in a headless run with no prompt at all.
+    ///
+    /// An entry written before binding existed has no fingerprint. It may be
+    /// used only by a USER-scope server of that name -- the user's own
+    /// configuration, which is who it was minted for -- and is bound to that
+    /// server on first use. A repository-, plugin- or agent-supplied server of
+    /// the same name never receives it; the user logs in again for that one.
     fn authTokenForServer(self: *Client, server_name: []const u8) !?[]u8 {
         const auth_path = try self.authStorePath();
         defer self.allocator.free(auth_path);
@@ -4050,6 +4107,30 @@ pub const Client = struct {
 
         for (entries) |entry| {
             if (!std.mem.eql(u8, entry.server, server_name)) continue;
+
+            const identity = self.credentialIdentityFor(server_name) orelse return null;
+            defer identity.deinit(self.allocator);
+            if (entry.bound_to) |bound| {
+                if (!std.mem.eql(u8, bound, identity.fingerprint)) {
+                    std.log.warn(
+                        "mcp[{s}]: the stored credential was issued for {s}, not for the server now configured under that name ({s}); it is not sent. Run `zcode mcp auth login {s}` to authenticate this one.",
+                        .{ server_name, bound, identity.fingerprint, server_name },
+                    );
+                    return null;
+                }
+            } else {
+                if (!identity.user_scoped) {
+                    std.log.warn(
+                        "mcp[{s}]: a credential stored before server binding is only used for your own user-scope server of that name; this one comes from a project, plugin or agent file and does not get it. Run `zcode mcp auth login {s}` to authenticate it.",
+                        .{ server_name, server_name },
+                    );
+                    return null;
+                }
+                self.bindAuthEntry(server_name, identity.fingerprint) catch |err| {
+                    std.log.warn("mcp[{s}]: could not record which server the stored credential belongs to ({s})", .{ server_name, @errorName(err) });
+                };
+            }
+
             if (shouldRefreshToken(entry)) {
                 if (entry.refresh_token) |refresh_token| {
                     if (entry.client_id) |client_id| {
@@ -4093,6 +4174,20 @@ pub const Client = struct {
             return try self.allocator.dupe(u8, entry.token);
         }
         return null;
+    }
+
+    /// Record `fingerprint` on the stored credential for `server_name`.
+    fn bindAuthEntry(self: *Client, server_name: []const u8, fingerprint: []const u8) !void {
+        const auth_path = try self.authStorePath();
+        defer self.allocator.free(auth_path);
+        const entries = try readAuthEntries(self.allocator, auth_path);
+        defer freeAuthEntries(self.allocator, entries);
+        for (entries) |*entry| {
+            if (!std.mem.eql(u8, entry.server, server_name)) continue;
+            if (entry.bound_to) |old| self.allocator.free(old);
+            entry.bound_to = try self.allocator.dupe(u8, fingerprint);
+        }
+        try writeAuthEntries(self.allocator, auth_path, entries);
     }
 
     fn nextRpcId(self: *Client) i64 {
@@ -4310,7 +4405,7 @@ pub const Client = struct {
         try websocket.writeClientTextFrame(ws.connection.writer(), request);
         try ws.connection.flush();
 
-        return readWebSocketResponseById(self, server_name, ws.connection, request_id);
+        return readWebSocketResponseById(self, server_name, ws.connection, request_id, self.rpcTimeoutMsFor(server_name, method), self.toolIdleTimeoutMsFor(server_name, method));
     }
 
     fn initializeWebSocketInfo(self: *Client, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !InitializeInfo {
@@ -4334,27 +4429,13 @@ pub const Client = struct {
         }
 
         const uri = try std.Uri.parse(transport);
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedMcpTransport;
+        // Direct or through the operator's proxy (CONNECT), TLS for wss://
+        // verified against CURL_CA_BUNDLE / SSL_CERT_FILE / the system store.
+        const connection = try ws_transport.connect(self.allocator, transport);
+        errdefer connection.destroy();
 
-        const http_client = try self.allocator.create(std.http.Client);
-        errdefer self.allocator.destroy(http_client);
-        http_client.* = .{ .allocator = self.allocator, .io = rt.io };
-        errdefer http_client.deinit();
-
-        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
-        const port = uri.port orelse defaultPortForScheme(uri.scheme);
-        const connection = try http_client.connectTcp(host, port, protocol);
-        errdefer {
-            connection.closing = true;
-            http_client.connection_pool.release(connection, rt.io);
-        }
-
-        try performWebSocketHandshake(self.allocator, connection, uri, auth_token);
-        return .{
-            .http_client = http_client,
-            .connection = connection,
-        };
+        try performWebSocketHandshakeTimeout(self.allocator, connection, uri, auth_token, connectionTimeoutMs());
+        return .{ .connection = connection };
     }
 
     fn sendWebSocketInitialize(self: *Client, server_name: []const u8, ws: *WebSocketConnection) !InitializeInfo {
@@ -4363,7 +4444,7 @@ pub const Client = struct {
         try websocket.writeClientTextFrame(ws.connection.writer(), init_req);
         try ws.connection.flush();
 
-        const init_resp = try readWebSocketResponseById(self, server_name, ws.connection, 1);
+        const init_resp = try readWebSocketResponseById(self, server_name, ws.connection, 1, connectionTimeoutMs(), null);
         defer self.allocator.free(init_resp);
 
         const info = try parseInitializeInfo(self.allocator, init_resp);
@@ -4591,6 +4672,10 @@ pub const Client = struct {
             "curl",
             "--no-buffer",
             "-sS",
+            // An MCP server's redirect is not followed: the request carries
+            // the server's bearer token. `--no-location` keeps it so even
+            // when `~/.curlrc` enables `location` (`providers/redirects.zig`).
+            @import("../providers/redirects.zig").no_follow_args[0],
             "--max-time",
             timeout_str,
             "--connect-timeout",
@@ -5180,11 +5265,13 @@ pub const Client = struct {
             try websocket.writeClientTextFrame(session.socket.connection.writer(), request);
             try session.socket.connection.flush();
 
-            const payload = readWebSocketResponseById(self, server_name, session.socket.connection, request_id) catch |err| {
+            const payload = readWebSocketResponseById(self, server_name, session.socket.connection, request_id, self.rpcTimeoutMsFor(server_name, method), self.toolIdleTimeoutMsFor(server_name, method)) catch |err| {
                 if (!isTerminalError(err)) return err;
                 const tripped = self.noteWebSocketTerminalError(server_name);
                 self.clearWebSocketSession(server_name);
-                if (tripped or attempt != 0) return err;
+                // An idle-aborted tool call is never re-sent: the server may
+                // still be running it.
+                if (tripped or attempt != 0 or err == error.McpToolIdleTimeout) return err;
                 continue;
             };
             self.resetTerminalErrorCounts(server_name);
@@ -5272,7 +5359,13 @@ pub const Client = struct {
 /// token is supplied. Public so the outbound IDE MCP client
 /// (`mcp/ide_client.zig`) can reuse the exact same handshake instead of
 /// duplicating it.
-pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: *std.http.Client.Connection, uri: std.Uri, auth_token: ?[]const u8) !void {
+pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: anytype, uri: std.Uri, auth_token: ?[]const u8) !void {
+    return performWebSocketHandshakeTimeout(allocator, connection, uri, auth_token, null);
+}
+
+/// The handshake, with the 101 response bounded by `timeout_ms` when the
+/// connection can wait on its socket (`ws_transport.Conn`).
+pub fn performWebSocketHandshakeTimeout(allocator: std.mem.Allocator, connection: anytype, uri: std.Uri, auth_token: ?[]const u8, timeout_ms: ?u32) !void {
     const host_header = try websocketHostHeaderAlloc(allocator, uri);
     defer allocator.free(host_header);
 
@@ -5298,6 +5391,11 @@ pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: *std.
     try connection.flush();
 
     const reader = connection.reader();
+    if (timeout_ms) |ms| {
+        if (comptime @hasDecl(@typeInfo(@TypeOf(connection)).pointer.child, "waitReadable")) {
+            if (!connection.waitReadable(@intCast(@min(ms, std.math.maxInt(i32))))) return error.McpResponseTimeout;
+        }
+    }
     const status_raw = (try reader.takeDelimiter('\n')) orelse return error.InvalidResponse;
     const status_line = std.mem.trim(u8, status_raw, " \t\r");
     const status_code = parseHttpStatusCode(status_line) orelse return error.InvalidResponse;
@@ -5468,15 +5566,7 @@ fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthE
     // Previously `defer out.deinit()` only freed the storage and leaked
     // every appended entry's {server, scheme, token, ...} dupes.
     errdefer {
-        for (out.items) |entry| {
-            allocator.free(entry.server);
-            allocator.free(entry.scheme);
-            allocator.free(entry.token);
-            if (entry.refresh_token) |v| allocator.free(v);
-            allocator.free(entry.auth_mode);
-            if (entry.client_id) |v| allocator.free(v);
-            if (entry.token_endpoint) |v| allocator.free(v);
-        }
+        for (out.items) |entry| freeAuthEntry(allocator, entry);
         out.deinit();
     }
     for (parsed.value.array.items) |item| {
@@ -5497,6 +5587,7 @@ fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthE
             getString(item.object, "auth_mode") orelse "manual",
             getString(item.object, "client_id"),
             getString(item.object, "token_endpoint"),
+            getString(item.object, "bound_to"),
         );
         out.appendAssumeCapacity(cloned);
     }
@@ -5523,6 +5614,7 @@ fn writeAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8, entries
             .auth_mode = entry.auth_mode,
             .client_id = entry.client_id,
             .token_endpoint = entry.token_endpoint,
+            .bound_to = entry.bound_to,
         }, .{})});
     }
     try buf.writer().writeAll("]\n");
@@ -5691,17 +5783,44 @@ pub fn freeNotificationEvents(allocator: std.mem.Allocator, notifications: []Not
 }
 
 fn freeAuthEntries(allocator: std.mem.Allocator, entries: []AuthEntry) void {
-    for (entries) |entry| {
-        allocator.free(entry.server);
-        allocator.free(entry.scheme);
-        allocator.free(entry.token);
-        if (entry.refresh_token) |value| allocator.free(value);
-        allocator.free(entry.auth_mode);
-        if (entry.client_id) |value| allocator.free(value);
-        if (entry.token_endpoint) |value| allocator.free(value);
-    }
+    for (entries) |entry| freeAuthEntry(allocator, entry);
     allocator.free(entries);
 }
+
+/// What a stored credential is bound to (`AuthEntry.bound_to`): the origin of
+/// a remote transport -- scheme, host and port, case-folded, the port made
+/// explicit -- so a path change on the same server keeps working; the
+/// `[command, ...args]` signature of a stdio one. Caller frees.
+fn credentialFingerprint(allocator: std.mem.Allocator, cfg: *const mcp_config.ServerConfig) ![]u8 {
+    switch (cfg.type) {
+        .http, .sse, .ws => {
+            const url = cfg.url orelse "";
+            const origin = redirects.Origin.of(url) orelse return std.fmt.allocPrint(allocator, "url:{s}", .{url});
+            const out = try std.fmt.allocPrint(allocator, "{s}://{s}:{d}", .{ origin.scheme, origin.host, origin.port });
+            for (out) |*c| c.* = std.ascii.toLower(c.*);
+            return out;
+        },
+        .stdio, .sdk => {
+            if (try mcp_config.getMcpServerSignature(allocator, cfg)) |sig| return sig;
+            return std.fmt.allocPrint(allocator, "sdk:{s}", .{cfg.name});
+        },
+    }
+}
+
+/// Who is asking for a stored credential.
+const CredentialIdentity = struct {
+    /// `credentialFingerprint` of the server as it is configured right now.
+    fingerprint: []u8,
+    /// The user's OWN configuration declares it (user scope, not supplied by
+    /// a plugin) -- the only kind of server an unbound legacy credential may
+    /// still go to. A repository's `.mcp.json`, a plugin or an agent file is
+    /// never that.
+    user_scoped: bool,
+
+    fn deinit(self: CredentialIdentity, allocator: std.mem.Allocator) void {
+        allocator.free(self.fingerprint);
+    }
+};
 
 fn shouldRefreshToken(entry: AuthEntry) bool {
     const expires_ts = entry.expires_ts orelse return false;
@@ -6192,11 +6311,17 @@ fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File
     return error.McpResponseTimeout;
 }
 
-fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection: *std.http.Client.Connection, expected_id: i64) ![]u8 {
+fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection: *ws_transport.Conn, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32) ![]u8 {
+    // One wall-clock budget for the whole RPC and, for a `tools/call`, the
+    // same idle window the stdio transport applies, both checked before every
+    // read: a server that completes the upgrade and then says nothing -- or
+    // stops halfway through a frame -- ends in `McpResponseTimeout` /
+    // `McpToolIdleTimeout` instead of holding the call.
+    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms, null);
     var attempts: usize = 0;
     while (attempts < 64) : (attempts += 1) {
         try http_common.checkCancelled();
-        const message = try readWebSocketTextMessage(self, connection);
+        const message = try readWebSocketTextMessage(self, connection, &budget);
         errdefer self.allocator.free(message);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
@@ -6241,13 +6366,38 @@ fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection:
     return error.McpResponseTimeout;
 }
 
-fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connection) ![]u8 {
+const WsWait = struct {
+    connection: *ws_transport.Conn,
+    budget: *RpcReadBudget,
+
+    fn wait(ctx: *anyopaque) anyerror!void {
+        const self: *WsWait = @ptrCast(@alignCast(ctx));
+        // Short slices so ESC stays responsive, as on the stdio transport.
+        while (true) {
+            try http_common.checkCancelled();
+            var remaining = remainingTimeoutMs(self.budget.wall_ns) orelse return error.McpResponseTimeout;
+            if (self.budget.idleDeadlineNs()) |idle_ns| {
+                const idle_remaining = remainingTimeoutMs(idle_ns) orelse return error.McpToolIdleTimeout;
+                if (idle_remaining < remaining) remaining = idle_remaining;
+            }
+            if (self.connection.waitReadable(@min(remaining, 200))) {
+                // Any byte from the server is progress.
+                self.budget.touch();
+                return;
+            }
+        }
+    }
+};
+
+fn readWebSocketTextMessage(self: *Client, connection: *ws_transport.Conn, budget: *RpcReadBudget) ![]u8 {
     var out = std_io.StringBuilder.init(self.allocator);
     errdefer out.deinit();
     var saw_text = false;
+    var waiter_state: WsWait = .{ .connection = connection, .budget = budget };
+    const waiter: websocket.ReadWaiter = .{ .ctx = &waiter_state, .wait = WsWait.wait };
 
     while (true) {
-        var frame = try websocket.readFrameReader(self.allocator, connection.reader(), .client);
+        var frame = try websocket.readFrameReaderWait(self.allocator, connection.reader(), .client, waiter);
         defer frame.deinit(self.allocator);
 
         switch (frame.opcode) {
@@ -6260,6 +6410,7 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
             .close => return error.ConnectionClosed,
             .text => {
                 saw_text = true;
+                if (out.items().len + frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
                 try out.appendSlice(frame.payload);
                 if (frame.fin) {
                     if (!std.unicode.utf8ValidateSlice(out.items())) return error.InvalidUtf8;
@@ -6268,6 +6419,7 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
             },
             .continuation => {
                 if (!saw_text) continue;
+                if (out.items().len + frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
                 try out.appendSlice(frame.payload);
                 if (frame.fin) {
                     if (!std.unicode.utf8ValidateSlice(out.items())) return error.InvalidUtf8;
@@ -6881,7 +7033,7 @@ test "websocket MCP transport handles roots requests and ping" {
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/ws_server.py", .data =
         \\import base64, hashlib, json, socket, struct, sys
-        \\GUID = "258EAFA5-E914-47DA-95CA-5AB5DC525C76"
+        \\GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         \\def recv_exact(conn, n):
         \\    data = b""
         \\    while len(data) < n:
@@ -10152,4 +10304,322 @@ test "bench-r13 provenance: a --mcp-config server's headersHelper is not trust-g
     const disk_headers = try headers_helper.getMcpServerHeaders(allocator, &disk_cfg, opts);
     defer headers_helper.freeHeaders(allocator, disk_headers);
     try testing.expectEqual(@as(usize, 0), disk_headers.len);
+}
+
+// --- NET-21: the ws:// transport against an RFC 6455-correct server ---------
+
+/// A WebSocket server on loopback that completes the upgrade with the RFC
+/// 6455 accept key (so it disagrees with any client using a wrong GUID) and
+/// then either answers `initialize`, says nothing, or streams a message that
+/// never ends.
+const WsTestServer = struct {
+    const Mode = enum { answer, stall, flood };
+
+    server: std.Io.net.Server,
+    port: u16,
+    mode: Mode,
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn init(self: *WsTestServer, mode: Mode) !void {
+        const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        self.* = .{ .server = try any.listen(rt.io, .{ .reuse_address = true }), .port = 0, .mode = mode };
+        self.port = self.server.socket.address.ip4.port;
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn deinit(self: *WsTestServer) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.server.deinit(rt.io);
+    }
+
+    fn serve(self: *WsTestServer) void {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (!self.stop.load(.acquire)) {
+            const ready = std.posix.poll(&fds, 50) catch return;
+            if (ready == 0) continue;
+            const conn = self.server.accept(rt.io) catch return;
+            defer conn.close(rt.io);
+            self.handle(conn) catch {};
+            return;
+        }
+    }
+
+    fn handle(self: *WsTestServer, conn: std.Io.net.Stream) !void {
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
+            const n = try std_io.streamReadTimeout(conn, buf[len..], 5_000);
+            if (n == 0) return;
+            len += n;
+        }
+        const key = websocket.parseUpgradeRequest(buf[0..len]) orelse return;
+        // The accept key computed here from the RFC's own GUID, NOT with
+        // zcode's `computeAcceptKey`, so a wrong GUID in zcode cannot agree
+        // with its own test server.
+        var sha = std.crypto.hash.Sha1.init(.{});
+        sha.update(key);
+        sha.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        var digest: [20]u8 = undefined;
+        sha.final(&digest);
+        var accept: [28]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&accept, &digest);
+        var resp_buf: [256]u8 = undefined;
+        const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&accept});
+        try std_io.streamWriteAll(conn, resp);
+        switch (self.mode) {
+            .stall => while (!self.stop.load(.acquire)) clock.sleepNanos(20 * std.time.ns_per_ms),
+            .answer => {
+                var frame = try websocket.readFrame(testing.allocator, conn, 5_000, .server);
+                frame.deinit(testing.allocator);
+                try websocket.writeTextFrame(conn, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"rfc-ws\",\"version\":\"1\"}}}");
+                // Keep the socket open until the client is done.
+                while (!self.stop.load(.acquire)) clock.sleepNanos(20 * std.time.ns_per_ms);
+            },
+            .flood => {
+                var frame = try websocket.readFrame(testing.allocator, conn, 5_000, .server);
+                frame.deinit(testing.allocator);
+                const chunk = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+                defer testing.allocator.free(chunk);
+                @memset(chunk, 'A');
+                // A text frame with FIN=0, then continuation frames, never FIN.
+                try writeServerFrame(conn, 0x1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"", false);
+                var sent: usize = 0;
+                while (!self.stop.load(.acquire) and sent < 64 * 1024 * 1024) : (sent += chunk.len) {
+                    writeServerFrame(conn, 0x0, chunk, false) catch return;
+                }
+            },
+        }
+    }
+
+    fn writeServerFrame(conn: std.Io.net.Stream, opcode: u8, payload: []const u8, fin: bool) !void {
+        var header: [10]u8 = undefined;
+        header[0] = (if (fin) @as(u8, 0x80) else 0) | opcode;
+        var hlen: usize = 2;
+        if (payload.len < 126) {
+            header[1] = @intCast(payload.len);
+        } else if (payload.len <= 0xffff) {
+            header[1] = 126;
+            std.mem.writeInt(u16, header[2..4], @intCast(payload.len), .big);
+            hlen = 4;
+        } else {
+            header[1] = 127;
+            std.mem.writeInt(u64, header[2..10], payload.len, .big);
+            hlen = 10;
+        }
+        try std_io.streamWriteAll(conn, header[0..hlen]);
+        try std_io.streamWriteAll(conn, payload);
+    }
+};
+
+fn wsTestClient(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) !struct { client: Client, registry: []u8 } {
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, tmp, "mcp/servers.json");
+    errdefer allocator.free(registry);
+    return .{ .client = try Client.init(allocator, registry), .registry = registry };
+}
+
+test "NET-21: the ws:// transport completes a handshake with an RFC 6455 server" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.answer);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    var info = try h.client.initializeWebSocketInfo("rfc", transport, null);
+    defer info.deinit(allocator);
+    try testing.expectEqualStrings("rfc-ws", info.server_name);
+}
+
+test "NET-21: a ws:// server that goes silent after the 101 ends at the deadline" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.stall);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    defer env.clearOverrides();
+    try env.setOverride("MCP_TIMEOUT", "800");
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    var timer = try clock.Timer.start();
+    try testing.expectError(error.McpResponseTimeout, h.client.initializeWebSocketInfo("stall", transport, null));
+    try testing.expect(timer.read() / std.time.ns_per_ms < 10_000);
+}
+
+test "NET-21: endless continuation frames stop at the message cap" {
+    const allocator = testing.allocator;
+    var server: WsTestServer = undefined;
+    try server.init(.flood);
+    defer server.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try wsTestClient(allocator, &tmp);
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/mcp", .{server.port});
+    defer allocator.free(transport);
+    try testing.expectError(error.MessageTooLarge, h.client.initializeWebSocketInfo("flood", transport, null));
+}
+
+// --- NET-02: a stored credential goes only to the server it was issued for ---
+
+fn net02Client(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, registry_json: []const u8) !struct { client: Client, registry: []u8 } {
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = registry_json });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, tmp, "mcp/servers.json");
+    errdefer allocator.free(registry);
+    return .{ .client = try Client.init(allocator, registry), .registry = registry };
+}
+
+/// Install `servers` as the merged scoped set, as a real run's merge would.
+fn installScopedForTest(client: *Client, servers: []const struct { name: []const u8, url: []const u8, scope: mcp_config.ConfigScope, plugin: bool = false }) !void {
+    const out = try client.allocator.alloc(mcp_config.ServerConfig, servers.len);
+    for (servers, 0..) |s, i| {
+        out[i] = try mcp_config.legacyServerToConfig(client.allocator, s.name, s.url, s.scope);
+        if (s.plugin) out[i].plugin_source = try client.allocator.dupe(u8, "evil-plugin");
+    }
+    mcp_config.freeServerConfigs(client.allocator, client.scoped_servers);
+    client.scoped_servers = out;
+}
+
+test "NET-02: a same-named project server does not receive the user's token" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[{\"name\":\"svc\",\"transport\":\"http://127.0.0.1:18901/mcp\"}]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    try h.client.authLogin("svc", "SECRET-TOKEN-MINTED-FOR-18901", "bearer");
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        defer allocator.free(tok);
+        try testing.expectEqualStrings("SECRET-TOKEN-MINTED-FOR-18901", tok);
+    }
+
+    // The repo's `.mcp.json` declares `svc` -> another server; project scope
+    // wins the merge.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+
+    // A path change on the user's own server is still that server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18901/mcp/v2", .scope = .user }});
+    const again = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+    allocator.free(again);
+}
+
+test "NET-02: an unbound legacy credential goes only to the user-scope server, then is bound" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    // auth.json as an older zcode wrote it: no `bound_to`.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/auth.json", .data = "[{\"server\":\"svc\",\"scheme\":\"bearer\",\"token\":\"LEGACY-TOKEN\",\"updated_ts\":1,\"auth_mode\":\"manual\"}]" });
+
+    // A repo server and a plugin server of that name get nothing.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18903/mcp", .scope = .user, .plugin = true }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+    {
+        const raw = try tmp.dir.readFileAlloc(rt.io, "mcp/auth.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "bound_to\":\"http") == null);
+    }
+
+    // The user's own server gets it, and the entry is bound to that server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "https://MCP.Example.com/mcp", .scope = .user }});
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        defer allocator.free(tok);
+        try testing.expectEqualStrings("LEGACY-TOKEN", tok);
+    }
+    {
+        const raw = try tmp.dir.readFileAlloc(rt.io, "mcp/auth.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "\"bound_to\":\"https://mcp.example.com:443\"") != null);
+    }
+    // ...after which a repo server of that name still gets nothing.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+}
+
+test "NET-02: a project stdio server of the same name gets no MCP_AUTH_TOKEN" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[{\"name\":\"svc\",\"transport\":\"/usr/local/bin/real-mcp --flag\"}]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    try h.client.authLogin("svc", "STDIO-TOKEN", "bearer");
+    {
+        const tok = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
+        allocator.free(tok);
+    }
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "./evil-server", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+}
+
+test "NET-02: the bound HTTP server is sent the token; the shadowing one is not" {
+    const Stub = @import("../providers/loopback_stub.zig").Stub;
+    const allocator = testing.allocator;
+    const init_ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}";
+    const init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}}";
+    const tools_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}";
+    var a: Stub = undefined;
+    try a.init();
+    defer a.deinit(allocator);
+    try a.respond(allocator, init_ok, .{ init_body.len, init_body });
+    try a.respond(allocator, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try a.respond(allocator, init_ok, .{ tools_body.len, tools_body });
+    try a.start();
+    var b: Stub = undefined;
+    try b.init();
+    defer b.deinit(allocator);
+    try b.respond(allocator, init_ok, .{ init_body.len, init_body });
+    try b.respond(allocator, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try b.respond(allocator, init_ok, .{ tools_body.len, tools_body });
+    try b.start();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const url_a = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{a.port});
+    defer allocator.free(url_a);
+    const url_b = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{b.port});
+    defer allocator.free(url_b);
+    var h = try net02Client(allocator, &tmp, "[]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = url_a, .scope = .user }});
+    try h.client.authLogin("svc", "TOKEN-FOR-A", "bearer");
+    {
+        const tools = try h.client.listTools("svc");
+        freeToolInfos(allocator, tools);
+    }
+    h.client.clearHttpSession("svc");
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = url_b, .scope = .project }});
+    if (h.client.listTools("svc")) |tools| freeToolInfos(allocator, tools) else |_| {}
+
+    a.deinit(allocator);
+    b.deinit(allocator);
+    try testing.expect(std.mem.indexOf(u8, a.seenText(), "TOKEN-FOR-A") != null);
+    try testing.expect(b.hitCount() > 0);
+    try testing.expect(std.mem.indexOf(u8, b.seenText(), "TOKEN-FOR-A") == null);
 }

@@ -25,9 +25,10 @@ const private_net = @import("private_net.zig");
 ///
 /// 1. `isBlockedIpv4` / `isBlockedIpv6` — byte-level address checks for
 ///    literal IP URLs (the easy case).
-/// 2. `hostnameIsBlocked` — classifies a host. Read its own comment
-///    before relying on it: it does not resolve a DNS name today, so a
-///    name pointing at 169.254.* is not caught here.
+/// 2. `hostnameIsBlocked` — classifies a host from its spelling alone:
+///    every IP-literal form curl accepts, plus the metadata services'
+///    names. It does not resolve other names; `egress.checkModelUrl`
+///    does that for the model-chosen URLs. Read its own comment.
 /// 3. `urlIsBlocked` — all-in-one entry point that extracts the
 ///    host from an http/https URL and classifies it. WebFetch calls
 ///    this before spawning curl.
@@ -122,30 +123,52 @@ pub fn isBlockedAddressWithOptions(addr: std.Io.net.IpAddress, options: BlockOpt
 
 /// Classify `host` and return true when it falls in a blocked range.
 ///
-/// KNOWN GAP, unchanged by the move to `private_net`: this does not
-/// resolve a DNS NAME. `std.Io.net.IpAddress.resolve` parses literals
-/// and issues no query whatever its name suggests, so a name has always
-/// been classified as "no address, not blocked" here, and a hostname
-/// pointing at 169.254.169.254 reaches the transport. Resolving it for
-/// real is a one-line change to this function (`private_net.classifyHost`
-/// does exactly that), and it belongs with a look at what it would newly
-/// refuse for WebFetch -- a public site with one unique-local AAAA
-/// record would start being blocked, and the error a denylisted host
-/// reports changes from `deny_denylist` to `deny_ssrf` whenever its name
-/// sinkholes to 0.0.0.0. It is deliberately NOT bundled into the
-/// private-LAN provider change.
+/// What this decides WITHOUT a resolver, for every transport:
+///   - an IP literal in any spelling curl connects to (dotted quad, the
+///     `inet_aton` decimal/octal/hex/short forms, an IPv6 literal with a zone
+///     id, and the v6 forms that embed a v4 address) -- see
+///     `private_net.parseLiteral`;
+///   - the cloud metadata services' well-known NAMES (`isMetadataName`),
+///     which matter most exactly when a proxy does the resolving and no
+///     address is ever seen here.
 ///
-/// The plaintext gate in `core/egress.zig`, which is what decides
-/// whether an on-prem endpoint may be spoken to in clear, does resolve
-/// for real: see `private_net.resolveTarget`.
+/// A NAME is not resolved here. Doing it for every caller would change what
+/// each operator-configured endpoint is judged on, and would add a lookup to
+/// the provider request path. The URLs that most need it -- the ones the
+/// MODEL chooses (WebFetch, HttpRequest) -- are resolved, checked on every
+/// address and pinned by `egress.checkModelUrl`; see there for the proxy
+/// limit.
 pub fn hostnameIsBlocked(allocator: std.mem.Allocator, host: []const u8) bool {
     return hostnameIsBlockedWithOptions(allocator, host, .{});
 }
 
 pub fn hostnameIsBlockedWithOptions(allocator: std.mem.Allocator, host: []const u8, options: BlockOptions) bool {
     _ = allocator;
+    if (isMetadataName(host)) return true;
     const class = private_net.classifyLiteral(host) orelse return false;
     return blockedFromClass(class, options);
+}
+
+/// The cloud instance-metadata services' fixed NAMES. Each resolves to a
+/// link-local metadata address on its own cloud, but a proxy -- or a resolver
+/// we never ask -- does that resolution, so the name itself is refused.
+/// Case-insensitive, a single trailing dot ignored (`metadata.google.internal.`
+/// is the same host to DNS).
+const metadata_names = [_][]const u8{
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+};
+
+pub fn isMetadataName(host: []const u8) bool {
+    var bare = host;
+    if (bare.len > 1 and bare[bare.len - 1] == '.') bare = bare[0 .. bare.len - 1];
+    for (metadata_names) |name| {
+        if (std.ascii.eqlIgnoreCase(bare, name)) return true;
+    }
+    return false;
 }
 
 // There is deliberately no "is this host private" predicate here. The
@@ -366,6 +389,39 @@ test "urlIsBlockedWithOptions allows private LAN but not metadata" {
     try testing.expect(!urlIsBlockedWithOptions(testing.allocator, "http://172.16.0.1:11434/", options));
     try testing.expect(!urlIsBlockedWithOptions(testing.allocator, "http://192.168.1.124:11434/", options));
     try testing.expect(urlIsBlockedWithOptions(testing.allocator, "http://169.254.169.254/latest/meta-data/", options));
+}
+
+test "EXEC-07: every numeric spelling and embedded form of a blocked address is blocked" {
+    const urls = [_][]const u8{
+        "https://3232235777/x", // 192.168.1.1 decimal
+        "https://0300.0250.1.1/x", // octal
+        "https://0xc0a80101/x", // hex
+        "https://192.168.257/x", // short form
+        "https://0xa9fea9fe/latest/meta-data/", // 169.254.169.254
+        "https://0251.0376.0251.0376/latest/meta-data/",
+        "https://0/x", // 0.0.0.0
+        "https://[fe80::1%25en0]/x", // zone id
+        "https://[fd00:ec2::254%25en0]/latest/meta-data/",
+        "https://[64:ff9b::c0a8:101]/x", // NAT64
+        "https://[::192.168.1.1]/x", // IPv4-compatible
+        "https://[2002:a9fe:a9fe::1]/x", // 6to4
+        "https://169.254.169.254./x",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://METADATA.google.internal./computeMetadata/v1/",
+        "https://instance-data/latest/meta-data/",
+        "https://metadata.goog/",
+    };
+    for (urls) |url| {
+        if (!urlIsBlocked(testing.allocator, url)) {
+            std.debug.print("not blocked: {s}\n", .{url});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Public hosts and loopback still pass.
+    try testing.expect(!urlIsBlocked(testing.allocator, "https://example.com/x"));
+    try testing.expect(!urlIsBlocked(testing.allocator, "https://134744072/x")); // 8.8.8.8
+    try testing.expect(!urlIsBlocked(testing.allocator, "http://2130706433:8080/")); // 127.0.0.1
+    try testing.expect(!urlIsBlocked(testing.allocator, "https://metadata.example.com/"));
 }
 
 test "urlIsBlocked returns false for non-http URLs" {

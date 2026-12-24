@@ -20,14 +20,32 @@ pub const HeaderPair = extractors.HeaderPair;
 /// `retry-after: <seconds>`. The reference only handles the integer-seconds
 /// form (not the HTTP-date form); match that exactly. Returns the delay in
 /// milliseconds, or null when the header is absent or not an integer.
+///
+/// Clamped to `PERSISTENT_RESET_CAP_MS` (6 hr), the same ceiling the reset
+/// header gets. The normal retry path clamps further (60 s), but the
+/// unattended one took the server's word as given, so `retry-after: 31536000`
+/// parked a CI job for a year -- the documented "up to 6 hr" did not hold.
 pub fn parseRetryAfterMs(headers: []const HeaderPair) ?u64 {
     const raw = extractors.findHeader(headers, "retry-after") orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (trimmed.len == 0) return null;
     const seconds = std.fmt.parseInt(u64, trimmed, 10) catch return null;
-    // Guard the multiply: cap absurd values rather than overflowing.
-    if (seconds > std.math.maxInt(u64) / 1000) return null;
-    return seconds * 1000;
+    const cap_seconds: u64 = backoff.PERSISTENT_RESET_CAP_MS / 1000;
+    // Typed: `@min` against a comptime-known bound narrows to a tiny type.
+    const capped: u64 = @min(seconds, cap_seconds);
+    return capped * 1000;
+}
+
+test "NET-19: retry-after is capped at the six-hour ceiling" {
+    const year = [_]HeaderPair{hp("retry-after", "31536000")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), parseRetryAfterMs(&year));
+    const huge = [_]HeaderPair{hp("retry-after", "1000000000")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), serverRequestedDelayMs(&huge, 0));
+    // Overflow-sized values are capped too, not dropped to "no header".
+    const max = [_]HeaderPair{hp("retry-after", "18446744073709551615")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), parseRetryAfterMs(&max));
+    const ok = [_]HeaderPair{hp("retry-after", "75")};
+    try testing.expectEqual(@as(?u64, 75_000), parseRetryAfterMs(&ok));
 }
 
 /// `anthropic-ratelimit-unified-reset: <unix-seconds>`. The reference parses it

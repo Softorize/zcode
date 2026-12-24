@@ -1226,7 +1226,7 @@ test "api security audit event excludes credential material" {
 }
 
 /// 32+ bytes, as `oidc.min_hs256_secret_bytes` requires. sast: allow - test fixture, not a real credential
-const test_hs256_secret = "test-shared-secret-of-thirty-two-bytes!";
+const test_hs256_secret = "test-shared-secret-of-thirty-two-bytes!"; // sast: allow - test fixture, not a real credential
 
 fn staticRS256Jwt() []const u8 {
     return "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtcnNhLTEifQ." ++

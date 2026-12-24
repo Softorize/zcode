@@ -40,7 +40,9 @@ Adjust the values to the fleet, within these limits:
   evidence-retention period, above zero.
 - `update_pinned_version`: the release the fleet is staged on.
 - `egress_allowlist`: the approved provider, update, marketplace, MCP and
-  control-plane hosts, comma-separated, never empty.
+  control-plane hosts, comma-separated, never empty. Redirect targets are
+  checked too: GitHub release downloads need `github.com` and
+  `*.githubusercontent.com`.
 - `cloud_telemetry_opt_in`: keep it `false` unless remote audit shipping is
   deployed. If `true`, `control_plane_url` must be `https://` or a loopback
   `http://` collector.

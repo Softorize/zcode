@@ -2445,34 +2445,40 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     errdefer allocator.free(path);
 
     // egress.checkUrl above already validated the initial scheme +
-    // SSRF policy. Pin redirect targets to https so a 3xx into
-    // file:// / gopher:// / dict:// or a plaintext exfiltration
-    // host is refused at the curl layer too. Cap at 16 MiB.
-    // Bound the bundle fetch. 60s total + 10s connect-timeout is
-    // plenty for the typical share-bundle JSON; without these flags
-    // a hung share-server pinned the import flow forever (the user's
-    // only recourse was Ctrl+C).
-    const args = [_][]const u8{
-        "curl",              "-fsSL",
-        "--proto-redir",     "=https",
-        "--connect-timeout", "10",
-        "--max-time",        "60",
-        "--max-filesize",    "16777216",
-        "-o",                path,
-        url,
-    };
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.SessionBundleFetchFailed,
-        else => return error.SessionBundleFetchFailed,
-    }
+    // SSRF policy. curl follows no redirect itself: `redirects.curlGet`
+    // follows a hop only to https (or within the same origin) and runs the
+    // egress check on each one, so a 3xx into file:// / gopher:// / dict://,
+    // a plaintext exfiltration host or cloud metadata is refused. Cap at
+    // 16 MiB. Bound the bundle fetch: 60s total + 10s connect-timeout is
+    // plenty for the typical share-bundle JSON; without these flags a hung
+    // share-server pinned the import flow forever (the user's only recourse
+    // was Ctrl+C).
+    //
+    // A share link of this user's own running daemon is fetched with its
+    // credential in an `Authorization` header -- the link's own handoff
+    // token, or one minted from the 0600 daemon state when the link has none
+    // -- and the URL without the token. Both go to a 0600 curl config in the
+    // 0700 directory above (`-K`), so the token never reaches argv or `ps`.
+    var local = remote_daemon.localShareFetch(allocator, url) catch null;
+    defer if (local) |*l| l.deinit(allocator);
+    var auth_header: ?[]u8 = null;
+    defer if (auth_header) |h| allocator.free(h);
+    if (local) |l| auth_header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{l.bearer});
+    const fetch_url = if (local) |l| l.url else url;
+    var header_list: [1][]const u8 = undefined;
+    const secret_headers: []const []const u8 = if (auth_header) |h| blk: {
+        header_list[0] = h;
+        break :blk header_list[0..1];
+    } else &.{};
+    const got = @import("providers/redirects.zig").curlGet(allocator, fetch_url, .{
+        .max_time = "60",
+        .max_filesize = "16777216",
+        .output_path = path,
+        .https_only = false,
+        .secret_headers = secret_headers,
+        .config_dir = tmp_dir,
+    }, null) catch return error.SessionBundleFetchFailed;
+    allocator.free(got.body);
 
     const file = try std.Io.Dir.cwd().openFile(rt.io, path, .{ .mode = .read_write });
     defer file.close(rt.io);

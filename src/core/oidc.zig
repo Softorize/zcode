@@ -471,7 +471,7 @@ fn constantTimeBytesEql(a: []const u8, b: []const u8) bool {
 const testing = std.testing;
 
 /// Long enough for `min_hs256_secret_bytes`. sast: allow - test fixture, not a real credential
-const test_hs256_secret = "test-shared-secret-of-thirty-two-bytes!";
+const test_hs256_secret = "test-shared-secret-of-thirty-two-bytes!"; // sast: allow - test fixture, not a real credential
 
 fn makeUnsignedJwt(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8 {
     const header = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
