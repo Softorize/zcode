@@ -71,10 +71,12 @@ const agent_isolation_mod = @import("../core/agent_isolation.zig");
 
 const MOUSE_WHEEL_SCROLL_ROWS: usize = 3;
 
-/// Goodbye lines shown on `/exit` / `/quit`. Mirrors the reference
-/// ExitFlow.tsx GOODBYE_MESSAGES so the farewell varies across runs.
+/// Goodbye lines shown on `/exit` / `/quit`. Like the reference
+/// ExitFlow.tsx GOODBYE_MESSAGES, the farewell varies across runs.
 /// Brand voice: plain, no exclamation marks.
-const GOODBYE_MESSAGES = [_][]const u8{ "Goodbye.", "See you.", "Bye.", "Until next time." };
+/// Provenance: the earlier set echoed the reference list; replaced on
+/// 2026-12-24 with an original zcode set (see PROVENANCE.md).
+const GOODBYE_MESSAGES = [_][]const u8{ "Session closed.", "Done for now.", "Talk soon.", "Until next time." };
 
 /// Pick a goodbye line at random. Uses the project rng shim (rng.bytes via
 /// uintLessThanBiased), not std.crypto.random, per project convention. The
