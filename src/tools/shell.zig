@@ -2019,14 +2019,19 @@ fn envNameIsShellWord(name: []const u8) bool {
     return true;
 }
 
+/// Spill output past the inline cap to a file the model is pointed at
+/// (`[persisted_output=<path>]`) and reads back with Read or Bash. It is
+/// therefore plaintext -- the model's tools cannot open a sealed file -- and
+/// kept owner-only, in the running session's artifact directory, so it is
+/// erased with the session (`core/tool_artifacts.spillDir`).
 fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command: []const u8) ![]u8 {
     const paths_mod = @import("../core/paths.zig");
+    const tool_artifacts = @import("../core/tool_artifacts.zig");
     var resolved = try paths_mod.resolve(allocator);
     defer resolved.deinit(allocator);
 
-    const results_dir = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "tool-results" });
+    const results_dir = try tool_artifacts.spillDir(allocator, resolved.zcode_home, resolved.sessions_dir);
     defer allocator.free(results_dir);
-    try paths_mod.ensureDir(results_dir);
 
     const nonce = rng.int(u32);
     const filename = try std.fmt.allocPrint(allocator, "shell-{d}-{x}.txt", .{ clock.nowSeconds(), nonce });
@@ -2035,7 +2040,12 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
     const path = try std.fs.path.join(allocator, &.{ results_dir, filename });
     errdefer allocator.free(path);
 
-    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    // 0600, and never through a file someone else placed at that name.
+    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{
+        .truncate = true,
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
     defer file.close(rt.io);
     try file.writeStreamingAll(rt.io, output);
     if (command.len > 0) {

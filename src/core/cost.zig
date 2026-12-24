@@ -295,7 +295,7 @@ fn appendSessionCostLogInner(
 
     const dir_path = try std.fs.path.join(allocator, &.{ home, ".zcode" });
     defer allocator.free(dir_path);
-    std.Io.Dir.cwd().createDirPath(rt.io, dir_path) catch {};
+    @import("paths.zig").ensureDir(dir_path) catch {};
 
     const log_path = try std.fs.path.join(allocator, &.{ dir_path, "cost_log.jsonl" });
     defer allocator.free(log_path);
@@ -354,7 +354,7 @@ fn isSafeSessionId(session_id: []const u8) bool {
 fn sessionCostSidecarPath(allocator: std.mem.Allocator, home_dir: []const u8, session_id: []const u8) ![]u8 {
     const dir_path = try std.fs.path.join(allocator, &.{ home_dir, ".zcode", "session_cost" });
     defer allocator.free(dir_path);
-    std.Io.Dir.cwd().createDirPath(rt.io, dir_path) catch {};
+    @import("paths.zig").ensureDir(dir_path) catch {};
 
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{session_id});
     defer allocator.free(file_name);
