@@ -365,12 +365,12 @@ test "withoutWorkflowInstructions cuts the real Bash description's commit/PR hal
     const trimmed = withoutWorkflowInstructions(desc);
     try testing.expect(trimmed.len < desc.len);
     try testing.expect(std.mem.indexOf(u8, trimmed, "Co-Authored-By") == null);
-    try testing.expect(std.mem.indexOf(u8, trimmed, "End PR bodies with") == null);
-    try testing.expect(std.mem.indexOf(u8, trimmed, "Commit or push only when the user asks") == null);
+    try testing.expect(std.mem.indexOf(u8, trimmed, "The last line of every pull request body") == null);
+    try testing.expect(std.mem.indexOf(u8, trimmed, "only when the user asks") == null);
     try testing.expect(std.mem.indexOf(u8, trimmed, WORKFLOW_SECTION_HEADING) == null);
 
     // Everything the tool still needs survives the cut.
-    try testing.expect(std.mem.indexOf(u8, trimmed, "Executes a bash command") != null);
+    try testing.expect(std.mem.indexOf(u8, trimmed, "Runs one bash command") != null);
     try testing.expect(std.mem.indexOf(u8, trimmed, "run_in_background") != null);
     try testing.expect(!std.mem.endsWith(u8, trimmed, "\n"));
 
