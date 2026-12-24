@@ -1032,6 +1032,10 @@ test "bash_read_only: an abbreviated unsafe git option needs approval" {
         "git ls-remote --upl=./x origin",
         "git ls-remote --exe=./x origin",
         "git diff --no-ind a b",
+        "git log --config-e=core.pager=PAGER",
+        "git status --exec-p=.",
+        "git cat-file --tex HEAD:f",
+        "git ls-remote --rec=./x origin",
     }) |command| {
         testing.expect(!isReadOnly(command)) catch |err| {
             std.debug.print("expected NOT read-only: {s}\n", .{command});
