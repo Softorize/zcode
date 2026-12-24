@@ -5,6 +5,7 @@ const parse_helpers = @import("core/parse_helpers.zig");
 const egress = @import("core/egress.zig");
 const ssrf_guard = @import("core/ssrf_guard.zig");
 const config_mod = @import("core/config.zig");
+const redirects = @import("providers/redirects.zig");
 
 const default_update_manifest_url = "https://github.com/Softorize/zcode/releases/latest/download/update.json";
 const default_release_api_url = "https://api.github.com/repos/Softorize/zcode/releases/latest";
@@ -167,40 +168,27 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     // tmp file leaks). 180s total + 10s connect leaves headroom for
     // a multi-MB binary on a slow link without inviting indefinite
     // waits.
-    const dl_args = [_][]const u8{
-        "curl",                 "-fsSL",
-        "--proto",              "=https",
-        "--proto-redir",        "=https",
-        "--connect-timeout",    "10",
-        "--max-time",           "180",
-        "-o",                   update_path,
-        release_info.asset_url,
-    };
-    const dl_result = std.process.run(allocator, rt.io, .{
-        .argv = &dl_args,
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch {
+    //
+    // Redirects: GitHub answers a release download with a 302 to its asset
+    // storage host, so cross-origin hops are followed -- but by
+    // `redirects.curlGet`, not by curl: each hop must be https and pass the
+    // egress allowlist / deny list / SSRF guard on its own, and integrity
+    // comes from the checksum and signature checks below, not from where the
+    // bytes were served.
+    var refusal: redirects.RefusalReport = .{};
+    const dl = redirects.curlGet(allocator, release_info.asset_url, .{
+        .max_time = "180",
+        .output_path = update_path,
+    }, &refusal) catch |err| {
+        std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
+        if (err == error.RedirectRefused) {
+            try writeRedirectRefusal(writer, &refusal);
+            return;
+        }
         try writer.writeAll("Download failed.\n");
         return;
     };
-    defer allocator.free(dl_result.stderr);
-    defer allocator.free(dl_result.stdout);
-
-    switch (dl_result.term) {
-        .exited => |code| {
-            if (code != 0) {
-                std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
-                try writer.writeAll("Download failed.\n");
-                return;
-            }
-        },
-        else => {
-            std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
-            try writer.writeAll("Download failed.\n");
-            return;
-        },
-    }
+    allocator.free(dl.body);
 
     if (release_info.checksum) |expected| {
         const actual = sha256FileHex(allocator, update_path) catch |err| {
@@ -480,27 +468,10 @@ fn downloadViaCurl(allocator: std.mem.Allocator, url: []const u8, output_path: [
     }
     // Bound the curl. Cosign sig/cert artifacts are tiny (a few KB)
     // so 60s total is plenty; without a cap, a hung mirror would
-    // block the whole update flow.
-    const argv = [_][]const u8{
-        "curl",              "-fsSL",
-        "--proto",           "=https",
-        "--proto-redir",     "=https",
-        "--connect-timeout", "10",
-        "--max-time",        "60",
-        "-o",                output_path,
-        url,
-    };
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.DownloadFailed,
-        else => return error.DownloadFailed,
-    }
+    // block the whole update flow. Redirects as for the asset download.
+    const got = redirects.curlGet(allocator, url, .{ .max_time = "60", .output_path = output_path }, null) catch
+        return error.DownloadFailed;
+    allocator.free(got.body);
 }
 
 fn pinnedUpdateVersion(cfg_opt: ?*const config_mod.Config) ?[]const u8 {
@@ -688,51 +659,36 @@ fn fetchUrlViaCurlWithAccept(allocator: std.mem.Allocator, url: []const u8, max_
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.NonHttpsUpdateUrl,
     }
 
-    var argv = std.array_list.Managed([]const u8).init(allocator);
-    defer argv.deinit();
-
     var accept_owned: ?[]u8 = null;
     defer if (accept_owned) |a| allocator.free(a);
+    if (accept_header) |header| accept_owned = try std.fmt.allocPrint(allocator, "Accept: {s}", .{header});
+    const headers: []const []const u8 = if (accept_owned) |a| &.{a} else &.{};
 
     // Manifest / GitHub API / checksum-manifest fetches: small JSON
     // bodies, so 30s total is generous. Without --max-time a hung
     // GitHub mirror or DNS-poisoned manifest URL blocks the whole
-    // update-check at startup.
-    try argv.appendSlice(&.{
-        "curl",              "-fsSL",
-        "--proto",           "=https",
-        "--proto-redir",     "=https",
-        "--connect-timeout", "10",
-        "--max-time",        "30",
-    });
-    if (accept_header) |header| {
-        try argv.append("-H");
-        accept_owned = try std.fmt.allocPrint(allocator, "Accept: {s}", .{header});
-        try argv.append(accept_owned.?);
+    // update-check at startup. Redirects as for the asset download: the
+    // `releases/latest/download/update.json` manifest URL is itself a
+    // redirect to a GitHub storage host.
+    const got = redirects.curlGet(allocator, url, .{
+        .headers = headers,
+        .max_time = "30",
+        .stdout_limit = max_output_bytes,
+    }, null) catch return error.UpdateFetchFailed;
+    return got.body;
+}
+
+/// Say why a release download stopped at a redirect, and -- for the case an
+/// enterprise allowlist will hit -- what to add.
+fn writeRedirectRefusal(writer: anytype, refusal: *const redirects.RefusalReport) !void {
+    try writer.print("Download stopped at a redirect to {s}: {s}.\n", .{ refusal.targetHost(), refusal.describe() });
+    if (refusal.reason == .egress and refusal.decision == .deny_allowlist) {
+        try writer.writeAll(
+            "GitHub serves release assets from its storage hosts (release-assets.githubusercontent.com,\n" ++
+                "objects.githubusercontent.com). To let `zcode update` download them under an egress\n" ++
+                "allowlist, add `*.githubusercontent.com` (or those two hosts) next to `github.com`.\n",
+        );
     }
-    try argv.append(url);
-
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(max_output_bytes),
-        .stderr_limit = .limited(max_output_bytes),
-    });
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| {
-            if (code != 0) {
-                allocator.free(result.stdout);
-                return error.UpdateFetchFailed;
-            }
-        },
-        else => {
-            allocator.free(result.stdout);
-            return error.UpdateFetchFailed;
-        },
-    }
-
-    return result.stdout;
 }
 
 fn trimVersionPrefix(version: []const u8) []const u8 {

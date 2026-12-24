@@ -1418,29 +1418,22 @@ fn downloadToPath(allocator: std.mem.Allocator, source: []const u8, destination:
             .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
         }
         // Allow whatever scheme egress.checkUrl just approved
-        // (https:// for any host, or http:// for loopback only) but
-        // pin redirect targets to https so a 3xx into file:// /
-        // gopher:// / dict:// or a plaintext exfiltration host is
-        // refused at the curl layer too.
+        // (https:// for any host, or http:// for loopback only). curl
+        // follows no redirect itself: `redirects.curlGet` follows a hop only
+        // to https (or within the same origin), runs the egress allowlist /
+        // deny list / SSRF guard on each one, and sends no header to a new
+        // origin, so a 3xx cannot reach file://, gopher://, a plaintext
+        // exfiltration host or cloud metadata. Integrity is the catalog's
+        // SHA-256 pin, not the host that served the bytes.
         // Bound the catalog fetch: 60s total is plenty for catalog
         // JSONs, and 10s connect-timeout keeps a hung mirror from
         // blocking the whole `marketplace refresh` invocation.
-        const args = [_][]const u8{
-            "curl",              "-fsSL",
-            "--proto-redir",     "=https",
-            "--connect-timeout", "10",
-            "--max-time",        "60",
-            "-o",                destination,
-            source,
-        };
-        const result = std.process.run(allocator, rt.io, .{
-            .argv = &args,
-            .stdout_limit = .limited(128 * 1024),
-            .stderr_limit = .limited(128 * 1024),
-        }) catch return error.CommandFailed;
-        defer allocator.free(result.stdout);
-        defer allocator.free(result.stderr);
-        if (!(result.term == .exited and result.term.exited == 0)) return error.CommandFailed;
+        const got = @import("../providers/redirects.zig").curlGet(allocator, source, .{
+            .max_time = "60",
+            .output_path = destination,
+            .https_only = false,
+        }, null) catch return error.CommandFailed;
+        allocator.free(got.body);
         return;
     }
 

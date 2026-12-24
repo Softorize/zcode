@@ -11,6 +11,7 @@ const url_host = @import("../core/url_host.zig");
 const web_artifacts = @import("../core/web_artifacts.zig");
 const ssrf_guard = @import("../core/ssrf_guard.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
+const redirects = @import("../providers/redirects.zig");
 
 /// Optional secondary-summarization context threaded from the dispatch layer.
 /// When present alongside a non-null `prompt`, the post-fetch step may run the
@@ -111,152 +112,209 @@ pub fn webFetch(
     return unicode_sanitize.stripDangerousUnicode(allocator, raw);
 }
 
+/// The most a model may ask WebFetch to return. `max_bytes` comes from the
+/// model; without a ceiling, `max_bytes: 30000000` buffered (and persisted) a
+/// 24 MiB page, which is how a hostile page drives memory and disk. With the
+/// 8x raw allowance below, this keeps a fetch under the documented 16 MiB
+/// response bound (docs/THREAT_MODEL.md).
+pub const max_fetch_bytes: usize = 1024 * 1024;
+
+/// curl's own refusal of a body larger than the response bound, before it is
+/// read: a declared `Content-Length` past this fails the transfer outright.
+const max_filesize_arg = "16777216";
+
+const web_status_marker = "\n__ZCODE_WEB_STATUS__:";
+// The --write-out marker carries trailing fields after the body, each on its
+// own sub-marker line so a Content-Type value (which can itself contain
+// spaces and a `; charset=...` parameter) cannot collide with the field
+// separator:
+//   redirect_marker + %{redirect_url}  -- the target of a 3xx curl did NOT
+//                                        follow (`providers/redirects.zig`)
+//   status_marker  + %{http_code}      -- plain digits
+//   ctype_marker   + %{content_type}   -- e.g. "application/pdf" or
+//                                        "text/html; charset=utf-8"
+//   url_marker     + %{url_effective}  -- the URL fetched
+// The body is everything before the LAST status_marker occurrence (with the
+// redirect trailer taken off its end); the ctype and url markers are parsed
+// from the trailer that follows it. We parse from the LAST status_marker
+// (lastIndexOf) so body bytes that happen to contain the marker text don't
+// confuse the split.
+const web_ctype_marker = "\n__ZCODE_WEB_CTYPE__:";
+const web_url_marker = "\n__ZCODE_WEB_URL__:";
+const write_out = redirects.redirect_marker ++ "%{redirect_url}" ++ web_status_marker ++ "%{http_code}" ++ web_ctype_marker ++ "%{content_type}" ++ web_url_marker ++ "%{url_effective}";
+
+/// The argv for one WebFetch hop. `pins` is `egress.checkModelUrl`'s
+/// `--resolve` list (newline-separated), so curl connects only to the
+/// addresses the SSRF check looked at; `range` asks for a prefix.
+fn fetchArgv(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    pins: ?[]const u8,
+    range: ?[]const u8,
+) !std.array_list.Managed([]const u8) {
+    var argv = std.array_list.Managed([]const u8).init(allocator);
+    errdefer argv.deinit();
+    try argv.appendSlice(&.{
+        "curl",
+        // Never follow a redirect: each hop is decided by the loop in
+        // `webFetchUnsanitized` (`providers/redirects.zig`).
+        redirects.no_follow_args[0],
+        // Restrict the request to http/https so a URL cannot reach file://,
+        // gopher://, dict:// or other SSRF vectors.
+        "--proto",
+        "=http,https",
+        "-sS",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        max_filesize_arg,
+        "--write-out",
+        write_out,
+    });
+    if (pins) |list| {
+        var it = std.mem.splitScalar(u8, list, '\n');
+        while (it.next()) |pin| {
+            if (pin.len == 0) continue;
+            try argv.appendSlice(&.{ "--resolve", pin });
+        }
+    }
+    if (range) |r| try argv.appendSlice(&.{ "-H", r });
+    // `--` so a URL can never be read as an option.
+    try argv.appendSlice(&.{ "--", url });
+    return argv;
+}
+
 fn webFetchUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     url: []const u8,
-    max_bytes: usize,
+    requested_max_bytes: usize,
     prompt: ?[]const u8,
     fetch_ctx: ?FetchContext,
 ) ![]u8 {
-    // Route through the central egress chokepoint (core/egress.zig).
-    // This unifies the scheme + SSRF + (future) allowlist policy
-    // across web fetch / providers / MCP transports. Replaces the
-    // previous ad-hoc check that allowed plaintext http:// to ANY
-    // host -- the central policy permits http:// only for loopback
-    // (127.0.0.1 / localhost / [::1]), which is the right fit for
-    // local Ollama / dev policy servers. https:// is required for
-    // every public host so a network observer cannot snoop the
-    // response body.
-    switch (egress.checkUrl(allocator, url, .{})) {
+    // Typed: `@min` with a comptime-known bound narrows to a tiny integer type.
+    const max_bytes: usize = @min(requested_max_bytes, max_fetch_bytes);
+
+    // Route through the central egress chokepoint (core/egress.zig): the
+    // scheme gate, the SSRF guard and the managed allow/deny lists. The URL
+    // comes from the model, so the host NAME is resolved too, every address
+    // must pass, and curl is pinned to those addresses -- otherwise any
+    // internal name, or a public name pointed at 169.254.169.254, reached the
+    // transport over https. http:// is permitted only for loopback
+    // (127.0.0.1 / localhost / [::1]) -- local Ollama and dev policy servers.
+    //
+    // Every redirect hop gets the same check (`redirects.Hops`, `.model`), and
+    // only one that stays on the same site (modulo `www.`) is followed; any
+    // other is reported to the model as REDIRECT DETECTED WITHOUT contacting
+    // the new host, so a re-call goes through the permission check for it.
+    var hops = redirects.Hops.init(allocator, url, "GET", false, .same_site, .model, .{});
+    defer hops.deinit();
+    const first = hops.modelVerdict();
+    switch (first.decision) {
         .allow => {},
         .deny_scheme => return allocator.dupe(u8, "web fetch failed: URL must use https:// (or http:// to a loopback address). Plaintext HTTP to remote hosts is blocked so a network observer cannot read the response body."),
         .deny_ssrf => return allocator.dupe(u8, "web fetch failed: URL resolves to a blocked address (cloud metadata endpoint, link-local, or private IP range). This is an SSRF defense -- legitimate public URLs pass through."),
         .deny_allowlist => return allocator.dupe(u8, "web fetch failed: host is not in the managed-config egress allowlist."),
         .deny_denylist => return allocator.dupe(u8, "web fetch failed: host is on the managed-config egress deny list."),
     }
-    const status_marker = "\n__ZCODE_WEB_STATUS__:";
-    // The --write-out marker carries three trailing fields after the body,
-    // each on its own sub-marker line so a Content-Type value (which can
-    // itself contain spaces and a `; charset=...` parameter) cannot collide
-    // with the field separator:
-    //   status_marker  + %{http_code}     -- plain digits
-    //   ctype_marker   + %{content_type}  -- e.g. "application/pdf" or
-    //                                        "text/html; charset=utf-8"
-    //   url_marker     + %{url_effective} -- the final URL after redirects
-    // The body is everything before the LAST status_marker occurrence; the
-    // ctype and url markers are parsed from the trailer that follows it. We
-    // parse from the LAST status_marker (lastIndexOf) so body bytes that
-    // happen to contain the marker text don't confuse the split.
-    const ctype_marker = "\n__ZCODE_WEB_CTYPE__:";
-    const url_marker = "\n__ZCODE_WEB_URL__:";
-    const argv = [_][]const u8{
-        "curl",
-        "-L",
-        // Restrict the initial request and any redirect targets to http/https
-        // so that a legitimate https:// URL cannot 3xx-bounce into file://,
-        // gopher://, dict:// or other SSRF vectors.
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "-sS",
-        "--max-time",
-        "20",
-        "--write-out",
-        status_marker ++ "%{http_code}" ++ ctype_marker ++ "%{content_type}" ++ url_marker ++ "%{url_effective}",
-        url,
-    };
+    if (first.unresolved) return allocator.dupe(u8, "web fetch failed: the host name does not resolve.");
 
     // Allow up to 8x max_bytes raw so we can capture pages with heavy
     // <script>/<style> that compress dramatically through html_to_text.
     // Without this, big landing pages (partiful.com, react docs, ...)
     // tripped StreamTooLong and surfaced as a useless "tool error".
-    const fetch_cap = @max(@as(usize, 1024), max_bytes * 8 + status_marker.len + 64);
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(fetch_cap),
-        .stderr_limit = .limited(fetch_cap),
-    }) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, "web fetch unavailable: curl is not installed"),
-        // StreamTooLong: page exceeds even the inflated cap (8x
-        // max_bytes). Re-fetch with a Range header so curl streams
-        // only the first max_bytes bytes -- that's plenty for the
-        // model to learn the site's structure / find an API hint.
-        error.StreamTooLong => return webFetchRanged(allocator, cwd, url, max_bytes, prompt, fetch_ctx),
-        else => return err,
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    const stdout_items = result.stdout;
-    const stderr_items = result.stderr;
-    const term = result.term;
+    const fetch_cap = @max(@as(usize, 1024), max_bytes * 8 + write_out.len + 4096);
 
-    // If the spinner signalled cancel mid-request, surface that before
-    // any "web fetch failed" message so the user knows it was their
-    // action, not a network error.
-    if (http_common.isCancelRequested()) {
-        return allocator.dupe(u8, "web fetch cancelled by user");
+    while (true) {
+        var argv = try fetchArgv(allocator, hops.url(), hops.pins(), null);
+        defer argv.deinit();
+        const result = std.process.run(allocator, rt.io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(fetch_cap),
+            .stderr_limit = .limited(fetch_cap),
+        }) catch |err| switch (err) {
+            error.FileNotFound => return allocator.dupe(u8, "web fetch unavailable: curl is not installed"),
+            // StreamTooLong: page exceeds even the inflated cap (8x
+            // max_bytes). Re-fetch with a Range header so curl streams
+            // only the first max_bytes bytes -- that's plenty for the
+            // model to learn the site's structure / find an API hint.
+            error.StreamTooLong => return webFetchRanged(allocator, cwd, hops.url(), hops.pins(), max_bytes, prompt, fetch_ctx),
+            else => return err,
+        };
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        const stdout_items = result.stdout;
+        const stderr_items = result.stderr;
+        const term = result.term;
+
+        // If the spinner signalled cancel mid-request, surface that before
+        // any "web fetch failed" message so the user knows it was their
+        // action, not a network error.
+        if (http_common.isCancelRequested()) {
+            return allocator.dupe(u8, "web fetch cancelled by user");
+        }
+
+        if (!(term == .exited and term.exited == 0)) {
+            return std.fmt.allocPrint(allocator, "web fetch failed\n{s}", .{stderr_items});
+        }
+
+        const parsed = parseCurlResponseWithStatus(stdout_items, web_status_marker, web_ctype_marker, web_url_marker) orelse {
+            return allocator.dupe(u8, "web fetch failed: malformed curl response");
+        };
+        const trailer = redirects.splitRedirectTrailer(parsed.body);
+
+        // A redirect is decided BEFORE any body is returned -- the status
+        // >= 400 branch below used to hand back the body of whatever host a
+        // redirect had already reached.
+        switch (hops.next(parsed.status_code, trailer.location)) {
+            .done => {},
+            .follow => continue,
+            .refused => |refusal| {
+                if (refusal.reason == .cross_origin) {
+                    return redirectDetectedMessage(allocator, url, refusal.target, refusal.status, prompt);
+                }
+                return std.fmt.allocPrint(allocator, "web fetch failed: the redirect from {s} to {s} was not followed: {s}.", .{ hops.url(), refusal.target, refusal.describe() });
+            },
+        }
+
+        const body = trailer.body;
+        if (parsed.status_code >= 400) {
+            const clipped_body = body[0..@min(body.len, max_bytes)];
+            return std.fmt.allocPrint(allocator, "web fetch failed (status={d})\n{s}", .{ parsed.status_code, clipped_body });
+        }
+
+        // Binary content (PDF, image, archive, ...): we cannot hand raw binary
+        // bytes back to the model as text, so persist the full body to a
+        // session-scoped artifacts dir and return a short note naming the path
+        // (mirrors WebFetchTool.ts:280-285 + utils.ts:442-449). The model can then
+        // pass that file path to a file-aware tool instead of choking on binary
+        // noise. We persist the FULL body (not the max_bytes-clipped slice) so
+        // the on-disk artifact is the complete file.
+        if (parsed.content_type.len > 0 and web_artifacts.isBinaryContentType(parsed.content_type)) {
+            return persistBinaryWebFetch(allocator, hops.url(), body, parsed.content_type);
+        }
+
+        const take_len = @min(body.len, max_bytes);
+        const clipped = body[0..take_len];
+
+        // HTML cleanup: strip tags, scripts, styles, and HTML entities so
+        // the model doesn't burn context on CSS rules and analytics
+        // boilerplate. Ports the readable-text pipeline from
+        // claude-code-main/src/tools/WebFetchTool (which uses turndown +
+        // cheerio; we do a lighter-weight hand-rolled stripper --
+        // see src/core/html_to_text.zig for the rationale).
+        //
+        // Escape hatch: `ZCODE_WEBFETCH_RAW=1` (or `CLAUDE_CODE_WEBFETCH_RAW=1`)
+        // disables the stripper for power users that explicitly need the
+        // raw markup (e.g. scraping attribute data, inspecting meta tags).
+        const content: []u8 = if (!webFetchRawEnvSet() and bodyLooksLikeHtml(clipped))
+            try html_to_text.htmlToText(allocator, clipped)
+        else
+            try allocator.dupe(u8, clipped);
+
+        return finalizeWebFetch(allocator, hops.url(), content, prompt, fetch_ctx);
     }
-
-    if (!(term == .exited and term.exited == 0)) {
-        return std.fmt.allocPrint(allocator, "web fetch failed\n{s}", .{stderr_items});
-    }
-
-    const parsed = parseCurlResponseWithStatus(stdout_items, status_marker, ctype_marker, url_marker) orelse {
-        return allocator.dupe(u8, "web fetch failed: malformed curl response");
-    };
-    if (parsed.status_code >= 400) {
-        const clipped_body = parsed.body[0..@min(parsed.body.len, max_bytes)];
-        return std.fmt.allocPrint(allocator, "web fetch failed (status={d})\n{s}", .{ parsed.status_code, clipped_body });
-    }
-
-    // Cross-host redirect detection. We keep `curl -L` (so same-host and
-    // www. add/remove redirects are followed silently, which is what we
-    // want), then compare the requested URL against the effective URL curl
-    // reported via %{url_effective}. If the host changed (or the scheme
-    // changed), surface a REDIRECT DETECTED message instead of returning the
-    // other host's body -- the model can re-call WebFetch with the redirect
-    // URL. This post-hoc check is simpler than the reference's manual
-    // maxRedirects:0 follow loop (utils.ts:262-329) and is sufficient for the
-    // "surface a host change" goal. Deviation noted deliberately.
-    if (parsed.effective_url.len > 0 and
-        !url_host.sameHostModuloWww(url, parsed.effective_url))
-    {
-        return redirectDetectedMessage(allocator, url, parsed.effective_url, parsed.status_code, prompt);
-    }
-
-    // Binary content (PDF, image, archive, ...): we cannot hand raw binary
-    // bytes back to the model as text, so persist the full body to a
-    // session-scoped artifacts dir and return a short note naming the path
-    // (mirrors WebFetchTool.ts:280-285 + utils.ts:442-449). The model can then
-    // pass that file path to a file-aware tool instead of choking on binary
-    // noise. We persist the FULL `parsed.body` (not the max_bytes-clipped
-    // slice) so the on-disk artifact is the complete file.
-    if (parsed.content_type.len > 0 and web_artifacts.isBinaryContentType(parsed.content_type)) {
-        return persistBinaryWebFetch(allocator, url, parsed.body, parsed.content_type);
-    }
-
-    const take_len = @min(parsed.body.len, max_bytes);
-    const clipped = parsed.body[0..take_len];
-
-    // HTML cleanup: strip tags, scripts, styles, and HTML entities so
-    // the model doesn't burn context on CSS rules and analytics
-    // boilerplate. Ports the readable-text pipeline from
-    // claude-code-main/src/tools/WebFetchTool (which uses turndown +
-    // cheerio; we do a lighter-weight hand-rolled stripper --
-    // see src/core/html_to_text.zig for the rationale).
-    //
-    // Escape hatch: `ZCODE_WEBFETCH_RAW=1` (or `CLAUDE_CODE_WEBFETCH_RAW=1`)
-    // disables the stripper for power users that explicitly need the
-    // raw markup (e.g. scraping attribute data, inspecting meta tags).
-    const content: []u8 = if (!webFetchRawEnvSet() and bodyLooksLikeHtml(clipped))
-        try html_to_text.htmlToText(allocator, clipped)
-    else
-        try allocator.dupe(u8, clipped);
-
-    return finalizeWebFetch(allocator, url, content, prompt, fetch_ctx);
 }
 
 /// Persist a binary WebFetch body to disk and return a result that names the
@@ -326,6 +384,7 @@ fn webFetchRanged(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     url: []const u8,
+    pins: ?[]const u8,
     max_bytes: usize,
     prompt: ?[]const u8,
     fetch_ctx: ?FetchContext,
@@ -333,27 +392,15 @@ fn webFetchRanged(
     const range_end = max_bytes * 2;
     var range_buf: [48]u8 = undefined;
     const range = std.fmt.bufPrint(&range_buf, "Range: bytes=0-{d}", .{range_end}) catch return allocator.dupe(u8, "web fetch failed: range header formatting error");
-    const argv = [_][]const u8{
-        "curl",
-        "-sS",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-time",
-        "20",
-        "--max-filesize",
-        // curl's --max-filesize takes bytes
-        // safe to inline since range_end <= 8 MB worst-case
-        "5242880",
-        "-H",
-        range,
-        url,
-    };
+    // Same argv as the full fetch -- no redirect following, the SSRF pins,
+    // the size refusal -- plus the Range header. This is the URL the full
+    // fetch had already reached, so a redirect here is not followed at all.
+    var argv = try fetchArgv(allocator, url, pins, range);
+    defer argv.deinit();
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
+        .argv = argv.items,
         .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(@max(@as(usize, 1024), range_end + 1024)),
+        .stdout_limit = .limited(@max(@as(usize, 1024), range_end + write_out.len + 4096)),
         .stderr_limit = .limited(8 * 1024),
     }) catch |err| switch (err) {
         error.FileNotFound => return allocator.dupe(u8, "web fetch unavailable: curl is not installed"),
@@ -372,8 +419,18 @@ fn webFetchRanged(
             .{result.stderr},
         );
     }
-    const take_len = @min(result.stdout.len, max_bytes);
-    const clipped = result.stdout[0..take_len];
+    const parsed = parseCurlResponseWithStatus(result.stdout, web_status_marker, web_ctype_marker, web_url_marker) orelse
+        return allocator.dupe(u8, "web fetch failed: malformed curl response");
+    const trailer = redirects.splitRedirectTrailer(parsed.body);
+    if (redirects.isRedirectStatus(parsed.status_code) and trailer.location.len > 0) {
+        return std.fmt.allocPrint(allocator, "web fetch failed: the large page at {s} redirected on a ranged re-fetch; not followed.", .{url});
+    }
+    if (parsed.status_code >= 400) {
+        const clipped_body = trailer.body[0..@min(trailer.body.len, max_bytes)];
+        return std.fmt.allocPrint(allocator, "web fetch failed (status={d})\n{s}", .{ parsed.status_code, clipped_body });
+    }
+    const take_len = @min(trailer.body.len, max_bytes);
+    const clipped = trailer.body[0..take_len];
     const body = if (!webFetchRawEnvSet() and bodyLooksLikeHtml(clipped))
         try html_to_text.htmlToText(allocator, clipped)
     else
@@ -1094,4 +1151,85 @@ test "html_to_text is not an invisible-Unicode defense" {
     defer testing.allocator.free(clean);
     try testing.expect(std.mem.indexOf(u8, clean, "\xf3\xa0") == null);
     try testing.expect(std.mem.indexOf(u8, clean, "visiblehidden") != null);
+}
+
+// --- Redirects and size bounds, against loopback stubs (EXEC-06, EXEC-10) ---
+
+const LoopbackStub = @import("../providers/loopback_stub.zig").Stub;
+
+test "EXEC-06: a WebFetch redirect to another host is reported, and that host is never contacted" {
+    // 127.0.0.1:<a> and localhost:<b> are different hosts. Before the fix
+    // curl followed the 302 itself, so the second stub was hit -- and on a
+    // status >= 400 its body came back to the model.
+    for ([_][]const u8{ "/secret", "/secret?status=404" }) |path| {
+        var b: LoopbackStub = undefined;
+        try b.init();
+        defer b.deinit(testing.allocator);
+        try b.respond(testing.allocator, "HTTP/1.1 404 Not Found\r\nContent-Length: 11\r\nConnection: close\r\n\r\nSECRET-BODY", .{});
+        try b.start();
+        var a: LoopbackStub = undefined;
+        try a.init();
+        defer a.deinit(testing.allocator);
+        try a.respond(testing.allocator, "HTTP/1.1 302 Found\r\nLocation: http://localhost:{d}{s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ b.port, path });
+        try a.start();
+
+        const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/redir", .{a.port});
+        defer testing.allocator.free(url);
+        const out = try webFetch(testing.allocator, "/", url, 32 * 1024, null, null);
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "REDIRECT DETECTED:"));
+        try testing.expect(std.mem.indexOf(u8, out, "SECRET-BODY") == null);
+
+        a.deinit(testing.allocator);
+        b.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 1), a.hitCount());
+        try testing.expectEqual(@as(u32, 0), b.hitCount());
+    }
+}
+
+test "EXEC-06: a same-site WebFetch redirect is followed through the hop check" {
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    try a.respond(testing.allocator, "HTTP/1.1 301 Moved\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nFINAL-PAGE", .{});
+    try a.start();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/start", .{a.port});
+    defer testing.allocator.free(url);
+    const out = try webFetch(testing.allocator, "/", url, 32 * 1024, null, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("FINAL-PAGE", out);
+    a.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), a.hitCount());
+}
+
+test "EXEC-06: a same-site redirect into a blocked address is refused before it is made" {
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    try a.respond(testing.allocator, "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try a.start();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/x", .{a.port});
+    defer testing.allocator.free(url);
+    const out = try webFetch(testing.allocator, "/", url, 32 * 1024, null, null);
+    defer testing.allocator.free(out);
+    // A different host, so it is reported -- never fetched.
+    try testing.expect(std.mem.startsWith(u8, out, "REDIRECT DETECTED:"));
+}
+
+test "EXEC-10: the model cannot raise WebFetch past its byte ceiling" {
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    const big = try testing.allocator.alloc(u8, max_fetch_bytes + 512 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    for (0..big.len / 80) |i| big[i * 80] = '\n';
+    try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ big.len, big });
+    try a.start();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/big", .{a.port});
+    defer testing.allocator.free(url);
+    const out = try webFetch(testing.allocator, "/", url, 30_000_000, null, null);
+    defer testing.allocator.free(out);
+    try testing.expect(out.len <= max_fetch_bytes);
 }

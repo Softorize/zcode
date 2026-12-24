@@ -667,6 +667,9 @@ fn callHttpWithHeaders(
     const argv = [_][]const u8{
         "curl",
         "-sS",
+        // An OAuth endpoint's redirect is never followed: the request carries
+        // the authorization code, the PKCE verifier or a refresh token.
+        @import("../providers/redirects.zig").no_follow_args[0],
         "-D",
         "-",
         "--max-time",

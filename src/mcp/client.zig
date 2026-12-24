@@ -4591,6 +4591,10 @@ pub const Client = struct {
             "curl",
             "--no-buffer",
             "-sS",
+            // An MCP server's redirect is not followed: the request carries
+            // the server's bearer token. `--no-location` keeps it so even
+            // when `~/.curlrc` enables `location` (`providers/redirects.zig`).
+            @import("../providers/redirects.zig").no_follow_args[0],
             "--max-time",
             timeout_str,
             "--connect-timeout",

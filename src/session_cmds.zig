@@ -2396,34 +2396,21 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     errdefer allocator.free(path);
 
     // egress.checkUrl above already validated the initial scheme +
-    // SSRF policy. Pin redirect targets to https so a 3xx into
-    // file:// / gopher:// / dict:// or a plaintext exfiltration
-    // host is refused at the curl layer too. Cap at 16 MiB.
-    // Bound the bundle fetch. 60s total + 10s connect-timeout is
-    // plenty for the typical share-bundle JSON; without these flags
-    // a hung share-server pinned the import flow forever (the user's
-    // only recourse was Ctrl+C).
-    const args = [_][]const u8{
-        "curl",              "-fsSL",
-        "--proto-redir",     "=https",
-        "--connect-timeout", "10",
-        "--max-time",        "60",
-        "--max-filesize",    "16777216",
-        "-o",                path,
-        url,
-    };
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.SessionBundleFetchFailed,
-        else => return error.SessionBundleFetchFailed,
-    }
+    // SSRF policy. curl follows no redirect itself: `redirects.curlGet`
+    // follows a hop only to https (or within the same origin) and runs the
+    // egress check on each one, so a 3xx into file:// / gopher:// / dict://,
+    // a plaintext exfiltration host or cloud metadata is refused. Cap at
+    // 16 MiB. Bound the bundle fetch: 60s total + 10s connect-timeout is
+    // plenty for the typical share-bundle JSON; without these flags a hung
+    // share-server pinned the import flow forever (the user's only recourse
+    // was Ctrl+C).
+    const got = @import("providers/redirects.zig").curlGet(allocator, url, .{
+        .max_time = "60",
+        .max_filesize = "16777216",
+        .output_path = path,
+        .https_only = false,
+    }, null) catch return error.SessionBundleFetchFailed;
+    allocator.free(got.body);
 
     const file = try std.Io.Dir.cwd().openFile(rt.io, path, .{ .mode = .read_write });
     defer file.close(rt.io);

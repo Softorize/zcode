@@ -3,6 +3,7 @@ const rt = @import("zcode_runtime");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
+const redirects = @import("../providers/redirects.zig");
 
 /// Issue an HTTP request and hand back bytes that are safe to put in front of
 /// the model.
@@ -34,6 +35,21 @@ pub fn request(
     return unicode_sanitize.stripDangerousUnicode(allocator, raw);
 }
 
+/// The most a model may ask HttpRequest to return. `max_bytes` comes from the
+/// model and used to be honoured as given, so `max_bytes: 30000000` buffered a
+/// 24 MiB response; this keeps a call inside the documented 16 MiB response
+/// bound (docs/THREAT_MODEL.md) with room to spare.
+pub const max_response_bytes: usize = 1024 * 1024;
+
+/// curl refuses a declared body past the response bound before reading it.
+const max_filesize_arg = "16777216";
+
+fn isReadlike(method: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(method, "GET") or
+        std.ascii.eqlIgnoreCase(method, "HEAD") or
+        std.ascii.eqlIgnoreCase(method, "OPTIONS");
+}
+
 fn requestUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -42,20 +58,35 @@ fn requestUnsanitized(
     headers: ?[]const u8,
     body: ?[]const u8,
     timeout_seconds: usize,
-    max_bytes: usize,
+    requested_max_bytes: usize,
 ) ![]u8 {
+    // Typed: `@min` with a comptime-known bound narrows to a tiny integer type.
+    const max_bytes: usize = @min(requested_max_bytes, max_response_bytes);
+
     // Route through the central egress chokepoint. Refuses plaintext
     // http:// to non-loopback hosts (which would otherwise let a
     // prompt-injected model exfiltrate the response of the previous
     // tool call to an attacker-controlled HTTP host) and any URL
-    // resolving to a cloud-metadata / RFC1918 / link-local range.
-    switch (egress.checkUrl(allocator, url, .{})) {
+    // resolving to a cloud-metadata / RFC1918 / link-local range: the URL
+    // comes from the model, so its host NAME is resolved, every address must
+    // pass, and curl is pinned to those addresses (`egress.checkModelUrl`).
+    //
+    // Redirects: curl follows none. A redirect within the same origin is
+    // followed with the same check; one to any other origin is reported back,
+    // never followed -- the approval was for THIS URL, and the request carries
+    // whatever headers the model put on it (an `X-Api-Key` included).
+    const has_body = body != null or !isReadlike(method);
+    var hops = redirects.Hops.init(allocator, url, method, has_body, .same_origin, .model, .{});
+    defer hops.deinit();
+    const first = hops.modelVerdict();
+    switch (first.decision) {
         .allow => {},
         .deny_scheme => return allocator.dupe(u8, "http_request failed: URL must use https:// (or http:// to a loopback address). Plaintext HTTP to remote hosts is blocked so a network observer cannot read the response body."),
         .deny_ssrf => return allocator.dupe(u8, "http_request failed: URL resolves to a blocked address (cloud metadata endpoint, link-local, or private IP range). This is an SSRF defense."),
         .deny_allowlist => return allocator.dupe(u8, "http_request failed: host is not in the managed-config egress allowlist."),
         .deny_denylist => return allocator.dupe(u8, "http_request failed: host is on the managed-config egress deny list."),
     }
+    if (first.unresolved) return allocator.dupe(u8, "http_request failed: the host name does not resolve.");
 
     const status_marker = "\n__ZCODE_TOOL_HTTP_STATUS__:";
 
@@ -80,63 +111,80 @@ fn requestUnsanitized(
     defer allocator.free(header_slices);
     for (owned_headers.items, 0..) |h, i| header_slices[i] = h;
 
-    // Treat GET/HEAD/OPTIONS as bodyless (http_common.HttpMethod.GET), every
-    // other verb (POST/PUT/PATCH/DELETE/...) gets auto-Content-Type and the
-    // empty-body tempfile if no body was given. This matches curl's own
-    // defaults for non-GET verbs.
-    const is_readlike = std.ascii.eqlIgnoreCase(method, "GET") or
-        std.ascii.eqlIgnoreCase(method, "HEAD") or
-        std.ascii.eqlIgnoreCase(method, "OPTIONS");
-    const curl_method: http_common.HttpMethod = if (is_readlike) .GET else .POST;
-    const secrets = try writeToolRequestFiles(allocator, method, url, header_slices, body, curl_method);
-    defer secrets.cleanup(allocator);
+    const collect_cap = @max(@as(usize, 1024), max_bytes + redirects.redirect_marker.len + 8192 + status_marker.len + 8);
 
-    const argv = [_][]const u8{
-        "curl",
-        "-sS",
-        "-L",
-        // egress.checkUrl above already validated the initial scheme
-        // (https:// for any host, or http:// for loopback only). Pin
-        // redirect targets to https so a 3xx into file:// / gopher://
-        // / dict:// or a plaintext exfiltration host is refused at
-        // the curl layer too.
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        timeout,
-        "--write-out",
-        status_marker ++ "%{http_code}",
-        "-K",
-        secrets.config_path,
-    };
+    while (true) {
+        // Treat GET/HEAD/OPTIONS as bodyless (http_common.HttpMethod.GET), every
+        // other verb (POST/PUT/PATCH/DELETE/...) gets auto-Content-Type and the
+        // empty-body tempfile if no body was given. This matches curl's own
+        // defaults for non-GET verbs.
+        const curl_method: http_common.HttpMethod = if (isReadlike(hops.method())) .GET else .POST;
+        const hop_body: ?[]const u8 = if (hops.sendBody()) body else null;
+        const secrets = try writeToolRequestFiles(allocator, hops.method(), hops.url(), header_slices, hop_body, curl_method, hops.pins());
+        defer secrets.cleanup(allocator);
 
-    const collect_cap = @max(@as(usize, 1024), max_bytes + status_marker.len + 8);
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(collect_cap),
-        .stderr_limit = .limited(collect_cap),
-    }) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, "http_request unavailable: curl is not installed"),
-        else => return std.fmt.allocPrint(allocator, "http_request failed: {s}", .{@errorName(err)}),
-    };
-    const stdout_items = result.stdout;
-    defer allocator.free(stdout_items);
-    const stderr_items = result.stderr;
-    defer allocator.free(stderr_items);
-    const term = result.term;
+        const argv = [_][]const u8{
+            "curl",
+            "-sS",
+            // curl follows no redirect; the loop below decides each hop.
+            // `--no-location` also overrides a `location` line in ~/.curlrc.
+            redirects.no_follow_args[0],
+            "--max-time",
+            timeout,
+            "--max-filesize",
+            max_filesize_arg,
+            "--write-out",
+            redirects.redirect_marker ++ "%{redirect_url}" ++ status_marker ++ "%{http_code}",
+            "-K",
+            secrets.config_path,
+        };
 
-    if (http_common.isCancelRequested()) {
-        return allocator.dupe(u8, "http_request cancelled by user");
-    }
+        const result = std.process.run(allocator, rt.io, .{
+            .argv = &argv,
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(collect_cap),
+            .stderr_limit = .limited(collect_cap),
+        }) catch |err| switch (err) {
+            error.FileNotFound => return allocator.dupe(u8, "http_request unavailable: curl is not installed"),
+            else => return std.fmt.allocPrint(allocator, "http_request failed: {s}", .{@errorName(err)}),
+        };
+        const stdout_items = result.stdout;
+        defer allocator.free(stdout_items);
+        const stderr_items = result.stderr;
+        defer allocator.free(stderr_items);
+        const term = result.term;
 
-    if (term == .exited and term.exited == 0) {
+        if (http_common.isCancelRequested()) {
+            return allocator.dupe(u8, "http_request cancelled by user");
+        }
+
+        if (!(term == .exited and term.exited == 0)) {
+            const exit_code: u32 = if (term == .exited) term.exited else 0;
+            return std.fmt.allocPrint(allocator, "http_request failed (curl exit={d}): {s}", .{ exit_code, stderr_items });
+        }
+
         const parsed = parseCurlResponseWithStatus(stdout_items, status_marker) orelse {
             return allocator.dupe(u8, "http_request failed: malformed curl response");
         };
+        const trailer = redirects.splitRedirectTrailer(parsed.body);
+
+        switch (hops.next(parsed.status_code, trailer.location)) {
+            .done => {},
+            .follow => continue,
+            .refused => |refusal| {
+                if (refusal.reason == .cross_origin) {
+                    return std.fmt.allocPrint(
+                        allocator,
+                        "http_request: {s} answered {d} with a redirect to {s}, a different origin. It was not followed, so none of this request's headers or body went there. If that is the URL you meant, call http_request again with it.",
+                        .{ hops.url(), refusal.status, refusal.target },
+                    );
+                }
+                return std.fmt.allocPrint(allocator, "http_request failed: the redirect from {s} to {s} was not followed: {s}.", .{ hops.url(), refusal.target, refusal.describe() });
+            },
+        }
 
         if (parsed.status_code >= 400) {
-            const clipped_body = parsed.body[0..@min(parsed.body.len, max_bytes)];
+            const clipped_body = trailer.body[0..@min(trailer.body.len, max_bytes)];
             return std.fmt.allocPrint(
                 allocator,
                 "http_request failed (status={d}): {s}",
@@ -144,12 +192,9 @@ fn requestUnsanitized(
             );
         }
 
-        const take_len = @min(parsed.body.len, max_bytes);
-        return allocator.dupe(u8, parsed.body[0..take_len]);
+        const take_len = @min(trailer.body.len, max_bytes);
+        return allocator.dupe(u8, trailer.body[0..take_len]);
     }
-
-    const exit_code: u32 = if (term == .exited) term.exited else 0;
-    return std.fmt.allocPrint(allocator, "http_request failed (curl exit={d}): {s}", .{ exit_code, stderr_items });
 }
 
 fn parseHeadersInto(
@@ -212,14 +257,14 @@ fn writeToolRequestFiles(
     headers: []const []const u8,
     body: ?[]const u8,
     curl_method: http_common.HttpMethod,
+    pins: ?[]const u8,
 ) !http_common.CurlRequestFiles {
-    // No address pin: WebFetch connects to the URL as resolved at
-    // connect time. Pinning is only for the private-LAN plaintext grant
-    // (see `core/private_net.zig`), which this path does not hold -- and
-    // because it cannot pin, `egress.checkUrl` above does not resolve a
-    // plaintext host name for it either, so the only plain HTTP it
-    // reaches is an IP literal or `localhost`.
-    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold, .{});
+    // `pins` is `egress.checkModelUrl`'s `--resolve` list: the addresses the
+    // SSRF check classified, so curl's own lookup cannot hand it a different
+    // one (DNS rebinding). Null for an IP literal or a proxied request. The
+    // plaintext grant stays `checkUrl`'s narrow one -- an IP literal or
+    // `localhost` -- so this never reaches a LAN host over http.
+    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold, .{ .address_pin = pins });
 }
 
 const CurlResponseWithStatus = struct {
@@ -263,6 +308,7 @@ test "provider-2: the client cert is not sent to a model-chosen URL" {
         &.{},
         null,
         .GET,
+        null,
     );
     defer secrets.cleanup(allocator);
 
@@ -321,4 +367,72 @@ test "parseHeadersInto supports newline separated values" {
     try testing.expectEqual(@as(usize, 2), owned_headers.items.len);
     try testing.expectEqualStrings("Authorization: Bearer token", owned_headers.items[0]);
     try testing.expectEqualStrings("X-Test: yes", owned_headers.items[1]);
+}
+
+// --- Redirects and size bounds, against loopback stubs (EXEC-06, EXEC-10) ---
+
+const LoopbackStub = @import("../providers/loopback_stub.zig").Stub;
+
+test "EXEC-06: an HttpRequest redirect to another origin is not followed and carries nothing there" {
+    var b: LoopbackStub = undefined;
+    try b.init();
+    defer b.deinit(testing.allocator);
+    try b.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nSECRET-BODY", .{});
+    try b.start();
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    try a.respond(testing.allocator, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{d}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{b.port});
+    try a.start();
+
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/api", .{a.port});
+    defer testing.allocator.free(url);
+    const out = try request(testing.allocator, "/", "POST", url, "{\"X-Api-Key\":\"MODEL-SUPPLIED-KEY\"}", "{\"q\":1}", 10, 64 * 1024);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "a different origin") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "SECRET-BODY") == null);
+
+    a.deinit(testing.allocator);
+    b.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1), a.hitCount());
+    try testing.expectEqual(@as(u32, 0), b.hitCount());
+}
+
+test "EXEC-06: an HttpRequest same-origin redirect is followed with its headers" {
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    try a.respond(testing.allocator, "HTTP/1.1 308 Permanent Redirect\r\nLocation: /api/v2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{});
+    try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK", .{});
+    try a.start();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/api", .{a.port});
+    defer testing.allocator.free(url);
+    const out = try request(testing.allocator, "/", "PUT", url, "X-Api-Key: SAME-ORIGIN-KEY", "payload-bytes", 10, 64 * 1024);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("OK", out);
+    a.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), a.hitCount());
+    const seen = a.seenText();
+    const second = std.mem.lastIndexOf(u8, seen, "PUT /api/v2") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, seen[second..], "SAME-ORIGIN-KEY") != null);
+    try testing.expect(std.mem.indexOf(u8, seen[second..], "payload-bytes") != null);
+}
+
+test "EXEC-10: the model cannot raise HttpRequest past its byte ceiling" {
+    var a: LoopbackStub = undefined;
+    try a.init();
+    defer a.deinit(testing.allocator);
+    const big = try testing.allocator.alloc(u8, max_response_bytes / 2);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ big.len, big });
+    try a.start();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/big", .{a.port});
+    defer testing.allocator.free(url);
+    // Asking for 30 MB gets at most the ceiling; this body is under it, so it
+    // comes back whole -- the clamp bounds, it does not truncate needlessly.
+    const out = try request(testing.allocator, "/", "GET", url, null, null, 10, 30_000_000);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(big.len, out.len);
+    try testing.expect(max_response_bytes <= 16 * 1024 * 1024);
 }
