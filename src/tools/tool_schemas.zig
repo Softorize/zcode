@@ -85,7 +85,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // Implemented by prefix-filtering listResources() results to those
         // whose URI is an immediate child of `uri` -- see handleMcpResourceReadDir.
         .name = "ReadMcpResourceDirTool",
-        .description = "List the direct children of a directory resource on an MCP server.\n- server: The name of the MCP server to read from\n- uri: The URI of the directory resource\nOnly usable against a server that has declared resources; returns only the immediate children of `uri`, not the server's full resource list.",
+        // Provenance: the ReadMcpResourceDirTool description (its parameter lines) was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Lists the direct children of a directory resource on an MCP server, not the server's whole resource list.\n- server: which configured MCP server to ask\n- uri: the URI of the directory resource\nWorks only with a server that has declared resources.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"required\":[\"server\",\"uri\"]}",
         .is_read_only = true,
     },
@@ -137,7 +141,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
     .{
         .name = "Glob",
         .description = desc.GLOB,
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \\\"undefined\\\" or \\\"null\\\" - simply omit it for the default behavior. Must be a valid directory path if provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Results are capped at 100 regardless; a smaller value narrows further. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
+        // Provenance: the text of Glob's `pattern` and `path` parameter descriptions was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern the file paths must match.\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search. Leave the field out to search the current working directory, and never send \\\"undefined\\\" or \\\"null\\\" in its place. When given, it must be an existing directory.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Results are capped at 100 regardless; a smaller value narrows further. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
         .usage_hint = desc.GLOB_USAGE,
         .is_read_only = true,
     },
@@ -263,13 +271,17 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // threshold stated twelve ways, and the "task fields" list restated
         // the input_schema shipped next to it. One threshold, one exclusion,
         // one lifecycle rule.
-        .description = "Create a structured task to track progress on the current coding session. This organizes complex multi-step work and shows progress to the user.\n\nUse PROACTIVELY when work takes 3 or more distinct steps, needs planning, is being planned in plan mode, or when the user lists several items or asks for a todo list -- capture new instructions as tasks immediately. SKIP it for a single straightforward task, trivial work where tracking adds nothing, and purely conversational exchanges.\n\nTitles are imperative and specific (\"Fix auth bug in login flow\"). Tasks are created `pending`: check TaskList first to avoid duplicates, mark a task in_progress BEFORE starting it and completed immediately after (adding any follow-ups you found), and use TaskUpdate for dependency edges.",
+        // Provenance: the TaskCreate description and usage hint was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Adds a task to this session's task list, so multi-step work stays organized and the user can follow progress.\n\nReach for it without being asked when the job has 3 or more distinct steps, needs planning (plan mode included), or when the user lists several things or asks for a todo list. Record new instructions as tasks the moment they arrive. Leave it out for one straightforward task, for trivial work where tracking adds nothing, and for plain conversation.\n\nWrite titles as specific commands (\"Fix auth bug in login flow\"). A new task starts `pending`. Check TaskList first so you do not create a duplicate. Set a task in_progress before you begin it and completed as soon as it is done, adding any follow-ups you found. Dependency edges go through TaskUpdate.",
         // tools-24: `subject`/`description` are the reference-exact field
         // names (cc_system_prompt_2.1.261.md: "TaskCreate (subject,
         // description, activeForm, metadata)"); `title`/`summary` stay
         // documented aliases -- dispatch already accepts both.
         .json_schema = "{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\"},\"title\":{\"type\":\"string\",\"description\":\"Alias for subject.\"},\"description\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\",\"description\":\"Alias for description.\"},\"activeForm\":{\"type\":\"string\",\"description\":\"Present-continuous label shown while the task is active (e.g. 'Running tests'). Defaults to the subject when omitted.\"},\"owner\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\"},\"deps\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"description\":\"Arbitrary key-value metadata stored with the task.\"}},\"required\":[\"subject\"]}",
-        .usage_hint = "Use PROACTIVELY for multi-step work (>= 3 steps) or when the user lists multiple items. SKIP for single trivial tasks. Keep titles imperative and specific. Mark in_progress BEFORE starting work and completed IMMEDIATELY after -- never batch.",
+        .usage_hint = "Use it unprompted for work of 3+ steps or when the user lists several items; skip it for one trivial task. Titles are specific commands. Set in_progress before starting and completed right after finishing, never in a batch.",
         .search_hint = "create a task to track multi-step work",
     },
     .{
@@ -310,9 +322,13 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "TodoWrite",
-        .description = "Replace the current session todo checklist with a concise list of open items. Use proactively for multi-step tasks; always keep exactly one item in_progress at a time.",
+        // Provenance: the TodoWrite description and usage hint was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Overwrites this session's todo checklist with a short list of the items still open. Use it on multi-step work, and keep exactly one item in_progress at any time.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"todos\":{\"description\":\"JSON array of todo strings or objects with content/text/title/activeForm and optional status\",\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"description\":\"Imperative form (e.g. 'Run tests')\"},\"text\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"activeForm\":{\"type\":\"string\",\"description\":\"Present continuous form shown while in_progress (e.g. 'Running tests')\"},\"status\":{\"type\":\"string\"}},\"additionalProperties\":true}}},\"required\":[\"todos\"]}",
-        .usage_hint = "Use PROACTIVELY when: (1) task needs >= 3 distinct steps, (2) user listed multiple tasks (numbered or comma-separated), (3) non-trivial work needs planning. SKIP when: single trivial task, pure conversation, work doable in < 3 steps. Rules: exactly ONE item in_progress at a time (not zero, not two); mark completed IMMEDIATELY after finishing (do NOT batch); if blocked, keep in_progress and add a new 'resolve X' item; NEVER mark completed if tests fail or implementation is partial. Always pass the full current checklist (not a delta) -- this tool overwrites the list. For each item, prefer the object form with both `content` (imperative: \"Run tests\") and `activeForm` (present continuous: \"Running tests\") -- the REPL shows the active form while the item is in_progress, which reads more naturally.",
+        .usage_hint = "Use it unprompted when the work has 3 or more distinct steps, when the user gave several tasks (numbered or comma-separated), or when non-trivial work needs a plan. Skip it for one trivial task, for plain conversation, and for anything done in fewer than 3 steps. Keep exactly ONE item in_progress: never zero, never two. Mark an item completed as soon as it is finished, not in a batch. If you are blocked, leave the item in_progress and add a new 'resolve X' item. Never mark an item completed while tests fail or the work is partial. Each call replaces the whole list, so send every current item, not a delta. Prefer the object form with both `content` (imperative: \"Run tests\") and `activeForm` (present continuous: \"Running tests\"): the REPL shows the active form while the item is in_progress.",
     },
     .{
         // tools-02: absorbs the richer description that used to live on the
@@ -332,7 +348,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // aside that used to follow are the same guidance from the other
         // direction and cost ~1.1 KB per request to restate; the rule below
         // ("implementation planning only, never research") carries them.
-        .description = "Present your finished plan for the user's approval and leave plan mode.\n\n- Only for planning the implementation steps of work that writes code. For research -- gathering information, searching, reading files, understanding a codebase -- do not call this at all; just answer.\n- Calling it IS the request for approval, so never ask separately whether the plan is okay or whether to proceed.\n- Settle open questions about requirements or approach BEFORE calling it: the plan you pass should be complete and unambiguous. Ask with AskUserQuestion when this request carries it; otherwise state the assumption in the plan, because nothing in that session can answer mid-task.",
+        // Provenance: the ExitPlanMode description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Hands your finished plan to the user for approval and ends plan mode.\n\n- It is for plans that lay out how to implement work that writes code. For research (gathering information, searching, reading files, understanding a codebase), skip this tool and just answer.\n- Calling it is how you ask for approval. Do not also ask whether the plan looks good or whether to go ahead.\n- Resolve open questions about requirements or approach before you call it, so the plan you pass is complete and unambiguous. Ask with AskUserQuestion when this request carries it. Otherwise write the assumption into the plan, because nobody in that session can answer mid-task.",
         .json_schema = "{\"type\":\"object\",\"properties\":{}}",
         .usage_hint = "Use only after drafting the final plan for a code-writing task. Do NOT use for research or investigation tasks. The runtime keeps the session in planning flow until the user approves execution.",
     },
@@ -369,7 +389,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // already covers, two worked examples of plan-referencing questions
         // the rule next to them forbids, and per-field schema descriptions
         // that `usage_hint` (which never leaves the process) still carries.
-        .description = "Ask the user multiple-choice questions to gather preferences, clarify an ambiguous instruction, or settle an implementation choice while you work.\n\n- The user can always answer freely via \"Other\", so options are a shortcut, not a straitjacket.\n- If you recommend an option, make it the first one and end its label with \"(Recommended)\".\n- In plan mode, use this to settle requirements or pick between approaches BEFORE finalizing the plan, and never reference \"the plan\" in a question -- the user cannot see it until you call ExitPlanMode, which is how you ask for plan approval.\n- CRITICAL: never for confirmation or permission (\"Would you like to proceed?\", \"Shall I continue?\"). Just execute the work.",
+        // Provenance: the AskUserQuestion description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Puts multiple-choice questions to the user while you work: to learn a preference, to resolve an ambiguous instruction, or to choose between implementation options.\n\n- The user can always type an answer of their own under \"Other\"; the options just save typing.\n- Put the option you recommend first and end its label with \"(Recommended)\".\n- In plan mode, ask here to settle requirements or pick an approach before the plan is final. Do not mention \"the plan\" in a question: the user sees it only once you call ExitPlanMode, and that call is the approval request.\n- CRITICAL: never ask for confirmation or permission (\"Would you like to proceed?\", \"Shall I continue?\"). Do the work instead.",
         // tools-22: `kind` (choice|text|number) lets a question be open-ended
         // instead of forcing fabricated multiple-choice options. `options` is
         // only required for the default `choice` kind (enforced in
@@ -392,9 +416,13 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // mistakes that actually happen (invented names, re-invoking an
         // already-expanded skill); the background-notification aside moved
         // to the usage hint, which is not sent in the request.
-        .description = "Invoke a skill.\n\nA skill is a packaged set of instructions the user or project has set up for a particular kind of task (deploy steps, a review checklist, a repo-specific workflow). Available skills appear in a system-reminder listing with one-line descriptions. When the task at hand is one a listed skill covers, call this tool first -- the skill's instructions load into the turn for you to follow in place of your default approach. Users may also ask for one by name (`/<name>`, or \"slash command\"); that's a request to invoke it.\n\n- `skill`: exact name from the listing, no leading slash. Plugin skills use `plugin:skill`. Directory-scoped skills carry a path prefix (`apps/web:deploy`); when a name exists both scoped and unscoped, pick the one whose directory contains the files you're working on.\n- `args`: optional arguments to pass through.\n\nOnly names from the listing (or that the user typed explicitly) are valid; built-in CLI commands (`/help`, `/clear`, ...) aren't skills. If a skill's instructions are already visible in this turn, follow them directly instead of calling this tool again.",
+        // Provenance: the Skill description and usage hint was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Runs a skill.\n\nA skill is a bundle of instructions the user or project prepared for one kind of job, such as deploy steps, a review checklist or a repository's own workflow. The skills you can use are listed in a system-reminder, each with a one-line summary. If a listed skill fits the task in front of you, call this tool before anything else: its instructions are loaded into the turn and take the place of your usual approach. A user who names a skill (`/<name>`, or \"slash command\") is asking you to run it.\n\n- `skill`: the name exactly as listed, without a leading slash. Plugin skills are written `plugin:skill`. Skills scoped to a directory carry a path prefix (`apps/web:deploy`); if a name exists both scoped and unscoped, take the one whose directory holds the files you are working on.\n- `args`: optional arguments, passed through unchanged.\n\nOnly listed names, or names the user typed, are valid. Built-in CLI commands (`/help`, `/clear` and so on) are not skills. When a skill's instructions are already in this turn, follow them instead of calling the tool again.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\",\"description\":\"Exact skill name from the listing, no leading slash.\"},\"args\":{\"type\":\"string\",\"description\":\"Optional arguments to pass through.\"},\"action\":{\"type\":\"string\",\"description\":\"Legacy: list|read|run. Omit and use `skill` instead -- a bare `skill` implies run.\"},\"name\":{\"type\":\"string\",\"description\":\"Legacy alias for `skill`.\"}},\"required\":[\"skill\"]}",
-        .usage_hint = "Pass {skill:\"<name>\"} to run a skill directly (no `action` needed). Use action=list only when you need to discover installed skills first. BLOCKING: when the user types /<name> or a skill matches their request, call this BEFORE responding. Never mention a skill without invoking it. Some skills run in a subagent and return the finished result; one that runs in the background returns only the agent's name and its result arrives later as a task notification, so do not wait on it or invoke it again meanwhile.",
+        .usage_hint = "Pass {skill:\"<name>\"} to run a skill; no `action` is needed. Use action=list only to find out which skills are installed. When the user types /<name>, or a skill fits the request, call this before you reply, and do not talk about a skill you have not invoked. A skill may run in a subagent and return its finished result. One that runs in the background returns just the agent's name and its result comes later as a task notification: do not wait on it or invoke it a second time.",
         .search_hint = "run a skill or slash command",
     },
     .{
@@ -463,7 +491,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // steered the model at a schema its own request need not carry; the
         // point of the example is the KNOWN target, not the tool, so it names
         // the act instead.
-        .description = "Launch a new agent to handle complex, multi-step tasks. Specialists: explore (read-only investigation), plan (design/planning), verify (testing/validation), reviewer (code review), general-purpose (the default when subagent_type is omitted). Any type other than \"fork\" starts a fresh agent.\n\nUse it to parallelize independent queries or to keep a flood of results out of your own context -- but never for a target you already know (Read a known path, search for a known symbol yourself), and never duplicate work you just delegated.\n\n## Writing the prompt\n\nBrief the agent like a colleague who just walked in: it has not seen this conversation. Say what you are trying to accomplish and why, what you already ruled out, and how short the answer should be. Hand over the exact command for a lookup, or the open question for an investigation -- prescribed steps become dead weight when the premise is wrong. Terse command-style prompts produce shallow work.\n\n**Never delegate understanding.** \"Based on your findings, fix the bug\" pushes the synthesis onto the agent. Write prompts that prove you understood: file paths, line numbers, what specifically to change.",
+        // Provenance: the Agent description, usage hint and `description` parameter text was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Starts a separate agent for complex work that takes several steps. Specialist types: explore (read-only investigation), plan (design and planning), verify (tests and validation), reviewer (code review) and general-purpose (used when subagent_type is left out). Every type except \"fork\" starts with a blank context.\n\nUse it to run independent queries in parallel, or to keep a large volume of output out of your own context. Not for a target you already know: open a known path or look up a known symbol yourself. Never redo work you just handed off.\n\n## Writing the prompt\n\nThe agent starts with none of this conversation, so the prompt has to carry it: the goal and why it matters, what you already ruled out, how long the answer should be. A lookup needs the exact command. An investigation needs the open question, not a list of steps, since steps go stale once the premise proves wrong. A terse, command-style prompt gets shallow work back.\n\n**Keep the understanding yourself.** \"Look into it and fix whatever you find\" pushes the synthesis onto the agent. Show that you understood: file paths, line numbers, exactly what to change.",
         // tools-23: `subagent_type` is the reference-exact field name; `agent`
         // stays a documented alias -- dispatch (agent.zig parseArgs) accepts
         // both.
@@ -480,8 +512,8 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // result, and the model has no way to anticipate either from a
         // description that lists only what a fork inherits. See
         // `agent_runtime.spawnForkAgent` and the fork intercept above it.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or a custom name. \\\"fork\\\" forks yourself: your full context, always your model (a model override is ignored), and run_in_background honoured exactly as on any other spawn. A fork cannot spawn a further fork -- that call comes back as an error, as does any fork while fork mode is turned off. Anything else, or omitted, starts a fresh general-purpose agent.\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override: model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run in a background thread; the result arrives as a task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Set to 'worktree' to run in an isolated git worktree. Excludes cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory. Excludes isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name, distinct from subagent_type; routes SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Child session mode: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word description of the task.\"}},\"required\":[\"prompt\"]}",
-        .usage_hint = "Use to delegate independent subtasks to a sub-agent with isolated context. Good for: parallel exploration, separate verification, focused code review. Set run_in_background=true for async work. Do NOT use for trivially simple tasks. Never delegate understanding -- synthesize findings yourself.",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or a custom name. \\\"fork\\\" forks yourself: your full context, always your model (a model override is ignored), and run_in_background honoured exactly as on any other spawn. A fork cannot spawn a further fork -- that call comes back as an error, as does any fork while fork mode is turned off. Anything else, or omitted, starts a fresh general-purpose agent.\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override: model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run in a background thread; the result arrives as a task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Set to 'worktree' to run in an isolated git worktree. Excludes cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory. Excludes isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name, distinct from subagent_type; routes SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Child session mode: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Three to five words naming the task.\"}},\"required\":[\"prompt\"]}",
+        .usage_hint = "Hand an independent subtask to a sub-agent that has its own context: parallel exploration, a separate verification pass, a focused code review. Set run_in_background=true to keep working meanwhile. Not for trivially simple jobs. Do the synthesis of what agents find yourself.",
         .search_hint = "delegate a subtask to a sub-agent",
     },
     .{
@@ -495,7 +527,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // verified reference constant; revisit if a real Sleep schema
         // definition turns up in a future extraction pass.
         .name = "Sleep",
-        .description = "Wait for a specified duration. The user can interrupt the sleep at any time.\n\nUse this when the user tells you to sleep or rest, when you have nothing to do, or when you're waiting for something (server startup, build pipeline, deployment).\n\nYou can call this concurrently with other tools -- it won't interfere with them.\n\nPrefer this over `Bash(sleep ...)` -- it doesn't hold a shell process.\n\nEach wake-up costs an API call, but the prompt cache expires after 5 minutes of inactivity -- balance accordingly.",
+        // Provenance: the Sleep description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Pauses for the given number of seconds. The user can end the pause at any moment.\n\nUse it when the user asks you to wait, when nothing is left to do yet, or while something else finishes (a server starting, a build pipeline, a deployment).\n\nIt runs alongside other tools without blocking them.\n\nIt beats `Bash(sleep ...)`: no shell process is held open.\n\nEach wake-up costs an API call, and the prompt cache goes cold after 5 idle minutes. Weigh one against the other.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\",\"description\":\"Number of seconds to wait (1-300)\"}},\"required\":[\"seconds\"]}",
         .usage_hint = "Use to wait for async operations to complete (server startup, build pipeline, deployment). Prefer over Bash(sleep ...). Do NOT use for arbitrary delays. Balance wake-up cost against the 5-minute prompt cache TTL.",
     },
@@ -536,7 +572,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "LSP",
-        .description = "Interact with Language Server Protocol servers for code intelligence.\n\nSupported operations:\n - goToDefinition: Find where a symbol is defined\n - findReferences: Find all references to a symbol\n - hover: Get hover information (docs, type info) for a symbol\n - documentSymbol: Get all symbols (functions, classes, variables) in a file\n - goToImplementation: Find implementations of an interface/abstract method\n - workspaceSymbol: Search symbols across the whole workspace by name (requires query)\n - prepareCallHierarchy: Get the call-hierarchy item at a position\n - incomingCalls: Find callers of the symbol at a position\n - outgoingCalls: Find callees of the symbol at a position\n - diagnostics: Report errors/warnings for a file. Pass mode=baseline to record the current diagnostics, then mode=check (default) to report only diagnostics introduced since the baseline.\n\nAll operations require filePath. Position operations also require line and character (both 1-based). workspaceSymbol requires query.\n\nAuto-detects language server by file extension: zls (Zig), pyright (Python), typescript-language-server (TS/JS), gopls (Go), rust-analyzer (Rust), clangd (C/C++).",
+        // Provenance: the LSP description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Code intelligence from Language Server Protocol servers.\n\nOperations:\n - goToDefinition: where a symbol is defined\n - findReferences: every reference to a symbol\n - hover: docs and type information for a symbol\n - documentSymbol: the functions, classes and variables a file declares\n - goToImplementation: implementations of an interface or abstract method\n - workspaceSymbol: symbols anywhere in the workspace, by name (needs query)\n - prepareCallHierarchy: the call-hierarchy item at a position\n - incomingCalls: what calls the symbol at a position\n - outgoingCalls: what the symbol at a position calls\n - diagnostics: errors and warnings for a file. mode=baseline records the current set; mode=check (the default) then reports only what is new since that baseline.\n\nEvery operation needs filePath. Operations at a position also need line and character, both counted from 1. workspaceSymbol needs query.\n\nThe server is picked by file extension: zls (Zig), pyright (Python), typescript-language-server (TS/JS), gopls (Go), rust-analyzer (Rust), clangd (C/C++).",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"description\":\"LSP operation: goToDefinition, findReferences, hover, documentSymbol, goToImplementation, workspaceSymbol, prepareCallHierarchy, incomingCalls, outgoingCalls, diagnostics\"},\"filePath\":{\"type\":\"string\",\"description\":\"Path to the file\"},\"line\":{\"type\":\"integer\",\"description\":\"Line number (1-based)\"},\"character\":{\"type\":\"integer\",\"description\":\"Character offset (1-based)\"},\"query\":{\"type\":\"string\",\"description\":\"Symbol-name query for workspaceSymbol\"},\"mode\":{\"type\":\"string\",\"description\":\"For diagnostics: 'baseline' records the current diagnostics; 'check' (default) reports only diagnostics new since the baseline\"}},\"required\":[\"operation\",\"filePath\"]}",
         .usage_hint = "Use for code navigation: finding definitions, references, type info. Requires a language server installed for the file type.",
         .search_hint = "code navigation: definitions, references, hover",
@@ -544,7 +584,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "CronCreate",
-        .description = "Schedule a prompt to run at a future time within this session. Uses standard 5-field cron in local timezone.\n\nRecurring jobs (recurring: true, default): fire on every cron match until deleted or auto-expired after 7 days.\nOne-shot tasks (recurring: false): fire once at the next match, then auto-delete.\n\nCommon patterns:\n - \"*/5 * * * *\" = every 5 minutes\n - \"*/30 * * * *\" = every 30 minutes\n - \"0 * * * *\" = every hour\n - \"0 9 * * *\" = daily at 9am local\n\nSession-only: jobs are gone when zcode exits. Returns a job ID for CronDelete.",
+        // Provenance: the CronCreate description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Queues a prompt to run later in this session, on a standard 5-field cron schedule in local time.\n\nrecurring: true (the default) fires at every match until the job is deleted or expires after 7 days. recurring: false fires once, at the next match, then removes itself.\n\nExamples:\n - \"*/5 * * * *\" every 5 minutes\n - \"*/30 * * * *\" every 30 minutes\n - \"0 * * * *\" on the hour\n - \"0 9 * * *\" 9am daily\n\nJobs end with this zcode session. Returns a job ID for CronDelete.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"cron\":{\"type\":\"string\",\"description\":\"5-field cron expression in local timezone\"},\"prompt\":{\"type\":\"string\",\"description\":\"The prompt to enqueue at each fire time\"},\"recurring\":{\"type\":\"boolean\",\"description\":\"true (default) = recurring, false = one-shot\"}},\"required\":[\"cron\",\"prompt\"]}",
         .usage_hint = "Use for recurring tasks (monitoring, polling) or one-shot reminders. Jobs are session-only and auto-expire after 7 days.",
         .search_hint = "schedule a recurring or one-shot prompt",
@@ -573,8 +617,12 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // invariant below forbids an advertised description from naming one,
         // and this description does not name `ToolSearch` itself, which is
         // the escape hatch the invariant allows.
-        .description = "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in system-reminder messages. Until fetched, only the name is known -- there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete schemas.\n\nQuery forms:\n - \"select:Read,Edit\" -- fetch these exact tools by name\n - \"notebook jupyter\" -- keyword search, up to max_results best matches\n - \"+slack send\" -- require \"slack\" in the name, rank by remaining terms",
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Query to find deferred tools. Use select:<name> for direct selection, or keywords to search.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of results to return (default: 5)\"}},\"required\":[\"query\"]}",
+        // Provenance: the ToolSearch description and its two parameter descriptions was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Loads the full schema of a deferred tool so that you can call it.\n\nA system-reminder lists deferred tools by name only. A tool with no parameter schema cannot be invoked, so fetch it here first: the query is matched against the deferred list and the complete schema of each match comes back.\n\nWriting a query:\n - \"select:Read,Edit\" fetches exactly the tools named\n - \"github pull request\" is a keyword search returning up to max_results best matches\n - \"+github comment\" requires \"github\" in the tool name and ranks the rest by the other words",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"select:<name> picks tools by exact name; any other text is a keyword search over the deferred tools.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Most matches to return (default 5).\"}},\"required\":[\"query\"]}",
         .usage_hint = "Use to discover and load tool schemas by name or keyword when you need a tool that isn't in your current schema set.",
         .search_hint = "discover and load deferred tool schemas",
         // tools-12: declared structured-output shape -- the echoed query, the
@@ -619,7 +667,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // in collectSchemas' caller. Deferred so it never appears in interactive
         // sessions where it would confuse the model.
         .name = "StructuredOutput",
-        .description = "Return your final response as structured JSON in the requested format.\n\nUse this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response to provide the structured output. The output is validated against the active response schema; if it does not match, you will be asked to correct it.",
+        // Provenance: the StructuredOutput description (SyntheticOutputTool prompt) was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        .description = "Delivers your final answer as JSON in the structured format this run asked for.\n\nCall it once, and only once, as the last thing in your response. The arguments are checked against the active response schema; if they do not fit, you will be asked to fix them.",
         .json_schema = "{\"type\":\"object\"}",
         .usage_hint = "Call exactly once at the end of your response to emit the final structured JSON. The arguments you pass ARE the structured result.",
         .search_hint = "return the final response as structured JSON",
@@ -654,7 +706,12 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // on a condition with the same background-task runner Monitor is
         // built on, and its schema is in every request. Every route named
         // here now needs no second tool.
-        .description = "Schedule when to resume work in /loop dynamic mode -- the user invoked /loop without an interval, asking you to self-pace iterations of a specific task. Do NOT schedule a short-interval wakeup to poll for background work: a background task notifies you when it exits, and `Read` on the `[background_output=<path>]` file shows its output meanwhile (to wait on a condition, run the `until` loop itself as a `run_in_background` Bash command).",
+        // Provenance: the opening sentence of the ScheduleWakeup description was originally ported from Claude Code's
+        // tool description. Replaced on 2026-12-24 with original zcode text
+        // written from a functional description of the passage; see
+        // PROVENANCE.md.
+        // The rest of the description is zcode's own bench-r10 text.
+        .description = "Sets when to resume in /loop dynamic mode: the user started /loop without an interval, so you pace the task's iterations. Do NOT schedule a short-interval wakeup to poll for background work: a background task notifies you when it exits, and `Read` on the `[background_output=<path>]` file shows its output meanwhile (to wait on a condition, run the `until` loop itself as a `run_in_background` Bash command).",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"delaySeconds\":{\"type\":\"integer\",\"description\":\"Seconds until the next wakeup, clamped to [60, 3600].\"},\"prompt\":{\"type\":\"string\",\"description\":\"The prompt to resume with at the next wakeup.\"},\"reason\":{\"type\":\"string\",\"description\":\"Why this delay/prompt was chosen.\"},\"noop\":{\"type\":\"boolean\",\"description\":\"When true, acknowledge without changing the schedule.\"},\"stop\":{\"type\":\"boolean\",\"description\":\"When true, end the loop instead of scheduling another wakeup.\"}},\"required\":[]}",
         .usage_hint = "Use only during an active /loop dynamic-mode session to set the next wakeup delay/prompt, or to stop the loop. Never schedule a short interval just to poll for background work.",
         .search_hint = "self-pace the next /loop dynamic-mode wakeup",
@@ -2698,7 +2755,11 @@ test "tools-01: the subagent spawner is advertised as Agent, not AgentRun" {
     try testing.expect(findSchema("Agent") != null);
     try testing.expect(findSchema("AgentRun") == null);
     const agent = findSchema("Agent").?;
-    try testing.expect(std.mem.indexOf(u8, agent.description, "Launch a new agent") != null);
+    // The description names the specialists and the default type (the
+    // wording itself was replaced on 2026-12-24; see PROVENANCE.md).
+    for ([_][]const u8{ "explore", "plan", "verify", "reviewer", "general-purpose", "subagent_type" }) |word| {
+        try testing.expect(std.mem.indexOf(u8, agent.description, word) != null);
+    }
     try testing.expect(std.mem.indexOf(u8, agent.json_schema, "subagent_type") != null);
 }
 

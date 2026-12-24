@@ -461,9 +461,9 @@ test "sortByMtimeAndClip caps at max_lines and reports truncation count" {
 
     // 2 kept + truncation notice
     try testing.expect(std.mem.indexOf(u8, sorted, "3 more files truncated") != null);
-    // Truncation message now includes the narrow-down nudge from
-    // the reference so the model knows HOW to recover.
-    try testing.expect(std.mem.indexOf(u8, sorted, "Consider using a more specific path or pattern") != null);
+    // Truncation message includes a narrow-down nudge so the model
+    // knows HOW to recover.
+    try testing.expect(std.mem.indexOf(u8, sorted, "narrow the path or the pattern") != null);
     // After the header ("Found 5 matching files (showing top 2 ...)\n")
     // the body has two path lines before the `...` truncation marker.
     // Search between the newline after the header and the `...` marker.
@@ -1313,13 +1313,17 @@ fn sortByMtimeAndClip(allocator: std.mem.Allocator, cwd: []const u8, raw_output:
         try out.appendSlice(e.path);
     }
     if (entries.items.len > take) {
-        // Match the reference's truncation message which tells the
-        // model HOW to fix the overflow rather than just noting it.
-        // "Consider using a more specific path or pattern" is a
-        // direct action cue that reliably gets the model to narrow
-        // down on the next call.
+        // Tell the model HOW to fix the overflow rather than just
+        // noting it: a direct cue to narrow the next call reliably
+        // gets it to do so. Provenance: the cue sentence was
+        // originally the reference's truncation message, copied
+        // word for word. Replaced on 2026-12-24 with original zcode
+        // text written from a functional description (say how many
+        // were dropped, tell the model to narrow the path or the
+        // pattern); see PROVENANCE.md. "N more files truncated" is
+        // kept: tests match on it.
         try out.writer().print(
-            "\n... ({d} more files truncated. Results are truncated. Consider using a more specific path or pattern.)",
+            "\n... ({d} more files truncated. To see them, narrow the path or the pattern.)",
             .{entries.items.len - take},
         );
     }
