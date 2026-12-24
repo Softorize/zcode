@@ -791,6 +791,13 @@ fn normalizePath(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
 }
 
 fn firstDetection(input: []const u8) ?Detection {
+    // The high-entropy check measures the whole run of token characters it
+    // starts on. Measured again from every byte inside a run that failed it,
+    // the scan was quadratic in the run's length: 200 KB without whitespace
+    // (minified JS, a base64 blob) held a Write for minutes. A run that fails
+    // cannot have a suffix that passes -- shorter, and no character class it
+    // lacked -- so each run is measured once, from its first byte.
+    var run_checked_until: usize = 0;
     var i: usize = 0;
     while (i < input.len) : (i += 1) {
         const rest = input[i..];
@@ -850,8 +857,12 @@ fn firstDetection(input: []const u8) ?Detection {
             return .{ .kind = "Slack webhook", .start = i, .end = consumeUntilWhitespace(input, i) };
         }
         // High-entropy generic token.
-        if (isSecretChar(input[i]) and looksLikeLongSecret(rest)) {
-            return .{ .kind = "high-entropy token", .start = i, .end = consumeSecret(input, i) };
+        if (i >= run_checked_until and isSecretChar(input[i])) {
+            const end = consumeSecret(input, i);
+            if (looksLikeLongSecret(input[i..end])) {
+                return .{ .kind = "high-entropy token", .start = i, .end = end };
+            }
+            run_checked_until = end;
         }
     }
     return null;
@@ -1218,4 +1229,24 @@ test "trust hook-revoke keeps blocking a project settings.json hook under a work
     const other = try std.fs.path.join(a, &.{ world.repo, "nope.json" });
     defer a.free(other);
     try testing.expectError(error.HookTrustEntryNotFound, revokeHook(a, world.repo, other));
+}
+
+test "the content secret scan is linear in a long run of token characters" {
+    // 2 MiB without whitespace: quadratic, this took hours; linear, a moment.
+    const n = 2 * 1024 * 1024;
+    const buf = try testing.allocator.alloc(u8, n);
+    defer testing.allocator.free(buf);
+    @memset(buf, 'a');
+    const clock = @import("clock.zig");
+    const started = clock.nowMillis();
+    try testing.expect(firstDetection(buf) == null);
+    try testing.expect(clock.nowMillis() - started < 5_000);
+
+    // And a token is still found inside such a run, where it starts.
+    const token = "Zx9aB3cD4eF5gH6iJ7kL8mN";
+    @memcpy(buf[n - token.len - 1 ..][0..token.len], token);
+    buf[n - token.len - 2] = ' ';
+    const hit = firstDetection(buf) orelse return error.TokenNotFound;
+    try testing.expectEqualStrings("high-entropy token", hit.kind);
+    try testing.expectEqual(n - token.len - 1, hit.start);
 }
