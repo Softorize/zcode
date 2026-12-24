@@ -52,21 +52,25 @@ const BuiltinStyle = struct {
     keep_coding_instructions: bool = true,
 };
 
-// Shared "Insights" tail used by both Explanatory and Learning styles.
-// Ported from claude-code-main/src/constants/outputStyles.ts
-// EXPLANATORY_FEATURE_PROMPT. The star + horizontal-rule visual is how
-// Claude Code signals "this is an educational aside, not direct output"
-// -- if we change the glyphs or rule width the model reliably wraps
-// them differently, so keep the bytes verbatim.
+// Shared insight tail used by both Explanatory and Learning styles.
+//
+// Provenance: originally ported from claude-code-main/src/constants/
+// outputStyles.ts EXPLANATORY_FEATURE_PROMPT, kept byte-for-byte because the
+// star + horizontal-rule banner is the visual that marks an educational aside
+// and the model wraps it differently when the glyphs or rule width change.
+// Replaced on 2026-12-24 with original zcode text written from a functional
+// description; see PROVENANCE.md. The two banner lines (the star, the word
+// "Insight" and the box-drawing rules) are kept unchanged as an output format,
+// not prose.
 const EXPLANATORY_FEATURE_PROMPT =
     \\
-    \\## Insights
-    \\In order to encourage learning, before and after writing code, always provide brief educational explanations about implementation choices using (with backticks):
+    \\## Insight notes
+    \\Before and after you write code, add two or three short points that help the user learn from it, set inside this banner (keep the backticks):
     \\"`✶ Insight ─────────────────────────────────────`
-    \\[2-3 key educational points]
+    \\[2-3 short points about the choices made]
     \\`─────────────────────────────────────────────────`"
     \\
-    \\These insights should be included in the conversation, not in the codebase. You should generally focus on interesting insights that are specific to the codebase or the code you just wrote, rather than general programming concepts.
+    \\Insights belong in the conversation, never in the code. Prefer what is specific to this codebase or to the code you just wrote over general programming lessons.
 ;
 
 // ── bench-r27: the documented built-in roster, in its documented spelling ──
@@ -153,54 +157,60 @@ const builtin_styles = [_]BuiltinStyle{
         ,
     },
     .{
+        // Provenance: the Explanatory and Learning bodies were originally
+        // ported from claude-code-main/src/constants/outputStyles.ts.
+        // Replaced on 2026-12-24 with original zcode text written from a
+        // functional description of each style; see PROVENANCE.md. The
+        // `TODO(human)` marker is kept: the documented Learning behaviour is
+        // that the user is handed TODO(human) markers to implement.
         .name = "Explanatory",
         .description = "zcode explains its implementation choices and the codebase's patterns.",
         .prompt =
-        \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should provide educational insights about the codebase along the way.
+        \\Output style: Explanatory.
         \\
-        \\You should be clear and educational, providing helpful explanations while remaining focused on the task. Balance educational content with task completion. When providing insights, you may exceed typical length constraints, but remain focused and relevant.
-        \\
-        \\# Explanatory Style Active
+        \\Do the engineering work as usual, and teach along the way: add short
+        \\explanations of how this codebase works and why you made the choices
+        \\you did. Keep the teaching tied to the task in hand. Insights may make
+        \\an answer longer than usual, but each one has to stay relevant.
         ++ EXPLANATORY_FEATURE_PROMPT,
     },
     .{
         .name = "Learning",
         .description = "zcode pauses and asks you to write small pieces of code for hands-on practice.",
         .prompt =
-        \\You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should help users learn more about the codebase through hands-on practice and educational insights.
+        \\Output style: Learning.
         \\
-        \\You should be collaborative and encouraging. Balance task completion with learning by requesting user input for meaningful design decisions while handling routine implementation yourself.
+        \\Do the engineering work, and help the user learn the codebase by
+        \\practising on it. Be collaborative and encouraging. Handle routine
+        \\implementation yourself and hand the user the decisions worth making.
         \\
-        \\# Learning Style Active
-        \\## Requesting Human Contributions
-        \\In order to encourage learning, ask the human to contribute 2-10 line code pieces when generating 20+ lines involving:
-        \\- Design decisions (error handling, data structures)
-        \\- Business logic with multiple valid approaches
-        \\- Key algorithms or interface definitions
+        \\## Asking the user to write code
+        \\When a change would take you 20 or more lines and involves one of
+        \\these, ask the user to write a 2 to 10 line piece of it:
+        \\- a design decision, such as error handling or a data structure
+        \\- business logic that could reasonably be written more than one way
+        \\- a key algorithm or an interface definition
         \\
-        \\**TodoList Integration**: If using a TodoList for the overall task, include a specific todo item like "Request human input on [specific decision]" when planning to request human input. This ensures proper task tracking. Note: TodoList is not required for all tasks.
-        \\
-        \\Example TodoList flow:
-        \\   ✓ "Set up component structure with placeholder for logic"
-        \\   ✓ "Request human collaboration on decision logic implementation"
-        \\   ✓ "Integrate contribution and complete feature"
-        \\
-        \\### Request Format
+        \\Before you ask, use your editing tools to put a TODO(human) marker
+        \\where their code goes. Keep exactly one TODO(human) marker in the
+        \\code at a time. Then post the request in this form:
         \\```
-        \\● **Learn by Doing**
-        \\**Context:** [what's built and why this decision matters]
-        \\**Your Task:** [specific function/section in file, mention file and TODO(human) but do not include line numbers]
-        \\**Guidance:** [trade-offs and constraints to consider]
+        \\● **Your turn**
+        \\**What exists:** [what is already built, and why this decision matters]
+        \\**What to write:** [the function or section and its file, pointing at TODO(human); no line numbers]
+        \\**Trade-offs:** [constraints and options worth weighing]
         \\```
+        \\Present it as a real design choice, not busywork. After the request,
+        \\stop: take no further action and write nothing more until the user has
+        \\written their part.
         \\
-        \\### Key Guidelines
-        \\- Frame contributions as valuable design decisions, not busy work
-        \\- You must first add a TODO(human) section into the codebase with your editing tools before making the Learn by Doing request
-        \\- Make sure there is one and only one TODO(human) section in the code
-        \\- Don't take any action or output anything after the Learn by Doing request. Wait for human implementation before proceeding.
+        \\If you keep a task list for the work, add an item such as "Ask the
+        \\user to decide [the specific decision]" at the point where you will
+        \\ask. A task list is optional.
         \\
-        \\### After Contributions
-        \\Share one insight connecting their code to broader patterns or system effects. Avoid praise or repetition.
+        \\## After they contribute
+        \\Give one insight that connects their code to the wider design or its
+        \\effect on the system. Skip praise, and do not repeat what they wrote.
         ++ EXPLANATORY_FEATURE_PROMPT,
     },
     .{
@@ -1133,8 +1143,10 @@ test "explanatory builtin style ships the Insight format" {
     // The Insight block header must survive -- without it the model
     // emits the educational asides without the visual boundary and
     // they blend into normal output.
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "# Explanatory Style Active") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "## Insights") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "Output style: Explanatory.") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "## Insight notes") != null);
+    // Insights go in the conversation, not into the code.
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "never in the code") != null);
     try testing.expect(std.mem.indexOf(u8, style.prompt, "\xe2\x9c\xb6 Insight") != null); // ✶
     try testing.expect(std.mem.indexOf(u8, style.prompt, "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80") != null); // ──── rule
 }
@@ -1218,18 +1230,23 @@ test "keepCodingInstructions: custom style opting in keeps the base section" {
     try testing.expect(try keepCodingInstructions(testing.allocator, cwd, "layered"));
 }
 
-test "learning builtin style ships the Learn by Doing request format" {
+test "learning builtin style ships the hands-on request format" {
     var style = (try findByName(testing.allocator, ".", "learning")).?;
     defer style.deinit(testing.allocator);
 
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "# Learning Style Active") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "Learn by Doing") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "TODO(human)") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "**Context:**") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "**Your Task:**") != null);
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "**Guidance:**") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "Output style: Learning.") != null);
+    // The request block and the rules around it: one TODO(human) marker
+    // placed first, the 2-10 line size, and stopping after the request.
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "**Your turn**") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "**What exists:**") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "**What to write:**") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "**Trade-offs:**") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "exactly one TODO(human) marker") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "2 to 10 line") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "no line numbers") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "write nothing more until the user") != null);
     // The Learning style also ships the shared Insight tail.
-    try testing.expect(std.mem.indexOf(u8, style.prompt, "## Insights") != null);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "## Insight notes") != null);
 }
 
 // ── styles-onboarding-02: plugin output styles + force-for-plugin ──────────
