@@ -7,8 +7,8 @@ const std_io = @import("std_io.zig");
 ///
 /// The reference fetches `git log --name-only` for up to 1000 commits,
 /// tallies per-file frequency, filters out non-core files (lock
-/// manifests, build artifacts, configs, docs) and suggests prompts
-/// like "refactor src/foo.zig" or "how does src/foo.zig work?".
+/// manifests, build artifacts, configs, docs) and suggests a prompt
+/// about the most-touched file.
 ///
 /// zcode's port keeps the core idea but shrinks the scope:
 ///   - Only 200 commits (cheaper on cold-cache machines)
@@ -20,7 +20,7 @@ const std_io = @import("std_io.zig");
 /// welcome banner falls back to its static "Type your request" tip.
 /// Generate an example prompt based on the workspace's recent git
 /// history. Returns an owned string with a suggestion like
-/// "refactor src/core/format.zig" or null when the workspace is
+/// "add tests for src/core/format.zig" or null when the workspace is
 /// not a git repo, git is unavailable, or every candidate file
 /// was filtered out as non-core.
 ///
@@ -110,12 +110,16 @@ pub fn getExamplePrompt(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
     // strings directly.
     var checksum: usize = 0;
     for (picked) |ch| checksum +%= ch;
+    //
+    // Provenance: the template wording was originally ported from the
+    // reference's example prompts; replaced on 2026-12-24 with original
+    // zcode wording (see PROVENANCE.md). The rotation itself is unchanged.
     return switch (checksum % 5) {
-        0 => try std.fmt.allocPrint(allocator, "refactor {s}", .{picked}),
-        1 => try std.fmt.allocPrint(allocator, "how does {s} work?", .{picked}),
-        2 => try std.fmt.allocPrint(allocator, "write tests for {s}", .{picked}),
-        3 => try std.fmt.allocPrint(allocator, "explain {s}", .{picked}),
-        else => try std.fmt.allocPrint(allocator, "simplify {s}", .{picked}),
+        0 => try std.fmt.allocPrint(allocator, "clean up {s}", .{picked}),
+        1 => try std.fmt.allocPrint(allocator, "walk me through {s}", .{picked}),
+        2 => try std.fmt.allocPrint(allocator, "add tests for {s}", .{picked}),
+        3 => try std.fmt.allocPrint(allocator, "look for bugs in {s}", .{picked}),
+        else => try std.fmt.allocPrint(allocator, "summarize what {s} does", .{picked}),
     };
 }
 

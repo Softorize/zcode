@@ -118,7 +118,7 @@ pub fn savePlanFile(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     const plans_dir = try tool_helpers.ensureWorkspaceDirPath(allocator, ".", "plans");
     defer allocator.free(plans_dir);
 
-    // Prefer a memorable adjective-verb-noun slug (e.g. "gleaming-brewing-phoenix.md")
+    // Prefer a memorable adjective-verb-noun slug (e.g. "tawny-rowing-heron.md")
     // over the opaque nanosecond stamp previously used. Matches the reference at
     // claude-code-main/src/utils/plans.ts getPlanSlug. We retry up to MAX_SLUG_RETRIES
     // times on collision; if all attempts hit existing files (astronomically unlikely
