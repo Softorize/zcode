@@ -324,6 +324,53 @@ pub fn handoff(
     );
 }
 
+/// What `zcode session import <url>` should fetch when `url` is a share link
+/// of this user's running daemon: the URL without its `token` query
+/// parameter, and the bearer credential to send in an `Authorization`
+/// header instead (the link's own handoff token, or a fresh one minted from
+/// the 0600 state file when the link has none). Sending it as a header keeps
+/// it out of curl's argv. Null for any other URL, or when no daemon state is
+/// readable.
+pub const LocalShareFetch = struct {
+    url: []u8,
+    bearer: []u8,
+
+    pub fn deinit(self: *LocalShareFetch, allocator: std.mem.Allocator) void {
+        allocator.free(self.url);
+        allocator.free(self.bearer);
+    }
+};
+
+pub fn localShareFetch(allocator: std.mem.Allocator, url: []const u8) !?LocalShareFetch {
+    var state = (loadState(allocator) catch return null) orelse return null;
+    defer state.deinit(allocator);
+    return localShareFetchFor(allocator, url, state.port, state.token, clock.nowSeconds());
+}
+
+fn localShareFetchFor(allocator: std.mem.Allocator, url: []const u8, port: u16, master: []const u8, now: i64) !?LocalShareFetch {
+    const scheme = "http://";
+    if (!std.mem.startsWith(u8, url, scheme)) return null;
+    const rest = url[scheme.len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    if (!isLoopbackAuthority(rest[0..slash], port)) return null;
+    const target = rest[slash..];
+    const query_idx = std.mem.indexOfScalar(u8, target, '?');
+    const path_only = if (query_idx) |i| target[0..i] else target;
+    if (!std.mem.startsWith(u8, path_only, "/share/")) return null;
+    const file_name = shareFileName(path_only) orelse return null;
+    const query_text = if (query_idx) |i| target[i + 1 ..] else "";
+
+    const bearer = if (getQueryParam(query_text, "token")) |presented|
+        try allocator.dupe(u8, presented)
+    else blk: {
+        var buf: [handoff_token_max_len]u8 = undefined;
+        break :blk try allocator.dupe(u8, mintHandoffToken(&buf, master, file_name, now + handoff_token_ttl_seconds));
+    };
+    errdefer allocator.free(bearer);
+    const bare = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ scheme, rest[0..slash], path_only });
+    return .{ .url = bare, .bearer = bearer };
+}
+
 /// `zcode daemon serve <port>`: the internal entry point `start` spawns.
 /// The token comes from `ZCODE_DAEMON_TOKEN` only. The old fallback to a
 /// token after the port on the command line put it in `ps` for every local
@@ -2423,4 +2470,34 @@ test "fuzz the daemon's pre-auth request parsing" {
         "\r\n\r\n",
         "",
     } });
+}
+
+test "a local share link becomes a bare URL plus a header credential for import" {
+    const allocator = testing.allocator;
+    const now: i64 = 1_800_000_000;
+    {
+        var fetch = (try localShareFetchFor(allocator, "http://127.0.0.1:8123/share/a.json?token=zh1.1.ab", 8123, test_master_token, now)).?;
+        defer fetch.deinit(allocator);
+        try testing.expectEqualStrings("http://127.0.0.1:8123/share/a.json", fetch.url);
+        try testing.expectEqualStrings("zh1.1.ab", fetch.bearer);
+    }
+    {
+        // No token in the link: mint a scoped one, never hand out the
+        // daemon token.
+        var fetch = (try localShareFetchFor(allocator, "http://localhost:8123/share/a.json", 8123, test_master_token, now)).?;
+        defer fetch.deinit(allocator);
+        try testing.expect(verifyHandoffToken(fetch.bearer, test_master_token, "a.json", now));
+        try testing.expect(std.mem.indexOf(u8, fetch.bearer, test_master_token) == null);
+    }
+    // Anything that is not this daemon's share route is left alone.
+    for ([_][]const u8{
+        "https://127.0.0.1:8123/share/a.json",
+        "http://127.0.0.1:9999/share/a.json",
+        "http://evil.example:8123/share/a.json",
+        "http://127.0.0.1:8123/metrics",
+        "http://127.0.0.1:8123/share/",
+        "/path/to/bundle.json",
+    }) |url| {
+        try testing.expect((try localShareFetchFor(allocator, url, 8123, test_master_token, now)) == null);
+    }
 }
