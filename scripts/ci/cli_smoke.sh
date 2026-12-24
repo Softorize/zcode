@@ -237,6 +237,7 @@ check "prompt inspect tolerates closed stdout pipe" \
 # signed SHA256SUMS, the full release-set audit and the notes. The binaries
 # are tiny ELF/Mach-O fixtures with the right headers for the audit's
 # platform check.
+repo_root="$(pwd)"
 release_root="$tmp/release"
 release_dist="$release_root/dist"
 mkdir -p "$release_dist"
@@ -1761,7 +1762,9 @@ check "update: a verified update exits 0" upd_rc_is verified 0
 check "update: a verified update replaces the binary" \
   bash -c "'$upd_root/zcode' | grep -q 'zcode 99.0.0-stub'"
 
-upd_manifest 0.0.1 "$upd_good_sha"
+# 0.0.0-0 is the lowest version semver can express, so it is older than any
+# binary under test (release builds of the dry run report e.g. 0.0.0-test).
+upd_manifest 0.0.0-0 "$upd_good_sha"
 run_update older "$upd_root/bin" UPD_COSIGN_RC=0
 check "update: an older release is not installed without an explicit downgrade" \
   bash -c "[ \"\$(cat '$upd_root/older.rc')\" = 0 ] && grep -q 'Not downgrading' '$upd_root/older.out' && ! grep -q '$smoke_asset\$' '$upd_root/older.urls' && cmp -s '$BIN' '$upd_root/zcode'"

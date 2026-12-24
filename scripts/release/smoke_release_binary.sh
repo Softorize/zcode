@@ -35,4 +35,6 @@ case "$reported" in
 esac
 
 cd "$repo_root"
-ZCODE_BIN="$bin" bash scripts/ci/cli_smoke.sh
+# stdin from /dev/null: `--print` reads piped stdin, so an inherited pipe that
+# never closes would make the headless cases wait for it.
+ZCODE_BIN="$bin" bash scripts/ci/cli_smoke.sh </dev/null
