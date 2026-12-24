@@ -527,7 +527,10 @@ pub fn writeKeysScreen(writer: anytype, use_color: bool) !void {
 /// and executes commands -- right from your terminal.", cc_strings.txt,
 /// immediately followed by a bold "Shortcuts" heading) -- reworded to say
 /// zcode instead of pasting the Anthropic-authored sentence verbatim.
-const HELP_INTRO = "zcode reads your codebase, edits files with your permission and runs commands in your terminal.";
+/// Provenance: that rewording still tracked the reference sentence
+/// clause by clause; on 2026-12-24 it was replaced with an original
+/// zcode sentence (see PROVENANCE.md).
+const HELP_INTRO = "Describe a task and zcode does it in this project, with your approval for edits and commands.";
 
 /// repl-ux-06: mirrors the reference's closing "For more help:" + docs
 /// link row (cc_strings.txt: "For more help:" -> Link to
@@ -1295,7 +1298,7 @@ test "help plaintext opens with the app description and closes with a docs link"
     const plaintext = try buildPlaintext(testing.allocator);
     defer testing.allocator.free(plaintext);
 
-    try testing.expect(std.mem.indexOf(u8, plaintext, "reads your codebase, edits files with your permission") != null);
+    try testing.expect(std.mem.indexOf(u8, plaintext, "with your approval for edits and commands") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "For more help:") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "https://github.com/Softorize/zcode") != null);
     // The description names zcode, never Claude Code / Anthropic.

@@ -99,7 +99,12 @@ pub fn costThresholdDialog() Dialog {
 }
 
 /// AutoModeOptInDialog: prompts the user to opt into auto mode.
-pub const AUTO_MODE_DESCRIPTION = "Auto mode lets the agent handle permission prompts automatically - it checks each tool call for risky actions and prompt injection before executing. Actions it identifies as safe are executed; risky ones are blocked. Ideal for long-running tasks. Shift+Tab to change mode.";
+///
+/// Provenance: this body and BYPASS_PERMISSIONS_BODY below were part of the
+/// minimal dialog ports described at the top of this file and followed the
+/// reference dialogs' copy. Replaced on 2026-12-24 with original zcode text
+/// written from a functional description of each; see PROVENANCE.md.
+pub const AUTO_MODE_DESCRIPTION = "In auto mode the agent answers its own permission prompts. Each tool call is first screened for risky actions and prompt injection: calls judged safe go ahead and the rest are blocked. Useful for long tasks. Press Shift+Tab to switch modes.";
 
 pub fn autoModeOptInDialog(decline_exits: bool) Dialog {
     return .{
@@ -113,7 +118,7 @@ pub fn autoModeOptInDialog(decline_exits: bool) Dialog {
 }
 
 /// BypassPermissionsModeDialog: warns about bypassing all permission checks.
-pub const BYPASS_PERMISSIONS_BODY = "Bypass permissions mode skips ALL permission checks. Only use in fully isolated environments. Any tool call will execute without confirmation.";
+pub const BYPASS_PERMISSIONS_BODY = "With permission checks bypassed, every tool call runs with no confirmation at all. Turn this on only inside a fully isolated environment.";
 
 pub fn bypassPermissionsModeDialog() Dialog {
     return .{

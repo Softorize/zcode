@@ -7146,7 +7146,7 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     try appendWelcomeCommand(allocator, transcript, color, options, "Esc Esc", "cancel turn  •  Ctrl+C x3 to exit");
 
     // Contextual example based on the repo's git history: "Try
-    // 'refactor src/core/format.zig'". Best-effort -- if git isn't
+    // 'add tests for src/core/format.zig'". Best-effort -- if git isn't
     // available, the workspace isn't a repo, or every candidate got
     // filtered as non-core, we silently skip the tip. Ported from
     // claude-code-main/src/utils/exampleCommands.ts.
@@ -7548,12 +7548,16 @@ fn emitTurnProgressClear(writer: anytype) void {
 // this folder" affirmative option) -- factored into named constants and a
 // pure body-line composer so the copy is unit-testable without driving the
 // interactive overlay loop.
+// Provenance: the intro and closing sentences were originally that
+// reference copy; on 2026-12-24 they were replaced with original zcode text
+// written from a functional description (see PROVENANCE.md). The short title
+// and the two choice labels are kept as they were.
 const TRUST_GATE_TITLE: []const u8 = "Accessing workspace:";
 const TRUST_GATE_INTRO: []const u8 =
-    "Quick safety check: Is this a project you created or one you trust? " ++
-    "(Like your own code, a well-known open source project, or work from " ++
-    "your team). If not, take a moment to review what's in this folder first.";
-const TRUST_GATE_CLOSING: []const u8 = "These will apply without asking. Only proceed if you trust this configuration.";
+    "Before zcode works here, confirm that you trust this folder: your own " ++
+    "code, a well-known open source project, or your team's work. If you are " ++
+    "not sure, look through what it contains first.";
+const TRUST_GATE_CLOSING: []const u8 = "Everything listed above takes effect with no further prompt. Continue only if you trust it.";
 const TRUST_GATE_CHOICES = [_][]const u8{ "No, exit", "Yes, I trust this folder" };
 
 /// Assemble the trust-gate body: the safety-check intro, a blank line, the
@@ -7632,19 +7636,25 @@ pub fn shouldShowBypassGate(bypass_active: bool, skip_flag: bool) bool {
 /// DECLINED (the caller should exit the REPL) and `false` when the gate should
 /// not show, the user accepted, or a read error occurred. On accept, persists
 /// `skip_dangerous_mode_permission_prompt = true` so it never re-shows.
+///
+/// Provenance: the warning title and body followed the reference's bypass
+/// warning copy closely. Replaced on 2026-12-24 with original zcode text
+/// written from a functional description (no approvals in this mode; use it
+/// only in an isolated sandbox without internet or sensitive data); see
+/// PROVENANCE.md. The docs line and choice labels are unchanged.
 fn runBypassGate(allocator: std.mem.Allocator, bottom_margin_rows: usize) !bool {
     const body_lines = [_][]const u8{
-        "zcode will NOT ask for your approval before running potentially",
-        "dangerous commands. This mode should only be used in a sandboxed",
-        "container or VM with no access to the broader internet or sensitive",
-        "data such as production credentials.",
+        "In this mode zcode runs every command, risky ones included, without",
+        "asking you first. Use it only inside a throwaway container or VM",
+        "that has no internet access and holds no sensitive data, such as",
+        "production credentials.",
         "",
         "Docs: https://code.claude.com/docs/en/security",
     };
 
     const choices = [_][]const u8{ "No, exit", "Yes, I accept" };
     const selected = repl_overlay_mod.runTrustGateOverlayLoop(
-        "WARNING: zcode running in Bypass Permissions mode",
+        "WARNING: permission checks are off for this zcode session",
         &body_lines,
         &choices,
         bottom_margin_rows,
@@ -12179,7 +12189,7 @@ test "writeWelcomeHeader (default) is the mark and three rows, and still counts 
     try testing.expect(!onboarding_mod.shouldShowProjectOnboarding(testing.allocator, cwd));
 }
 
-test "trust gate copy matches the reference's Quick-safety-check framing and I-trust-this-folder option" {
+test "trust gate copy asks for trust, warns about unprompted effects, and offers the I-trust-this-folder option" {
     try testing.expectEqualStrings("Accessing workspace:", TRUST_GATE_TITLE);
     try testing.expectEqualStrings("No, exit", TRUST_GATE_CHOICES[0]);
     try testing.expectEqualStrings("Yes, I trust this folder", TRUST_GATE_CHOICES[1]);
@@ -12190,10 +12200,11 @@ test "trust gate copy matches the reference's Quick-safety-check framing and I-t
     buildTrustGateBodyLines(&list, &caps);
 
     try testing.expectEqualStrings(TRUST_GATE_INTRO, list.items[0]);
-    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "Quick safety check") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "trust this folder") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "look through what it contains") != null);
     try testing.expectEqualStrings("This folder pre-approves 2 tool permission(s)", list.items[2]);
     try testing.expectEqualStrings(TRUST_GATE_CLOSING, list.items[list.items.len - 1]);
-    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_CLOSING, "apply without asking") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_CLOSING, "no further prompt") != null);
 }
 
 test "trust gate body falls back to a no-capabilities line when none are detected" {
