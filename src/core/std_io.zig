@@ -25,11 +25,31 @@ fn writeAllTo(file: std.Io.File, bytes: []const u8) !void {
     try file.writeStreamingAll(rt.io, bytes);
 }
 
+/// Formatted print of any length. Output up to `print_buf_size` bytes still
+/// reaches the file as ONE write (so concurrent writers to a terminal do not
+/// interleave mid-line); longer output is drained in buffer-sized chunks.
+///
+/// This used to format into a fixed 4 KiB buffer and fail with
+/// `error.WriteFailed` once the formatted text was longer, which made
+/// `zcode session export` (one `print("{s}", .{whole_export})`) fail for any
+/// real session. The underlying file error (e.g. `BrokenPipe`) is returned
+/// as itself, not as the writer's generic `WriteFailed`.
 fn printTo(file: std.Io.File, comptime fmt: []const u8, args: anytype) !void {
     var buf: [print_buf_size]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try w.print(fmt, args);
-    try file.writeStreamingAll(rt.io, w.buffered());
+    var fw = file.writerStreaming(rt.io, &buf);
+    fw.interface.print(fmt, args) catch |err| return fw.err orelse err;
+    fw.interface.flush() catch |err| return fw.err orelse err;
+}
+
+fn splatTo(file: std.Io.File, b: u8, n: usize) !void {
+    var chunk: [256]u8 = @splat(0);
+    @memset(&chunk, b);
+    var left = n;
+    while (left > 0) {
+        const take = @min(left, chunk.len);
+        try file.writeStreamingAll(rt.io, chunk[0..take]);
+        left -= take;
+    }
 }
 
 pub const StderrWriter = struct {
@@ -49,8 +69,8 @@ pub const StderrWriter = struct {
         return bytes.len;
     }
     pub fn splatByteAll(self: StderrWriter, b: u8, n: usize) !void {
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.writeByte(b);
+        _ = self;
+        try splatTo(std.Io.File.stderr(), b, n);
     }
 };
 
@@ -71,8 +91,8 @@ pub const StdoutWriter = struct {
         return bytes.len;
     }
     pub fn splatByteAll(self: StdoutWriter, b: u8, n: usize) !void {
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.writeByte(b);
+        _ = self;
+        try splatTo(std.Io.File.stdout(), b, n);
     }
 };
 
@@ -91,6 +111,9 @@ pub const FileWriter = struct {
     pub fn write(self: FileWriter, bytes: []const u8) !usize {
         try self.writeAll(bytes);
         return bytes.len;
+    }
+    pub fn splatByteAll(self: FileWriter, b: u8, n: usize) !void {
+        try splatTo(self.file, b, n);
     }
 };
 
@@ -373,4 +396,31 @@ pub fn readUntilDelimiterOrEofAlloc(_: StdinReader, allocator: std.mem.Allocator
         try buf.append(b[0]);
     }
     return error.StreamTooLong;
+}
+
+const testing = std.testing;
+
+test "FileWriter.print writes output longer than the internal buffer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(rt.io, "out.txt", .{ .read = true });
+    defer file.close(rt.io);
+
+    // 10 KiB, well past `print_buf_size`: a fixed-buffer print used to fail
+    // here with error.WriteFailed and write nothing at all.
+    const big = try testing.allocator.alloc(u8, 10 * 1024 + 7);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+
+    const w = fileWriter(file);
+    try w.print("<{s}>{d}\n", .{ big, 42 });
+    try w.splatByteAll('z', 600);
+
+    const got = try tmp.dir.readFileAlloc(rt.io, "out.txt", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(got);
+    try testing.expectEqual(big.len + 5 + 600, got.len);
+    try testing.expectEqual(@as(u8, '<'), got[0]);
+    try testing.expectEqualStrings(big, got[1 .. 1 + big.len]);
+    try testing.expectEqualStrings(">42\n", got[1 + big.len .. 5 + big.len]);
+    for (got[5 + big.len ..]) |c| try testing.expectEqual(@as(u8, 'z'), c);
 }
