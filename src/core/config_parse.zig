@@ -3,6 +3,7 @@ const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
 const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
+const state_file = @import("state_file.zig");
 const cli = @import("../cli/args.zig");
 const paths = @import("paths.zig");
 const config_mod = @import("config.zig");
@@ -3262,80 +3263,185 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
 }
 
 /// Persist a key=value pair to the user config file (~/.zcode/config.toml).
-/// If the key already exists, its value is updated in place. Otherwise, the
-/// key=value line is appended. Creates the file if it does not exist.
+///
+/// OPS-08: the key is written into the ROOT table -- replaced where it already
+/// sits there, otherwise inserted before the first `[table]` header -- never
+/// appended after a trailing `[env]` (where it became an environment variable
+/// and the setting silently did not apply). The value is written as TOML: a
+/// boolean or number key bare, a string quoted. The update goes through
+/// `state_file.update`, so it is locked against other zcode processes, and a
+/// symlinked config.toml (a dotfiles link) stays a link with its mode kept.
 pub fn persistUserConfigField(allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
+    try persistConfigFieldAtPath(allocator, resolved.user_config_path, key, value);
+}
 
-    const cfg_path = resolved.user_config_path;
-    try paths.ensureDir(std.fs.path.dirname(cfg_path) orelse return error.InvalidPath);
-
-    // Read existing content (empty if file doesn't exist)
-    const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, cfg_path, allocator, .limited(1_048_576)) catch |err| switch (err) {
-        error.FileNotFound => try allocator.dupe(u8, ""),
-        else => return err,
+/// `persistUserConfigField` against an explicit file.
+pub fn persistConfigFieldAtPath(allocator: std.mem.Allocator, cfg_path: []const u8, key: []const u8, value: []const u8) !void {
+    if (!isPersistableKey(key)) return error.InvalidConfigKey;
+    // Rejected up front, like the loader does: a control byte cannot be
+    // stored, and checking here keeps a bad value from reaching the file.
+    for (value) |c| {
+        if (c < 0x20 or c == 0x7f) return error.InvalidConfigValue;
+    }
+    const Edit = struct {
+        key: []const u8,
+        value: []const u8,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            return try rewriteRootKey(a, current orelse "", e.key, e.value);
+        }
     };
-    defer allocator.free(existing);
+    try state_file.update(allocator, cfg_path, .{ .create_mode = 0o600, .max_bytes = 1_048_576 }, Edit{ .key = key, .value = value }, Edit.modify);
+}
 
-    // Build new content: replace existing key or append
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
+/// A key `persistUserConfigField` will write: bare TOML key characters only.
+fn isPersistableKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    for (key) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
+    }
+    return true;
+}
 
-    // `splitScalar` on "a\nb\n" yields ["a", "b", ""] — the empty trailing
-    // segment represents the text after the final newline. Rewriting each
-    // segment as `segment + "\n"` would append an extra "\n" per call and
-    // grow the file unbounded across repeated writes. Track how many
-    // segments exist and skip emitting a trailing newline for the last
-    // empty segment (which means the source ended with "\n").
-    var segments = std.array_list.Managed([]const u8).init(allocator);
-    defer segments.deinit();
+/// How `value` is spelled in TOML for `key`: bare for a boolean or numeric
+/// key (per `config_schema`) when the value already reads as one, otherwise a
+/// basic string, or a literal string when the value holds `"` or `\` (the
+/// loader strips quotes but does not process escapes, so a literal string is
+/// the spelling that reads back byte for byte).
+fn writeTomlValue(w: *std.Io.Writer, key: []const u8, value: []const u8) !void {
+    const kind = for (@import("config_schema.zig").keys) |spec| {
+        if (std.mem.eql(u8, spec.name, key)) break spec.kind;
+    } else null;
+    if (kind) |k| switch (k) {
+        .boolean => if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "false")) return w.writeAll(value),
+        .integer => if (value.len > 0 and (std.fmt.parseInt(i64, value, 10) catch null) != null) return w.writeAll(value),
+        .number => if (value.len > 0 and (std.fmt.parseFloat(f64, value) catch null) != null) return w.writeAll(value),
+        .string => {},
+    };
+    const needs_literal = std.mem.indexOfAny(u8, value, "\"\\") != null;
+    if (!needs_literal) return w.print("\"{s}\"", .{value});
+    if (std.mem.indexOfScalar(u8, value, '\'') != null) return error.UnrepresentableConfigValue;
+    return w.print("'{s}'", .{value});
+}
+
+fn isTableHeader(trimmed: []const u8) bool {
+    return trimmed.len > 0 and trimmed[0] == '[';
+}
+
+fn rootLineKey(trimmed: []const u8) ?[]const u8 {
+    if (trimmed.len == 0 or trimmed[0] == '#') return null;
+    const idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse return null;
+    return std.mem.trim(u8, trimmed[0..idx], " \t");
+}
+
+/// `existing` with `key = <value>` set in the root table. Pure; the caller
+/// owns the result. Every root-table line for `key` is replaced (the loader
+/// applies the last one, so a duplicate must not keep an old value alive);
+/// lines inside any `[table]` are never touched.
+pub fn rewriteRootKey(allocator: std.mem.Allocator, existing: []const u8, key: []const u8, value: []const u8) ![]u8 {
+    var line_buf = std_io.StringBuilder.init(allocator);
+    defer line_buf.deinit();
+    try line_buf.writer().print("{s} = ", .{key});
+    try writeTomlValue(line_buf.writer(), key, value);
+    const new_line = line_buf.items();
+
+    // `splitScalar` on "a\nb\n" yields ["a", "b", ""]: the empty last segment
+    // is the text after the final newline, not a line of its own.
+    var lines = std.array_list.Managed([]const u8).init(allocator);
+    defer lines.deinit();
     {
         var it = std.mem.splitScalar(u8, existing, '\n');
-        while (it.next()) |line| try segments.append(line);
+        while (it.next()) |line| try lines.append(line);
     }
+    if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) _ = lines.pop();
 
+    var first_header: ?usize = null;
     var found = false;
-    for (segments.items, 0..) |line, i| {
-        const is_last = i == segments.items.len - 1;
-        const is_last_empty_from_terminator = is_last and line.len == 0;
+    for (lines.items, 0..) |line, i| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len > 0) {
-            const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=');
-            if (eq_idx) |idx| {
-                const line_key = std.mem.trim(u8, trimmed[0..idx], " \t");
-                if (std.mem.eql(u8, line_key, key)) {
-                    try out.writer().print("{s} = {s}\n", .{ key, value });
-                    found = true;
-                    continue;
-                }
+        if (isTableHeader(trimmed)) {
+            first_header = i;
+            break;
+        }
+        if (rootLineKey(trimmed)) |k| {
+            if (std.mem.eql(u8, k, key)) {
+                lines.items[i] = new_line;
+                found = true;
             }
         }
-        if (is_last_empty_from_terminator) continue;
+    }
+    if (!found) {
+        if (first_header) |h| {
+            // Before the header, and before any blank lines that separate it
+            // from the root keys, so the spacing stays where it was.
+            var at = h;
+            while (at > 0 and std.mem.trim(u8, lines.items[at - 1], " \t\r").len == 0) at -= 1;
+            try lines.insert(at, new_line);
+        } else {
+            try lines.append(new_line);
+        }
+    }
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    for (lines.items) |line| {
         try out.appendSlice(line);
         try out.append('\n');
     }
+    return out.toOwnedSlice();
+}
 
-    if (!found) {
-        try out.writer().print("{s} = {s}\n", .{ key, value });
+/// When a higher-precedence config file also sets `key` in its root table,
+/// so a value just persisted to the user config will NOT be what this
+/// directory runs with, return that file's path (caller frees). Checked:
+/// the managed config (always wins) and the workspace layers
+/// `<cwd>/.zcode/config.toml` / `settings.local.toml` (win when the
+/// workspace is trusted, or for keys an untrusted workspace may set).
+/// Managed drop-ins and CLI flags are not considered.
+pub fn userSettingOverriddenBy(allocator: std.mem.Allocator, cwd: []const u8, key: []const u8) !?[]u8 {
+    if (resolveManagedConfigPath(allocator) catch null) |managed| {
+        if (fileSetsRootKey(allocator, managed, key)) return managed;
+        allocator.free(managed);
     }
-
-    // Write atomically via tmp+rename so a crash mid-write cannot leave
-    // the user config file empty or half-written.
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ cfg_path, clock.nowNanos() });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, out.items());
-        file.sync(rt.io) catch {};
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("config: chmod failed: {s}", .{@errorName(err)});
-        };
+    if (cwd.len == 0) return null;
+    var ws_trust = WorkspaceTrust{ .allocator = allocator, .cwd = cwd };
+    for ([_][]const u8{ "config.toml", "settings.local.toml" }) |name| {
+        const p = try paths.workspacePathAlloc(allocator, cwd, name);
+        if (fileSetsRootKey(allocator, p, key)) {
+            const applies = !isRestrictedWorkspaceKey(key) or ws_trust.authority() == .full;
+            if (applies) return p;
+        }
+        allocator.free(p);
     }
-    try std.Io.Dir.renameAbsolute(tmp_path, cfg_path, rt.io);
+    return null;
+}
+
+/// One line for a UI that just persisted `key`: null when the saved value is
+/// what this directory will run with, otherwise a note naming the file that
+/// takes precedence (caller frees).
+pub fn overrideNote(allocator: std.mem.Allocator, cwd: []const u8, key: []const u8) ?[]u8 {
+    const winner = (userSettingOverriddenBy(allocator, cwd, key) catch return null) orelse return null;
+    defer allocator.free(winner);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s} is also set in {f}, which takes precedence here; the saved value applies where that file does not",
+        .{ key, display_safe.text(winner) },
+    ) catch null;
+}
+
+fn fileSetsRootKey(allocator: std.mem.Allocator, path: []const u8, key: []const u8) bool {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1_048_576)) catch return false;
+    defer allocator.free(bytes);
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (isTableHeader(trimmed)) return false;
+        if (rootLineKey(trimmed)) |k| {
+            if (std.mem.eql(u8, k, key)) return true;
+        }
+    }
+    return false;
 }
 
 pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.CliOptions) ![]u8 {
@@ -4368,6 +4474,120 @@ test "mergeFromFile strips a leading UTF-8 BOM" {
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "OPS-08: a persisted setting lands in the root table, not in a trailing [env]" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "config.toml", .data = "ui_theme = \"dark\"\n\n[env]\nMY_TEAM_VAR = \"1\"\n" });
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "config.toml" });
+    defer testing.allocator.free(path);
+
+    try persistConfigFieldAtPath(testing.allocator, path, "default_provider", "openrouter");
+    try persistConfigFieldAtPath(testing.allocator, path, "default_model", "anthropic/claude-sonnet-5");
+    // Replacing an existing root key keeps one line for it.
+    try persistConfigFieldAtPath(testing.allocator, path, "default_model", "anthropic/claude-opus-5");
+    try persistConfigFieldAtPath(testing.allocator, path, "ui_vim_mode", "true");
+
+    const text = try tmp.dir.readFileAlloc(rt.io, "config.toml", testing.allocator, .limited(4096));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        "ui_theme = \"dark\"\ndefault_provider = \"openrouter\"\ndefault_model = \"anthropic/claude-opus-5\"\nui_vim_mode = true\n\n[env]\nMY_TEAM_VAR = \"1\"\n",
+        text,
+    );
+
+    var cfg = try Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    _ = try mergeLayerFromFile(testing.allocator, &cfg, path, .full);
+    try testing.expectEqualStrings("openrouter", cfg.default_provider);
+    try testing.expectEqualStrings("anthropic/claude-opus-5", cfg.default_model);
+    try testing.expect(cfg.ui_vim_mode);
+    // ...and the [env] table holds only what the user put there.
+    for (cfg.settings_env.items) |entry| {
+        try testing.expect(!std.mem.eql(u8, entry.name, "default_provider"));
+        try testing.expect(!std.mem.eql(u8, entry.name, "default_model"));
+    }
+}
+
+test "OPS-08: values are valid TOML that read back byte for byte, and bad input is refused" {
+    const a = testing.allocator;
+    const quoted = try rewriteRootKey(a, "", "default_model", "say \"hi\" \\ there");
+    defer a.free(quoted);
+    try testing.expectEqualStrings("default_model = 'say \"hi\" \\ there'\n", quoted);
+    try testing.expectError(error.UnrepresentableConfigValue, rewriteRootKey(a, "", "default_model", "it's \"x\""));
+    // A string key keeps a numeric-looking value a string.
+    const s1 = try rewriteRootKey(a, "# top\n[tools]\nx = 1\n", "default_model", "4");
+    defer a.free(s1);
+    try testing.expectEqualStrings("# top\ndefault_model = \"4\"\n[tools]\nx = 1\n", s1);
+    // A key that only exists inside a table is not "found": the root gets it.
+    const s2 = try rewriteRootKey(a, "[env]\ndefault_model = x\n", "default_model", "m");
+    defer a.free(s2);
+    try testing.expectEqualStrings("default_model = \"m\"\n[env]\ndefault_model = x\n", s2);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "c.toml" });
+    defer testing.allocator.free(path);
+    try testing.expectError(error.InvalidConfigKey, persistConfigFieldAtPath(a, path, "bad key\x1b", "v"));
+    try testing.expectError(error.InvalidConfigValue, persistConfigFieldAtPath(a, path, "default_model", "v\nx = 1"));
+
+    // Round trip through the loader for the literal-string case.
+    try persistConfigFieldAtPath(a, path, "default_model", "say \"hi\"");
+    var cfg = try Config.init(a);
+    defer cfg.deinit(a);
+    _ = try mergeLayerFromFile(a, &cfg, path, .full);
+    try testing.expectEqualStrings("say \"hi\"", cfg.default_model);
+}
+
+test "OPS-08: a saved setting that a managed or workspace file overrides says so" {
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "[env]\ndefault_model = \"x\"\n" });
+    const managed = try std.fs.path.join(testing.allocator, &.{ root, "managed.toml" });
+    defer testing.allocator.free(managed);
+    try env.setOverride("ZCODE_MANAGED_CONFIG", managed);
+
+    // Only inside [env]: not an override of the root key.
+    try testing.expect(overrideNote(testing.allocator, root, "default_model") == null);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "default_model = \"locked\"\n" });
+    const note = overrideNote(testing.allocator, root, "default_model") orelse return error.TestExpectedNote;
+    defer testing.allocator.free(note);
+    try testing.expect(std.mem.indexOf(u8, note, "managed.toml") != null);
+    try testing.expect(std.mem.indexOf(u8, note, "takes precedence") != null);
+}
+
+test "OPS-08: persisting through a symlinked config.toml keeps the link" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(rt.io, "dotfiles");
+    try tmp.dir.createDirPath(rt.io, "zhome");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "dotfiles/config.toml", .data = "ui_theme = \"dark\"\n" });
+    const target = try std.fs.path.join(testing.allocator, &.{ root, "dotfiles", "config.toml" });
+    defer testing.allocator.free(target);
+    try tmp.dir.symLink(rt.io, target, "zhome/config.toml", .{});
+    const link = try std.fs.path.join(testing.allocator, &.{ root, "zhome", "config.toml" });
+    defer testing.allocator.free(link);
+
+    try persistConfigFieldAtPath(testing.allocator, link, "default_provider", "openrouter");
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.cwd().readLink(rt.io, link, &buf);
+    try testing.expectEqualStrings(target, buf[0..n]);
+    const text = try tmp.dir.readFileAlloc(rt.io, "dotfiles/config.toml", testing.allocator, .limited(4096));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ui_theme = \"dark\"\ndefault_provider = \"openrouter\"\n", text);
+}
 
 test "persistUserConfigField approval_mode survives a config reload" {
     const allocator = testing.allocator;

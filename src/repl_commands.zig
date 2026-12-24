@@ -3834,6 +3834,10 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     };
 
+    if (config_parse.overrideNote(allocator, runtime.cwd, "approval_mode")) |note| {
+        defer allocator.free(note);
+        return std.fmt.allocPrint(allocator, "permission mode set to {s} (saved to config; {s})", .{ lowered, note });
+    }
     return std.fmt.allocPrint(allocator, "permission mode set to {s} (saved to config)", .{lowered});
 }
 
@@ -6581,11 +6585,14 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     updateContextWindowForModel(allocator, runtime, models);
 
     // Persist to user config so the choice survives restarts
+    var persist_err: ?anyerror = null;
     config_parse.persistUserConfigField(allocator, "default_provider", runtime.active_provider) catch |err| {
         std.log.warn("failed to persist provider to config: {s}", .{@errorName(err)});
+        persist_err = err;
     };
     config_parse.persistUserConfigField(allocator, "default_model", runtime.active_model) catch |err| {
         std.log.warn("failed to persist model to config: {s}", .{@errorName(err)});
+        persist_err = err;
     };
 
     // The answer: what happened as a title, the model and the window zcode
@@ -6600,7 +6607,16 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     try answer_text.row(mw, "model", cells, std.fmt.bufPrint(&model_buf, "{s}/{s}", .{ runtime.active_provider, runtime.active_model }) catch runtime.active_model);
     var ctx_buf: [32]u8 = undefined;
     try answer_text.row(mw, "context", cells, std.fmt.bufPrint(&ctx_buf, "{d}k", .{@constCast(runtime.cfg).model_context_window / 1000}) catch "?");
-    try answer_text.note(mw, "saved to config");
+    if (persist_err) |err| {
+        var err_buf: [96]u8 = undefined;
+        try answer_text.note(mw, std.fmt.bufPrint(&err_buf, "not saved to config ({s}); applies to this session only", .{@errorName(err)}) catch "not saved to config");
+    } else if (config_parse.overrideNote(allocator, runtime.cwd, "default_model")) |note| {
+        defer allocator.free(note);
+        try answer_text.note(mw, "saved to config");
+        try answer_text.note(mw, note);
+    } else {
+        try answer_text.note(mw, "saved to config");
+    }
 
     // Surface a retirement warning when the newly-switched-to model is on the
     // deprecation table for the active provider. Rare path, so a stack buffer
