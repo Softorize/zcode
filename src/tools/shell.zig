@@ -3397,20 +3397,22 @@ fn appendProtectedPaths(
         );
     }
 
-    // The directories that HOLD protected members, and the roots. A deny by
-    // path is beaten by renaming the directory above it away and back with
-    // new contents (`mv .git _g; ...; mv _g .git`), so the node itself is
-    // denied too -- `literal`, not `subpath`, which leaves everything inside
-    // `.git` and `.claude` writable. See `sandbox_protected.collectContainers`.
+    // The directories that HOLD protected members. A deny by path is beaten
+    // by renaming the directory above it away and back with new contents
+    // (`mv .git _g; ...; mv _g .git`), so the node's own name may not be
+    // created -- by `mkdir`, a rename, a symlink or a hard link -- nor a
+    // worktree's `.git` file rewritten. `literal`, not `subpath`, which leaves
+    // everything inside writable. See `sandbox_protected.collectContainers`.
     const roots = try writableRootsForCall(arena_state.allocator(), original_cwd, resolved_cwd, extra_dirs);
     for (try sandbox_protected.collectContainers(arena_state.allocator(), roots)) |path| {
         const escaped = try sbplQuote(allocator, path);
         defer allocator.free(escaped);
-        try out.writer().print("(deny file-write* (literal \"{s}\"))\n", .{escaped});
+        try out.writer().print("(deny file-write-create file-write-data (literal \"{s}\"))\n", .{escaped});
     }
-    // A root, and every directory above it, may be written inside but not
-    // renamed or removed: `file-write-unlink` is what a rename checks on its
-    // source. See `sandbox_protected.collectUnremovable`.
+    // And the ones that may be written inside but not renamed away or
+    // removed -- every root and directory above one, `.git`, and a `.claude`
+    // holding a protected member: `file-write-unlink` is what a rename checks
+    // on its source. See `sandbox_protected.collectUnremovable`.
     for (try sandbox_protected.collectUnremovable(arena_state.allocator(), roots)) |path| {
         const escaped = try sbplQuote(allocator, path);
         defer allocator.free(escaped);
@@ -9067,10 +9069,11 @@ test "exec-03: the directories holding protected members are denied as nodes in 
     defer testing.allocator.free(profile);
 
     for ([_][]const u8{
-        "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.git\"))",
-        "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.claude\"))",
-        "(deny file-write* (literal \"/launch/.git\"))",
-        "(deny file-write* (literal \"/launch/.claude\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.git\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.claude\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.git\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.claude\"))",
+        "(deny file-write-unlink (literal \"/launch/.git\"))",
         "(deny file-write-unlink (literal \"/launch/.claude/worktrees/wf_1\"))",
         "(deny file-write-unlink (literal \"/launch/.claude/worktrees\"))",
         "(deny file-write-unlink (literal \"/launch\"))",
@@ -9086,7 +9089,7 @@ test "exec-03: the directories holding protected members are denied as nodes in 
     // After the grant it has to beat, like every protected path.
     const grant = std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/launch/.claude/worktrees/wf_1\"))") orelse
         return error.MissingWorkspaceWrite;
-    const deny = std.mem.indexOf(u8, profile, "(deny file-write* (literal \"/launch/.claude/worktrees/wf_1/.git\"))").?;
+    const deny = std.mem.indexOf(u8, profile, "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.git\"))").?;
     try testing.expect(grant < deny);
 }
 
@@ -9104,7 +9107,7 @@ test "exec-03: bwrap pins .git and .claude as mount points, before every narrowe
     defer testing.allocator.free(workspace);
     try tmp.dir.createDirPath(rt.io, ".git/hooks");
     try tmp.dir.writeFile(rt.io, .{ .sub_path = ".git/config", .data = "[core]\n" });
-    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.createDirPath(rt.io, ".claude/hooks");
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -9229,6 +9232,30 @@ test "exec-03: the kernel refuses renaming .git or .claude, and git still works"
             }
         }
     }
+}
+
+test "exec-03: an untracked .claude with nothing protected in it may go, and nothing planted comes back" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+    try tmp.dir.createDirPath(rt.io, ".claude/worktrees");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/worktrees/note.txt", .data = "x\n" });
+
+    // What `git stash -u` and `git clean -fd` do to it: remove it.
+    const script =
+        \\/bin/rm -r .claude && echo REMOVED
+        \\mkdir -p _p && echo planted > _p/settings.json && mv _p .claude 2>/dev/null && echo CLAUDE_PLANTED
+    ;
+    const result = try run(testing.allocator, workspace, script, 30, "workspace-write");
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "REMOVED") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "CLAUDE_PLANTED") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".claude/settings.json", .{}));
 }
 
 test "exec-03: a sandboxed command cannot plant a .git or .claude where none exists" {

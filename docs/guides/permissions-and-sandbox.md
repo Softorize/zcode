@@ -542,16 +542,19 @@ Three properties make the list worth having:
 - **The directories that hold it cannot be swapped out.** A deny by path is
   beaten by renaming the directory above it away and back with new contents
   (`mv .git _g`, edit `_g/config`, `mv _g .git`), so the sandbox also refuses
-  to rename, remove, replace or create `.git` and `.claude` themselves at each
-  writable root (`.claude` at every directory above it too), the git directory
-  a linked worktree names, and the writable roots and every directory above
-  them. What is inside `.git` and `.claude` stays writable: `git commit`,
-  `checkout -b`, `stash`, `gc` and `worktree add` work as before. The one cost
-  is on a root where `.git` or `.claude` does not exist yet: a sandboxed
-  command cannot create it (`git init` at a root already failed, since
-  `.git/hooks` is protected), so `git worktree add .claude/worktrees/<name>`
-  needs an existing `.claude`; zcode's own `EnterWorktree` creates it outside
-  the sandbox.
+  to create or replace `.git` and `.claude` themselves at each writable root
+  (`.claude` at every directory above it too) by any means -- `mkdir`, a
+  rename, a symlink or a hard link -- and to rename or remove `.git`, the git
+  directory a linked worktree names, a `.claude` that holds one of the
+  protected members, and the writable roots and every directory above them.
+  What is inside `.git` and `.claude` stays writable: `git commit`,
+  `checkout -b`, `stash` (with `-u` too), `gc` and `worktree add` work as
+  before, and a `.claude` holding only working files may still be removed.
+  The one cost is on a root where `.git` or `.claude` does not exist (or no
+  longer does): a sandboxed command cannot create it (`git init` at a root
+  already failed, since `.git/hooks` is protected), so
+  `git worktree add .claude/worktrees/<name>` needs an existing `.claude`;
+  zcode's own `EnterWorktree` creates it outside the sandbox.
 - **An `allowWrite` entry does not stand it down.** The denies are emitted
   after the whole `sandbox.filesystem` policy on both backends, so position
   rather than breadth decides — a protected path is usually *narrower* than the
