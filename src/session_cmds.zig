@@ -957,6 +957,8 @@ pub fn cmdSessionFork(
 
 // --- Review command ---
 
+/// Review as the JSON-RPC `review` method runs it: the reply carries
+/// whatever text the run produced, including a "Model error: ..." line.
 pub fn cmdReview(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -973,6 +975,52 @@ pub fn cmdReview(
     yolo_mode: bool,
     initial_agent: ?[]const u8,
 ) !void {
+    _ = try runReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, subject, writer, auto_approve_high, strict, yolo_mode, initial_agent);
+}
+
+/// `zcode review`: as `cmdReview`, but a model call that failed hard is
+/// `error.ReviewModelFailed`, which main.zig maps to exit 1 as documented for
+/// runtime errors. It used to exit 0, so CI gating on `zcode review` passed on
+/// a review that never happened -- the project's own scheduled-review
+/// workflow filed the error text as issues for months.
+pub fn cmdReviewCli(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    policy: *policy_mod.Policy,
+    audit: *logger_mod.AuditLogger,
+    store: *session_store.Store,
+    mcp: *mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+    subject: ?[]const u8,
+    writer: anytype,
+    auto_approve_high: bool,
+    strict: bool,
+    yolo_mode: bool,
+    initial_agent: ?[]const u8,
+) !void {
+    if (try runReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, subject, writer, auto_approve_high, strict, yolo_mode, initial_agent)) return error.ReviewModelFailed;
+}
+
+/// Runs the review and writes its text. Returns true when the provider call
+/// failed hard (missing or rejected credentials, unreachable endpoint), in
+/// which case the text written is the "Model error: ..." line, not a review.
+fn runReview(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    policy: *policy_mod.Policy,
+    audit: *logger_mod.AuditLogger,
+    store: *session_store.Store,
+    mcp: *mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+    subject: ?[]const u8,
+    writer: anytype,
+    auto_approve_high: bool,
+    strict: bool,
+    yolo_mode: bool,
+    initial_agent: ?[]const u8,
+) !bool {
     const prompt = review_flow.buildPrompt(allocator, subject) catch |err| switch (err) {
         error.InvalidReviewTarget => {
             // Usage error goes to stderr so `zcode review > out.md`
@@ -1008,6 +1056,7 @@ pub fn cmdReview(
 
     try writer.writeAll(result.final_text);
     if (!std.mem.endsWith(u8, result.final_text, "\n")) try writer.writeByte('\n');
+    return result.terminal_reason == .api_error;
 }
 
 // --- Daemon commands ---

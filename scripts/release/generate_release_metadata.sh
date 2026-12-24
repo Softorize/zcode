@@ -1,136 +1,84 @@
 #!/usr/bin/env bash
+# generate_release_metadata.sh - write update.json, the Homebrew formula and
+# SHA256SUMS for a release directory.
+#
+# Usage: generate_release_metadata.sh <version> <repo> <dist_dir>
+#
+# Order matters:
+#   1. update.json (binaries and VSIX, with their SHA-256) and zcode.rb are
+#      written first,
+#   2. then SHA256SUMS covers EVERY file in <dist_dir> -- binaries, Sigstore
+#      bundles, SBOMs, the VSIX, the air-gap tarballs, the attestation bundle,
+#      install.sh, zcode.1, update.json and zcode.rb.
+# The release workflow then signs SHA256SUMS (SHA256SUMS.sigstore.json), so
+# one signature authenticates every file that has no signature of its own.
+# The air-gap tarballs used to be built after this step and appeared in no
+# checksum at all.
 set -euo pipefail
 
-if [ "$#" -ne 4 ]; then
-  echo "usage: $0 <version> <repo> <dist_dir> <output_dir>" >&2
+if [ "$#" -ne 3 ]; then
+  echo "usage: $0 <version> <repo> <dist_dir>" >&2
   exit 1
 fi
 
 version="$1"
 repo="$2"
 dist_dir="$3"
-output_dir="$4"
 
 release_tag="v$version"
 release_url="https://github.com/$repo/releases/tag/$release_tag"
 download_base_url="https://github.com/$repo/releases/download/$release_tag"
 
-mkdir -p "$output_dir"
+[ -d "$dist_dir" ] || { echo "dist directory not found: $dist_dir" >&2; exit 1; }
 
 sha256_file() {
-  local path="$1"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$path" | awk '{print $1}'
+    sha256sum "$1" | awk '{print $1}'
   else
-    shasum -a 256 "$path" | awk '{print $1}'
+    shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
 
-sha_macos_aarch64=""
-sha_macos_x86_64=""
-sha_linux_aarch64=""
-sha_linux_x86_64=""
-url_macos_aarch64=""
-url_macos_x86_64=""
-url_linux_aarch64=""
-url_linux_x86_64=""
-
-checksum_file="$output_dir/SHA256SUMS"
-: > "$checksum_file"
+declare_binary() { # declare_binary <asset> -> sets sha_<os>_<arch> / url_<os>_<arch>
+  local name="$1" var
+  var="$(printf '%s' "${name#zcode-}" | tr '-' '_')"
+  if [ ! -f "$dist_dir/$name" ]; then
+    echo "missing asset metadata for $name" >&2
+    exit 1
+  fi
+  printf -v "sha_$var" '%s' "$(sha256_file "$dist_dir/$name")"
+  printf -v "url_$var" '%s' "$download_base_url/$name"
+}
+for asset in zcode-macos-aarch64 zcode-macos-x86_64 zcode-linux-aarch64 zcode-linux-x86_64; do
+  declare_binary "$asset"
+done
 
 assets_json=""
 sep=""
-
+add_update_asset() { # add_update_asset <name> <kind> <os> <arch>
+  local sha
+  sha="$(sha256_file "$dist_dir/$1")"
+  assets_json+="${sep}    {
+      \"name\": \"$1\",
+      \"kind\": \"$2\",
+      \"os\": \"$3\",
+      \"arch\": \"$4\",
+      \"url\": \"$download_base_url/$1\",
+      \"sha256\": \"$sha\"
+    }"
+  sep=$',\n'
+}
+for asset in zcode-macos-aarch64 zcode-macos-x86_64 zcode-linux-aarch64 zcode-linux-x86_64; do
+  tail="${asset#zcode-}"
+  add_update_asset "$asset" binary "${tail%%-*}" "${tail#*-}"
+done
 shopt -s nullglob
-assets=( "$dist_dir"/zcode-* )
-if [ -f "$dist_dir/zcode.intoto.jsonl" ]; then
-  assets+=( "$dist_dir/zcode.intoto.jsonl" )
-fi
-# zcode.1 is staged into $output_dir by the release workflow. install.sh
-# installs the man page into a shared man directory, and refuses to do so
-# unless it can match the downloaded bytes against a SHA256SUMS entry, so the
-# page has to be hashed here like every other shipped asset.
-for release_artifact in \
-  "$output_dir/sbom.cdx.json" \
-  "$output_dir/sbom.cdx.json.sig" \
-  "$output_dir/sbom.cdx.json.pem" \
-  "$output_dir/sbom.cdx.json.bundle" \
-  "$output_dir/zcode.1"
-do
-  if [ -f "$release_artifact" ]; then
-    assets+=( "$release_artifact" )
-  fi
+for vsix in "$dist_dir"/zcode-vscode-*.vsix; do
+  add_update_asset "$(basename "$vsix")" editor-vscode any any
 done
 shopt -u nullglob
 
-if [ "${#assets[@]}" -eq 0 ]; then
-  echo "no release assets found under $dist_dir" >&2
-  exit 1
-fi
-
-for path in "${assets[@]}"; do
-  name="$(basename "$path")"
-  sha="$(sha256_file "$path")"
-  url="$download_base_url/$name"
-  kind="binary"
-  os="any"
-  arch="any"
-  include_in_update_json=0
-
-  case "$name" in
-    zcode-vscode-*.vsix)
-      kind="editor-vscode"
-      include_in_update_json=1
-      ;;
-    zcode-macos-aarch64|zcode-macos-x86_64|zcode-linux-aarch64|zcode-linux-x86_64)
-      asset_tail="${name#zcode-}"
-      os="${asset_tail%%-*}"
-      arch="${asset_tail#*-}"
-      arch="${arch%.exe}"
-      include_in_update_json=1
-      ;;
-    *.sig|*.pem|*.bundle|*.intoto.jsonl|sbom.cdx.json|zcode.1)
-      ;;
-    *)
-      echo "skipping non-installable zcode-prefixed artifact in update.json: $name" >&2
-      ;;
-  esac
-
-  case "$name" in
-    zcode-macos-aarch64)
-      sha_macos_aarch64="$sha"
-      url_macos_aarch64="$url"
-      ;;
-    zcode-macos-x86_64)
-      sha_macos_x86_64="$sha"
-      url_macos_x86_64="$url"
-      ;;
-    zcode-linux-aarch64)
-      sha_linux_aarch64="$sha"
-      url_linux_aarch64="$url"
-      ;;
-    zcode-linux-x86_64)
-      sha_linux_x86_64="$sha"
-      url_linux_x86_64="$url"
-      ;;
-  esac
-
-  printf '%s  %s\n' "$sha" "$name" >> "$checksum_file"
-
-  if [ "$include_in_update_json" -eq 1 ]; then
-    assets_json+="${sep}    {
-      \"name\": \"$name\",
-      \"kind\": \"$kind\",
-      \"os\": \"$os\",
-      \"arch\": \"$arch\",
-      \"url\": \"$url\",
-      \"sha256\": \"$sha\"
-    }"
-    sep=$',\n'
-  fi
-done
-
-cat > "$output_dir/update.json" <<EOF
+cat >"$dist_dir/update.json" <<EOF
 {
   "version": "$version",
   "release_url": "$release_url",
@@ -141,22 +89,8 @@ $assets_json
 }
 EOF
 
-require_asset() {
-  local sha_value="$1"
-  local url_value="$2"
-  local label="$3"
-  if [ -z "$sha_value" ] || [ -z "$url_value" ]; then
-    echo "missing asset metadata for $label" >&2
-    exit 1
-  fi
-}
-
-require_asset "$sha_macos_aarch64" "$url_macos_aarch64" "zcode-macos-aarch64"
-require_asset "$sha_macos_x86_64" "$url_macos_x86_64" "zcode-macos-x86_64"
-require_asset "$sha_linux_aarch64" "$url_linux_aarch64" "zcode-linux-aarch64"
-require_asset "$sha_linux_x86_64" "$url_linux_x86_64" "zcode-linux-x86_64"
-
-cat > "$output_dir/zcode.rb" <<EOF
+# shellcheck disable=SC2154 # the sha_*/url_* names are set by declare_binary (printf -v)
+cat >"$dist_dir/zcode.rb" <<EOF
 class Zcode < Formula
   desc "Enterprise-first coding agent CLI written in Zig"
   homepage "https://github.com/$repo"
@@ -202,6 +136,14 @@ class Zcode < Formula
 end
 EOF
 
-echo "wrote $checksum_file"
-echo "wrote $output_dir/update.json"
-echo "wrote $output_dir/zcode.rb"
+checksum_file="$dist_dir/SHA256SUMS"
+tmp_sums="$(mktemp)"
+find "$dist_dir" -maxdepth 1 -type f ! -name SHA256SUMS ! -name SHA256SUMS.sigstore.json -print |
+  LC_ALL=C sort | while IFS= read -r path; do
+  printf '%s  %s\n' "$(sha256_file "$path")" "$(basename "$path")"
+done >"$tmp_sums"
+mv "$tmp_sums" "$checksum_file"
+
+echo "wrote $checksum_file ($(wc -l <"$checksum_file" | tr -d ' ') files)"
+echo "wrote $dist_dir/update.json"
+echo "wrote $dist_dir/zcode.rb"

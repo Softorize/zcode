@@ -117,12 +117,15 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -w -p ./",
-    "package": "npx @vscode/vsce package"
+    "package": "vsce package"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.3.2",
-    "@types/node": "^22.10.2",
+    "@vscode/vsce": "^4.1.1",
+    "@types/node": "^22.20.8",
     "@types/vscode": "^1.95.0",
-    "typescript": "^5.7.2"
+    "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "minimatch": "^11.0.22"
   }
 }

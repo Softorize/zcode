@@ -9,15 +9,31 @@ const config_mod = @import("core/config.zig");
 const default_update_manifest_url = "https://github.com/Softorize/zcode/releases/latest/download/update.json";
 const default_release_api_url = "https://api.github.com/repos/Softorize/zcode/releases/latest";
 
-// Cosign / Sigstore identity the updater expects to see stamped into the
-// Fulcio certificate for every release artifact signature. Anchored to
-// the exact repository and workflow so a stolen Fulcio token from any
-// other GitHub project cannot be used to forge a zcode release.
-const cosign_identity_regexp = "^https://github.com/Softorize/zcode/\\.github/workflows/release\\.yml@refs/tags/v.*$";
+// The Fulcio certificate of a genuine release carries this SAN with the
+// release's own tag appended: `...release.yml@refs/tags/v1.2.3`. The updater
+// verifies against that EXACT string for the version it is about to install
+// (`expectedSigningIdentity`), never a pattern. A pattern such as
+// `refs/tags/v.*` accepts every release ever signed, so a mirror or anyone who
+// can edit release assets could serve an old, genuinely signed (and possibly
+// vulnerable) binary under a new version number, walk past the downgrade and
+// pin checks, and have it verify. Anchored to the repository and workflow so a
+// token from any other GitHub project cannot sign a zcode release either.
+const release_identity_prefix = "https://github.com/Softorize/zcode/.github/workflows/release.yml@refs/tags/v";
 const cosign_oidc_issuer = "https://token.actions.githubusercontent.com";
+
+/// Release assets are signed with `cosign sign-blob --bundle` in the
+/// standard Sigstore bundle format; the bundle sits next to each binary as
+/// `<asset>.sigstore.json`.
+const signature_bundle_suffix = ".sigstore.json";
+
+/// Oldest cosign that can read a standard Sigstore bundle (`--new-bundle-format`
+/// arrived in 2.4.0; 3.x reads it by default).
+const min_cosign_major = 2;
+const min_cosign_minor = 4;
 
 const ReleaseSource = enum {
     manifest,
+    mirror,
     github_api,
 };
 
@@ -36,11 +52,65 @@ const ReleaseInfo = struct {
     }
 };
 
+/// How a `zcode update` run ended. Every refusal has its own exit status
+/// (documented in docs/RELEASES.md, "Updater exit codes"), so fleet automation
+/// can tell a tampered download from an unreachable mirror from a policy hold.
+/// They all used to `return;` and exit 0, including a signature or checksum
+/// failure.
+pub const Outcome = enum {
+    /// The binary was replaced.
+    updated,
+    /// Nothing to do: already on the latest release, or this build is newer
+    /// and no downgrade was asked for.
+    up_to_date,
+    /// No release information: the manifest, the GitHub API or a configured
+    /// mirror could not be fetched or parsed.
+    check_failed,
+    /// `update_pinned_version` / ZCODE_UPDATE_PINNED_VERSION holds the
+    /// install below the available release.
+    blocked_by_pin,
+    /// Refused before downloading: an insecure or egress-denied URL, a remote
+    /// version that is not strict X.Y.Z, an unparseable pin, or an
+    /// unsupported platform.
+    refused_by_policy,
+    /// The download itself failed.
+    download_failed,
+    /// The download does not match: checksum mismatch, or the signature does
+    /// not verify as the release it claims to be. Treat as tampering.
+    verification_failed,
+    /// Verification is required but could not be done: cosign missing or too
+    /// old, no signature bundle, no checksum entry, or cosign could not reach
+    /// its trust root.
+    unverifiable,
+    /// Verified, but the running binary could not be replaced.
+    install_failed,
+
+    pub fn exitCode(self: Outcome) u8 {
+        return switch (self) {
+            .updated, .up_to_date => 0,
+            .check_failed => 3,
+            .blocked_by_pin => 4,
+            .refused_by_policy => 5,
+            .download_failed => 6,
+            .verification_failed => 7,
+            .unverifiable => 8,
+            .install_failed => 9,
+        };
+    }
+};
+
 pub fn cmdUpdate(allocator: std.mem.Allocator, writer: anytype) !void {
-    return cmdUpdateWithConfig(allocator, null, writer);
+    _ = try runUpdate(allocator, null, writer);
 }
 
+/// The REPL's `/upgrade` entry point: it renders the progress text and has
+/// no exit status to set, so the outcome is dropped here. `zcode update`
+/// calls `runUpdate` and exits with `Outcome.exitCode`.
 pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config_mod.Config, writer: anytype) !void {
+    _ = try runUpdate(allocator, cfg_opt, writer);
+}
+
+pub fn runUpdate(allocator: std.mem.Allocator, cfg_opt: ?*const config_mod.Config, writer: anytype) !Outcome {
     const current_version = build_options.app_version;
     try writer.print("Current version: {s}\n", .{current_version});
     try writer.writeAll("Checking for updates...\n");
@@ -54,11 +124,12 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     // single documented escape hatch.
     const require_signature = requireSignaturePolicy(cfg_opt);
     const pinned_version = pinnedUpdateVersion(cfg_opt);
+    const allow_downgrade = envFlag("ZCODE_UPDATE_ALLOW_DOWNGRADE");
 
     const os_tag = @import("builtin").os.tag;
     if (comptime os_tag != .macos and os_tag != .linux) {
         try writer.writeAll("Self-update is supported on macOS and Linux only.\n");
-        return;
+        return .refused_by_policy;
     }
 
     const os_str = comptime switch (@import("builtin").os.tag) {
@@ -73,7 +144,40 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     };
     const asset_name = comptime "zcode-" ++ os_str ++ "-" ++ arch_str;
 
-    var release_info = fetchPreferredReleaseInfo(allocator, asset_name) catch {
+    if (pinned_version) |pinned| {
+        if (!isStrictReleaseVersion(pinned)) {
+            try writer.print(
+                "Update refused: update_pinned_version '{s}' is not an X.Y.Z release version.\n",
+                .{pinned},
+            );
+            return .refused_by_policy;
+        }
+    }
+
+    const mirror_url = manifestOverride();
+    var release_info = fetchPreferredReleaseInfo(allocator, asset_name, mirror_url, curl_fetcher) catch |err| {
+        if (err == error.NonHttpsUpdateUrl) {
+            // Raised for a plaintext override and for a URL the egress
+            // policy denies; either way nothing was fetched.
+            try writer.print(
+                "Update refused: {s} is not an https URL the egress policy allows.\n",
+                .{mirror_url orelse default_update_manifest_url},
+            );
+            return .refused_by_policy;
+        }
+        if (mirror_url) |url| {
+            // A configured mirror is the operator's decision about where
+            // updates come from. When it is down, falling back to public
+            // GitHub "latest" would break a staged rollout and make a call
+            // the operator routed away from, so report the mirror instead.
+            try writer.print(
+                "Failed to check for updates: the configured update mirror could not be used ({s}).\n" ++
+                    "  - ZCODE_UPDATE_MANIFEST_URL={s}\n" ++
+                    "  - zcode does not fall back to public GitHub when a mirror is configured.\n",
+                .{ @errorName(err), url },
+            );
+            return .check_failed;
+        }
         // Both the update manifest and the GitHub releases API return 404
         // while the repository has no published release, which is
         // indistinguishable here from a genuine network failure (neither
@@ -85,7 +189,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
                 "  - curl is unavailable / the network is unreachable.\n" ++
                 "Build from source in the meantime: see docs/getting-started.md.\n",
         );
-        return;
+        return .check_failed;
     };
     defer release_info.deinit(allocator);
 
@@ -93,45 +197,60 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     const current_base = current_version[0..base_end];
     const remote_version = release_info.version;
 
-    switch (compareVersions(current_base, remote_version)) {
-        .eq => {
-            try writer.print("Already up to date (v{s}).\n", .{current_base});
-            return;
-        },
-        .gt => {
-            try writer.print(
-                "Current build v{s} is newer than the latest release v{s}.\n",
-                .{ current_base, remote_version },
-            );
-            return;
-        },
-        .lt => {},
+    // The remote version becomes part of the signing identity the download
+    // must verify against, so it has to be a plain release version. Anything
+    // else -- "vfoo", "1.0", build metadata, stray characters -- is refused
+    // rather than compared lexicographically.
+    if (!isStrictReleaseVersion(remote_version)) {
+        try writer.print(
+            "Update refused: the release source reports version '{s}', which is not an X.Y.Z release version.\n",
+            .{remote_version},
+        );
+        return .refused_by_policy;
     }
 
-    // Enterprise update pin: operator holds a specific version, updater
-    // refuses to advance even if a newer release is available. Set via
-    // ZCODE_UPDATE_PINNED_VERSION; a matching pin ("stay on X.Y.Z") is a
-    // no-op since the version-compare above would have returned .eq.
-    if (pinned_version) |pinned| {
-        if (compareVersions(remote_version, pinned) == .gt) {
+    switch (planUpdate(current_base, remote_version, pinned_version, allow_downgrade)) {
+        .up_to_date => {
+            try writer.print("Already up to date (v{s}).\n", .{current_base});
+            return .up_to_date;
+        },
+        .local_newer => {
+            try writer.print(
+                "Current build v{s} is newer than the latest release v{s}. Not downgrading.\n" ++
+                    "  - To install v{s} anyway: ZCODE_UPDATE_ALLOW_DOWNGRADE=1 zcode update\n",
+                .{ current_base, remote_version, remote_version },
+            );
+            return .up_to_date;
+        },
+        // Enterprise update pin: operator holds a specific version, updater
+        // refuses to advance even if a newer release is available. Set via
+        // update_pinned_version / ZCODE_UPDATE_PINNED_VERSION. The remote
+        // version compared here is only a claim until the download verifies,
+        // and it verifies only as the exact tag `v<remote_version>`, so a
+        // newer release cannot slip under the pin by claiming an older number.
+        .blocked_by_pin => {
             try writer.print(
                 "Update blocked: update_pinned_version={s} (remote v{s}).\n",
-                .{ pinned, remote_version },
+                .{ pinned_version.?, remote_version },
             );
-            return;
-        }
+            return .blocked_by_pin;
+        },
+        .downgrade => try writer.print(
+            "Downgrading to v{s} (current: v{s}) because ZCODE_UPDATE_ALLOW_DOWNGRADE=1.\n",
+            .{ remote_version, current_base },
+        ),
+        .install => try writer.print("New version available: v{s} (current: v{s})\n", .{ remote_version, current_base }),
     }
-
-    try writer.print("New version available: v{s} (current: v{s})\n", .{ remote_version, current_base });
     try writer.print("Release source: {s}\n", .{switch (release_info.source) {
         .manifest => "manifest",
+        .mirror => "mirror",
         .github_api => "github-api",
     }});
 
     var exe_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_path_len = std.process.executablePath(rt.io, &exe_path_buf) catch {
         try writer.writeAll("Could not determine current executable path.\n");
-        return;
+        return .install_failed;
     };
     const exe_path = exe_path_buf[0..exe_path_len];
 
@@ -144,7 +263,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     // `--proto-redir =https` below enforce the same rule on the wire.
     if (!isHttpsUrl(release_info.asset_url)) {
         try writer.print("Refusing to download over insecure scheme: {s}\n", .{release_info.asset_url});
-        return;
+        return .refused_by_policy;
     }
     // Defense-in-depth: also gate via the central egress chokepoint
     // so SSRF targets (cloud metadata, RFC1918, link-local) cannot
@@ -155,7 +274,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
         .allow => {},
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => {
             try writer.print("Refusing to download URL refused by egress policy: {s}\n", .{release_info.asset_url});
-            return;
+            return .refused_by_policy;
         },
     }
 
@@ -182,7 +301,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
         .stderr_limit = .limited(4096),
     }) catch {
         try writer.writeAll("Download failed.\n");
-        return;
+        return .download_failed;
     };
     defer allocator.free(dl_result.stderr);
     defer allocator.free(dl_result.stdout);
@@ -192,21 +311,20 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
             if (code != 0) {
                 std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
                 try writer.writeAll("Download failed.\n");
-                return;
+                return .download_failed;
             }
         },
         else => {
             std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
             try writer.writeAll("Download failed.\n");
-            return;
+            return .download_failed;
         },
     }
-
     if (release_info.checksum) |expected| {
         const actual = sha256FileHex(allocator, update_path) catch |err| {
             std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
             try writer.print("Checksum verification failed: {s}\n", .{@errorName(err)});
-            return;
+            return .verification_failed;
         };
         defer allocator.free(actual);
 
@@ -216,21 +334,21 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
                 "Checksum mismatch for {s}. Expected {s}, got {s}. Update aborted.\n",
                 .{ asset_name, expected, actual },
             );
-            return;
+            return .verification_failed;
         }
         try writer.writeAll("Checksum verified.\n");
     } else if (release_info.checksum_manifest_url) |manifest_url| {
         const manifest = fetchUrlViaCurl(allocator, manifest_url, 512 * 1024) catch {
             std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
             try writer.writeAll("Failed to fetch release checksum manifest.\n");
-            return;
+            return .unverifiable;
         };
         defer allocator.free(manifest);
 
         const expected_sha = extractChecksumForAsset(allocator, manifest, asset_name) catch |err| {
             std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
             try writer.print("Checksum parsing failed: {s}\n", .{@errorName(err)});
-            return;
+            return .unverifiable;
         };
         defer if (expected_sha) |value| allocator.free(value);
 
@@ -238,7 +356,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
             const actual = sha256FileHex(allocator, update_path) catch |err| {
                 std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
                 try writer.print("Checksum verification failed: {s}\n", .{@errorName(err)});
-                return;
+                return .verification_failed;
             };
             defer allocator.free(actual);
 
@@ -248,7 +366,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
                     "Checksum mismatch for {s}. Expected {s}, got {s}. Update aborted.\n",
                     .{ asset_name, expected, actual },
                 );
-                return;
+                return .verification_failed;
             }
             try writer.writeAll("Checksum verified.\n");
         } else if (!allow_unsigned_update) {
@@ -257,7 +375,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
                 "Checksum entry for {s} not found in manifest. Update aborted.\nSet ZCODE_ALLOW_UNSIGNED_UPDATE=1 to bypass.\n",
                 .{asset_name},
             );
-            return;
+            return .unverifiable;
         } else {
             try writer.writeAll("Warning: checksum entry missing, proceeding due to ZCODE_ALLOW_UNSIGNED_UPDATE=1.\n");
         }
@@ -266,33 +384,39 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
         try writer.writeAll(
             "Release checksum manifest is missing. Update aborted.\nSet ZCODE_ALLOW_UNSIGNED_UPDATE=1 to bypass.\n",
         );
-        return;
+        return .unverifiable;
     } else {
         try writer.writeAll("Warning: no checksum manifest found, proceeding due to ZCODE_ALLOW_UNSIGNED_UPDATE=1.\n");
     }
 
-    // Cosign signature verification on top of the checksum.
-    // Even if the checksum manifest is tampered with alongside the
-    // binary, the Fulcio certificate binds the signature to zcode's
-    // release workflow on GitHub (see cosign_identity_regexp), so a
-    // forged manifest cannot forge a matching cosign signature without
-    // also compromising the Softorize/zcode GitHub Actions identity.
-    const sig_result = verifyCosignSignature(allocator, writer, release_info.asset_url, update_path) catch SignatureResult.signature_missing;
-    switch (sig_result) {
+    // Cosign signature verification on top of the checksum. The checksum
+    // ships beside the binary, so it says nothing about origin; the Sigstore
+    // bundle binds the bytes to zcode's release workflow AND to the tag
+    // `v<remote_version>`, which is what makes the version shown above, the
+    // downgrade refusal and the pin trustworthy.
+    const identity = try expectedSigningIdentity(allocator, remote_version);
+    defer allocator.free(identity);
+    const sig = verifyCosignSignature(allocator, writer, release_info.asset_url, update_path, identity) catch SignatureCheck{ .result = .signature_missing };
+    switch (sig.result) {
         .verified => {},
         .mismatch => {
             std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
-            try writer.writeAll("Signature verification FAILED. Update aborted.\n");
-            return;
+            try writer.print(
+                "Signature verification FAILED: the download is not the v{s} release signed by\n  {s}\nUpdate aborted.\n",
+                .{ remote_version, identity },
+            );
+            if (sig.detail.len > 0) try writer.print("  cosign: {s}\n", .{sig.detail});
+            return .verification_failed;
         },
-        .tool_missing, .signature_missing => {
+        .tool_missing, .tool_too_old, .signature_missing, .verifier_unavailable => {
             if (require_signature) {
                 std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
-                try writer.writeAll(signatureUnverifiedAbortMessage(sig_result));
-                return;
+                try writer.writeAll(signatureUnverifiedAbortMessage(sig.result));
+                if (sig.detail.len > 0) try writer.print("  cosign: {s}\n", .{sig.detail});
+                return .unverifiable;
             }
             try writer.writeAll(
-                "Warning: cosign signature NOT verified; installing on the checksum alone, which is published from the same release as the binary and so proves nothing about its origin. Proceeding because signature enforcement was explicitly disabled.\n",
+                "Warning: cosign signature NOT verified; installing on the checksum alone, which is published from the same release as the binary and so proves nothing about its origin. Proceeding because ZCODE_ALLOW_UNSIGNED_UPDATE=1.\n",
             );
         },
     }
@@ -306,10 +430,56 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
 
     std.Io.Dir.renameAbsolute(update_path, exe_path, rt.io) catch |err| {
         try writer.print("Failed to replace binary: {s}. The update was downloaded to {s}.\n", .{ @errorName(err), update_path });
-        return;
+        return .install_failed;
     };
 
     try writer.print("Updated to v{s}. Restart zcode to use the new version.\n", .{remote_version});
+    return .updated;
+}
+
+/// What to do once the remote version is known.
+const Plan = enum { install, up_to_date, local_newer, blocked_by_pin, downgrade };
+
+/// Pure decision, so the ordering rules are testable without a network:
+///   - same version: nothing to do;
+///   - remote older: nothing to do, unless the user or admin explicitly set
+///     ZCODE_UPDATE_ALLOW_DOWNGRADE=1;
+///   - remote above the pin: blocked;
+///   - otherwise install.
+/// Callers have already checked that `remote` and `pinned` are strict
+/// release versions.
+fn planUpdate(current: []const u8, remote: []const u8, pinned: ?[]const u8, allow_downgrade: bool) Plan {
+    var downgrade = false;
+    switch (compareVersions(current, remote)) {
+        .eq => return .up_to_date,
+        .gt => {
+            if (!allow_downgrade) return .local_newer;
+            downgrade = true;
+        },
+        .lt => {},
+    }
+    if (pinned) |pin| {
+        if (compareVersions(remote, pin) == .gt) return .blocked_by_pin;
+    }
+    return if (downgrade) .downgrade else .install;
+}
+
+/// True for `MAJOR.MINOR.PATCH` with an optional `-prerelease`, and nothing
+/// else: no `v` prefix, no build metadata, no characters outside the semver
+/// alphabet. The value is spliced into the signing identity the download has
+/// to verify against, so it must not be able to carry anything but a version.
+fn isStrictReleaseVersion(version: []const u8) bool {
+    if (version.len == 0 or version.len > 64) return false;
+    for (version) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-')) return false;
+    }
+    const parsed = std.SemanticVersion.parse(version) catch return false;
+    return parsed.build == null;
+}
+
+/// The Fulcio SAN a genuine `v<version>` release is signed with.
+fn expectedSigningIdentity(allocator: std.mem.Allocator, version: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ release_identity_prefix, version });
 }
 
 /// The abort text for an update that could not be verified, naming the
@@ -319,16 +489,31 @@ fn signatureUnverifiedAbortMessage(result: SignatureResult) []const u8 {
     return switch (result) {
         .tool_missing =>
         \\cosign is not installed, so this update cannot be verified. Update aborted.
-        \\  - Install cosign (https://github.com/sigstore/cosign) and re-run `zcode update`.
+        \\  - Install cosign 2.4 or newer (https://github.com/sigstore/cosign) and re-run `zcode update`.
         \\  - The release SHA256SUMS alone is not authenticity: it ships from the same
         \\    release as the binary, so it cannot attest where the binary came from.
+        \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
+        \\
+        ,
+        .tool_too_old =>
+        \\The installed cosign is older than 2.4 and cannot read the release's Sigstore
+        \\bundle, so this update cannot be verified. Update aborted.
+        \\  - Upgrade cosign (https://github.com/sigstore/cosign) and re-run `zcode update`.
+        \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
+        \\
+        ,
+        .verifier_unavailable =>
+        \\cosign could not load the Sigstore trust root (no network to its TUF mirror?),
+        \\so this update cannot be verified. Update aborted.
+        \\  - Re-run `zcode update` with access to tuf-repo-cdn.sigstore.dev, or verify the
+        \\    download by hand as docs/security/VERIFY_RELEASE.md describes.
         \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
         \\
         ,
         else =>
         \\No cosign signature was found for this release, so the download cannot be
         \\verified. Update aborted.
-        \\  - The release may be missing its .bundle/.sig/.pem assets.
+        \\  - The release may be missing its .sigstore.json bundle asset.
         \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
         \\
         ,
@@ -338,23 +523,33 @@ fn signatureUnverifiedAbortMessage(result: SignatureResult) []const u8 {
 /// Whether the cosign signature must verify before the binary is
 /// replaced. Fail closed: the answer is yes unless somebody opts out
 /// explicitly.
-///
+fn requireSignaturePolicy(cfg_opt: ?*const config_mod.Config) bool {
+    return requireSignaturePolicyWith(
+        cfg_opt,
+        envFlag("ZCODE_UPDATE_REQUIRE_SIGNATURE"),
+        envFlag("ZCODE_ALLOW_UNSIGNED_UPDATE"),
+    );
+}
+
 /// Precedence:
 ///   1. `update_require_signature = true` (config or managed policy) --
-///      always enforce, and a managed lock cannot be talked out of it by
-///      an environment variable.
-///   2. A managed policy that locks `update_require_signature = false` --
-///      an administrator-level opt-out.
-///   3. `ZCODE_UPDATE_REQUIRE_SIGNATURE` -- enforce.
-///   4. `ZCODE_ALLOW_UNSIGNED_UPDATE=1` -- the documented escape hatch.
-///   5. Otherwise: enforce.
-fn requireSignaturePolicy(cfg_opt: ?*const config_mod.Config) bool {
+///      always enforce; ZCODE_ALLOW_UNSIGNED_UPDATE is ignored.
+///   2. `ZCODE_UPDATE_REQUIRE_SIGNATURE` -- enforce.
+///   3. `ZCODE_ALLOW_UNSIGNED_UPDATE=1` -- the one documented escape hatch,
+///      which prints a warning naming what was not verified.
+///   4. Otherwise: enforce.
+///
+/// `update_require_signature = false` is the key's default and means "not
+/// forced", never "disabled". A managed lock of `false` used to turn
+/// verification off fleet-wide, and `zcode config show` prints
+/// `update_require_signature = false` on every default install, so copying
+/// that output into managed config silently disabled signature checks.
+fn requireSignaturePolicyWith(cfg_opt: ?*const config_mod.Config, env_require: bool, env_allow_unsigned: bool) bool {
     if (cfg_opt) |cfg| {
         if (cfg.update_require_signature) return true;
-        if (cfg.isManagedLocked("update_require_signature")) return false;
     }
-    if (envFlag("ZCODE_UPDATE_REQUIRE_SIGNATURE")) return true;
-    if (envFlag("ZCODE_ALLOW_UNSIGNED_UPDATE")) return false;
+    if (env_require) return true;
+    if (env_allow_unsigned) return false;
     return true;
 }
 
@@ -366,105 +561,145 @@ fn requireSignaturePolicy(cfg_opt: ?*const config_mod.Config) bool {
 /// release has no signature" -- and both silently degraded to a
 /// checksum-only install. They are separate now so the message can tell
 /// the operator exactly what to do.
-const SignatureResult = enum { verified, mismatch, tool_missing, signature_missing };
+const SignatureResult = enum { verified, mismatch, tool_missing, tool_too_old, signature_missing, verifier_unavailable };
+
+const SignatureCheck = struct {
+    result: SignatureResult,
+    /// The last line cosign printed, for the abort message. Points into a
+    /// static buffer; empty when there is nothing worth showing.
+    detail: []const u8 = "",
+};
+
+const CosignVersion = struct { major: u32, minor: u32 };
+
+var cosign_detail_buf: [512]u8 = undefined;
 
 fn verifyCosignSignature(
     allocator: std.mem.Allocator,
     writer: anytype,
     asset_url: []const u8,
     artifact_path: []const u8,
-) !SignatureResult {
-    if (!isHttpsUrl(asset_url)) return SignatureResult.signature_missing;
+    identity: []const u8,
+) !SignatureCheck {
+    if (!isHttpsUrl(asset_url)) return .{ .result = .signature_missing };
 
-    // cosign must be on PATH; without it we cannot verify and defer
-    // to the require_signature policy in cmdUpdate. Invoking cosign
-    // directly avoids shell-specific PATH probes and works on both
-    // macOS and Linux. Reported as `tool_missing` so the caller can say
-    // "install cosign" rather than "this release is unsigned".
-    const which = std.process.run(allocator, rt.io, .{
-        .argv = &[_][]const u8{ "cosign", "--version" },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch return SignatureResult.tool_missing;
-    defer allocator.free(which.stdout);
-    defer allocator.free(which.stderr);
-    switch (which.term) {
-        .exited => |code| if (code != 0) return SignatureResult.tool_missing,
-        else => return SignatureResult.tool_missing,
+    // `cosign version --json`, not `cosign --version`: cosign has no
+    // `--version` flag (v2 and v3 both answer "unknown flag"), so the old
+    // probe reported every installed cosign as missing and no update ever
+    // reached verification.
+    const probe = std.process.run(allocator, rt.io, .{
+        .argv = &[_][]const u8{ "cosign", "version", "--json" },
+        .stdout_limit = .limited(16 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .{ .result = .tool_missing };
+    defer allocator.free(probe.stdout);
+    defer allocator.free(probe.stderr);
+    switch (probe.term) {
+        .exited => |code| if (code != 0) return .{ .result = .tool_missing },
+        else => return .{ .result = .tool_missing },
     }
+    const cosign_version = parseCosignVersion(probe.stdout) orelse return .{ .result = .tool_too_old };
+    if (!cosignCanReadBundles(cosign_version)) return .{ .result = .tool_too_old };
 
-    const bundle_url = try std.fmt.allocPrint(allocator, "{s}.bundle", .{asset_url});
+    const bundle_url = try std.fmt.allocPrint(allocator, "{s}" ++ signature_bundle_suffix, .{asset_url});
     defer allocator.free(bundle_url);
-    const bundle_path = try std.fmt.allocPrint(allocator, "{s}.bundle", .{artifact_path});
+    const bundle_path = try std.fmt.allocPrint(allocator, "{s}" ++ signature_bundle_suffix, .{artifact_path});
     defer allocator.free(bundle_path);
     defer std.Io.Dir.cwd().deleteFile(rt.io, bundle_path) catch {};
 
-    if (downloadViaCurl(allocator, bundle_url, bundle_path)) |_| {
-        try writer.writeAll("Verifying cosign bundle...\n");
-        const argv = [_][]const u8{
-            "cosign",                        "verify-blob",
-            "--bundle",                      bundle_path,
-            "--certificate-identity-regexp", cosign_identity_regexp,
-            "--certificate-oidc-issuer",     cosign_oidc_issuer,
-            artifact_path,
-        };
-        const verify = std.process.run(allocator, rt.io, .{
-            .argv = &argv,
-            .stdout_limit = .limited(16 * 1024),
-            .stderr_limit = .limited(16 * 1024),
-        }) catch return SignatureResult.mismatch;
-        defer allocator.free(verify.stdout);
-        defer allocator.free(verify.stderr);
+    downloadViaCurl(allocator, bundle_url, bundle_path) catch return .{ .result = .signature_missing };
 
-        switch (verify.term) {
-            .exited => |code| if (code == 0) {
-                try writer.writeAll("Cosign bundle verified.\n");
-                return SignatureResult.verified;
-            } else return SignatureResult.mismatch,
-            else => return SignatureResult.mismatch,
-        }
-    } else |_| {}
-
-    const sig_url = try std.fmt.allocPrint(allocator, "{s}.sig", .{asset_url});
-    defer allocator.free(sig_url);
-    const pem_url = try std.fmt.allocPrint(allocator, "{s}.pem", .{asset_url});
-    defer allocator.free(pem_url);
-
-    const sig_path = try std.fmt.allocPrint(allocator, "{s}.sig", .{artifact_path});
-    defer allocator.free(sig_path);
-    const pem_path = try std.fmt.allocPrint(allocator, "{s}.pem", .{artifact_path});
-    defer allocator.free(pem_path);
-    defer std.Io.Dir.cwd().deleteFile(rt.io, sig_path) catch {};
-    defer std.Io.Dir.cwd().deleteFile(rt.io, pem_path) catch {};
-
-    downloadViaCurl(allocator, sig_url, sig_path) catch return SignatureResult.signature_missing;
-    downloadViaCurl(allocator, pem_url, pem_path) catch return SignatureResult.signature_missing;
-
-    try writer.writeAll("Verifying cosign signature...\n");
-
-    const argv = [_][]const u8{
-        "cosign",                        "verify-blob",
-        "--certificate",                 pem_path,
-        "--signature",                   sig_path,
-        "--certificate-identity-regexp", cosign_identity_regexp,
-        "--certificate-oidc-issuer",     cosign_oidc_issuer,
-        artifact_path,
-    };
+    try writer.writeAll("Verifying Sigstore bundle...\n");
+    var argv_buf: [12][]const u8 = undefined;
+    const argv = cosignVerifyArgv(&argv_buf, cosign_version, bundle_path, identity, artifact_path);
     const verify = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
+        .argv = argv,
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
-    }) catch return SignatureResult.mismatch;
+    }) catch return .{ .result = .tool_missing };
     defer allocator.free(verify.stdout);
     defer allocator.free(verify.stderr);
 
     switch (verify.term) {
         .exited => |code| if (code == 0) {
-            try writer.writeAll("Cosign signature verified.\n");
-            return SignatureResult.verified;
-        } else return SignatureResult.mismatch,
-        else => return SignatureResult.mismatch,
+            try writer.print("Sigstore bundle verified: signed by {s}\n", .{identity});
+            return .{ .result = .verified };
+        },
+        else => {},
     }
+    const detail = lastLine(verify.stderr);
+    const n = @min(detail.len, cosign_detail_buf.len);
+    @memcpy(cosign_detail_buf[0..n], detail[0..n]);
+    return .{ .result = classifyCosignFailure(verify.stderr), .detail = cosign_detail_buf[0..n] };
+}
+
+/// `cosign verify-blob` for a standard Sigstore bundle, bound to the exact
+/// release identity. cosign 2.4-2.x needs `--new-bundle-format` to read the
+/// bundle; 3.x reads it by default and only warns that the flag is deprecated,
+/// so the flag is passed to 2.x alone.
+fn cosignVerifyArgv(
+    buf: *[12][]const u8,
+    version: CosignVersion,
+    bundle_path: []const u8,
+    identity: []const u8,
+    artifact_path: []const u8,
+) []const []const u8 {
+    var n: usize = 0;
+    for ([_][]const u8{ "cosign", "verify-blob" }) |a| {
+        buf[n] = a;
+        n += 1;
+    }
+    if (version.major < 3) {
+        buf[n] = "--new-bundle-format";
+        n += 1;
+    }
+    for ([_][]const u8{
+        "--bundle",                  bundle_path,
+        "--certificate-identity",    identity,
+        "--certificate-oidc-issuer", cosign_oidc_issuer,
+        artifact_path,
+    }) |a| {
+        buf[n] = a;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn cosignCanReadBundles(v: CosignVersion) bool {
+    return v.major > min_cosign_major or (v.major == min_cosign_major and v.minor >= min_cosign_minor);
+}
+
+/// Major/minor from `cosign version --json` (`"gitVersion": "v3.1.7"`).
+fn parseCosignVersion(json_text: []const u8) ?CosignVersion {
+    const key = "\"gitVersion\"";
+    const at = std.mem.indexOf(u8, json_text, key) orelse return null;
+    var rest = json_text[at + key.len ..];
+    const open = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    rest = rest[open + 1 ..];
+    if (rest.len > 0 and rest[0] == 'v') rest = rest[1..];
+    var it = std.mem.splitScalar(u8, rest, '.');
+    const major = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    const minor_raw = it.next() orelse return null;
+    var end: usize = 0;
+    while (end < minor_raw.len and std.ascii.isDigit(minor_raw[end])) end += 1;
+    const minor = std.fmt.parseInt(u32, minor_raw[0..end], 10) catch return null;
+    return .{ .major = major, .minor = minor };
+}
+
+/// A cosign failure that is about reaching the Sigstore trust root (TUF) or
+/// the network is not evidence of tampering; everything else is.
+fn classifyCosignFailure(stderr: []const u8) SignatureResult {
+    const markers = [_][]const u8{ "tuf", "dial tcp", "no such host", "connection refused", "i/o timeout", "tls handshake timeout" };
+    for (markers) |m| {
+        if (parse_helpers.containsIgnoreCase(stderr, m)) return .verifier_unavailable;
+    }
+    return .mismatch;
+}
+
+fn lastLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const nl = std.mem.lastIndexOfScalar(u8, trimmed, '\n') orelse return trimmed;
+    return trimmed[nl + 1 ..];
 }
 
 fn downloadViaCurl(allocator: std.mem.Allocator, url: []const u8, output_path: []const u8) !void {
@@ -514,25 +749,64 @@ fn pinnedUpdateVersion(cfg_opt: ?*const config_mod.Config) ?[]const u8 {
     return trimVersionPrefix(trimmed);
 }
 
-fn fetchPreferredReleaseInfo(allocator: std.mem.Allocator, asset_name: []const u8) !ReleaseInfo {
-    const manifest_url = try updateManifestUrl(allocator);
-    defer allocator.free(manifest_url);
+/// The operator's mirror, if one is configured.
+fn manifestOverride() ?[]const u8 {
+    const value = @import("core/env.zig").getenv("ZCODE_UPDATE_MANIFEST_URL") orelse return null;
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
 
-    if (fetchReleaseInfoFromManifest(allocator, manifest_url, asset_name)) |release_info| {
+/// Fetches a URL's body. A seam so the source-selection rules can be tested
+/// without a network; production uses curl.
+const Fetcher = struct {
+    ctx: ?*anyopaque = null,
+    fetchFn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, accept: ?[]const u8) anyerror![]u8,
+
+    fn fetch(self: Fetcher, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, accept: ?[]const u8) ![]u8 {
+        return self.fetchFn(self.ctx, allocator, url, max_bytes, accept);
+    }
+};
+
+const curl_fetcher: Fetcher = .{ .fetchFn = curlFetch };
+
+fn curlFetch(_: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, accept: ?[]const u8) anyerror![]u8 {
+    return fetchUrlViaCurlWithAccept(allocator, url, max_bytes, accept);
+}
+
+/// Where release information comes from:
+///   - `mirror_url` set (ZCODE_UPDATE_MANIFEST_URL): that manifest and
+///     NOTHING else. A failing mirror is an error, never a reason to ask
+///     public GitHub, which would break staged rollouts and reach a host the
+///     operator routed away from.
+///   - otherwise: the public `latest/download/update.json`, then the GitHub
+///     releases API.
+fn fetchPreferredReleaseInfo(allocator: std.mem.Allocator, asset_name: []const u8, mirror_url: ?[]const u8, fetcher: Fetcher) !ReleaseInfo {
+    if (mirror_url) |url| {
+        // Only accept https:// overrides. An attacker who can set an
+        // env var in the operator's shell could otherwise point zcode
+        // at http://evil/manifest.json and substitute both the manifest
+        // and the binary it describes.
+        if (!isHttpsUrl(url)) return error.NonHttpsUpdateUrl;
+        var info = try fetchReleaseInfoFromManifest(allocator, url, asset_name, fetcher);
+        info.source = .mirror;
+        return info;
+    }
+
+    if (fetchReleaseInfoFromManifest(allocator, default_update_manifest_url, asset_name, fetcher)) |release_info| {
         return release_info;
     } else |_| {}
 
-    return fetchReleaseInfoFromGithubApi(allocator, asset_name);
+    return fetchReleaseInfoFromGithubApi(allocator, asset_name, fetcher);
 }
 
-fn fetchReleaseInfoFromManifest(allocator: std.mem.Allocator, manifest_url: []const u8, asset_name: []const u8) !ReleaseInfo {
-    const manifest_json = try fetchUrlViaCurl(allocator, manifest_url, 512 * 1024);
+fn fetchReleaseInfoFromManifest(allocator: std.mem.Allocator, manifest_url: []const u8, asset_name: []const u8, fetcher: Fetcher) !ReleaseInfo {
+    const manifest_json = try fetcher.fetch(allocator, manifest_url, 512 * 1024, null);
     defer allocator.free(manifest_json);
     return parseReleaseInfoFromManifestJson(allocator, manifest_json, asset_name);
 }
 
-fn fetchReleaseInfoFromGithubApi(allocator: std.mem.Allocator, asset_name: []const u8) !ReleaseInfo {
-    const release_json = try fetchUrlViaCurlWithAccept(allocator, default_release_api_url, 256 * 1024, "application/vnd.github+json");
+fn fetchReleaseInfoFromGithubApi(allocator: std.mem.Allocator, asset_name: []const u8, fetcher: Fetcher) !ReleaseInfo {
+    const release_json = try fetcher.fetch(allocator, default_release_api_url, 256 * 1024, "application/vnd.github+json");
     defer allocator.free(release_json);
     return parseReleaseInfoFromGithubApiJson(allocator, release_json, asset_name);
 }
@@ -561,17 +835,22 @@ fn parseReleaseInfoFromManifestJson(allocator: std.mem.Allocator, manifest_json:
 
         const url = getObjectString(asset.object, "url") orelse continue;
         const sha256 = getObjectString(asset.object, "sha256");
+        const asset_url = try allocator.dupe(u8, url);
+        errdefer allocator.free(asset_url);
+        const checksum = if (sha256) |value| try allocator.dupe(u8, value) else null;
         return .{
             .version = version,
-            .asset_url = try allocator.dupe(u8, url),
-            .checksum = if (sha256) |value| try allocator.dupe(u8, value) else null,
+            .asset_url = asset_url,
+            .checksum = checksum,
             .checksum_manifest_url = checksums_url,
             .source = .manifest,
         };
     }
 
-    allocator.free(version);
-    if (checksums_url) |value| allocator.free(value);
+    // `version` and `checksums_url` are released by the errdefers above.
+    // They used to be freed here as well, so a manifest with no asset for
+    // this platform double-freed and crashed `zcode update` instead of
+    // reporting it.
     return error.AssetNotFound;
 }
 
@@ -596,18 +875,19 @@ fn parseReleaseInfoFromGithubApiJson(allocator: std.mem.Allocator, release_json:
         const name = getObjectString(asset.object, "name") orelse continue;
         const url = getObjectString(asset.object, "browser_download_url") orelse continue;
 
-        if (std.mem.eql(u8, name, asset_name)) {
+        // First match wins; a second asset of the same name would otherwise
+        // overwrite (and leak) the first URL.
+        if (asset_url == null and std.mem.eql(u8, name, asset_name)) {
             asset_url = try allocator.dupe(u8, url);
         } else if (checksum_manifest_url == null and looksLikeChecksumManifest(name)) {
             checksum_manifest_url = try allocator.dupe(u8, url);
         }
     }
 
-    const chosen_url = asset_url orelse {
-        allocator.free(version);
-        if (checksum_manifest_url) |value| allocator.free(value);
-        return error.AssetNotFound;
-    };
+    // No explicit frees: the errdefers above own `version` and
+    // `checksum_manifest_url` on this path (freeing them here too was a
+    // double free when the release lacked this platform's asset).
+    const chosen_url = asset_url orelse return error.AssetNotFound;
 
     return .{
         .version = version,
@@ -616,23 +896,6 @@ fn parseReleaseInfoFromGithubApiJson(allocator: std.mem.Allocator, release_json:
         .checksum_manifest_url = checksum_manifest_url,
         .source = .github_api,
     };
-}
-
-fn updateManifestUrl(allocator: std.mem.Allocator) ![]u8 {
-    if (@import("core/env.zig").getenv("ZCODE_UPDATE_MANIFEST_URL")) |value| {
-        const trimmed = std.mem.trim(u8, value, " \t\r\n");
-        if (trimmed.len > 0) {
-            // Only accept https:// overrides. An attacker who can set an
-            // env var in the operator's shell could otherwise point zcode
-            // at http://evil/manifest.json and substitute both the manifest
-            // and the binary it describes (the checksum is read from the
-            // same manifest, so it provides no integrity without a pinned
-            // trusted transport).
-            if (!isHttpsUrl(trimmed)) return error.NonHttpsUpdateUrl;
-            return allocator.dupe(u8, trimmed);
-        }
-    }
-    return allocator.dupe(u8, default_update_manifest_url);
 }
 
 /// Return true if `url` is absolute and uses https:// (loopback exempted so
@@ -892,25 +1155,92 @@ test "parse github api release info finds checksum manifest fallback" {
     try testing.expect(parsed.source == .github_api);
 }
 
+test "a manifest without this platform's asset reports it instead of double-freeing" {
+    // Regression (OPS-17): version/checksums_url were freed explicitly AND by
+    // their errdefers, so testing.allocator panicked with a double free.
+    const raw =
+        \\{
+        \\  "version": "1.2.3",
+        \\  "checksums_url": "https://example.test/SHA256SUMS",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "url": "https://example.test/zcode-linux-x86_64", "sha256": "aa" }
+        \\  ]
+        \\}
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromManifestJson(testing.allocator, raw, "zcode-macos-aarch64"));
+    // Without checksums_url too (the other errdefer arm).
+    const bare =
+        \\{ "version": "1.2.3", "assets": [] }
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromManifestJson(testing.allocator, bare, "zcode-macos-aarch64"));
+}
+
+test "a GitHub release without this platform's asset reports it instead of double-freeing" {
+    // Regression (OPS-17), GitHub API path: version and the checksum
+    // manifest URL were freed twice.
+    const raw =
+        \\{
+        \\  "tag_name": "v2.0.0",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/zcode-linux-x86_64" },
+        \\    { "name": "SHA256SUMS", "browser_download_url": "https://example.test/SHA256SUMS" }
+        \\  ]
+        \\}
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromGithubApiJson(testing.allocator, raw, "zcode-macos-aarch64"));
+}
+
+test "a GitHub release listing the asset twice keeps the first URL without leaking" {
+    const raw =
+        \\{
+        \\  "tag_name": "v2.0.0",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/first" },
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/second" }
+        \\  ]
+        \\}
+    ;
+    var parsed = try parseReleaseInfoFromGithubApiJson(testing.allocator, raw, "zcode-linux-x86_64");
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("https://example.test/first", parsed.asset_url);
+}
+
 test "signature verification is required on a default install" {
     // Regression: requireSignaturePolicy returned true only when
     // `update_require_signature` or ZCODE_UPDATE_REQUIRE_SIGNATURE was
     // set, i.e. never on a default install, so `zcode update` replaced
     // the running binary on the strength of a checksum published from
     // the same release as the binary itself.
-    try testing.expect(requireSignaturePolicy(null));
+    try testing.expect(requireSignaturePolicyWith(null, false, false));
 
     // An unset config is still enforce-by-default: the config key is a
-    // bool with no "unset" state, so only a managed lock or the
-    // documented env escape hatch can turn enforcement off.
+    // bool with no "unset" state, so only the documented env escape hatch
+    // can turn enforcement off.
     const allocator = testing.allocator;
     var cfg = try config_mod.Config.init(allocator);
     defer cfg.deinit(allocator);
     try testing.expect(!cfg.update_require_signature);
-    try testing.expect(requireSignaturePolicy(&cfg));
+    try testing.expect(requireSignaturePolicyWith(&cfg, false, false));
+    try testing.expect(!requireSignaturePolicyWith(&cfg, false, true));
 
     cfg.update_require_signature = true;
-    try testing.expect(requireSignaturePolicy(&cfg));
+    try testing.expect(requireSignaturePolicyWith(&cfg, false, false));
+    // `true` closes the escape hatch.
+    try testing.expect(requireSignaturePolicyWith(&cfg, false, true));
+}
+
+test "a managed update_require_signature = false does not disable verification" {
+    // Regression (DOCS-23): a managed lock of `false` returned "not
+    // required", so copying `zcode config show` output (which prints the
+    // default `false`) into managed.toml switched signature checks off for
+    // the whole fleet without a word.
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.managed_locked_keys, "update_require_signature");
+    try testing.expect(cfg.isManagedLocked("update_require_signature"));
+    try testing.expect(!cfg.update_require_signature);
+    try testing.expect(requireSignaturePolicyWith(&cfg, false, false));
 }
 
 test "an unverifiable update names the actual blocker" {
@@ -921,7 +1251,153 @@ test "an unverifiable update names the actual blocker" {
     try testing.expect(std.mem.indexOf(u8, tool, "cosign is not installed") != null);
     const unsigned = signatureUnverifiedAbortMessage(.signature_missing);
     try testing.expect(std.mem.indexOf(u8, unsigned, "No cosign signature") != null);
-    // Both must point at the single documented escape hatch.
-    try testing.expect(std.mem.indexOf(u8, tool, "ZCODE_ALLOW_UNSIGNED_UPDATE=1") != null);
-    try testing.expect(std.mem.indexOf(u8, unsigned, "ZCODE_ALLOW_UNSIGNED_UPDATE=1") != null);
+    const old = signatureUnverifiedAbortMessage(.tool_too_old);
+    try testing.expect(std.mem.indexOf(u8, old, "older than 2.4") != null);
+    const offline = signatureUnverifiedAbortMessage(.verifier_unavailable);
+    try testing.expect(std.mem.indexOf(u8, offline, "trust root") != null);
+    // All must point at the single documented escape hatch.
+    for ([_][]const u8{ tool, unsigned, old, offline }) |msg| {
+        try testing.expect(std.mem.indexOf(u8, msg, "ZCODE_ALLOW_UNSIGNED_UPDATE=1") != null);
+    }
+}
+
+test "cosign verification is bound to the exact release tag" {
+    // Regression (SUPPLY-07): the identity was the regexp
+    // `release.yml@refs/tags/v.*`, so any release ever signed verified as
+    // any other, and a manifest claiming 99.0.0 could install an old binary.
+    const allocator = testing.allocator;
+    const identity = try expectedSigningIdentity(allocator, "1.2.3");
+    defer allocator.free(identity);
+    try testing.expectEqualStrings(
+        "https://github.com/Softorize/zcode/.github/workflows/release.yml@refs/tags/v1.2.3",
+        identity,
+    );
+
+    var buf: [12][]const u8 = undefined;
+    const argv = cosignVerifyArgv(&buf, .{ .major = 3, .minor = 1 }, "/tmp/z.sigstore.json", identity, "/tmp/z");
+    var exact_at: ?usize = null;
+    for (argv, 0..) |a, i| {
+        try testing.expect(!std.mem.eql(u8, a, "--certificate-identity-regexp"));
+        try testing.expect(!std.mem.eql(u8, a, "--new-bundle-format"));
+        if (std.mem.eql(u8, a, "--certificate-identity")) exact_at = i;
+    }
+    try testing.expect(exact_at != null);
+    try testing.expectEqualStrings(identity, argv[exact_at.? + 1]);
+    try testing.expectEqualStrings("/tmp/z", argv[argv.len - 1]);
+
+    // cosign 2.4-2.x cannot read the standard bundle without the flag.
+    const argv2 = cosignVerifyArgv(&buf, .{ .major = 2, .minor = 6 }, "/tmp/z.sigstore.json", identity, "/tmp/z");
+    var has_flag = false;
+    for (argv2) |a| has_flag = has_flag or std.mem.eql(u8, a, "--new-bundle-format");
+    try testing.expect(has_flag);
+}
+
+test "cosign is probed with the version subcommand and gated at 2.4" {
+    // Regression: the probe ran `cosign --version`, which every cosign
+    // rejects as an unknown flag, so verification never ran.
+    const v3 = parseCosignVersion("{\n  \"gitVersion\": \"v3.1.7\",\n  \"gitCommit\": \"b885\"\n}").?;
+    try testing.expectEqual(@as(u32, 3), v3.major);
+    try testing.expectEqual(@as(u32, 1), v3.minor);
+    try testing.expect(cosignCanReadBundles(v3));
+    try testing.expect(cosignCanReadBundles(parseCosignVersion("{\"gitVersion\":\"v2.4.1\"}").?));
+    try testing.expect(!cosignCanReadBundles(parseCosignVersion("{\"gitVersion\":\"v2.2.4\"}").?));
+    try testing.expect(parseCosignVersion("not json") == null);
+}
+
+test "a cosign trust-root failure is not reported as tampering" {
+    try testing.expectEqual(SignatureResult.verifier_unavailable, classifyCosignFailure(
+        "Error: getting trusted root from TUF: failed to download 10.root.json: dial tcp 127.0.0.1:9: connect: connection refused",
+    ));
+    try testing.expectEqual(SignatureResult.mismatch, classifyCosignFailure(
+        "Error: failed to verify certificate identity: expected SAN value \"...@refs/tags/v99.0.0\", got \"...@refs/tags/v0.12.1\"",
+    ));
+}
+
+test "remote release versions must be strict X.Y.Z" {
+    try testing.expect(isStrictReleaseVersion("99.0.0"));
+    try testing.expect(isStrictReleaseVersion("1.2.3-rc.1"));
+    try testing.expect(!isStrictReleaseVersion("vfoo"));
+    try testing.expect(!isStrictReleaseVersion("1.0"));
+    try testing.expect(!isStrictReleaseVersion("1.2.3+build.5"));
+    try testing.expect(!isStrictReleaseVersion("1.2.3 --certificate-identity-regexp=.*"));
+    try testing.expect(!isStrictReleaseVersion("1.2.3/../../x"));
+    try testing.expect(!isStrictReleaseVersion(""));
+}
+
+test "the updater never downgrades or passes a pin without being told to" {
+    try testing.expectEqual(Plan.up_to_date, planUpdate("1.2.3", "1.2.3", null, false));
+    try testing.expectEqual(Plan.install, planUpdate("1.2.3", "1.3.0", null, false));
+    // Older remote: nothing to do unless the downgrade is explicit.
+    try testing.expectEqual(Plan.local_newer, planUpdate("1.3.0", "1.2.3", null, false));
+    try testing.expectEqual(Plan.downgrade, planUpdate("1.3.0", "1.2.3", null, true));
+    // Pin holds the ceiling, for upgrades and explicit downgrades alike.
+    try testing.expectEqual(Plan.blocked_by_pin, planUpdate("1.2.3", "1.4.0", "1.3.0", false));
+    try testing.expectEqual(Plan.install, planUpdate("1.2.3", "1.3.0", "1.3.0", false));
+    try testing.expectEqual(Plan.blocked_by_pin, planUpdate("2.0.0", "1.5.0", "1.4.0", true));
+    try testing.expectEqual(Plan.downgrade, planUpdate("2.0.0", "1.4.0", "1.4.0", true));
+}
+
+test "every update refusal has its own non-zero exit code" {
+    try testing.expectEqual(@as(u8, 0), Outcome.updated.exitCode());
+    try testing.expectEqual(@as(u8, 0), Outcome.up_to_date.exitCode());
+    var seen: [256]bool = @splat(false);
+    inline for (@typeInfo(Outcome).@"enum".field_names) |name| {
+        const o = @field(Outcome, name);
+        const code = o.exitCode();
+        if (o != .updated and o != .up_to_date) {
+            // 1 and 2 are zcode's generic runtime and usage errors.
+            try testing.expect(code > 2);
+            try testing.expect(!seen[code]);
+            seen[code] = true;
+        }
+    }
+}
+
+const RecordingFetcher = struct {
+    urls: [8][]const u8 = undefined,
+    n: usize = 0,
+
+    fn fetchFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, accept: ?[]const u8) anyerror![]u8 {
+        _ = allocator;
+        _ = max_bytes;
+        _ = accept;
+        const self: *RecordingFetcher = @ptrCast(@alignCast(ctx.?));
+        if (self.n < self.urls.len) self.urls[self.n] = url;
+        self.n += 1;
+        return error.UpdateFetchFailed;
+    }
+
+    fn fetcher(self: *RecordingFetcher) Fetcher {
+        return .{ .ctx = self, .fetchFn = fetchFn };
+    }
+
+    fn askedFor(self: *const RecordingFetcher, needle: []const u8) bool {
+        for (self.urls[0..@min(self.n, self.urls.len)]) |u| {
+            if (std.mem.indexOf(u8, u, needle) != null) return true;
+        }
+        return false;
+    }
+};
+
+test "a configured mirror that fails never falls back to public GitHub" {
+    // Regression (SUPPLY-12): any manifest error fell through to
+    // api.github.com/.../releases/latest, so a staged rollout behind a
+    // private mirror jumped to whatever was newest upstream.
+    var rec: RecordingFetcher = .{};
+    const result = fetchPreferredReleaseInfo(testing.allocator, "zcode-linux-x86_64", "https://mirror.corp.example/zcode/update.json", rec.fetcher());
+    try testing.expectError(error.UpdateFetchFailed, result);
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expect(rec.askedFor("mirror.corp.example"));
+    try testing.expect(!rec.askedFor("github.com"));
+
+    // With no mirror, the public manifest and then the API are both tried.
+    var public: RecordingFetcher = .{};
+    try testing.expectError(error.UpdateFetchFailed, fetchPreferredReleaseInfo(testing.allocator, "zcode-linux-x86_64", null, public.fetcher()));
+    try testing.expectEqual(@as(usize, 2), public.n);
+    try testing.expect(public.askedFor("api.github.com"));
+
+    // A plaintext mirror is refused before anything is fetched.
+    var plain: RecordingFetcher = .{};
+    try testing.expectError(error.NonHttpsUpdateUrl, fetchPreferredReleaseInfo(testing.allocator, "zcode-linux-x86_64", "http://mirror.corp.example/update.json", plain.fetcher()));
+    try testing.expectEqual(@as(usize, 0), plain.n);
 }

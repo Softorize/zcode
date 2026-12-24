@@ -1,0 +1,168 @@
+name: Release build
+
+# The build half of a release, shared by release.yml (a tag) and
+# release-dryrun.yml (a pull request that touches the release path), so the
+# dry run builds and tests exactly what a tag would publish.
+#
+# Every job here is unprivileged: `contents: read`, no id-token, nothing that
+# can sign or publish. Signing, attestation and publication happen in
+# release.yml's `publish` job, which runs no third-party build tooling.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version, X.Y.Z[-pre] (no v)
+        type: string
+        required: true
+      prerelease:
+        description: True for a pre-release tag; it may ship unsigned macOS binaries
+        type: boolean
+        required: true
+      sign_macos:
+        description: Developer ID sign and notarize the macOS binaries (false only for the dry run)
+        type: boolean
+        required: true
+    secrets:
+      APPLE_DEVELOPER_ID_APPLICATION:
+        required: false
+      APPLE_SIGNING_CERT_B64:
+        required: false
+      APPLE_SIGNING_CERT_PASSWORD:
+        required: false
+      APPLE_NOTARY_APPLE_ID:
+        required: false
+      APPLE_NOTARY_TEAM_ID:
+        required: false
+      APPLE_NOTARY_PASSWORD:
+        required: false
+
+permissions: {}
+
+jobs:
+  binary:
+    name: build and run ${{ matrix.asset }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each target builds AND RUNS on a hosted runner of its own OS and
+        # architecture, so every published binary is executed before it is
+        # signed. Labels: docs.github.com "GitHub-hosted runners" reference.
+        include:
+          - target: x86_64-linux
+            asset: zcode-linux-x86_64
+            runner: ubuntu-24.04
+          - target: aarch64-linux
+            asset: zcode-linux-aarch64
+            runner: ubuntu-24.04-arm
+          - target: x86_64-macos
+            asset: zcode-macos-x86_64
+            runner: macos-15-intel
+          - target: aarch64-macos
+            asset: zcode-macos-aarch64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      # The smoke suite drives the sandboxed shell; bwrap is the Linux backend.
+      - name: Install smoke-suite dependencies
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -q && sudo apt-get install -yq ripgrep bubblewrap
+          else
+            brew install ripgrep
+          fi
+
+      - name: Build release asset
+        run: bash scripts/release/build_release_asset.sh "$VERSION" "$TARGET" "$ASSET" dist
+
+      - name: Developer ID sign and notarize
+        if: runner.os == 'macOS'
+        env:
+          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+          APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          ZCODE_RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+          ZCODE_MACOS_SIGNING: ${{ inputs.sign_macos && 'required' || 'skip' }}
+        run: bash scripts/release/macos_sign_and_notarize.sh "dist/$ASSET"
+
+      # After codesigning: the bytes tested are the bytes published.
+      - name: Run the shipped binary
+        run: bash scripts/release/smoke_release_binary.sh "dist/$ASSET" "$VERSION"
+
+      - name: Generate and check the SBOM
+        run: bash scripts/release/generate_sbom.sh "$VERSION" "$TARGET" "dist/$ASSET" "dist/$ASSET.cdx.json"
+
+      - name: Audit the binary
+        run: bash scripts/release/audit_release_artifacts.sh "dist/$ASSET"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.asset }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  vsix:
+    name: build the VS Code extension
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # npm runs here and only here: no id-token, no write access, and
+    # --ignore-scripts, so no dependency's install script runs at all.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Build and package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist
+          cd extensions/vscode
+          npm ci --ignore-scripts
+          npm run compile
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npx --no-install vsce package --out "../../dist/zcode-vscode-v$VERSION.vsix"
+
+      - name: Audit the VSIX
+        run: bash scripts/release/audit_release_artifacts.sh dist/*.vsix
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-vsix
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

@@ -14,8 +14,13 @@ output_dir="$4"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
+# -Dstrip=true: the published binaries carry no debug info. The release audit
+# (audit_release_artifacts.sh) refuses a binary that still has DWARF sections,
+# and without the flag every target -- the static musl Linux builds most of
+# all -- shipped `with debug_info, not stripped`.
 zig build \
   -Doptimize=ReleaseSafe \
+  -Dstrip=true \
   -Dtarget="$target" \
   -Dapp_version_override="$version"
 
