@@ -6,6 +6,12 @@
 //! SDK/streaming client can render a one-line progress row that truncates
 //! around 30 characters on a phone screen.
 //!
+//! Provenance: the behaviour, the limits (300 / 200 characters) and the prompt
+//! layout are still the port. The system prompt and the prompt labels were
+//! originally copied from the reference; on 2026-12-24 they were replaced
+//! with original zcode text written from a functional description (see
+//! `SYSTEM_PROMPT` and PROVENANCE.md).
+//!
 //! zcode has no such streaming-client consumer today, so the model call is
 //! OPT-IN and the call-site wiring is deliberately deferred (see the phase-14
 //! plan, task 14.17, and the out-of-scope notes). What ships here is the small,
@@ -40,20 +46,23 @@ pub const MAX_FIELD_CHARS: usize = 300;
 /// reference's `lastAssistantText.slice(0, 200)`.
 pub const MAX_INTENT_CHARS: usize = 200;
 
-/// Commit-subject-style instruction. Verbatim port of
-/// TOOL_USE_SUMMARY_SYSTEM_PROMPT (no em/en dashes; the source uses none).
+/// Commit-subject-style instruction. Provenance: originally a verbatim port
+/// of the reference's TOOL_USE_SUMMARY_SYSTEM_PROMPT. Replaced on 2026-12-24
+/// with original zcode text written from a functional description of the
+/// passage (one past-tense label of roughly 30 characters, shaped like a git
+/// commit subject, shortest form first, a few examples); see PROVENANCE.md.
+/// The user-prompt labels built below were reworded at the same time.
 pub const SYSTEM_PROMPT =
-    "Write a short summary label describing what these tool calls accomplished. " ++
-    "It appears as a single-line row in a mobile app and truncates around 30 characters, " ++
-    "so think git-commit-subject, not sentence.\n\n" ++
-    "Keep the verb in past tense and the most distinctive noun. " ++
-    "Drop articles, connectors, and long location context first.\n\n" ++
-    "Examples:\n" ++
-    "- Searched in auth/\n" ++
-    "- Fixed NPE in UserService\n" ++
-    "- Created signup endpoint\n" ++
-    "- Read config.json\n" ++
-    "- Ran failing tests";
+    "Name what the tool calls below got done, as one label.\n\n" ++
+    "The label is shown on a single line of a phone screen and is cut off after about 30 characters. " ++
+    "Write it like a git-commit-subject: a past-tense verb and the one noun that tells this batch apart. " ++
+    "If it is too long, drop small words and location detail before anything else.\n\n" ++
+    "Good labels:\n" ++
+    "- Listed files in src/\n" ++
+    "- Patched retry loop\n" ++
+    "- Added login test\n" ++
+    "- Opened build.zig\n" ++
+    "- Reran unit tests";
 
 /// One completed tool invocation. `input` and `output` are already-stringified
 /// representations (zcode's tool traces carry strings, so unlike the reference
@@ -81,7 +90,7 @@ pub fn truncateField(allocator: std.mem.Allocator, s: []const u8, max: usize) ![
 /// Build the user prompt from a completed tool batch plus an optional intent
 /// prefix. Mirrors the reference's `generateToolUseSummary` body:
 ///
-///   {intent_prefix}Tools completed:
+///   {intent_prefix}Finished tool calls:
 ///
 ///   Tool: <name>
 ///   Input: <input truncated to 300>
@@ -105,12 +114,12 @@ pub fn buildSummaryPrompt(
     if (intent.len > 0) {
         const capped = if (intent.len > MAX_INTENT_CHARS) intent[0..MAX_INTENT_CHARS] else intent;
         try buf.writer().print(
-            "User's intent (from assistant's last message): {s}\n\n",
+            "What the assistant last said it was doing: {s}\n\n",
             .{capped},
         );
     }
 
-    try buf.writer().writeAll("Tools completed:\n\n");
+    try buf.writer().writeAll("Finished tool calls:\n\n");
 
     for (batch, 0..) |tool, i| {
         if (i > 0) try buf.writer().writeAll("\n\n");
@@ -223,8 +232,8 @@ test "buildSummaryPrompt includes commit-subject instruction context and truncat
     const prompt = try buildSummaryPrompt(testing.allocator, &batch, "");
     defer testing.allocator.free(prompt);
 
-    // The batch fields appear under the reference's labels.
-    try testing.expect(std.mem.indexOf(u8, prompt, "Tools completed:") != null);
+    // The batch fields appear under their labels.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Finished tool calls:") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "Tool: Grep") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "Input: pattern=foo") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "Output: 3 matches") != null);
@@ -233,6 +242,8 @@ test "buildSummaryPrompt includes commit-subject instruction context and truncat
 
     // The system prompt itself carries the commit-subject-style instruction.
     try testing.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "git-commit-subject") != null);
+    try testing.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "30 characters") != null);
+    try testing.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "past-tense") != null);
 }
 
 test "buildSummaryPrompt truncates an oversized field to 300 chars plus ellipsis" {
@@ -258,7 +269,7 @@ test "buildSummaryPrompt renders and caps the intent prefix" {
     const prompt = try buildSummaryPrompt(testing.allocator, &batch, long_intent);
     defer testing.allocator.free(prompt);
 
-    try testing.expect(std.mem.indexOf(u8, prompt, "User's intent (from assistant's last message):") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "What the assistant last said it was doing:") != null);
     // Intent capped to 200 chars: the full 250-i run is absent, a 200-i run present.
     try testing.expect(std.mem.indexOf(u8, prompt, long_intent) == null);
     try testing.expect(std.mem.indexOf(u8, prompt, comptime_str.repeat("i", 200)) != null);
@@ -270,7 +281,7 @@ test "buildSummaryPrompt omits the intent line when intent is empty" {
     };
     const prompt = try buildSummaryPrompt(testing.allocator, &batch, "");
     defer testing.allocator.free(prompt);
-    try testing.expect(std.mem.indexOf(u8, prompt, "User's intent") == null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "What the assistant last said") == null);
 }
 
 test "generate returns null on an empty batch" {
