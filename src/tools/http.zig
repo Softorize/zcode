@@ -161,7 +161,7 @@ fn parseHeadersInto(
     if (trimmed.len == 0) return;
 
     if (trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch null;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch null;
         defer if (parsed) |*value| value.deinit();
 
         if (parsed) |value| {

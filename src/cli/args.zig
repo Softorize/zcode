@@ -850,7 +850,7 @@ fn normalizeEffortValue(raw: []const u8) ![]const u8 {
 /// `source` names where the text came from, so the file arm's diagnostic
 /// says which file failed rather than blaming the argv value.
 fn validateAgentsJson(raw: []const u8, source: ?[]const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
         if (source) |path| {
             try std_io.stderrWriter().print(
                 "error: --agents: {s} does not contain valid JSON.\n  - Expected an object like '{{\"reviewer\":{{\"description\":\"...\",\"prompt\":\"...\"}}}}'.\n",
@@ -900,7 +900,7 @@ fn looksLikeInlineAgentsJson(value: []const u8) bool {
     // name -> definition") rather than reported as a missing file. Without
     // this arm `--agents '[1,2,3]'` would blame the filesystem for a value
     // the user plainly typed as JSON.
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
         return false;
     parsed.deinit();
     return true;
@@ -980,7 +980,7 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
 
     if (trimmed.len > 0 and trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch {
             try std_io.stderrWriter().print("error: --mcp-config: inline value is not valid JSON: {s}\n", .{trimmed});
             return error.UsageErrorReported;
         };
@@ -993,7 +993,7 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
         return error.UsageErrorReported;
     };
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, bytes, .{}) catch {
         try std_io.stderrWriter().print("error: --mcp-config: {s} does not contain valid JSON.\n", .{trimmed});
         return error.UsageErrorReported;
     };

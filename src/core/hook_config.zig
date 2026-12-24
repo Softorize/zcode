@@ -267,7 +267,7 @@ fn captureArgs(allocator: std.mem.Allocator, storage: *std.ArrayList([][]const u
 pub fn parse(allocator: std.mem.Allocator, settings_json: []const u8) !Parsed {
     const trimmed = std.mem.trim(u8, settings_json, " \t\r\n");
     if (trimmed.len == 0) return .{ .allocator = allocator };
-    var pv = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return .{ .allocator = allocator };
+    var pv = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return .{ .allocator = allocator };
     errdefer pv.deinit();
 
     const root = pv.value;
@@ -489,7 +489,7 @@ test "parse reads if, shell, statusMessage, async, asyncRewake, model, headers, 
     try testing.expectEqualStrings("https://api.example.com/h", ht.body);
     // headers re-serialized into an owned JSON object slice that parses back.
     try testing.expect(ht.headers_json.len > 0);
-    var hp = try std.json.parseFromSlice(std.json.Value, testing.allocator, ht.headers_json, .{});
+    var hp = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, ht.headers_json, .{});
     defer hp.deinit();
     try testing.expect(hp.value == .object);
     try testing.expectEqualStrings("$TOKEN", hp.value.object.get("X-Auth").?.string);

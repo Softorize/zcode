@@ -627,7 +627,7 @@ test "parseManifestArray parses an lspServers entry with init options + env" {
         \\  "maxRestarts":5
         \\}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
 
     const configs = try LspServerConfig.parseManifestArray(testing.allocator, parsed.value.object.get("lspServers"));
@@ -656,7 +656,7 @@ test "parseManifestArray defaults command/args/timeout and skips nameless entrie
         \\  {"name":"barls","extensionToLanguage":{".bar":"bar"}}
         \\]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
 
     const configs = try LspServerConfig.parseManifestArray(testing.allocator, parsed.value.object.get("lspServers"));
@@ -681,7 +681,7 @@ test "parseManifestArray on absent/malformed value yields empty" {
     defer freeServers(testing.allocator, empty1);
     try testing.expectEqual(@as(usize, 0), empty1.len);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"lspServers\":\"oops\"}", .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"lspServers\":\"oops\"}", .{});
     defer parsed.deinit();
     const empty2 = try LspServerConfig.parseManifestArray(testing.allocator, parsed.value.object.get("lspServers"));
     defer freeServers(testing.allocator, empty2);

@@ -214,7 +214,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !SessionIndex {
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return index;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return index;
     defer parsed.deinit();
     if (parsed.value != .object) return index;
 

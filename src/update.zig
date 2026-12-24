@@ -538,7 +538,7 @@ fn fetchReleaseInfoFromGithubApi(allocator: std.mem.Allocator, asset_name: []con
 }
 
 fn parseReleaseInfoFromManifestJson(allocator: std.mem.Allocator, manifest_json: []const u8, asset_name: []const u8) !ReleaseInfo {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, manifest_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, manifest_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReleaseManifest;
 
@@ -576,7 +576,7 @@ fn parseReleaseInfoFromManifestJson(allocator: std.mem.Allocator, manifest_json:
 }
 
 fn parseReleaseInfoFromGithubApiJson(allocator: std.mem.Allocator, release_json: []const u8, asset_name: []const u8) !ReleaseInfo {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, release_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, release_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReleaseManifest;
 

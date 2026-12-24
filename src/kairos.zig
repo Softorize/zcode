@@ -389,7 +389,7 @@ fn loadUsage(allocator: std.mem.Allocator, cwd: []const u8) Usage {
     defer allocator.free(path);
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(4 * 1024)) catch return .{};
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
     defer parsed.deinit();
     if (parsed.value != .object) return .{};
     return .{
@@ -458,7 +458,7 @@ fn loadState(allocator: std.mem.Allocator, cwd: []const u8) !?State {
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
 

@@ -894,7 +894,7 @@ fn readBundleMetadata(allocator: std.mem.Allocator, path: []const u8) !BundleMet
     const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024));
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -921,7 +921,7 @@ fn parseBundleFile(allocator: std.mem.Allocator, path: []const u8) !ParsedBundle
     const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -990,7 +990,7 @@ fn loadWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8) !
     const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, state_path, allocator, .limited(1024 * 1024));
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;

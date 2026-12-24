@@ -221,7 +221,7 @@ pub const CreateOutcome = struct {
 fn validateMetadata(allocator: std.mem.Allocator, metadata_json: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, metadata_json, " \t\r\n");
     if (trimmed.len == 0) return "";
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidTaskMetadata;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidTaskMetadata;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTaskMetadata;
     return trimmed;
@@ -2082,7 +2082,7 @@ fn parseTaskRecordBytes(allocator: std.mem.Allocator, data: []const u8) !TaskRec
 }
 
 fn parseJsonTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskRecord {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTaskRecord;
     // CLAUDE.md ObjectMap rule: take the object by pointer; do not value-copy it

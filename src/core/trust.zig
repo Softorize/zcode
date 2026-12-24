@@ -277,7 +277,7 @@ fn parseEntries(allocator: std.mem.Allocator, bytes: []const u8, store_path: []c
     // returned an empty list the operator would lose visibility
     // on which workspaces are trusted; we want them to KNOW the
     // file is broken and fix it.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             std_io.stderrWriter().print(
                 "error: trust: trust store is not valid JSON ({s}): {s}\n  - Fix or delete the file; a new empty store will be created on next `trust allow`.\n",

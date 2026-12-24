@@ -388,7 +388,7 @@ pub fn parseTeamFileBytes(allocator: std.mem.Allocator, data: []const u8, fallba
 }
 
 fn parseJsonTeamFile(allocator: std.mem.Allocator, data: []const u8, fallback_name: []const u8) !TeamFile {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTeamFile;
     // CLAUDE.md ObjectMap rule: take the object by pointer; do not value-copy it

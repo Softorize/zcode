@@ -516,7 +516,7 @@ test "MultiEdit edits array with separator-bearing strings round-trips" {
     defer testing.allocator.free(flat);
 
     const edits = getArg(flat, "edits").?;
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, edits, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, edits, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(
         "x = 1;\ny = 2;",

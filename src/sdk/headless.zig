@@ -449,7 +449,7 @@ fn isAgentToolName(name: []const u8) bool {
 /// object doesn't parse, the field is absent, not a string, or empty.
 /// Returns an allocator-owned copy; caller frees.
 fn extractJsonStringField(allocator: std.mem.Allocator, json_text: []const u8, field: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch return null;
     defer parsed.deinit();
     const obj = switch (parsed.value) {
         .object => |o| o,
@@ -657,7 +657,7 @@ pub fn structuredOutputFor(
     const trimmed = std.mem.trim(u8, final_text, " \t\r\n");
     if (trimmed.len == 0) return "";
     if (trimmed[0] != '{' and trimmed[0] != '[') return "";
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return "";
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return "";
     parsed.deinit();
     return try allocator.dupe(u8, trimmed);
 }
@@ -3428,7 +3428,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 return error.AwaitInitializeFailed;
             }
 
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
                 try stderr.writeAll(
                     "error: --await-initialize requires the initialize control request as the first stdin line, and the first line is not valid JSON.\n",
                 );
@@ -4153,7 +4153,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         fn applierRegisterAgents(ctx: *anyopaque, agents_json: []const u8) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const allocator = self.rc.allocator;
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, agents_json, .{}) catch return;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, agents_json, .{}) catch return;
             defer parsed.deinit();
             if (parsed.value != .object) return;
             var names: std.ArrayList([]u8) = .empty;
@@ -4176,7 +4176,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         fn applierRegisterSdkMcpServers(ctx: *anyopaque, servers_json: []const u8) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const allocator = self.rc.allocator;
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, servers_json, .{}) catch return;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, servers_json, .{}) catch return;
             defer parsed.deinit();
             if (parsed.value != .array) return;
             var names: std.ArrayList([]u8) = .empty;
@@ -4245,7 +4245,7 @@ fn isControlRequest(line: []const u8) bool {
 /// Uses a parse to be robust against whitespace.
 fn matchesRequestId(line: []const u8, req_id: []const u8) bool {
     const gpa = rt.gpa;
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, gpa, line, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const resp = parsed.value.object.get("response") orelse return false;
@@ -4261,7 +4261,7 @@ fn matchesRequestId(line: []const u8, req_id: []const u8) bool {
 /// success subtype with a truthy allow, defaulting to deny (fail safe).
 fn decisionFromResponse(line: []const u8) types.ApprovalResponse {
     const gpa = rt.gpa;
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return .deny;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, gpa, line, .{}) catch return .deny;
     defer parsed.deinit();
     if (parsed.value != .object) return .deny;
     const resp = parsed.value.object.get("response") orelse return .deny;
@@ -4764,13 +4764,13 @@ test "headless-sdk-14: maybeForwardSubagentText emits user+assistant lines tagge
     const assistant_line = lines.next().?;
     try testing.expect(lines.next() == null);
 
-    var up = try std.json.parseFromSlice(std.json.Value, alloc, user_line, .{});
+    var up = try rt.json_safe.parseFromSlice(std.json.Value, alloc, user_line, .{});
     defer up.deinit();
     try testing.expectEqualStrings("user", up.value.object.get("type").?.string);
     try testing.expectEqualStrings("toolu_sess_0", up.value.object.get("parent_tool_use_id").?.string);
     try testing.expectEqualStrings("investigate the auth bug", up.value.object.get("message").?.object.get("content").?.array.items[0].object.get("text").?.string);
 
-    var ap = try std.json.parseFromSlice(std.json.Value, alloc, assistant_line, .{});
+    var ap = try rt.json_safe.parseFromSlice(std.json.Value, alloc, assistant_line, .{});
     defer ap.deinit();
     try testing.expectEqualStrings("assistant", ap.value.object.get("type").?.string);
     try testing.expectEqualStrings("toolu_sess_0", ap.value.object.get("parent_tool_use_id").?.string);
@@ -4836,7 +4836,7 @@ test "LIVE: --output-format json emits a single parseable SDK result (not the le
     // Exactly one NDJSON line, a parseable result object with type:"result".
     const trimmed = std.mem.trim(u8, buf.items(), " \t\r\n");
     try testing.expect(std.mem.indexOfScalar(u8, trimmed, '\n') == null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, trimmed, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("result", obj.get("type").?.string);
@@ -5069,7 +5069,7 @@ test "cli-headless-01: LIVE a hard provider failure emits an error result, not s
     try testing.expectEqual(output.ResultSubtype.error_during_execution, subtype);
     try testing.expect(subtype.isError());
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, buf.items(), " \t\r\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, buf.items(), " \t\r\n"), .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
@@ -5196,7 +5196,7 @@ test "cli-headless-05: LIVE a resumed session drives the stream-json transport u
     var first = std_io.StringBuilder.init(alloc);
     defer first.deinit();
     _ = try runOutput(h.runContext(), .json, "hello", Sink{ .sb = &first });
-    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, first.items(), " \t\r\n"), .{});
+    var first_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, first.items(), " \t\r\n"), .{});
     defer first_parsed.deinit();
     const session_id = try alloc.dupe(u8, first_parsed.value.object.get("session_id").?.string);
     defer alloc.free(session_id);
@@ -5214,7 +5214,7 @@ test "cli-headless-05: LIVE a resumed session drives the stream-json transport u
 
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, second.items(), "\n"), '\n');
     const init_line = lines.next().?;
-    var init_parsed = try std.json.parseFromSlice(std.json.Value, alloc, init_line, .{});
+    var init_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, init_line, .{});
     defer init_parsed.deinit();
     try testing.expectEqualStrings("init", init_parsed.value.object.get("subtype").?.string);
     // The resumed turn runs under the EXISTING session id, not a fresh one.
@@ -5261,7 +5261,7 @@ test "cli-headless-07: LIVE --include-partial-messages emits real stream_event d
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "\"type\":\"stream_event\"") == null) continue;
         count += 1;
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
         defer parsed.deinit();
         const ev = parsed.value.object.get("event").?.object;
         try testing.expectEqualStrings("content_block_delta", ev.get("type").?.string);
@@ -5312,7 +5312,7 @@ test "bench-r15: CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS adds running and idle to 
     defer if (session_id.len > 0) alloc.free(session_id);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, buf.items(), "\n"), '\n');
     while (lines.next()) |line| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
         if (obj.get("type")) |t| {
@@ -5664,7 +5664,7 @@ test "a refused tool call becomes a system/permission_denied line while the run 
     try log.emit(Sink{ .sb = &buf }, "sess-denied");
 
     const line = std.mem.trimEnd(u8, buf.items(), "\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -5797,7 +5797,7 @@ test "hl-rev-01: LIVE a headless SDK turn fires the SessionStart plugin event, f
     _ = try runOutput(h.runContext(), .json, "hello", Sink{ .sb = &first });
     _ = try std.Io.Dir.cwd().statFile(rt.io, marker, .{});
 
-    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, first.items(), " \t\r\n"), .{});
+    var first_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, first.items(), " \t\r\n"), .{});
     defer first_parsed.deinit();
     const session_id = try alloc.dupe(u8, first_parsed.value.object.get("session_id").?.string);
     defer alloc.free(session_id);
@@ -5908,7 +5908,7 @@ test "LIVE: --session-id overrides the session id and --no-session-persistence r
 
     _ = try runOutput(rc, .json, "hello", Sink{ .sb = &buf });
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, buf.items(), " \t\r\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, buf.items(), " \t\r\n"), .{});
     defer parsed.deinit();
     // headless-sdk-02: the exact --session-id value is echoed in the result.
     try testing.expectEqualStrings("123e4567-e89b-12d3-a456-426614174000", parsed.value.object.get("session_id").?.string);
@@ -6211,14 +6211,14 @@ test "LIVE: --output-format stream-json emits system:init first then result" {
     }
     try testing.expect(lines.items.len >= 2);
 
-    var first = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[0], .{});
+    var first = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[0], .{});
     defer first.deinit();
     try testing.expectEqualStrings("system", first.value.object.get("type").?.string);
     try testing.expectEqualStrings("init", first.value.object.get("subtype").?.string);
     // init carries the tool list.
     try testing.expect(first.value.object.get("tools").?.array.items.len > 0);
 
-    var last = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 1], .{});
+    var last = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 1], .{});
     defer last.deinit();
     try testing.expectEqualStrings("result", last.value.object.get("type").?.string);
 }
@@ -6251,7 +6251,7 @@ test "LIVE bench-r23: the init event publishes a real skill and slash-command in
     _ = try runOutput(h.runContext(), .stream_json, "hello", Sink{ .sb = &buf });
 
     const nl = std.mem.indexOfScalar(u8, buf.items(), '\n') orelse return error.NoInitLine;
-    var first = try std.json.parseFromSlice(std.json.Value, alloc, buf.items()[0..nl], .{});
+    var first = try rt.json_safe.parseFromSlice(std.json.Value, alloc, buf.items()[0..nl], .{});
     defer first.deinit();
     try testing.expectEqualStrings("init", first.value.object.get("subtype").?.string);
 
@@ -6319,11 +6319,11 @@ test "LIVE headless-sdk-missed-185: --enable-auth-status emits a real auth_statu
     // Line 0 is system:init; line 1 must be the real auth_status message --
     // previously no real invocation, with the flag on or off, could ever
     // produce this message at all.
-    var first = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[0], .{});
+    var first = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[0], .{});
     defer first.deinit();
     try testing.expectEqualStrings("init", first.value.object.get("subtype").?.string);
 
-    var auth = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[1], .{});
+    var auth = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[1], .{});
     defer auth.deinit();
     const obj = auth.value.object;
     try testing.expectEqualStrings("auth_status", obj.get("type").?.string);
@@ -6429,7 +6429,7 @@ test "LIVE headless-sdk-18: a healthy MCP server reports connected and an unreac
 
     var it = std.mem.splitScalar(u8, buf.items(), '\n');
     const init_line = it.next().?;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, init_line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, init_line, .{});
     defer parsed.deinit();
     const servers = parsed.value.object.get("mcp_servers").?.array.items;
     try testing.expectEqual(@as(usize, 2), servers.len);
@@ -6486,11 +6486,11 @@ test "LIVE headless-sdk-15: --prompt-suggestions emits a prompt_suggestion line 
     // strictly after the result line the acceptance test names.
     try testing.expect(lines.items.len >= 3);
 
-    var second_to_last = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 2], .{});
+    var second_to_last = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 2], .{});
     defer second_to_last.deinit();
     try testing.expectEqualStrings("result", second_to_last.value.object.get("type").?.string);
 
-    var last = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 1], .{});
+    var last = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 1], .{});
     defer last.deinit();
     try testing.expectEqualStrings("prompt_suggestion", last.value.object.get("type").?.string);
     try testing.expect(last.value.object.get("suggestion").?.string.len > 0);
@@ -6915,7 +6915,7 @@ test "LIVE: stream-json control_request mcp_status replies success with an mcpSe
     defer session.deinit();
     try session.run();
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
     defer parsed.deinit();
     const resp = parsed.value.object.get("response").?.object;
     try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -6944,7 +6944,7 @@ test "LIVE headless-sdk-11: rewind_files with an unknown user_message_id errors,
     defer session.deinit();
     try session.run();
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
     defer parsed.deinit();
     const resp = parsed.value.object.get("response").?.object;
     try testing.expectEqualStrings("error", resp.get("subtype").?.string);
@@ -6970,7 +6970,7 @@ test "LIVE headless-sdk-11: rewind_files missing user_message_id errors" {
     defer session.deinit();
     try session.run();
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, host.out.items, "\n"), .{});
     defer parsed.deinit();
     const resp = parsed.value.object.get("response").?.object;
     try testing.expectEqualStrings("error", resp.get("subtype").?.string);
@@ -7015,7 +7015,7 @@ test "LIVE headless-sdk-11: rewind_files dry_run reports without mutating histor
         if (line.len == 0) continue;
         if (std.mem.indexOf(u8, line, "\"request_id\":\"r-rw3\"") == null) continue;
         found = true;
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
         defer parsed.deinit();
         const resp = parsed.value.object.get("response").?.object;
         try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -7065,7 +7065,7 @@ test "LIVE headless-sdk-11: rewind_files with no checkpoint falls back to a real
         if (line.len == 0) continue;
         if (std.mem.indexOf(u8, line, "\"request_id\":\"r-rw4\"") == null) continue;
         found = true;
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
         defer parsed.deinit();
         const resp = parsed.value.object.get("response").?.object;
         try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -7116,7 +7116,7 @@ test "LIVE bench-r27: a headless /output-style selects the style, saves it, and 
     // Lower case on the way in -- "The /output-style command ignores case".
     _ = try runOutput(h.runContext(), .json, "/output-style concise", Sink{ .sb = &buf });
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, buf.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, buf.items(), .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("success", parsed.value.object.get("subtype").?.string);
     // The command's own answer is the run's result...
@@ -7135,7 +7135,7 @@ test "LIVE bench-r27: a headless /output-style selects the style, saves it, and 
     defer alloc.free(settings_path);
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
-    var settings = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var settings = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer settings.deinit();
     try testing.expectEqualStrings("Concise", settings.value.object.get("outputStyle").?.string);
 }
@@ -7306,7 +7306,7 @@ test "bench-r27 fix-up: an Agent SDK stream-json session answers /output-style i
     defer alloc.free(settings_path);
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
-    var settings = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var settings = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer settings.deinit();
     try testing.expectEqualStrings("Concise", settings.value.object.get("outputStyle").?.string);
 }

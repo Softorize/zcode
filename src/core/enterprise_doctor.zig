@@ -332,7 +332,7 @@ fn checkWorkspaceSettingsFiles(allocator: std.mem.Allocator, cwd: []const u8, ch
             },
         };
         defer allocator.free(bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
             try add(checks, allocator, "workspace_settings", .fail, "{s} does not contain valid JSON", .{rel});
             continue;
         };

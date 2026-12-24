@@ -1728,7 +1728,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // malformed schema into the request body breaks the provider
         // call with a confusing error; rejecting it here keeps the
         // feedback local. We parse and discard the result.
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, schema, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, schema, .{}) catch {
             return @as(?[]u8, try allocator.dupe(u8, "/format json: schema is not valid JSON"));
         };
         defer parsed.deinit();
@@ -8086,7 +8086,7 @@ fn fetchPrStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     }
 
     // Parse the JSON. Small response, bounded by max_output_bytes.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, view.stdout, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, view.stdout, .{}) catch {
         return allocator.dupe(u8, "pr-status: could not parse `gh pr view` JSON response");
     };
     defer parsed.deinit();
@@ -11803,7 +11803,7 @@ test "hooks-permissions-03: /config set fires ConfigChange with source=user_sett
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, allocator, .limited(4096));
     defer allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("user_settings", parsed.value.object.get("source").?.string);
@@ -11841,7 +11841,7 @@ test "hooks-permissions-03: /reload-skills fires ConfigChange with source=skills
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, allocator, .limited(4096));
     defer allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("skills", parsed.value.object.get("source").?.string);

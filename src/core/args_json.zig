@@ -43,7 +43,7 @@ const arg_parse = @import("../tools/arg_parse.zig");
 /// already JSON (e.g. an empty/placeholder value some path already stores as
 /// `"{}"`) rather than the kv mini-format.
 fn isJsonObject(allocator: std.mem.Allocator, bytes: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
     defer parsed.deinit();
     return parsed.value == .object;
 }
@@ -177,7 +177,7 @@ fn writeArgValueExact(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []
         try w.print("{f}", .{std.json.fmt(value, .{})});
         return;
     }
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, value, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, value, .{}) catch {
         try w.print("{f}", .{std.json.fmt(value, .{})});
         return;
     };
@@ -201,7 +201,7 @@ test "toJsonObject: already-JSON input passes through verbatim" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "{\"command\":\"ls\"}");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls", parsed.value.object.get("command").?.string);
 }
@@ -210,7 +210,7 @@ test "toJsonObject: a single kv pair with a spaced string value" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "command=echo hi");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("echo hi", parsed.value.object.get("command").?.string);
 }
@@ -219,7 +219,7 @@ test "toJsonObject: multiple kv pairs separated by ; and ," {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "path=/tmp/x.txt;content=hello world");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/tmp/x.txt", parsed.value.object.get("path").?.string);
     try testing.expectEqualStrings("hello world", parsed.value.object.get("content").?.string);
@@ -229,7 +229,7 @@ test "toJsonObject: numeric and boolean values round-trip as real JSON types" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "limit=42;recursive=true");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 42), parsed.value.object.get("limit").?.integer);
     try testing.expectEqual(true, parsed.value.object.get("recursive").?.bool);
@@ -239,7 +239,7 @@ test "toJsonObject: a nested JSON object value embeds structurally" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "options={\"a\":1,\"b\":[1,2]}");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     const opts = parsed.value.object.get("options").?.object;
     try testing.expectEqual(@as(i64, 1), opts.get("a").?.integer);
@@ -250,7 +250,7 @@ test "toJsonObject: a value containing a comma inside brackets is not split" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "items=[1,2,3];name=x");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 3), parsed.value.object.get("items").?.array.items.len);
     try testing.expectEqualStrings("x", parsed.value.object.get("name").?.string);
@@ -260,7 +260,7 @@ test "toJsonObject: a quoted value strips one layer of quotes" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "command=\"echo hi\"");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("echo hi", parsed.value.object.get("command").?.string);
 }
@@ -283,7 +283,7 @@ test "toJsonObject: a length-prefixed pair round-trips key and payload verbatim"
 
     const out = try toJsonObject(allocator, encoded);
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("one, two", parsed.value.object.get("summary").?.string);
     try testing.expectEqualStrings("first line\nsecond \"line\"", parsed.value.object.get("detail").?.string);
@@ -300,7 +300,7 @@ test "toJsonObject: length-prefixed and bare pairs mix in one blob" {
 
     const out = try toJsonObject(allocator, encoded);
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/tmp/x.txt", parsed.value.object.get("path").?.string);
     try testing.expectEqualStrings("a;b,c", parsed.value.object.get("content").?.string);
@@ -343,7 +343,7 @@ test "toJsonObject: a scalar-looking string with a trailing newline stays that s
         // into a single NDJSON line.
         try testing.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
         defer parsed.deinit();
         const got = parsed.value.object.get("content").?;
         try testing.expect(got == .string);
@@ -363,7 +363,7 @@ test "toJsonObject: a length-prefixed structural value is re-serialized, newline
     defer allocator.free(out);
     try testing.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     const items = parsed.value.object.get("items").?.array;
     try testing.expectEqual(@as(usize, 2), items.items.len);
@@ -375,7 +375,7 @@ test "toJsonObject: an unparseable segment (no '=') is skipped, not fatal" {
     const allocator = testing.allocator;
     const out = try toJsonObject(allocator, "bare_positional;key=value");
     defer allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("value", parsed.value.object.get("key").?.string);
 }

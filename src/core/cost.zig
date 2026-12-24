@@ -426,7 +426,7 @@ fn loadSessionCostTotalsInner(
     };
     defer allocator.free(data);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{}) catch return null;
     defer parsed.deinit();
 
     const obj = switch (parsed.value) {

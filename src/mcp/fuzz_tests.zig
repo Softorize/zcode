@@ -78,3 +78,35 @@ test "fuzz websocket computeAcceptKey" {
         },
     });
 }
+
+// -- Nesting depth (OPS-15) --
+//
+// The recipe's first two bytes pick how deep an MCP `inputSchema` nests (up to
+// 64k); `tools/list` with a 100k-deep schema used to crash zcode at every
+// start-up. The parser must refuse or accept, never overflow the stack.
+test "fuzz tools/list inputSchema nesting depth" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [64]u8 = undefined;
+            const fuzz_n = smith.slice(&fuzz_buf);
+            const recipe = fuzz_buf[0..fuzz_n];
+            const depth: usize = if (recipe.len >= 2) (@as(usize, recipe[0]) << 8 | recipe[1]) else 100_000;
+            const head = "{\"result\":{\"tools\":[{\"name\":\"t\",\"inputSchema\":{\"x\":";
+            const tail = "}}]}}";
+            const doc = try testing.allocator.alloc(u8, head.len + 2 * depth + tail.len);
+            defer testing.allocator.free(doc);
+            @memcpy(doc[0..head.len], head);
+            @memset(doc[head.len..][0..depth], '[');
+            @memset(doc[head.len + depth ..][0..depth], ']');
+            @memcpy(doc[head.len + 2 * depth ..], tail);
+            const parsers = @import("parsers.zig");
+            const tools = parsers.parseToolsResponse(testing.allocator, doc) catch return;
+            for (tools) |t| {
+                testing.allocator.free(t.name);
+                testing.allocator.free(t.description);
+                testing.allocator.free(t.input_schema);
+            }
+            testing.allocator.free(tools);
+        }
+    }.run, .{ .corpus = &.{ "", "\xea\x60", "\x00\x10", "\xff\xff" } });
+}

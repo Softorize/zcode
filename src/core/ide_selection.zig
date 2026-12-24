@@ -72,7 +72,7 @@ pub fn parseSelectionChanged(
     allocator: std.mem.Allocator,
     params_json: []const u8,
 ) !?Selection {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
         return error.InvalidSelection;
     defer parsed.deinit();
 

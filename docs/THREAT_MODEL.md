@@ -54,7 +54,8 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 
 **Mitigations:**
 - All parsers use bounded input sizes (16KB headers, 4MB files, 16MB HTTP responses)
-- Fuzz testing covers all 48 parser functions
+- Every JSON parse goes through one depth-limited entry point (`rt.json_safe`): a document nested deeper than 256 levels is refused before it is parsed, so the recursive code that walks parsed values (tool calls, tool arguments, MCP schemas, session records) cannot overflow the stack
+- Fuzz harnesses (`zig build fuzz-core`, `fuzz-mcp`, `fuzz-tools`) cover the model-output parsers, JSON normalisation, the wire protocol and MCP websocket framing; the core and MCP sets include a nesting-depth case
 - Zig's safety checks (bounds checking, integer overflow detection in debug/ReleaseSafe)
 
 **Residual risk:** ReleaseFast builds disable safety checks for performance. CI tests run in ReleaseSafe mode.

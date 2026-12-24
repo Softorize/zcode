@@ -914,7 +914,7 @@ pub fn parseMcpJsonWithLookup(
     var acc = Accum.init(allocator);
     errdefer acc.deinitFree(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             try acc.addError(
                 allocator,
@@ -1173,7 +1173,7 @@ pub fn loadClaudeDotJsonLocalScope(allocator: std.mem.Allocator, cwd: []const u8
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
         return .{ .servers = &.{}, .errors = &.{} };
     };
     defer parsed.deinit();
@@ -1612,7 +1612,7 @@ pub fn importLegacyRegistry(
     var acc = Accum.init(allocator);
     errdefer acc.deinitFree(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             try acc.addError(allocator, scope, null, .fatal, "legacy registry is not valid JSON ({s})", .{@errorName(err)});
             return acc.finish();

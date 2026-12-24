@@ -84,7 +84,7 @@ pub fn writeMembers(writer: anytype, allocator: std.mem.Allocator, raw: []const 
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
         std.log.warn("{s}: not valid JSON, ignored", .{ENV});
         return;
     };

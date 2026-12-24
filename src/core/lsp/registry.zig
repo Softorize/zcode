@@ -559,7 +559,7 @@ pub const Parsed = struct {
 pub fn parsePublishDiagnostics(allocator: std.mem.Allocator, body: []const u8) !?Parsed {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return null;
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
 

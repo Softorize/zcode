@@ -380,7 +380,7 @@ const redacted_body_sentinel = "[REDACTED-BODY]";
 /// Parse `payload`, blank every body-bearing value at any depth and any
 /// JSON type, and re-serialise. Caller owns the result.
 fn redactBodiesStructural(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.NotAnObject;
 
@@ -456,7 +456,7 @@ pub fn verifyLog(
         if (raw.len == 0) continue;
         line_no += 1;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch {
             return .{ .entries = line_no, .ok = false, .first_bad_line = line_no, .reason = "line is not valid JSON" };
         };
         defer parsed.deinit();
@@ -1152,7 +1152,7 @@ test "logEntry returns the redacted payload, ts and hmac that were written" {
     // (ts, event, hmac) the SIEM is documented to key on is now
     // reconstructible from the shipped record.
     try testing.expect(std.mem.indexOf(u8, raw, entry.hmac) != null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, std.mem.trimEnd(u8, raw, "\n"), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, std.mem.trimEnd(u8, raw, "\n"), .{});
     defer parsed.deinit();
     try testing.expectEqual(entry.ts, parsed.value.object.get("ts").?.integer);
     try testing.expectEqualStrings(entry.payload, parsed.value.object.get("payload").?.string);

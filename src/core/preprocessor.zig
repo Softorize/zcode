@@ -237,7 +237,7 @@ pub fn parsePreprocessorResponse(allocator: std.mem.Allocator, text: []const u8)
 
     const json_slice = trimmed[json_start .. json_end + 1];
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return neutralResult(allocator);
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return neutralResult(allocator);
     defer parsed.deinit();
 
     if (parsed.value != .object) return neutralResult(allocator);

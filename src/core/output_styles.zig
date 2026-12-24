@@ -842,7 +842,7 @@ test "bench-r27: select records the canonical name in local settings" {
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    const parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Concise", parsed.value.object.get("outputStyle").?.string);
 }
@@ -892,7 +892,7 @@ test "bench-r27: persistLocalSelection keeps every other settings key, deny rule
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    const parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
 

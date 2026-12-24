@@ -134,7 +134,7 @@ pub fn cacheFilePath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 pub fn countKeys(allocator: std.mem.Allocator, jwks_json: []const u8) !usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, jwks_json, .{}) catch return error.InvalidJwks;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, jwks_json, .{}) catch return error.InvalidJwks;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidJwks;
     const keys = parsed.value.object.get("keys") orelse return error.InvalidJwks;
@@ -164,7 +164,7 @@ fn cachedMetaAgeSeconds(allocator: std.mem.Allocator, cache_path: []const u8, jw
     };
     defer allocator.free(raw);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;

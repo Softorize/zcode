@@ -754,7 +754,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) !?Entry {
     };
     defer allocator.free(bytes);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;

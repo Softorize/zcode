@@ -604,7 +604,7 @@ fn extractResultArrayFirst(allocator: std.mem.Allocator, raw: []const u8, id: i6
         const start = search[idx..];
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        if (std.json.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
+        if (rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
                 const obj = parsed.value.object;
@@ -645,7 +645,7 @@ fn extractLspResult(allocator: std.mem.Allocator, raw: []const u8, method: []con
         // Try to parse as JSON
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        if (std.json.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
+        if (rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
                 if (parsed.value.object.get("result")) |_| {

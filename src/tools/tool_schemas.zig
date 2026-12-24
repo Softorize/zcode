@@ -2505,7 +2505,7 @@ test "WebFetch output_schema is non-empty and parses as valid JSON" {
         if (std.mem.eql(u8, schema.name, "WebFetch")) {
             saw_webfetch = true;
             try testing.expect(schema.output_schema.len > 0);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try rt.json_safe.parseFromSlice(
                 std.json.Value,
                 testing.allocator,
                 schema.output_schema,

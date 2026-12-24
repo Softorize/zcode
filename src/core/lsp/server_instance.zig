@@ -821,7 +821,7 @@ pub fn buildServerRequestReply(
 fn countConfigurationItems(allocator: std.mem.Allocator, body: []const u8) usize {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return 0;
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return 0;
     defer parsed.deinit();
     if (parsed.value != .object) return 0;
     const params = parsed.value.object.get("params") orelse return 0;
@@ -1372,7 +1372,7 @@ test "lsp-07 config initializationOptions reach the initialize params" {
         \\  "initializationOptions":{"typescript":{"tsdk":"/usr/lib/tsdk"}}
         \\}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, manifest, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, manifest, .{});
     defer parsed.deinit();
     const configs = try config_mod.LspServerConfig.parseManifestArray(testing.allocator, parsed.value.object.get("lspServers"));
     defer config_mod.freeServers(testing.allocator, configs);
@@ -1410,7 +1410,7 @@ test "lsp-07 config initializationOptions reach the initialize params" {
     try testing.expect(std.mem.indexOf(u8, data, "\"workspaceFolders\":") != null);
     try testing.expect(std.mem.indexOf(u8, data, "file:///proj/app") != null);
     // The init frame must still be valid JSON.
-    var p2 = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    var p2 = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, data, .{});
     defer p2.deinit();
     try testing.expect(p2.value == .object);
 
@@ -1438,7 +1438,7 @@ test "lsp-09 workspace/configuration reply has one null per item with matching i
     );
 
     // And it must parse back to a 3-element array result with the right id.
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, reply, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, a, reply, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 7), parsed.value.object.get("id").?.integer);
     const result = parsed.value.object.get("result").?;
@@ -1474,7 +1474,7 @@ test "lsp-09 an unknown server request gets a result:null reply (no stall)" {
     defer a.free(reply);
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":null}", reply);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, reply, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, a, reply, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 11), parsed.value.object.get("id").?.integer);
     try testing.expect(parsed.value.object.get("result").? == .null);
@@ -1559,7 +1559,7 @@ test "lsp-11 buildInitBody advertises a rich capability set" {
     try testing.expect(std.mem.indexOf(u8, body, "\"configuration\":false") != null);
 
     // The whole init body must still be valid JSON (no broken interpolation).
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     const params = parsed.value.object.get("params").?;

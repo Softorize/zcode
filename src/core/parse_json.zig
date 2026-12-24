@@ -317,12 +317,12 @@ pub fn looksLikePureToolPayload(trimmed: []const u8) bool {
 
 const testing = std.testing;
 test "hasProtocolSignalKeys detects keys" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
     defer parsed.deinit();
     try testing.expect(hasProtocolSignalKeys(parsed.value.object));
 }
 test "hasProtocolSignalKeys rejects unrelated object" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"error\":\"boom\",\"code\":42}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"error\":\"boom\",\"code\":42}", .{});
     defer parsed.deinit();
     try testing.expect(!hasProtocolSignalKeys(parsed.value.object));
 }
@@ -337,7 +337,7 @@ test "looksLikePureToolPayload identifies payloads" {
 }
 
 test "parseControl reads every supported boolean key from object form" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":{\"compact\":true,\"resume\":true,\"escalate\":true,\"continue\":true}}",
@@ -352,7 +352,7 @@ test "parseControl reads every supported boolean key from object form" {
 }
 
 test "parseControl accepts resume_requested as an alias of resume" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":{\"resume_requested\":true}}",
@@ -367,7 +367,7 @@ test "parseControl accepts resume_requested as an alias of resume" {
 }
 
 test "parseControl returns empty when control is absent" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"assistant\":\"hi\"}", .{});
     defer parsed.deinit();
     const ctrl = parseControl(parsed.value.object);
     try testing.expect(!ctrl.compact);
@@ -377,7 +377,7 @@ test "parseControl returns empty when control is absent" {
 }
 
 test "parseControl accepts string form with mixed case and delimiters" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":\"Continue, ESCALATE | compact\"}",
@@ -392,7 +392,7 @@ test "parseControl accepts string form with mixed case and delimiters" {
 }
 
 test "parseControl ignores unrecognised tokens in string form" {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         testing.allocator,
         "{\"control\":\"continue abort nuke\"}",

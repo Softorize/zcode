@@ -58,7 +58,7 @@ pub fn parseAtMentioned(
     allocator: std.mem.Allocator,
     params_json: []const u8,
 ) !AtMention {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch
         return error.InvalidAtMention;
     defer parsed.deinit();
 

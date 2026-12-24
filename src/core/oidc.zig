@@ -153,7 +153,7 @@ const ParsedHeader = struct {
 fn parseHeader(allocator: std.mem.Allocator, header_b64: []const u8) Error!ParsedHeader {
     const header_json = try base64UrlDecode(allocator, header_b64);
     defer allocator.free(header_json);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch return Error.Malformed;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch return Error.Malformed;
     defer parsed.deinit();
     if (parsed.value != .object) return Error.Malformed;
 
@@ -192,7 +192,7 @@ fn verifyRs256Signature(
     jwks_json: []const u8,
     kid: ?[]const u8,
 ) Error!JwksVerification {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, jwks_json, .{}) catch return Error.Malformed;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, jwks_json, .{}) catch return Error.Malformed;
     defer parsed.deinit();
     if (parsed.value != .object) return Error.Malformed;
 
@@ -277,7 +277,7 @@ fn parseClaims(
     const payload_json = try base64UrlDecode(allocator, payload_b64);
     defer allocator.free(payload_json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{}) catch return Error.Malformed;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload_json, .{}) catch return Error.Malformed;
     defer parsed.deinit();
     if (parsed.value != .object) return Error.Malformed;
     const obj = parsed.value.object;

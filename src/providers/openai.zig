@@ -1010,7 +1010,7 @@ test "discoverContextWindow reads vLLM's max_model_len and its equivalents" {
         .{ .entry = "{\"id\":\"q\",\"max_model_len\":\"262144\"}", .want = null },
     };
     for (cases) |c| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
         defer parsed.deinit();
         try testing.expectEqual(c.want, discoveredContextWindow(parsed.value.object));
     }
@@ -1209,7 +1209,7 @@ test "discovery reads the context field each documented server publishes" {
     };
 
     for (cases) |c| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
         defer parsed.deinit();
         const got = discoveredContextWindow(parsed.value.object);
         testing.expectEqual(@as(?usize, c.want), got) catch |err| {
@@ -1256,7 +1256,7 @@ test "a nonsense context field is ignored rather than believed" {
         ,
     };
     for (bad) |entry| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, entry, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, entry, .{});
         defer parsed.deinit();
         const got = discoveredContextWindow(parsed.value.object);
         testing.expectEqual(@as(?usize, null), got) catch |err| {
@@ -1280,7 +1280,7 @@ test "a nonsense context field is ignored rather than believed" {
         , .want = max_discovered_context_window },
     };
     for (sane) |c| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
         defer parsed.deinit();
         try testing.expectEqual(@as(?usize, c.want), discoveredContextWindow(parsed.value.object));
     }

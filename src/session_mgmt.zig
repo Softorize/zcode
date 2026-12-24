@@ -1575,7 +1575,7 @@ fn readSavedOutputStyle(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     defer allocator.free(path);
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024));
     defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     const found = parsed.value.object.get("outputStyle") orelse return error.NoOutputStyleKey;
     return allocator.dupe(u8, found.string);
@@ -2164,7 +2164,7 @@ test "sdk-headless-14: --json-schema sets pending_response_schema and surfaces s
     // and byte-identical to the turn's own text; when the turn produced no
     // JSON payload the field is omitted rather than filled with anything.
     if (result.structured_output_json.len > 0) {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.structured_output_json, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, result.structured_output_json, .{});
         defer parsed.deinit();
         try testing_alloc.expectEqualStrings(
             std.mem.trim(u8, result.result_text, " \t\r\n"),

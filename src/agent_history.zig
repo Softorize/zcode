@@ -2259,7 +2259,7 @@ pub fn handleMcpSamplingRequest(ctx: McpContext, params_json: []const u8) ![]u8 
         if (!std.ascii.eqlIgnoreCase(approval, "allow")) return error.AccessDenied;
     }
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
 
@@ -2326,7 +2326,7 @@ pub fn handleMcpElicitationRequest(ctx: McpContext, params_json: []const u8) ![]
         return buildElicitationActionJson(allocator, "decline", null);
     }
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
 
@@ -3188,7 +3188,7 @@ const ScriptedAsker = struct {
 };
 
 fn parsePropertySchema(allocator: std.mem.Allocator, json_text: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+    return rt.json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{});
 }
 
 test "isIso8601DateTime accepts canonical timestamps and rejects garbage" {
@@ -3266,20 +3266,20 @@ test "ElicitationTracker notes, matches, and ignores unknown ids" {
 
 test "parseElicitationCompleteId extracts elicitationId" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"elicitationId\":\"e-7\"}", .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"elicitationId\":\"e-7\"}", .{});
     defer parsed.deinit();
     const id = parseElicitationCompleteId(parsed.value.object);
     try testing.expect(id != null);
     try testing.expectEqualStrings("e-7", id.?);
 
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, "{\"other\":1}", .{});
+    var parsed2 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"other\":1}", .{});
     defer parsed2.deinit();
     try testing.expect(parseElicitationCompleteId(parsed2.value.object) == null);
 }
 
 test "parseElicitationRequestFields reads the documented hook input and defaults mode to form" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"message":"Please provide your username","requestedSchema":{"type":"object","properties":{"username":{"type":"string"}}}}
     , .{});
     defer parsed.deinit();
@@ -3296,7 +3296,7 @@ test "parseElicitationRequestFields reads the documented hook input and defaults
 
 test "parseElicitationRequestFields carries a url-mode request's url and id" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"message":"Please authenticate","mode":"url","url":"https://auth.example.com/login","elicitationId":"e-9"}
     , .{});
     defer parsed.deinit();
@@ -3311,7 +3311,7 @@ test "parseElicitationRequestFields carries a url-mode request's url and id" {
 
 test "parseElicitationAnswerFields reads a resolved reply's action and content" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"action":"accept","content":{"username":"alice"}}
     , .{});
     defer parsed.deinit();
@@ -3321,7 +3321,7 @@ test "parseElicitationAnswerFields reads a resolved reply's action and content" 
     try testing.expectEqualStrings("accept", fields.action);
     try testing.expect(std.mem.indexOf(u8, fields.content_json.?, "alice") != null);
 
-    var declined = try std.json.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
+    var declined = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
     defer declined.deinit();
     var declined_fields = try parseElicitationAnswerFields(alloc, declined.value.object);
     defer declined_fields.deinit(alloc);

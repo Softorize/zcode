@@ -174,7 +174,7 @@ pub fn syncPolicyBundle(
     const raw = try http_common.callHttp(allocator, .GET, endpoint, headers.items, null, 5_000);
     defer allocator.free(raw);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidPolicyBundle;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidPolicyBundle;
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidPolicyBundle;
@@ -259,7 +259,7 @@ fn applyManagedSettingsBundle(
     managed_config_path: []const u8,
     verify_hash: bool,
 ) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidManagedSettingsBundle;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidManagedSettingsBundle;
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidManagedSettingsBundle;
@@ -383,7 +383,7 @@ test "shipped audit record carries the hmac, the local ts and the redacted paylo
     const body = try buildAuditEventBody(testing.allocator, &entry);
     defer testing.allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings(entry.hmac, obj.get("hmac").?.string);

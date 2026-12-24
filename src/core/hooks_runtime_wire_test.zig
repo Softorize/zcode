@@ -840,7 +840,7 @@ test "bench-r23 fix-up: the stop after a forced continuation carries stop_hook_a
 
     const first = try std.Io.Dir.cwd().readFileAlloc(rt.io, first_path, alloc, .limited(64 * 1024));
     defer alloc.free(first);
-    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, first, .{});
+    var first_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, first, .{});
     defer first_parsed.deinit();
     try testing.expectEqual(false, first_parsed.value.object.get("stop_hook_active").?.bool);
 
@@ -851,7 +851,7 @@ test "bench-r23 fix-up: the stop after a forced continuation carries stop_hook_a
         return error.StopHookDidNotReFire;
     };
     defer alloc.free(second);
-    var second_parsed = try std.json.parseFromSlice(std.json.Value, alloc, second, .{});
+    var second_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, second, .{});
     defer second_parsed.deinit();
     try testing.expectEqual(true, second_parsed.value.object.get("stop_hook_active").?.bool);
 }
@@ -926,7 +926,7 @@ test "bench-r23 fix-up: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP bounds the blocks and th
     defer alloc.free(third_path);
     const third = try std.Io.Dir.cwd().readFileAlloc(rt.io, third_path, alloc, .limited(64 * 1024));
     defer alloc.free(third);
-    var third_parsed = try std.json.parseFromSlice(std.json.Value, alloc, third, .{});
+    var third_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, third, .{});
     defer third_parsed.deinit();
     try testing.expectEqual(true, third_parsed.value.object.get("stop_hook_active").?.bool);
 }
@@ -1679,7 +1679,7 @@ test "hooks-permissions-02 (corrected): StopFailure fires instead of Stop when t
     // StopFailure fired with the error captured in its stdin payload.
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
     // `error` is a documented FIXED-LIST token, not `@errorName(err)`: a
@@ -1737,7 +1737,7 @@ test "hooks-permissions-03: a Bash cd during a turn fires CwdChanged with old_cw
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("CwdChanged", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings(cwd, parsed.value.object.get("old_cwd").?.string);

@@ -434,7 +434,7 @@ fn nextScriptedResponseIndex(script_hash: u64, response_count: usize) usize {
 }
 
 fn parseScriptedResponses(allocator: std.mem.Allocator, json_text: []const u8) ![][]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{});
     defer parsed.deinit();
 
     if (parsed.value != .array) return error.InvalidMockResponses;

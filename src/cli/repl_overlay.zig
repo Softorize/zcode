@@ -1177,7 +1177,7 @@ const ApprovalView = struct {
             // Every hunk, in order, as one list of changed lines; the cap
             // and its "+N more lines" row cover the list as a whole.
             const edits_json = arg_parse.getArg(c.args, "edits") orelse return;
-            var parsed = std.json.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
             defer parsed.deinit();
             if (parsed.value != .array) return;
             // The whole change at once when it can be worked out: the file
@@ -1373,7 +1373,7 @@ fn notebookCellSource(allocator: std.mem.Allocator, notebook_path: []const u8, t
     if (target.len == 0) return null;
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, notebook_path, allocator, .limited(16 * 1024 * 1024)) catch return null;
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const cells = parsed.value.object.get("cells") orelse return null;
@@ -2601,7 +2601,7 @@ pub fn parseModelPickerData(allocator: std.mem.Allocator, payload: []const u8) !
 }
 
 pub fn parseMessageSelectorData(allocator: std.mem.Allocator, payload: []const u8) !MessageSelectorData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidMessageSelectorData;
@@ -2646,7 +2646,7 @@ pub fn parseMessageSelectorData(allocator: std.mem.Allocator, payload: []const u
 }
 
 pub fn parseBackgroundTasksData(allocator: std.mem.Allocator, payload: []const u8) !BackgroundTasksData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidTaskOverlayData;
@@ -2714,7 +2714,7 @@ pub fn parseBackgroundTasksData(allocator: std.mem.Allocator, payload: []const u
 }
 
 pub fn parseSessionSwitcherData(allocator: std.mem.Allocator, payload: []const u8) !SessionSwitcherData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidSessionSwitcherData;

@@ -962,7 +962,7 @@ fn parseManifestFile(
     // BOM-tolerant: a plugin manifest written from PowerShell or
     // notepad ships with \xEF\xBB\xBF, which std.json refuses.
     const parse_helpers_mod = @import("parse_helpers.zig");
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(bytes), .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(bytes), .{}) catch |err| switch (err) {
         // A malformed plugin manifest used to leak
         // `error.SyntaxError (provider=..., model=...)` through the
         // agent-runtime envelope on `zcode plugins list`. Name the
@@ -2008,7 +2008,7 @@ test "parse manifest fields" {
 /// `parseManifestFile` does once the JSON has parsed.
 fn expectStrictVerdict(manifest_json: []const u8, expect_ok: bool) !void {
     const allocator = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, manifest_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, manifest_json, .{});
     defer parsed.deinit();
     const result = validateStrictObjects(parsed.value.object, "<test>/plugin.json");
     if (expect_ok) {
@@ -2272,7 +2272,7 @@ test "parseCommands reads every documented shape of the commands key" {
     };
 
     for (cases) |case| {
-        var parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        var parsed_json = try rt.json_safe.parseFromSlice(std.json.Value, allocator, case.json, .{});
         defer parsed_json.deinit();
 
         const got = try parseCommands(allocator, parsed_json.value);
@@ -2299,7 +2299,7 @@ test "parseCommands refuses an entry that sets both source and content" {
     // "an entry that sets both or neither fails validation": the entry is
     // kept as metadata, with no body to run.
     const allocator = testing.allocator;
-    var parsed_json = try std.json.parseFromSlice(
+    var parsed_json = try rt.json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         \\{

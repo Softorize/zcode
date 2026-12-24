@@ -78,7 +78,7 @@ test "encode exec json contract keys" {
     );
     defer allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     try testing.expect(parsed.value == .object);
@@ -111,7 +111,7 @@ test "cli-headless-01: exec json carries is_error/terminal_reason for a failed t
     );
     defer allocator.free(payload);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try testing.expectEqual(true, parsed.value.object.get("is_error").?.bool);
     try testing.expectEqualStrings("api_error", parsed.value.object.get("terminal_reason").?.string);

@@ -123,7 +123,7 @@ fn migrateLegacyHistoryIfNeededInner(allocator: std.mem.Allocator, home_dir: []c
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
@@ -276,7 +276,7 @@ fn findLastForWorkspace(allocator: std.mem.Allocator, bytes: []const u8, workspa
         const next_end = if (nl) |idx| idx else 0;
 
         if (line.len != 0) {
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
                 end = next_end;
                 continue;
             };
@@ -403,7 +403,7 @@ fn loadWorkspaceHistoryFromHomeDir(
 
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
         defer parsed.deinit();
 
         const obj = switch (parsed.value) {
@@ -584,7 +584,7 @@ test "appendPromptInHomeDir writes the reference-shaped record (display/pastedCo
     defer testing.allocator.free(bytes);
 
     const line = std.mem.trim(u8, bytes, " \t\r\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 

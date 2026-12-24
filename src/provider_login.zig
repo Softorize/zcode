@@ -299,7 +299,7 @@ fn exchangeCodeForKey(allocator: std.mem.Allocator, code: []const u8, verifier: 
     );
     defer allocator.free(raw);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch
         return error.OAuthMalformedTokenResponse;
     defer parsed.deinit();
 
@@ -383,7 +383,7 @@ fn setupLocal(allocator: std.mem.Allocator, cfg: *const config_mod.Config, write
 /// Pull the model names out of an Ollama `/api/tags` payload.
 /// Caller owns both the slice and every name in it.
 fn parseOllamaModels(allocator: std.mem.Allocator, raw: []const u8) ![][]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return &[_][]const u8{};

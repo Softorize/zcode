@@ -294,7 +294,7 @@ fn parseInto(state: *State, data: []const u8) !void {
     const trimmed = std.mem.trim(u8, data, " \t\r\n");
     if (trimmed.len == 0) return; // empty file => zero-value default
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, state.arena.child_allocator, trimmed, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, state.arena.child_allocator, trimmed, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.NotAnObject;

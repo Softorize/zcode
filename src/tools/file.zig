@@ -2931,7 +2931,7 @@ pub fn multiEditApproved(
         );
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, edits_json, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, edits_json, .{}) catch {
         return std.fmt.allocPrint(
             allocator,
             "multi_edit failed: `edits` must be a JSON array like [{{\"old_string\":...,\"new_string\":...}}]. Got: {s}",

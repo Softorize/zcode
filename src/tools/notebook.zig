@@ -380,7 +380,7 @@ pub fn notebookEditAt(
 /// notebook does not parse -- the caller then refuses, and the
 /// re-serialize path reports the parse failure in its own words).
 fn resolveCellId(allocator: std.mem.Allocator, notebook: []const u8, wanted: []const u8) !?usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const cells = parsed.value.object.get("cells") orelse return null;
@@ -401,7 +401,7 @@ fn listCellIds(allocator: std.mem.Allocator, notebook: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
         try out.writer().writeAll("(the notebook does not parse as JSON)");
         return out.toOwnedSlice();
     };
@@ -438,7 +438,7 @@ fn applyIndexedEdit(
     cell_number: usize,
     edit_mode: EditMode,
 ) !EditOutcome {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
         return editFailure(
             allocator,
             "notebook edit failed: existing file is not valid JSON. Read the file and fix it manually before editing.",
@@ -530,7 +530,7 @@ fn applyIndexedEdit(
         // Drop leading whitespace so parseFromSlice accepts our
         // prettified payload.
         const trimmed = std.mem.trimStart(u8, cell_bytes, " \t\r\n");
-        new_cell_parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
+        new_cell_parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{});
         break :blk new_cell_parsed.?.value;
     };
 
@@ -622,7 +622,7 @@ fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_j
     // an earlier unescaped "cells" value embedded in notebook metadata
     // (e.g. `{"kernelspec":{"name":"cells"}}` appearing before the real
     // cells key) and corrupt the file by splicing into the wrong array.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
         // A notebook that does not parse -- one truncated byte from a
         // crashed kernel is enough -- is NOT an invitation to replace it
         // with a fresh one-cell notebook. That silently destroyed every
@@ -712,7 +712,7 @@ fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_j
 /// exactly `expected` entries. Any parse or shape problem answers `false`,
 /// which the caller treats as "do not write this".
 fn hasCellCount(allocator: std.mem.Allocator, notebook: []const u8, expected: usize) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const cells = parsed.value.object.get("cells") orelse return false;
@@ -1252,7 +1252,7 @@ test "notebookEditAt append adds one cell and keeps the prior ones" {
     defer alloc.free(after);
 
     // Exactly four cells now, in order, with the metadata intact.
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, after, .{});
     defer parsed.deinit();
     const cells = parsed.value.object.get("cells").?.array;
     try testing.expectEqual(@as(usize, 4), cells.items.len);
@@ -1280,7 +1280,7 @@ test "notebookEditAt creates a fresh notebook for an empty existing file" {
 
     const after = try tmp.dir.readFileAlloc(rt.io, "blank.ipynb", alloc, .limited(64 * 1024));
     defer alloc.free(after);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, after, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 1), parsed.value.object.get("cells").?.array.items.len);
 }
@@ -1331,7 +1331,7 @@ test "notebookEditAt replace by cell_id targets that cell and keeps its id" {
 
     const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
     defer alloc.free(after);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, after, .{});
     defer parsed.deinit();
     const cells = parsed.value.object.get("cells").?.array;
     try testing.expectEqual(@as(usize, 2), cells.items.len);
@@ -1364,7 +1364,7 @@ test "notebookEditAt replace by index preserves the target cell's id and metadat
 
     const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
     defer alloc.free(after);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, after, .{});
     defer parsed.deinit();
     const cells = parsed.value.object.get("cells").?.array;
     try testing.expectEqualStrings("aaa111", cells.items[0].object.get("id").?.string);

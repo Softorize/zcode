@@ -6823,7 +6823,7 @@ pub fn parseChoiceList(allocator: std.mem.Allocator, raw: []const u8) ![]const [
     // reference's structured format would see empty choices and the
     // user would be stuck with no selectable answers.
     if (trimmed[0] == '[') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
         defer parsed.deinit();
         if (parsed.value != .array) return parseChoiceListDelimited(allocator, trimmed);
 
@@ -6850,7 +6850,7 @@ pub fn parseChoiceList(allocator: std.mem.Allocator, raw: []const u8) ![]const [
     // field when they don't recognise the schema. Accept the fallback
     // by iterating the nested array's items directly (no re-serialize).
     if (trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
         defer parsed.deinit();
         if (parsed.value == .object) {
             const obj = parsed.value.object;
@@ -9406,7 +9406,7 @@ test "AskUserQuestion reads a questions array that arrives as key=value args" {
         \\{"questions":[{"question":"Which library should we use?","header":"Library","multiSelect":false,
         \\"options":[{"label":"Alpha","description":"The first choice"},{"label":"Beta","description":"The second choice"}]}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, input_json, .{});
     defer parsed.deinit();
     const args = try parse_helpers.argsToKvText(alloc, parsed.value);
     defer alloc.free(args);
@@ -9476,7 +9476,7 @@ test "AskUserQuestion asks every question, marks multiSelect, and returns every 
         \\{"question":"Which features should ship?","header":"Features","multiSelect":true,
         \\"options":[{"label":"Auth"},{"label":"Billing"},{"label":"Search"}]}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, input_json, .{});
     defer parsed.deinit();
     const args = try parse_helpers.argsToKvText(alloc, parsed.value);
     defer alloc.free(args);
@@ -14064,7 +14064,7 @@ test "hooks-permissions-01: PostToolUseFailure fires with an error field when th
     };
     defer alloc.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolUseFailure", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("Bash", parsed.value.object.get("tool_name").?.string);
@@ -14154,14 +14154,14 @@ test "hooks-permissions-09: a real successful call's PreToolUse and PostToolUse 
 
     const pre_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, pre_captured, alloc, .limited(16 * 1024));
     defer alloc.free(pre_bytes);
-    var pre_parsed = try std.json.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
+    var pre_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
     defer pre_parsed.deinit();
     const pre_id = pre_parsed.value.object.get("tool_use_id").?.string;
     try testing.expect(pre_id.len > 0);
 
     const post_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, post_captured, alloc, .limited(16 * 1024));
     defer alloc.free(post_bytes);
-    var post_parsed = try std.json.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
+    var post_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
     defer post_parsed.deinit();
     const post_id = post_parsed.value.object.get("tool_use_id").?.string;
 
@@ -14288,7 +14288,7 @@ test "a Bash command that ran and exited non-zero fires PostToolUseFailure, not 
         return error.PostToolUseFailureHookDidNotRun;
     };
     defer alloc.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
         std.debug.print("PostToolUseFailure payload did not parse ({any}); {d} bytes captured:\n{s}\n", .{ err, bytes.len, bytes });
         return err;
     };
@@ -14395,14 +14395,14 @@ test "hooks-permissions-09: PreToolUse and PostToolUse carry agent_id/prompt_id 
 
     const pre_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, pre_captured, alloc, .limited(16 * 1024));
     defer alloc.free(pre_bytes);
-    var pre_parsed = try std.json.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
+    var pre_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
     defer pre_parsed.deinit();
     try testing.expectEqualStrings("prompt_deadbeef", pre_parsed.value.object.get("prompt_id").?.string);
     try testing.expectEqualStrings("agent_cafef00d", pre_parsed.value.object.get("agent_id").?.string);
 
     const post_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, post_captured, alloc, .limited(16 * 1024));
     defer alloc.free(post_bytes);
-    var post_parsed = try std.json.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
+    var post_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
     defer post_parsed.deinit();
     try testing.expectEqualStrings("prompt_deadbeef", post_parsed.value.object.get("prompt_id").?.string);
     try testing.expectEqualStrings("agent_cafef00d", post_parsed.value.object.get("agent_id").?.string);
@@ -14486,7 +14486,7 @@ test "hooks-permissions-03: FileChanged fires with file_path and event=add after
         return error.FileChangedHookDidNotRun;
     };
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("FileChanged", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("out.txt", parsed.value.object.get("file_path").?.string);

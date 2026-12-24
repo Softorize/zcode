@@ -750,7 +750,7 @@ test "buildDidOpenParams escapes uri/text and carries languageId + version" {
     // The escaped text must contain the escaped quote/backslash/newline.
     try testing.expect(std.mem.indexOf(u8, params, "a\\\"b\\\\c\\n") != null);
     // Result must be valid JSON.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, params, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, params, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }
@@ -760,7 +760,7 @@ test "buildDidChangeParams wraps full text in a single contentChanges entry" {
     const params = try buildDidChangeParams(testing.allocator, "file:///p/a.zig", "new text");
     defer testing.allocator.free(params);
     try testing.expect(std.mem.indexOf(u8, params, "\"contentChanges\":[{\"text\":\"new text\"}]") != null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, params, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, params, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }

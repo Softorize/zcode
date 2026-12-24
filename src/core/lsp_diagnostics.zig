@@ -82,7 +82,7 @@ pub fn parsePublishDiagnostics(
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
 
-        if (std.json.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
+        if (@import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, arena.allocator(), start, .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
                 const obj = parsed.value.object;

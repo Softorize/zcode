@@ -827,7 +827,7 @@ pub fn freeMovedCallAnswers(allocator: std.mem.Allocator, answers: []MovedCallAn
 /// the field, so null means the params were not built here.
 fn callToolNameAlloc(allocator: std.mem.Allocator, params_json: []const u8) ?[]u8 {
     const Params = struct { name: []const u8 = "" };
-    var parsed = std.json.parseFromSlice(
+    var parsed = rt.json_safe.parseFromSlice(
         Params,
         allocator,
         params_json,
@@ -5402,7 +5402,7 @@ fn parseServers(allocator: std.mem.Allocator, bytes_or_null: ?[]const u8, regist
     // (provider=..., model=...)` through the agent-runtime error
     // envelope, which looked like an LLM crash. Name the file and
     // point the operator at the fix.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             std_io.stderrWriter().print(
                 "error: mcp: registry file is not valid JSON ({s}): {s}\n  - Fix or delete the file; zcode will regenerate it on next `mcp add`.\n",
@@ -5462,7 +5462,7 @@ fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthE
     };
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return allocator.alloc(AuthEntry, 0);
 
@@ -6031,7 +6031,7 @@ fn jsonRpcMatchesId(payload: []const u8, expected_id: i64) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), payload, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), payload, .{}) catch return false;
     defer parsed.deinit();
 
     if (parsed.value != .object) return false;
@@ -6045,7 +6045,7 @@ fn jsonRpcMatchesId(payload: []const u8, expected_id: i64) bool {
 }
 
 fn maybeRecordNotificationFromJson(self: *Client, server_name: []const u8, payload: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const method_val = parsed.value.object.get("method") orelse return;
@@ -6062,7 +6062,7 @@ fn maybeRecordNotificationFromJson(self: *Client, server_name: []const u8, paylo
 fn maybeReplyToClientRequestFromJson(self: *Client, server_name: []const u8, payload: []const u8, http_ctx: ?HttpSseReplyContext) !void {
     const ctx = http_ctx orelse return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const method_val = parsed.value.object.get("method") orelse return;
@@ -6139,7 +6139,7 @@ fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File
         const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, &budget);
         errdefer self.allocator.free(frame.payload);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
             self.allocator.free(frame.payload);
             continue;
         };
@@ -6202,7 +6202,7 @@ fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection:
         const message = try readWebSocketTextMessage(self, connection);
         errdefer self.allocator.free(message);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
             self.allocator.free(message);
             continue;
         };
@@ -7153,7 +7153,7 @@ test "client bridge responds to sampling request and records notifications" {
     });
     defer client.popBridge(@ptrCast(&bridge_ctx));
 
-    var sampling_request = try std.json.parseFromSlice(
+    var sampling_request = try rt.json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}],\"maxTokens\":32}}",

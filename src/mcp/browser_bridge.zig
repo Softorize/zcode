@@ -240,7 +240,7 @@ pub const BrowserBridge = struct {
             var release = true;
             defer if (release) self.allocator.free(payload);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
             defer parsed.deinit();
 
             if (parsed.value == .object) {
@@ -359,7 +359,7 @@ pub const BrowserBridge = struct {
             const payload = self.readTextMessage(stream, 10_000) catch return false;
             defer self.allocator.free(payload);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch continue;
             defer parsed.deinit();
 
             if (parsed.value == .object) {

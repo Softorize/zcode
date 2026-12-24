@@ -729,7 +729,7 @@ pub const Store = struct {
             };
             defer self.allocator.free(decoded_line);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded_line, .{}) catch |err| {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, decoded_line, .{}) catch |err| {
                 corrupt_line_count += 1;
                 if (corrupt_line_count <= 3) {
                     std.log.warn("session: skipping unparseable record in {s} at line {d}: {s}", .{ path, line_number, @errorName(err) });
@@ -2200,7 +2200,7 @@ pub const Store = struct {
     /// transcript through the same decoder `load` reads one with, rather than
     /// growing a second idea of what a record line is.
     pub fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
             // Backward compatibility: keep non-JSON lines as-is.
             return self.allocator.dupe(u8, line);
         };
@@ -2277,7 +2277,7 @@ pub const Store = struct {
         const decoded = self.decodeRecordLine(last_line) catch return null;
         defer self.allocator.free(decoded);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch return null;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         const found = getString(parsed.value.object, field) orelse return null;
@@ -2304,7 +2304,7 @@ pub const Store = struct {
             const decoded = self.decodeRecordLine(line) catch continue;
             defer self.allocator.free(decoded);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
             defer parsed.deinit();
             if (parsed.value != .object) continue;
             const obj = parsed.value.object;
@@ -2737,7 +2737,7 @@ pub const Store = struct {
             const decoded = self.decodeRecordLine(line) catch continue;
             defer self.allocator.free(decoded);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
             defer parsed.deinit();
             if (parsed.value != .object) continue;
             const obj = parsed.value.object;
@@ -2838,7 +2838,7 @@ pub const Store = struct {
     /// field equals `turn_uuid`. Parse failures / non-objects / non-turn
     /// records are never a match (so they survive the rewrite).
     fn recordMatchesTurnUuid(self: *Store, decoded: []const u8, turn_uuid: []const u8) bool {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch return false;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
         const obj = parsed.value.object;
@@ -3478,7 +3478,7 @@ test "encrypted record roundtrip" {
     const encrypted = try encryptRecord(allocator, key, plain);
     defer allocator.free(encrypted);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, encrypted, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, encrypted, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     const obj = parsed.value.object;
@@ -4716,7 +4716,7 @@ test "appendTurn writes the Claude-Code-shaped record with all required keys" {
     var prev_uuid: []const u8 = "";
     while (lines.next()) |line| {
         seen += 1;
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, line, .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
 
@@ -4910,12 +4910,12 @@ test "appendSnapshot marked compact writes a compact_boundary record and isCompa
     while (lines.next()) |l| try records.append(l);
     try testing.expectEqual(@as(usize, 3), records.items.len); // turn, boundary, summary
 
-    var boundary = try std.json.parseFromSlice(std.json.Value, testing.allocator, records.items[1], .{});
+    var boundary = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, records.items[1], .{});
     defer boundary.deinit();
     try testing.expectEqualStrings("system", boundary.value.object.get("type").?.string);
     try testing.expectEqualStrings("compact_boundary", boundary.value.object.get("subtype").?.string);
 
-    var summary = try std.json.parseFromSlice(std.json.Value, testing.allocator, records.items[2], .{});
+    var summary = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, records.items[2], .{});
     defer summary.deinit();
     try testing.expectEqualStrings("summary", summary.value.object.get("type").?.string);
     try testing.expect(summary.value.object.get("isCompactSummary").?.bool);

@@ -64,7 +64,7 @@ pub const StreamingEvent = struct {
 /// Returns a StreamingEvent with borrowed slices (points into the input
 /// payload; caller keeps the payload alive for the event's lifetime).
 pub fn parseEvent(payload: []const u8, allocator: std.mem.Allocator) !StreamingEvent {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.NotAnObject;
@@ -373,9 +373,9 @@ test "serialize text_delta event round-trips structurally" {
 
     const expected = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}";
     // Structural equality (key-reorder tolerant).
-    var got_p = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var got_p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer got_p.deinit();
-    var want_p = try std.json.parseFromSlice(std.json.Value, testing.allocator, expected, .{});
+    var want_p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, expected, .{});
     defer want_p.deinit();
     try testing.expect(got_p.value.object.count() == want_p.value.object.count());
 }
@@ -392,9 +392,9 @@ test "serialize tool_use content_block_start round-trips structurally" {
     defer testing.allocator.free(out);
 
     const expected = "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Bash\"}}";
-    var got_p = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var got_p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer got_p.deinit();
-    var want_p = try std.json.parseFromSlice(std.json.Value, testing.allocator, expected, .{});
+    var want_p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, expected, .{});
     defer want_p.deinit();
     try testing.expect(got_p.value.object.count() == want_p.value.object.count());
 }
