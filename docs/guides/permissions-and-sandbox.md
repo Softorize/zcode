@@ -134,7 +134,7 @@ see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 | --- | --- | --- |
 | `read-only` | Paths outside the workspace are blocked; mutating tools (`Write`, `Edit`, `Move`, `Delete`, `GitCommit`, task/team tools, ...) and mutating shell commands are refused | direct network shell calls blocked |
 | `workspace-write` | Paths outside the workspace are blocked; writes inside it are allowed | direct network shell calls blocked |
-| `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, `mcp_invoke` and every `mcp::*` tool |
+| `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, every `mcp__<server>__<tool>` call and every built-in MCP tool (`mcp_invoke`, the resource, prompt, completion, subscription, logging and listing tools, `McpAuth`) |
 | `danger-full-access` | unrestricted | unrestricted |
 
 An unknown profile name is refused outright (`unknown sandbox profile`), not

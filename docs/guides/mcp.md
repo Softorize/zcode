@@ -123,7 +123,10 @@ call is bounded by the per-request connection budget instead.
 
 ## Sandbox interaction
 
-MCP calls are network calls. Under `--sandbox no-network`, `mcp_invoke` and
-every `mcp::*` tool is refused; see
+MCP calls are network calls. Under `--sandbox no-network`, every
+`mcp__<server>__<tool>` call and every built-in tool that sends a request to an
+MCP server is refused: `mcp_invoke`, `ReadMcpResourceTool`,
+`ListMcpResourcesTool`, `mcp_prompt_get`, `mcp_complete`, the subscription,
+logging and listing tools and `McpAuth`; see
 [Permissions and sandboxing](permissions-and-sandbox.md). Under a managed
 `egress_allowlist`, the server host has to be on the list.
