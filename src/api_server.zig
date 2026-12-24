@@ -1614,3 +1614,31 @@ test "an unknown kid refetches the JWKS once, rate limited" {
     try testing.expect(!claimJwksRefetch(clock.nowSeconds() + 1));
     try testing.expect(claimJwksRefetch(clock.nowSeconds() + jwks_refetch_min_interval_seconds));
 }
+
+test "fuzz request authentication with malformed request lines" {
+    // With a bearer token and HS256 OIDC configured, no fuzzed line may
+    // authenticate unless it carries the configured bearer token itself.
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [2048]u8 = undefined;
+            const n = smith.slice(&fuzz_buf);
+            const input = fuzz_buf[0..n];
+            if (requestMethodName(testing.allocator, input) catch null) |m| testing.allocator.free(m);
+            var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            var settings = oidcSettings(test_hs256_secret, "");
+            settings.bearer_token = "fuzz-bearer-token-value";
+            if (authenticateApiRequest(testing.allocator, settings, parsed.value.object)) |_| {
+                try testing.expect(std.mem.indexOf(u8, input, "fuzz-bearer-token-value") != null);
+            } else |_| {}
+        }
+    }.run, .{ .corpus = &.{
+        "{\"id\":1,\"method\":\"status\",\"auth\":{\"bearer\":\"fuzz-bearer-token-value\"}}",
+        "{\"id\":1,\"method\":\"run\",\"auth\":{\"id_token\":\"a.b.c\"}}",
+        "{\"authorization\":\"Bearer x\",\"id_token\":7}",
+        "{\"auth\":[1,2]}",
+        "[]",
+        "not json",
+    } });
+}

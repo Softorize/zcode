@@ -729,3 +729,38 @@ test "a JWK modulus with a leading zero byte is still a 2048-bit key" {
     defer claims.deinit(allocator);
     try testing.expectEqualStrings("alice", claims.sub);
 }
+
+test "fuzz the ID-token verifiers with malformed tokens" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [2048]u8 = undefined;
+            const n = smith.slice(&fuzz_buf);
+            const input = fuzz_buf[0..n];
+            // A fuzzed token is never signed with these keys, so neither
+            // verifier may accept it.
+            if (verifyHS256(testing.allocator, input, test_expect, test_hs256_secret)) |claims| {
+                var c = claims;
+                c.deinit(testing.allocator);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            if (verifyRS256(testing.allocator, input, test_expect, staticRS256Jwks())) |claims| {
+                var c = claims;
+                c.deinit(testing.allocator);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            // The unsigned parser only has to survive.
+            if (verifyUnsigned(testing.allocator, input, test_expect)) |claims| {
+                var c = claims;
+                c.deinit(testing.allocator);
+            } else |_| {}
+            _ = jwksStrength(testing.allocator, input) catch {};
+        }
+    }.run, .{ .corpus = &.{
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIiwiaXNzIjoiaHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZSIsImF1ZCI6InpvZGUiLCJleHAiOjk5OTk5OTk5OTl9.",
+        "a.b.c",
+        "...",
+        "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}",
+        "",
+    } });
+}

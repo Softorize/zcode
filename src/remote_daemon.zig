@@ -2384,3 +2384,43 @@ test "a request read stops at its deadline, not at the next byte" {
     } else |_| {}
     try testing.expect(clock.monotonicNanos() - started < 3 * std.time.ns_per_s);
 }
+
+test "fuzz the daemon's pre-auth request parsing" {
+    // Everything here runs on bytes from an unauthenticated peer before any
+    // credential is checked: it must never panic, and it must never grant a
+    // credential the bytes do not carry.
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [2048]u8 = undefined;
+            const n = smith.slice(&fuzz_buf);
+            const input = fuzz_buf[0..n];
+            const now: i64 = 1_800_000_000;
+            _ = requestTarget(input);
+            _ = requestMethod(input);
+            _ = requestBody(input);
+            _ = parseContentLength(input);
+            _ = headerValue(input, "Host");
+            _ = hostAllowed(input, 8123);
+            _ = originAllowed(input, 8123);
+            if (requestTarget(input)) |target| {
+                _ = sessionIdFromStreamTarget(target);
+                _ = shareFileName(target);
+            }
+            _ = verifyHandoffToken(input, test_master_token, "a.json", now);
+            switch (classifyCredential(input, test_master_token, now)) {
+                .none => {},
+                .master => try testing.expect(std.mem.indexOf(u8, input, test_master_token) != null),
+                .handoff => |h| try testing.expect(verifyHandoffToken(h.token, test_master_token, h.file_name, now)),
+            }
+        }
+    }.run, .{ .corpus = &.{
+        "GET /status HTTP/1.1\r\nHost: 127.0.0.1:8123\r\n\r\n",
+        "GET /share/a.json?token=zh1.1800000600.00 HTTP/1.1\r\nHost: localhost:8123\r\n\r\n",
+        "POST /sessions HTTP/1.1\r\nHost: [::1]:8123\r\nContent-Length: 99999999999999999999\r\n\r\n{}",
+        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer " ++ test_master_token ++ "\r\nOrigin: null\r\n\r\n",
+        "GET /sessions//stream?token= HTTP/1.1\r\n\r\n",
+        "GET  HTTP/1.1\r\n",
+        "\r\n\r\n",
+        "",
+    } });
+}
