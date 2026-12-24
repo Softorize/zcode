@@ -1,5 +1,6 @@
 const std = @import("std");
 const std_io = @import("../core/std_io.zig");
+const state_file = @import("../core/state_file.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const xdg = @import("../core/xdg.zig");
@@ -177,11 +178,6 @@ fn appendPromptInHomeDir(allocator: std.mem.Allocator, home_dir: []const u8, wor
     const log_path = try historyLogPathInHomeDir(allocator, home_dir);
     defer allocator.free(log_path);
 
-    const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
-    const fd = try std_io.openFlagsAlloc(rt.gpa, log_path, flags, 0o600);
-    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
-    defer file.close(rt.io);
-
     var raw = std_io.StringBuilder.init(allocator);
     defer raw.deinit();
     try raw.writer().print("{f}", .{std.json.fmt(
@@ -197,7 +193,9 @@ fn appendPromptInHomeDir(allocator: std.mem.Allocator, home_dir: []const u8, wor
     defer safe.deinit();
     try parse_helpers.appendNdjsonSafe(&safe, raw.items());
     try safe.append('\n');
-    try file.writeStreamingAll(rt.io, safe.items());
+    // Under the history lock: `removeLastForWorkspace` rewrites this file, and
+    // an append landing between its read and its rename used to be lost.
+    try state_file.append(allocator, log_path, safe.items(), .{ .create_mode = 0o600 });
 }
 
 /// Remove the most recent persisted prompt belonging to `workspace` from the
@@ -229,20 +227,44 @@ fn removeLastForWorkspaceInHomeDir(
     const log_path = try historyLogPathInHomeDir(allocator, home_dir);
     defer allocator.free(log_path);
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, allocator, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
+    // Read, drop and rewrite under the history lock (`state_file.update`): the
+    // rewrite used to go through one fixed `history.jsonl.tmp` name, so two
+    // sessions doing this at once wrote the same temp file, and an append
+    // from another session between the read and the rename was lost.
+    const Edit = struct {
+        workspace: []const u8,
+        removed: *?[]u8,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            const bytes = current orelse return null;
+            const span = try findLastForWorkspace(a, bytes, e.workspace, e.removed);
+            const s = span orelse return null;
+            // Rebuild the file omitting bytes[start..end] and exactly one
+            // trailing newline after it (so we don't leave a blank line behind).
+            var rebuilt = std_io.StringBuilder.init(a);
+            defer rebuilt.deinit();
+            try rebuilt.appendSlice(bytes[0..s.start]);
+            var tail_start = s.end;
+            if (tail_start < bytes.len and bytes[tail_start] == '\r') tail_start += 1;
+            if (tail_start < bytes.len and bytes[tail_start] == '\n') tail_start += 1;
+            try rebuilt.appendSlice(bytes[tail_start..]);
+            return try rebuilt.toOwnedSlice();
+        }
     };
-    defer allocator.free(bytes);
-
-    // Walk lines from the end to find the last entry whose project matches.
-    // Record the byte span [line_start, line_end) of that line (without its
-    // trailing newline) so we can rewrite the file omitting exactly it.
     var removed_prompt: ?[]u8 = null;
-    var remove_start: usize = 0;
-    var remove_end: usize = 0;
-    var found = false;
+    errdefer if (removed_prompt) |p| allocator.free(p);
+    try state_file.update(allocator, log_path, .{ .create_mode = 0o600, .max_bytes = 8 * 1024 * 1024 }, Edit{
+        .workspace = workspace,
+        .removed = &removed_prompt,
+    }, Edit.modify);
+    return removed_prompt;
+}
 
+const Span = struct { start: usize, end: usize };
+
+/// Walk lines from the end to find the last entry whose project matches;
+/// return the byte span of that line (without its trailing newline) and put
+/// its prompt text in `removed` (caller owns it).
+fn findLastForWorkspace(allocator: std.mem.Allocator, bytes: []const u8, workspace: []const u8, removed: *?[]u8) !?Span {
     var end = bytes.len;
     while (end > 0) {
         while (end > 0 and (bytes[end - 1] == '\n' or bytes[end - 1] == '\r')) : (end -= 1) {}
@@ -271,51 +293,16 @@ fn removeLastForWorkspaceInHomeDir(
                         display_value.?.string
                     else
                         "";
-                    removed_prompt = try allocator.dupe(u8, prompt_text);
-                    remove_start = line_start;
-                    remove_end = end;
-                    found = true;
-                    break;
+                    if (removed.*) |old| allocator.free(old);
+                    removed.* = try allocator.dupe(u8, prompt_text);
+                    return .{ .start = line_start, .end = end };
                 }
             }
         }
 
         end = next_end;
     }
-
-    if (!found) return null;
-    errdefer if (removed_prompt) |p| allocator.free(p);
-
-    // Rebuild the file omitting bytes[remove_start..remove_end] and exactly one
-    // trailing newline after it (so we don't leave a blank line behind).
-    var rebuilt = std_io.StringBuilder.init(allocator);
-    defer rebuilt.deinit();
-
-    try rebuilt.appendSlice(bytes[0..remove_start]);
-    var tail_start = remove_end;
-    // Skip one immediate newline (and a paired \r) that terminated the removed line.
-    if (tail_start < bytes.len and bytes[tail_start] == '\r') tail_start += 1;
-    if (tail_start < bytes.len and bytes[tail_start] == '\n') tail_start += 1;
-    try rebuilt.appendSlice(bytes[tail_start..]);
-
-    try writeHistoryLogAtomic(allocator, log_path, rebuilt.items());
-    return removed_prompt;
-}
-
-/// Atomically replace the prompt-history log via a sibling .tmp + rename so an
-/// interrupt between truncate and write can't leave a torn file for the next
-/// reader. Mirrors store.zig writeSidecarAtomic (0o600, sync, errdefer cleanup).
-fn writeHistoryLogAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+    return null;
 }
 
 /// The workspace's persisted prompts, most recent first, deduplicated.

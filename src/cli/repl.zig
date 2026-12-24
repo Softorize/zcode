@@ -7173,7 +7173,9 @@ fn buildReleaseNotesOnStartup(allocator: std.mem.Allocator, current_version: []c
     // Always stamp the current version as seen (best-effort) so the surface
     // appears at most once per upgrade.
     runtime_state_mod.setLastReleaseNotesSeen(&state, current_base);
-    runtime_state_mod.save(&state);
+    // A locked update of the one field, not a save of the whole document
+    // loaded above (which would undo another process's changes since).
+    runtime_state_mod.recordReleaseNotesSeen(allocator, current_base);
 
     if (first_run) return null;
 

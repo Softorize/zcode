@@ -224,6 +224,7 @@ comptime {
     _ = @import("core/permission_rule_validation.zig");
     _ = @import("core/async_hook_registry.zig");
     _ = @import("core/exit_children.zig");
+    _ = @import("core/state_file.zig");
     _ = @import("core/hooks_snapshot.zig");
     _ = @import("core/session_hooks.zig");
     _ = @import("core/hook_events.zig");

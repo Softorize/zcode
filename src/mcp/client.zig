@@ -5,6 +5,7 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const build_options = @import("build_options");
 const paths = @import("../core/paths.zig");
+const state_file = @import("../core/state_file.zig");
 const env = @import("../core/env.zig");
 const mcp_config = @import("../core/mcp_config.zig");
 const mcp_policy = @import("../core/mcp_policy.zig");
@@ -2885,56 +2886,74 @@ pub const Client = struct {
         return self.transportForServer(server_name);
     }
 
+    /// OPS-05: under `state_file.update`, so the registry is re-read with
+    /// the lock held and concurrent `mcp add` runs cannot drop each other's
+    /// servers (10 parallel adds used to leave 1 to 10 registered).
     pub fn add(self: *Client, name: []const u8, transport: []const u8) !void {
-        const servers = try readServers(self.allocator, self.registry_path);
-        defer freeServers(self.allocator, servers);
-
-        for (servers) |existing| {
-            if (std.mem.eql(u8, existing.name, name)) return error.ServerAlreadyExists;
-        }
-
-        var updated = std.array_list.Managed(Server).init(self.allocator);
-        defer {
-            for (updated.items) |s| {
-                self.allocator.free(s.name);
-                self.allocator.free(s.transport);
+        const Edit = struct {
+            name: []const u8,
+            transport: []const u8,
+            path: []const u8,
+            fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+                const servers = try parseServers(a, current, e.path);
+                defer freeServers(a, servers);
+                for (servers) |existing| {
+                    if (std.mem.eql(u8, existing.name, e.name)) return error.ServerAlreadyExists;
+                }
+                var updated = std.array_list.Managed(Server).init(a);
+                defer {
+                    for (updated.items) |s| {
+                        a.free(s.name);
+                        a.free(s.transport);
+                    }
+                    updated.deinit();
+                }
+                for (servers) |s| try appendServerEntry(a, &updated, s.name, s.transport);
+                try appendServerEntry(a, &updated, e.name, e.transport);
+                return try serializeServers(a, updated.items);
             }
-            updated.deinit();
-        }
-
-        for (servers) |s| {
-            try appendServerEntry(self.allocator, &updated, s.name, s.transport);
-        }
-
-        try appendServerEntry(self.allocator, &updated, name, transport);
-
-        try writeServers(self.allocator, self.registry_path, updated.items);
+        };
+        try state_file.update(self.allocator, self.registry_path, .{}, Edit{
+            .name = name,
+            .transport = transport,
+            .path = self.registry_path,
+        }, Edit.modify);
     }
 
     pub fn remove(self: *Client, name: []const u8) !bool {
-        const servers = try readServers(self.allocator, self.registry_path);
-        defer freeServers(self.allocator, servers);
-
-        var updated = std.array_list.Managed(Server).init(self.allocator);
-        defer {
-            for (updated.items) |s| {
-                self.allocator.free(s.name);
-                self.allocator.free(s.transport);
+        const Edit = struct {
+            name: []const u8,
+            path: []const u8,
+            removed: *bool,
+            fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+                const servers = try parseServers(a, current, e.path);
+                defer freeServers(a, servers);
+                var updated = std.array_list.Managed(Server).init(a);
+                defer {
+                    for (updated.items) |s| {
+                        a.free(s.name);
+                        a.free(s.transport);
+                    }
+                    updated.deinit();
+                }
+                for (servers) |s| {
+                    if (std.mem.eql(u8, s.name, e.name)) {
+                        e.removed.* = true;
+                        continue;
+                    }
+                    try appendServerEntry(a, &updated, s.name, s.transport);
+                }
+                if (!e.removed.*) return null;
+                return try serializeServers(a, updated.items);
             }
-            updated.deinit();
-        }
-
+        };
         var removed = false;
-        for (servers) |s| {
-            if (std.mem.eql(u8, s.name, name)) {
-                removed = true;
-                continue;
-            }
-            try appendServerEntry(self.allocator, &updated, s.name, s.transport);
-        }
-
+        try state_file.update(self.allocator, self.registry_path, .{}, Edit{
+            .name = name,
+            .path = self.registry_path,
+            .removed = &removed,
+        }, Edit.modify);
         if (!removed) return false;
-        try writeServers(self.allocator, self.registry_path, updated.items);
         self.clearHttpSession(name);
         self.clearStdioSession(name);
         self.clearWebSocketSession(name);
@@ -5370,6 +5389,13 @@ fn readServers(allocator: std.mem.Allocator, registry_path: []const u8) ![]Serve
         else => return err,
     };
     defer allocator.free(bytes);
+    return parseServers(allocator, bytes, registry_path);
+}
+
+/// Parse registry bytes (null: no registry file yet). `registry_path` only
+/// names the file in the error message.
+fn parseServers(allocator: std.mem.Allocator, bytes_or_null: ?[]const u8, registry_path: []const u8) ![]Server {
+    const bytes = bytes_or_null orelse return allocator.alloc(Server, 0);
 
     // Catch malformed JSON at the registry level so `mcp list` /
     // `mcp remove` / etc. don't bubble up `error: SyntaxError
@@ -5414,7 +5440,9 @@ fn readServers(allocator: std.mem.Allocator, registry_path: []const u8) ![]Serve
     return out.toOwnedSlice();
 }
 
-fn writeServers(allocator: std.mem.Allocator, registry_path: []const u8, servers: []const Server) !void {
+/// The registry document for `servers`. Written atomically (and under the
+/// registry lock) by `state_file.update`; see `Client.add`.
+fn serializeServers(allocator: std.mem.Allocator, servers: []const Server) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
 
@@ -5424,32 +5452,7 @@ fn writeServers(allocator: std.mem.Allocator, registry_path: []const u8, servers
         try buf.writer().print("{f}", .{std.json.fmt(.{ .name = server.name, .transport = server.transport }, .{})});
     }
     try buf.writer().writeAll("]\n");
-
-    // Atomic write: a SIGINT in the truncate->writeAll window would
-    // zero the registry and drop every MCP server the user has added
-    // with `mcp add ...`. Same discipline as keychain.zig (pass 64),
-    // logger.zig (pass 65), control_plane.zig (pass 66),
-    // security.zig (pass 67), marketplace.zig (pass 68).
-    try writeMcpRegistryAtomic(allocator, registry_path, buf.items());
-}
-
-fn writeMcpRegistryAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    var nonce: [8]u8 = undefined;
-    rng.secureBytes(&nonce);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{x}{x}{x}{x}{x}{x}{x}{x}", .{
-        target, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
-    });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch {};
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+    return buf.toOwnedSlice();
 }
 
 fn readAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8) ![]AuthEntry {
@@ -10152,4 +10155,46 @@ test "bench-r13 provenance: a --mcp-config server's headersHelper is not trust-g
     const disk_headers = try headers_helper.getMcpServerHeaders(allocator, &disk_cfg, opts);
     defer headers_helper.freeHeaders(allocator, disk_headers);
     try testing.expectEqual(@as(usize, 0), disk_headers.len);
+}
+
+fn ops05AddWorker(registry: []const u8, idx: usize, failures: *std.atomic.Value(u32)) void {
+    var client = Client.init(std.heap.smp_allocator, registry) catch {
+        _ = failures.fetchAdd(1, .acq_rel);
+        return;
+    };
+    defer client.deinit();
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "srv{d}", .{idx}) catch unreachable;
+    client.add(name, "/bin/cat") catch {
+        _ = failures.fetchAdd(1, .acq_rel);
+    };
+}
+
+test "OPS-05: concurrent mcp add never drops a server" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const registry = try std.fs.path.join(testing.allocator, &.{ root, "mcp", "servers.json" });
+    defer testing.allocator.free(registry);
+
+    const n = 12;
+    var failures = std.atomic.Value(u32).init(0);
+    var threads: [n]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, ops05AddWorker, .{ registry, i, &failures });
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), failures.load(.acquire));
+
+    const servers = try readServers(testing.allocator, registry);
+    defer freeServers(testing.allocator, servers);
+    try testing.expectEqual(@as(usize, n), servers.len);
+
+    // remove goes through the same lock and reports a miss as false.
+    var client = try Client.init(testing.allocator, registry);
+    defer client.deinit();
+    try testing.expect(try client.remove("srv3"));
+    try testing.expect(!try client.remove("srv3"));
+    const after = try readServers(testing.allocator, registry);
+    defer freeServers(testing.allocator, after);
+    try testing.expectEqual(@as(usize, n - 1), after.len);
 }
