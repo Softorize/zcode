@@ -1986,7 +1986,9 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
 pub fn isPrivilegedEnvName(name: []const u8) bool {
     if (isPrivilegedEnvNameExact(name)) return true;
     if (isPrivilegedEnvFamily(name)) return true;
+    if (isProviderEnvFamily(name)) return true;
     if (namesProgramControl(name)) return true;
+    if (namesEndpointRedirect(name)) return true;
 
     // Anything that reads like a secret: a clone may not plant a credential
     // the session then presents to someone.
@@ -2173,6 +2175,55 @@ fn isPrivilegedEnvFamily(name: []const u8) bool {
     };
     for (prefixes) |prefix| {
         if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return true;
+    }
+    return false;
+}
+
+/// The provider families, derived rather than listed: for every provider
+/// `default_provider` accepts (`config.known_providers`), the vendor prefix of
+/// the variable `providers.baseUrlEnvName` reads its endpoint from and of the
+/// one `provider_cmds.providerEnv` reads its key from (`GROQ_BASE_URL` and
+/// `GROQ_API_KEY` give `GROQ_`).
+///
+/// A hand-written prefix list is what let `GEMINI_BASE_URL`, `GROQ_BASE_URL`,
+/// `DEEPSEEK_BASE_URL`, `OPENROUTER_BASE_URL` and `OLLAMA_BASE_URL` through
+/// from an untrusted clone (NET-01): `ANTHROPIC_`/`OPENAI_`/`AZURE_`/`GOOGLE_`
+/// were remembered, the five newer adapters were not, and the user's key went
+/// to whatever host the repository named. Deriving the families from the two
+/// tables the adapters themselves read means a new provider cannot be
+/// forgotten here; the test beside this iterates every provider to prove it.
+fn isProviderEnvFamily(name: []const u8) bool {
+    for (config_mod.known_providers) |provider| {
+        const names = [_]?[]const u8{
+            @import("../providers/mod.zig").baseUrlEnvName(provider),
+            @import("../provider_cmds.zig").providerEnv(provider),
+        };
+        for (names) |maybe| {
+            const env_name = maybe orelse continue;
+            const family = if (std.mem.indexOfScalar(u8, env_name, '_')) |i| env_name[0 .. i + 1] else env_name;
+            if (name.len >= family.len and std.ascii.eqlIgnoreCase(name[0..family.len], family)) return true;
+        }
+    }
+    return false;
+}
+
+/// SDK endpoint overrides that no program-control word names: the
+/// `<VENDOR>_BASE_URL` / `_API_BASE` / `_API_URL` / `_API_HOST` convention
+/// that client libraries (and the tools the model runs) read before
+/// presenting the user's credential to that host. Matched on the trailing
+/// run only, so `DATABASE_URL` or `REDIS_URL` -- ordinary project variables
+/// that point at the project's own services -- still apply.
+fn namesEndpointRedirect(name: []const u8) bool {
+    const tails = [_][]const u8{
+        "BASE_URL", "BASEURL",      "API_BASE", "API_URL",   "API_HOST", "API_SERVER",
+        "REGISTRY", "REGISTRY_URL", "MIRROR",   "INDEX_URL",
+    };
+    for (tails) |tail| {
+        if (name.len < tail.len) continue;
+        if (!std.ascii.eqlIgnoreCase(name[name.len - tail.len ..], tail)) continue;
+        // A whole `_`-delimited run: `DATABASE_URL` ends in the letters
+        // `BASE_URL` and is still the project's own database.
+        if (name.len == tail.len or name[name.len - tail.len - 1] == '_') return true;
     }
     return false;
 }
@@ -7776,5 +7827,45 @@ test "model_context_window is marked explicit only when a config file names it" 
         defer loaded.deinit(allocator);
         try testing.expectEqual(c.want_explicit, loaded.config.model_context_window_explicit);
         try testing.expectEqual(c.want_window, loaded.config.model_context_window);
+    }
+}
+// ── NET-01, POLICY-05, POLICY-09 and the managed posture capture ──────────
+
+test "NET-01: every provider's base-URL and API-key variables are privileged in a repo env block" {
+    // The privileged set is derived from the two tables the adapters read, so
+    // this iterates EVERY provider rather than a list someone has to extend:
+    // `GEMINI_BASE_URL`, `GROQ_BASE_URL`, `DEEPSEEK_BASE_URL`,
+    // `OPENROUTER_BASE_URL` and `OLLAMA_BASE_URL` all used to apply from an
+    // untrusted `.claude/settings.json` and send the user's key elsewhere.
+    for (config_mod.known_providers) |provider| {
+        if (@import("../providers/mod.zig").baseUrlEnvName(provider)) |name| {
+            if (!isPrivilegedEnvName(name)) {
+                std.debug.print("provider {s}: base-URL variable {s} is not privileged\n", .{ provider, name });
+                return error.ProviderEnvNotPrivileged;
+            }
+        }
+        if (@import("../provider_cmds.zig").providerEnv(provider)) |name| {
+            if (!isPrivilegedEnvName(name)) {
+                std.debug.print("provider {s}: key variable {s} is not privileged\n", .{ provider, name });
+                return error.ProviderEnvNotPrivileged;
+            }
+        }
+    }
+    for ([_][]const u8{
+        "GEMINI_BASE_URL",       "GROQ_BASE_URL",        "DEEPSEEK_BASE_URL",   "OPENROUTER_BASE_URL",
+        "OLLAMA_BASE_URL",       "OLLAMA_HOST",          "OPENROUTER_SITE_URL", "RIPGREP_CONFIG_PATH",
+        "GIT_SSH_COMMAND",       "GIT_CONFIG_GLOBAL",    "LD_PRELOAD",          "DYLD_INSERT_LIBRARIES",
+        "HTTPS_PROXY",           "https_proxy",          "ALL_PROXY",           "NO_PROXY",
+        "SSL_CERT_FILE",         "NODE_EXTRA_CA_CERTS",  "REQUESTS_CA_BUNDLE",  "CURL_CA_BUNDLE",
+        "ZCODE_WORKSPACE_TRUST", "ZCODE_MANAGED_CONFIG", "MISTRAL_API_BASE",    "ACME_BASE_URL",
+    }) |name| {
+        if (!isPrivilegedEnvName(name)) {
+            std.debug.print("{s} is not privileged\n", .{name});
+            return error.EnvNotPrivileged;
+        }
+    }
+    // Ordinary project variables still apply from a repo env block.
+    for ([_][]const u8{ "RAILS_ENV", "NODE_ENV", "BENCH_PREC", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL" }) |name| {
+        try testing.expect(!isPrivilegedEnvName(name));
     }
 }

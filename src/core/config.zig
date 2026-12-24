@@ -39,6 +39,17 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 /// user instead of zcode's own execution/planning session-mode toggle.
 pub const default_approval_mode = "default";
 
+/// Every provider name `default_provider` accepts. The one list: config
+/// validation reads it, and `config_parse.isPrivilegedEnvName` derives the
+/// env-var families a repository may not set from it (each provider's
+/// base-URL and API-key variables), so a provider added here is covered there
+/// without anyone remembering to.
+pub const known_providers = [_][]const u8{
+    "openai",            "anthropic", "gemini",       "deepseek", "groq",
+    "openrouter",        "azure",     "azure-openai", "local",    "ollama",
+    "openai-compatible", "mock",
+};
+
 /// settings.json `skillListingBudgetFraction`'s documented default: "`0.01`,
 /// which reserves 1% of the context window". Named because three places need
 /// to agree on it -- the `Config` field's own default, the settings.json
@@ -1354,18 +1365,13 @@ pub const Config = struct {
     }
 
     fn isKnownProvider(name: []const u8) bool {
-        const known = [_][]const u8{
-            "openai",            "anthropic", "gemini",       "deepseek", "groq",
-            "openrouter",        "azure",     "azure-openai", "local",    "ollama",
-            "openai-compatible", "mock",
-        };
-        for (known) |k| {
+        for (known_providers) |k| {
             if (std.mem.eql(u8, name, k)) return true;
         }
         return false;
     }
 
-    fn isKnownSandboxProfile(name: []const u8) bool {
+    pub fn isKnownSandboxProfile(name: []const u8) bool {
         const known = [_][]const u8{
             "workspace-write", "read-only", "no-network", "danger-full-access", "none",
         };
