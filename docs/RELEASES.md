@@ -18,6 +18,12 @@ verification guide for everything listed here.
   - `zcode-linux-x86_64`, `zcode-linux-aarch64` (static, musl libc)
   - `zcode-macos-x86_64`, `zcode-macos-aarch64` (Developer ID signed and
     notarized on a release; see [macOS signing](#macos-signing))
+- The Linux binaries are statically linked against musl, so they run on any
+  distribution. musl has no NSS, so the host-name lookups zcode makes itself
+  (the private-network egress guard) use `/etc/hosts` and DNS only, with no
+  mDNS `.local` and no `nss-*` modules, while the system `curl` that zcode
+  runs for downloads uses the host's resolver. Build from source on the host
+  for a glibc binary.
 - `<file>.sigstore.json` beside every binary, SBOM, the VSIX, every air-gap
   tarball and `SHA256SUMS`: a cosign keyless Sigstore bundle
 - `zcode-<os>-<arch>.cdx.json`: a CycloneDX SBOM per binary, with its SHA-256,
