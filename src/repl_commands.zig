@@ -6739,14 +6739,17 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     return try msg_out.toOwnedSlice();
 }
 
+// Provenance: the description line and the examples were originally ported
+// from Claude Code's /loop usage text. Replaced on 2026-12-24 with original
+// zcode text; the usage syntax and the interval grammar are unchanged.
 const LOOP_USAGE =
     "Usage: /loop [interval] <prompt>\n\n" ++
-    "Run a prompt or slash command on a recurring interval.\n" ++
-    "Intervals: Ns, Nm, Nh, Nd (e.g. 5m, 30m, 2h, 1d). Default 10m.\n\n" ++
+    "Repeats the prompt, or a slash command, once per interval.\n" ++
+    "An interval is a number plus s, m, h or d (45s, 15m, 3h, 1d); 10m if omitted.\n\n" ++
     "Examples:\n" ++
-    "  /loop 5m /babysit-prs\n" ++
-    "  /loop 30m check the deploy\n" ++
-    "  /loop check the deploy every 20m\n";
+    "  /loop 15m /review\n" ++
+    "  /loop 1h triage new issues\n" ++
+    "  /loop rerun tests every 30m\n";
 
 const LoopArgs = struct { interval: []const u8, prompt: []const u8 };
 

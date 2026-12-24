@@ -403,6 +403,11 @@ pub fn buildMemoryLines(allocator: std.mem.Allocator, memory_dir: []const u8) ![
 /// headless turn unchanged, so recall is untouched.
 ///
 /// Caller owns the returned slice.
+///
+/// Provenance: this block's first two sentences repeated the ported intro of
+/// `buildMemoryLines` word for word; on 2026-12-24 they were replaced with the
+/// same original wording that function now uses. The rest is zcode's own
+/// bench-r10 condensation.
 pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -411,9 +416,9 @@ pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const
     try w.print(
         "# auto memory\n" ++
             "\n" ++
-            "You have a persistent, file-based memory system at `{s}`. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
+            "You keep a file-based memory at `{s}` that lasts from one conversation to the next. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
             "\n" ++
-            "If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry. Otherwise save only what a future conversation could not work out for itself.\n" ++
+            "When the user asks you to remember something, save it right away under the type that fits best. When they ask you to forget something, find that entry and delete it. Otherwise save only what a future conversation could not work out for itself.\n" ++
             "\n",
         .{memory_dir},
     );

@@ -617,11 +617,12 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // invariant below forbids an advertised description from naming one,
         // and this description does not name `ToolSearch` itself, which is
         // the escape hatch the invariant allows.
-        // Provenance: the ToolSearch description and its two parameter descriptions was originally ported from Claude Code's
-        // tool description. Replaced on 2026-12-24 with original zcode text
+        // Provenance: the ToolSearch description and its two parameter
+        // descriptions were originally ported from Claude Code's tool
+        // description. Replaced on 2026-12-24 with original zcode text
         // written from a functional description of the passage; see
         // PROVENANCE.md.
-        .description = "Loads the full schema of a deferred tool so that you can call it.\n\nA system-reminder lists deferred tools by name only. A tool with no parameter schema cannot be invoked, so fetch it here first: the query is matched against the deferred list and the complete schema of each match comes back.\n\nWriting a query:\n - \"select:Read,Edit\" fetches exactly the tools named\n - \"github pull request\" is a keyword search returning up to max_results best matches\n - \"+github comment\" requires \"github\" in the tool name and ranks the rest by the other words",
+        .description = "Loads parameter schemas for deferred tools. A system-reminder names these tools without their schemas, and none of them can be called until its schema is loaded. The response holds the complete schema of each tool the query matches.\n\nQuery syntax:\n - select:<name>,<name> loads tools by exact name, e.g. \"select:Read,Edit\"\n - plain words run a ranked search over the deferred tools and return at most max_results\n - a word with a leading + must match every result, and the other words set the order, e.g. \"+github comment\"",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"select:<name> picks tools by exact name; any other text is a keyword search over the deferred tools.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Most matches to return (default 5).\"}},\"required\":[\"query\"]}",
         .usage_hint = "Use to discover and load tool schemas by name or keyword when you need a tool that isn't in your current schema set.",
         .search_hint = "discover and load deferred tool schemas",
@@ -2315,9 +2316,9 @@ test "Bash schema exposes dangerouslyDisableSandbox and ms-based timeout" {
     // model-facing parameter. tools-02: "shell" is no longer independently
     // advertised (it collapsed into this one "Bash" entry; dispatch still
     // accepts "shell" as an alias -- see tool_dispatch.zig). tools-18: the
-    // advertised `timeout` field is milliseconds, matching the rewritten
-    // SHELL description ("timeout is in milliseconds: default 120000, max
-    // 600000"), not the old seconds-based `timeout_seconds`.
+    // advertised `timeout` field is milliseconds, matching the SHELL
+    // description (default 120000, at most 600000), not the old
+    // seconds-based `timeout_seconds`.
     var saw_bash = false;
     for (builtin_schemas) |schema| {
         if (std.mem.eql(u8, schema.name, "Bash")) {
@@ -2601,7 +2602,7 @@ test "collectSchemas round-trips output_schema without leak" {
 test "bench-r1 headless-contract: --json-schema advertises StructuredOutput eagerly, with the caller's schema" {
     // "Use `--output-format json` with `--json-schema` ... the structured
     // output [goes] in the structured_output field", and the tool's own
-    // prompt says "You MUST call this tool exactly once". A run that REQUIRES
+    // description says to call it exactly once. A run that REQUIRES
     // a tool cannot leave it in the deferred set for the model to go looking
     // for: zcode advertised 19 tools and none of them was StructuredOutput,
     // so every round failed the structured-output check and the run burned
