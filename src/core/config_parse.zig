@@ -2638,6 +2638,9 @@ fn mergeLineWithMode(
         if (std.mem.eql(u8, section, "hooks")) return;
     }
 
+    strict_bool_mode = strict_managed;
+    strict_bool_rejected = false;
+    defer strict_bool_mode = false;
     applyKeyValue(allocator, cfg, key, value) catch |err| switch (err) {
         error.UnknownConfigKey => {
             if (strict_managed) {
@@ -2653,6 +2656,13 @@ fn mergeLineWithMode(
         },
         else => return err,
     };
+    if (strict_managed and strict_bool_rejected) {
+        std_io.stderrWriter().print(
+            "zcode: managed config error: {s}: `{s} = {s}` is not a boolean; write true or false. Managed files fail closed.\n",
+            .{ source_path orelse "managed config", key, value },
+        ) catch {};
+        return error.InvalidManagedConfigValue;
+    }
 }
 
 /// Apply a single key=value pair to the config. Extracted from mergeLine
@@ -3086,7 +3096,27 @@ fn stripTrailingComment(v: []const u8) []const u8 {
     return v;
 }
 
+/// Set while a MANAGED file is being merged. Managed files are strict
+/// ("unknown keys, invalid values ... fail closed"), and a boolean is the one
+/// value kind that used to slip past: `parseBool` read anything it did not
+/// recognise as `false` with a debug-level warning, so `session_encryption_enabled
+/// = ture` or `update_require_signature = TRUE` (what a YAML or PowerShell
+/// template emits) became a LOCKED `false` fleet-wide. In strict mode only the
+/// two literals are accepted, and anything else is recorded here for
+/// `mergeLineWithMode` to turn into `error.InvalidManagedConfigValue`.
+///
+/// Process state rather than a parameter because `applyKeyValue` reaches
+/// `parseBool` from some fifty branches, and a config load is single-threaded.
+var strict_bool_mode: bool = false;
+var strict_bool_rejected: bool = false;
+
 fn parseBool(value: []const u8) bool {
+    if (strict_bool_mode) {
+        if (std.mem.eql(u8, value, "true")) return true;
+        if (std.mem.eql(u8, value, "false")) return false;
+        strict_bool_rejected = true;
+        return false;
+    }
     if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "yes") or std.mem.eql(u8, value, "on")) {
         return true;
     }
@@ -7868,4 +7898,38 @@ test "NET-01: every provider's base-URL and API-key variables are privileged in 
     for ([_][]const u8{ "RAILS_ENV", "NODE_ENV", "BENCH_PREC", "DATABASE_URL", "REDIS_URL", "LOG_LEVEL" }) |name| {
         try testing.expect(!isPrivilegedEnvName(name));
     }
+}
+test "POLICY-09: a managed boolean that is not true or false fails closed" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "session_encryption_enabled = ture\n",
+        "privacy_redact_prompt_bodies = TRUE\n",
+        "update_require_signature = yes please\n",
+        "update_require_signature = 1\n",
+    }) |body| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = body });
+        const path = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "managed.toml");
+        defer allocator.free(path);
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try testing.expectError(error.InvalidManagedConfigValue, mergeManagedConfigSet(allocator, &cfg, path));
+    }
+
+    // The two literals still work, and a user file stays lenient.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "session_encryption_enabled = false\nupdate_require_signature = \"true\"\n" });
+    const path = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "managed.toml");
+    defer allocator.free(path);
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var summary = (try mergeManagedConfigSet(allocator, &cfg, path)).?;
+    defer summary.deinit();
+    try testing.expect(!cfg.session_encryption_enabled);
+    try testing.expect(cfg.update_require_signature);
+
+    var user_cfg = try Config.init(allocator);
+    defer user_cfg.deinit(allocator);
+    try mergeConfigBody(allocator, &user_cfg, "update_require_signature = yes\n");
+    try testing.expect(user_cfg.update_require_signature);
 }
