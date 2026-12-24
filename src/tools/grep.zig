@@ -1232,3 +1232,22 @@ test "grep: a pattern or path spelled like a ripgrep flag is searched for, never
     defer testing.allocator.free(as_path);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
 }
+
+test "grep: a glob or type filter spelled like a ripgrep flag is never obeyed" {
+    // `--glob <value>` and `--type <value>` consume the next word whatever it
+    // starts with, so a model-chosen `--pre=/bin/sh` there is a glob or a
+    // type name, never a preprocessor.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "touch RAN #needle\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const by_glob = try grep(testing.allocator, cwd, "needle", ".", 10, false, false, 0, "--pre=/bin/sh", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(by_glob);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+
+    const by_type = grep(testing.allocator, cwd, "needle", ".", 10, false, false, 0, "", "--pre=/bin/sh", .content, 0, 0, 0, 0) catch null;
+    defer if (by_type) |out| testing.allocator.free(out);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+}

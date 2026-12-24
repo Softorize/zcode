@@ -733,9 +733,9 @@ fn withPatchFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, patch_path
     defer allocator.free(raw);
     if (!at_rest.isSealedBlob(raw)) {
         if (index) {
-            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "apply", "--binary", "--index", patch_path }, 2 * 1024 * 1024);
+            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", "--index", patch_path }, 2 * 1024 * 1024);
         } else {
-            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "apply", "--binary", patch_path }, 2 * 1024 * 1024);
+            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", patch_path }, 2 * 1024 * 1024);
         }
         return;
     }
@@ -749,9 +749,9 @@ fn withPatchFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, patch_path
     defer std.Io.Dir.cwd().deleteFile(rt.io, tmp) catch {};
     try writeFileAtomic(allocator, tmp, plain, 0o600);
     if (index) {
-        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "apply", "--binary", "--index", tmp }, 2 * 1024 * 1024);
+        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", "--index", tmp }, 2 * 1024 * 1024);
     } else {
-        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "apply", "--binary", tmp }, 2 * 1024 * 1024);
+        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", tmp }, 2 * 1024 * 1024);
     }
 }
 
@@ -767,9 +767,9 @@ fn captureGitWorkspace(
     const git_head = try runCaptureTrimmed(allocator, &.{ "git", "-C", repo_root, "rev-parse", "HEAD" });
     defer allocator.free(git_head);
 
-    const staged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "diff", "--cached", "--binary", "--no-color" }, 8 * 1024 * 1024);
+    const staged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color" }, 8 * 1024 * 1024);
     defer allocator.free(staged_patch);
-    const unstaged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "diff", "--binary", "--no-color" }, 8 * 1024 * 1024);
+    const unstaged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color" }, 8 * 1024 * 1024);
     defer allocator.free(unstaged_patch);
 
     if (staged_patch.len > 0) {
@@ -798,7 +798,7 @@ fn captureGitWorkspace(
         untracked.deinit();
     }
 
-    const untracked_list = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "ls-files", "--others", "--exclude-standard", "-z" }, 4 * 1024 * 1024);
+    const untracked_list = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "ls-files", "--others", "--exclude-standard", "-z" }, 4 * 1024 * 1024);
     defer allocator.free(untracked_list);
     var it = std.mem.splitScalar(u8, untracked_list, 0);
     while (it.next()) |item| {
@@ -866,8 +866,8 @@ fn restoreGitWorkspace(
     defer allocator.free(current_head);
     if (!std.mem.eql(u8, current_head, expected_head)) return error.CheckpointHeadMismatch;
 
-    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "reset", "--hard", "HEAD" }, 1024 * 1024);
-    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "clean", "-fd" }, 1024 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "-c", "core.fsmonitor=false", "reset", "--hard", "HEAD" }, 1024 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "-c", "core.fsmonitor=false", "clean", "-fd" }, 1024 * 1024);
 
     const staged_patch = try std.fs.path.join(allocator, &.{ workspace_dir, "staged.patch" });
     defer allocator.free(staged_patch);

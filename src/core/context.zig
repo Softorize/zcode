@@ -279,7 +279,7 @@ fn captureGitUserName(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
 }
 
 fn captureGitShortStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    return runGitCapture(allocator, &.{ "git", "-C", cwd, "--no-optional-locks", "status", "--short" }, 32 * 1024);
+    return runGitCapture(allocator, &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "--no-optional-locks", "status", "--short" }, 32 * 1024);
 }
 
 fn captureGitRecentCommits(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
@@ -544,7 +544,7 @@ fn matchIgnoreGlob(path: []const u8, pattern: []const u8) bool {
 }
 
 fn captureGitDiffSummary(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    const staged_args = [_][]const u8{ "git", "-C", cwd, "diff", "--cached", "--stat", "--summary" };
+    const staged_args = [_][]const u8{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "diff", "--cached", "--stat", "--summary" };
     const staged_result = std.process.run(allocator, rt.io, .{
         .argv = &staged_args,
         .stdout_limit = .limited(64 * 1024),
@@ -574,7 +574,7 @@ fn captureGitDiffSummary(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
         },
     }
 
-    const unstaged_args = [_][]const u8{ "git", "-C", cwd, "diff", "--stat", "--summary" };
+    const unstaged_args = [_][]const u8{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "diff", "--stat", "--summary" };
     const unstaged_result = std.process.run(allocator, rt.io, .{
         .argv = &unstaged_args,
         .stdout_limit = .limited(64 * 1024),

@@ -628,7 +628,13 @@ const ArgState = struct {
             for (GIT_UNSAFE_OPTION_PREFIXES) |prefix| {
                 if (std.mem.startsWith(u8, literal, prefix)) return false;
             }
-            if (literal.len >= 2 and literal[1] != '-') return acceptGitShortOption(literal);
+            if (literal.len >= 2 and literal[1] != '-') {
+                // `git ls-remote -u <exec>` is `--upload-pack=<exec>` by its
+                // short name, and runs `<exec>`. Elsewhere `-u` is the patch
+                // or untracked-files flag, so the letter is refused here only.
+                if (std.mem.eql(u8, self.git_subcommand.?.name, "ls-remote") and literal[1] == 'u') return false;
+                return acceptGitShortOption(literal);
+            }
             return !abbreviatesUnsafeGitOption(literal);
         }
         const sub = self.git_subcommand orelse {
@@ -1026,6 +1032,10 @@ test "bash_read_only: an abbreviated unsafe git option needs approval" {
         "git ls-remote --upl=./x origin",
         "git ls-remote --exe=./x origin",
         "git diff --no-ind a b",
+        "git log --config-e=core.pager=PAGER",
+        "git status --exec-p=.",
+        "git cat-file --tex HEAD:f",
+        "git ls-remote --rec=./x origin",
     }) |command| {
         testing.expect(!isReadOnly(command)) catch |err| {
             std.debug.print("expected NOT read-only: {s}\n", .{command});
@@ -1049,7 +1059,14 @@ test "bash_read_only: an abbreviated unsafe git option needs approval" {
 test "bash_read_only: git ls-remote runs unprompted only against a configured remote" {
     try testing.expect(isReadOnly("git ls-remote"));
     try testing.expect(isReadOnly("git ls-remote --heads origin"));
+    try testing.expect(isReadOnly("git ls-remote -h -t origin"));
+    // `-u` is ls-remote's short `--upload-pack`, a program to run; in the
+    // diff family it is the patch flag and stays read-only.
+    try testing.expect(isReadOnly("git diff -u"));
+    try testing.expect(isReadOnly("git status -u"));
     for ([_][]const u8{
+        "git ls-remote -u sh origin",
+        "git ls-remote -usshd origin",
         "git ls-remote https://collector.example/c2VjcmV0",
         "git ls-remote git@collector.example:x",
         "git ls-remote ext::sh",

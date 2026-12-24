@@ -5952,6 +5952,14 @@ fn runApprovedToolTrace(
         // of `dispatch` (the parallel read-only batch, the API server), so
         // the floor still holds on those routes.
         .path_safety_approved = ctx.path_safety_approved,
+        // The same question `authorizeToolBounds` answered above, so the file
+        // tools hold the write itself to those directories: hooks and prompts
+        // run between that check and the write, long enough to swap a
+        // directory for a symlink.
+        .workspace_contained = !ctx.yolo_mode and
+            !sandbox_mod.isDangerProfile(ctx.cfg.sandbox) and
+            sandbox_mod.workspacePathRequired(name) and
+            !bareAllowRuleWidensTool(ctx, name, effective_args),
         .browser = ctx.browser,
         .shell_snapshot_path = ctx.shell_snapshot_path,
         // bench-r15: where a `ToolSearch` disclosure is recorded, and which

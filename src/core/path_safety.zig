@@ -309,19 +309,45 @@ pub fn hasSuspiciousPattern(path: []const u8) bool {
 /// Core safety verdict. Pure: no IO. Splits on both '/' and '\\' so a
 /// Windows-style separator cannot smuggle a dangerous segment past a
 /// '/'-only split.
+///
+/// A name is matched as the FILESYSTEM will compare it, not only as spelled.
+/// macOS volumes are case-insensitive with Unicode (not ASCII) case folding
+/// and normalisation, so `.zſhrc` (U+017F) opens `.zshrc`, `.ßh` opens
+/// `.ssh` and `\u{212A}eys` opens `keys`; HFS+ also ignores a few invisible
+/// code points. A path carrying non-ASCII is therefore folded the way those
+/// volumes fold it (`foldForFilesystem`) and checked again, and any hit on
+/// the folded spelling is `.suspicious_pattern`: whether this volume treats
+/// the two as one name is not something a pure check can know, so it asks.
 pub fn check(path: []const u8) Verdict {
     if (path.len == 0) return .safe;
 
     if (hasSuspiciousPattern(path)) return .suspicious_pattern;
 
+    const verdict = checkSpelling(path);
+    if (verdict != .safe) return verdict;
+
+    if (!isAscii(path)) {
+        var buf: [fold_buffer_len]u8 = undefined;
+        // Longer than any path the kernel opens: nothing legitimate.
+        const folded = foldForFilesystem(path, &buf) orelse return .suspicious_pattern;
+        if (hasSuspiciousPattern(folded) or checkSpelling(folded) != .safe) return .suspicious_pattern;
+    }
+    return .safe;
+}
+
+/// `check` for one spelling of the path, every comparison ASCII
+/// case-insensitive.
+fn checkSpelling(path: []const u8) Verdict {
     // Absolute system roots first: `/usr/local/bin/x` has no dangerous
-    // SEGMENT, so the walk below would call it safe.
+    // SEGMENT, so the walk below would call it safe. Case-insensitive like
+    // every other comparison here: the default macOS volume is, so
+    // `/USR/LOCAL/BIN/x` is the same directory there.
     if (path[0] == '/') {
         for (dangerous_abs_prefixes) |prefix| {
-            if (std.mem.startsWith(u8, path, prefix)) return .{ .dangerous_dir = prefix };
+            if (startsWithIgnoreCase(path, prefix)) return .{ .dangerous_dir = prefix };
         }
         for (dangerous_abs_files) |f| {
-            if (std.mem.eql(u8, path, f)) return .{ .dangerous_file = f };
+            if (std.ascii.eqlIgnoreCase(path, f)) return .{ .dangerous_file = f };
         }
     }
 
@@ -366,6 +392,109 @@ pub fn check(path: []const u8) Verdict {
     }
 
     return .safe;
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    return haystack.len >= prefix.len and std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn isAscii(bytes: []const u8) bool {
+    for (bytes) |c| if (c >= 0x80) return false;
+    return true;
+}
+
+/// Room for any path the kernel will open (`PATH_MAX`), folded. Folding never
+/// lengthens a path: every code point it rewrites is at least as many bytes
+/// in UTF-8 as the ASCII it becomes.
+const fold_buffer_len = 4096;
+
+/// `path` as a case-insensitive, normalisation-insensitive volume compares it,
+/// in ASCII where it can be: ASCII lowered, each code point below replaced by
+/// the ASCII it folds or normalises to, the invisible code points dropped, and
+/// everything else copied as it is. Null when `out` is too small.
+///
+/// Measured on APFS (macOS 26) rather than assumed: `.zſhrc` opens `.zshrc`,
+/// `\u{212A}` opens `k`, `ß` opens `ss`, the `ﬀ`-`ﬆ` ligatures open their
+/// letters, and U+037E / U+1FEF open `;` / `` ` `` -- full Unicode case
+/// folding plus canonical decomposition, exactly the entries whose result is
+/// pure ASCII. Dotless `ı`, dotted `İ` and fullwidth letters stay distinct
+/// there and are left alone. The dropped code points are the ones HFS+ ignores
+/// in names (TN1150: U+200C-200F, U+202A-202E, U+206A-206F, U+FEFF) and the
+/// rest of Unicode's default-ignorable set: APFS keeps them, but a protected
+/// name with an invisible character in it is a spoof either way, and asking
+/// costs one prompt.
+///
+/// Combining marks are NOT dropped. A decomposed `e` + U+0301 is `é`, and on
+/// these volumes `é` is never the ASCII `e`, so a protected name, which is
+/// all ASCII, cannot be spelled with one.
+fn foldForFilesystem(path: []const u8, out: []u8) ?[]const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) {
+        const c = path[i];
+        if (c < 0x80) {
+            if (len >= out.len) return null;
+            out[len] = std.ascii.toLower(c);
+            len += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            // Not UTF-8: no volume here stores such a name. Copy the byte, so
+            // the folded path still cannot match an ASCII name through it.
+            if (len >= out.len) return null;
+            out[len] = c;
+            len += 1;
+            i += 1;
+            continue;
+        };
+        const end = @min(path.len, i + seq_len);
+        const cp = std.unicode.utf8Decode(path[i..end]) catch {
+            if (len + (end - i) > out.len) return null;
+            @memcpy(out[len..][0 .. end - i], path[i..end]);
+            len += end - i;
+            i = end;
+            continue;
+        };
+        const replacement: ?[]const u8 = if (isFilesystemIgnorable(cp)) "" else asciiFold(cp);
+        const bytes = replacement orelse path[i..end];
+        if (len + bytes.len > out.len) return null;
+        @memcpy(out[len..][0..bytes.len], bytes);
+        len += bytes.len;
+        i = end;
+    }
+    return out[0..len];
+}
+
+/// The ASCII a non-ASCII code point folds or canonically decomposes to, when
+/// that result is pure ASCII (CaseFolding.txt status C/F, UnicodeData.txt
+/// singleton decompositions). Lowercase, to match the ASCII half.
+fn asciiFold(cp: u21) ?[]const u8 {
+    return switch (cp) {
+        0x017F => "s", // LATIN SMALL LETTER LONG S
+        0x212A => "k", // KELVIN SIGN
+        0x00DF, 0x1E9E => "ss", // SHARP S, CAPITAL SHARP S
+        0xFB00 => "ff",
+        0xFB01 => "fi",
+        0xFB02 => "fl",
+        0xFB03 => "ffi",
+        0xFB04 => "ffl",
+        0xFB05, 0xFB06 => "st",
+        0x037E => ";", // GREEK QUESTION MARK
+        0x1FEF => "`", // GREEK VARIA
+        else => null,
+    };
+}
+
+/// Unicode's default-ignorable code points, which HFS+ (in part) drops from
+/// names and every terminal renders as nothing.
+fn isFilesystemIgnorable(cp: u21) bool {
+    return switch (cp) {
+        0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFEFF, 0xFFA0 => true,
+        0x180B...0x180F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F => true,
+        0xFE00...0xFE0F, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF => true,
+        else => false,
+    };
 }
 
 // ── the mode-dependent protected-path exceptions ─────────────────
@@ -1072,6 +1201,55 @@ test "check flags the absolute PATH and system-login roots, and only the absolut
     try testing.expect(check("src/usr/bin/fixture.txt") == .safe);
     // `/etc/...` is not blanket-refused -- only the roots named above.
     try testing.expect(check("/etc/hosts") == .safe);
+}
+
+test "exec-05: a Unicode spelling the volume folds onto a protected name asks" {
+    // APFS and HFS+ compare names with Unicode case folding and
+    // normalisation, so each of these opens the protected ASCII name on a
+    // default macOS volume. An ASCII-only fold called them all safe.
+    for ([_][]const u8{
+        ".z\u{017F}hrc", // .zshrc, LATIN SMALL LETTER LONG S
+        ".ba\u{017F}hrc",
+        "x/.ba\u{017F}hrc",
+        ".\u{017F}sh/known_hosts", // .ssh
+        ".\u{00DF}h/config", // .ssh, SHARP S -> ss
+        "keys/authorized_\u{212A}eys", // KELVIN SIGN -> k
+        ".zshenv\u{200B}", // an invisible character
+        ".gi\u{200C}t/config", // HFS+ ignores ZWNJ
+        "\u{FEFF}.mcp.json",
+        ".con\u{FB01}g/git/config", // .config/git via the fi ligature
+        ".cargo\u{00AD}/config.toml", // soft hyphen
+        "/u\u{017F}r/local/bin/evil",
+    }) |path| {
+        testing.expect(check(path) == .suspicious_pattern) catch |err| {
+            std.debug.print("expected suspicious: {s} -> {}\n", .{ path, check(path) });
+            return err;
+        };
+    }
+}
+
+test "exec-05: a Unicode name that no volume folds onto a protected one stays safe" {
+    // The fold is exact: these are distinct names on APFS (measured), so a
+    // prompt for them would be noise.
+    for ([_][]const u8{
+        "src/caf\u{00E9}.txt",
+        "docs/\u{00FC}ber.md",
+        ".g\u{0131}t-notes.md", // dotless i is not i on APFS, and not a protected name anyway
+        "\u{FF47}it/readme", // fullwidth g
+        "na\u{00EF}ve/stra\u{00DF}e.txt", // ß folds to ss, but "strasse.txt" is not protected
+        "src/.git\u{0301}keep", // a decomposed accent changes the name
+    }) |path| {
+        testing.expect(check(path) == .safe) catch |err| {
+            std.debug.print("expected safe: {s} -> {}\n", .{ path, check(path) });
+            return err;
+        };
+    }
+}
+
+test "exec-05: the absolute system roots are matched case-insensitively" {
+    // The default macOS volume is case-insensitive, so this is /usr/local/bin.
+    try testing.expect(check("/USR/LOCAL/BIN/git") == .dangerous_dir);
+    try testing.expect(check("/Etc/Profile") == .dangerous_file);
 }
 
 test "plugin component path accepts an ordinary relative path" {

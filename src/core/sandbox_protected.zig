@@ -112,12 +112,20 @@ const workdir_shell_startup_files = [_][]const u8{
 
 /// The rest of group two: "`.gitconfig`, the `.vscode` and `.idea`
 /// directories, and `hooks` and `config` inside `.git`".
+///
+/// `.git/commondir` is the same entry as `config` under another name. git
+/// reads a `commondir` file in ANY git directory, not only a linked
+/// worktree's, and then takes `config` (and `hooks`) from the directory it
+/// names: one line of text redirects every later git command to a config the
+/// sandbox never denied, `core.fsmonitor` included. An ordinary repository
+/// has no such file, so denying it costs nothing.
 const workdir_only_entries = [_][]const u8{
     ".gitconfig",
     ".vscode",
     ".idea",
     ".git/hooks",
     ".git/config",
+    ".git/commondir",
 };
 
 /// Group three, the bare-repository guard: "`HEAD`, `objects`, and `refs` at
@@ -278,12 +286,243 @@ fn appendWorkspaceGroups(
         try out.append(arena, try std.fs.path.join(arena, &.{ cwd, rel }));
     }
 
+    // A linked worktree's `.git` is a FILE (`gitdir: <path>`), and rewriting
+    // it points every later git command at a directory the sandbox never
+    // denied. The members above name paths under a `.git` DIRECTORY and so
+    // match nothing here; the file itself and the `commondir` in the git
+    // directory it names are what carry the config.
+    const dot_git = try std.fs.path.join(arena, &.{ cwd, ".git" });
+    if (entryIsNonDirectory(dot_git)) {
+        try out.append(arena, dot_git);
+        if (try linkedGitDir(arena, cwd)) |git_dir| {
+            try out.append(arena, try std.fs.path.join(arena, &.{ git_dir, "commondir" }));
+        }
+    }
+
     // Group three: the bare-repository guard at the top level of the working
     // directory.
     for (workdir_bare_repo_always) |name| {
         try out.append(arena, try std.fs.path.join(arena, &.{ cwd, name }));
     }
     try appendBareRepoConditionals(arena, out, cwd);
+}
+
+/// The directories whose own NAME a sandboxed command may not create or
+/// replace, for a session whose writable roots are `roots`. Which of them it
+/// may not take away either is `collectUnremovable`'s answer.
+///
+/// Every member above is denied by path, and a path is a string the kernel
+/// matches at the moment of the write. Renaming the directory that holds the
+/// members is a write to that directory's name, not to any member, so
+/// `mv .git _g; echo ... >> _g/config; mv _g .git` rebuilt `.git/config` past
+/// every deny on it, and the same with `.claude`. The cure is to deny the
+/// container node itself while leaving what is inside it writable:
+///
+///   * `.git` at each root. A commit, a checkout, a stash, a gc and a
+///     `worktree add` only ever write inside it.
+///   * `.claude` at each root and every directory above it, which is where
+///     group one's members live.
+///   * the git directory a linked worktree's `.git` file names, whose
+///     `commondir` is protected.
+///
+/// Seatbelt turns this into a create-and-data deny on the node alone, which
+/// refuses a rename, symlink or hard link INTO the name, a `mkdir` where none
+/// exists, and a rewrite of a worktree's `.git` file, while leaving every
+/// write inside the directory alone. bwrap cannot deny creation at all; see
+/// `collectPinnedDirs` for what it does instead.
+///
+/// The one cost: where `.claude` or `.git` does not exist yet at a root, a
+/// sandboxed command cannot create it. `git init` at a root already failed,
+/// since `.git/hooks` and `.git/config` are protected; a `.claude` has to be
+/// made outside the sandbox (zcode's own `EnterWorktree` does that).
+pub fn collectContainers(
+    arena: std.mem.Allocator,
+    roots: []const []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (roots) |root| {
+        if (!std.fs.path.isAbsolute(root)) continue;
+        try appendContainers(arena, &out, root);
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (sandbox_mod.sandboxGrantPath(root, &resolve_buf)) |resolved| {
+            if (!std.mem.eql(u8, resolved, root)) {
+                try appendContainers(arena, &out, try arena.dupe(u8, resolved));
+            }
+        }
+    }
+    return dedupe(arena, out.items);
+}
+
+fn appendContainers(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    root: []const u8,
+) !void {
+    try out.append(arena, try std.fs.path.join(arena, &.{ root, ".git" }));
+    var dir: ?[]const u8 = root;
+    while (dir) |d| {
+        try out.append(arena, try std.fs.path.join(arena, &.{ d, ".claude" }));
+        dir = parentDir(d);
+    }
+    if (try linkedGitDir(arena, root)) |git_dir| try out.append(arena, git_dir);
+}
+
+/// The directories a sandboxed command may not rename or remove, though it
+/// may write inside them:
+///
+///   * every root and every directory above one. A root is protected by path
+///     too, so renaming it away and back with new contents walks past every
+///     deny under it exactly as renaming `.git` did. The launch working
+///     directory cannot be renamed anyway (its parent is not writable), but a
+///     root inside another root can -- a worktree under `.claude/worktrees`,
+///     an `--add-dir` inside the workspace -- and so can any directory
+///     between the two. Denying the chain up to `/` is simpler than working
+///     out which links are writable; a deny no root reaches is a no-op.
+///   * `.git` at each root and a linked worktree's git directory, which hold
+///     the config and hooks.
+///   * a `.claude` that holds a protected member NOW. Taking one away takes
+///     its `settings.json` with it, and with it the project's own deny
+///     rules -- a command granting itself permissions, which is what the
+///     list exists to stop. A `.claude` with nothing protected in it may go:
+///     `git stash -u` and `git clean` remove an untracked one, the
+///     create-deny in `collectContainers` stops a planted one coming back,
+///     and on macOS no member can appear in it during the command.
+pub fn collectUnremovable(
+    arena: std.mem.Allocator,
+    roots: []const []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (roots) |root| {
+        if (!std.fs.path.isAbsolute(root)) continue;
+        try appendUnremovable(arena, &out, root);
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (sandbox_mod.sandboxGrantPath(root, &resolve_buf)) |resolved| {
+            if (!std.mem.eql(u8, resolved, root)) {
+                try appendUnremovable(arena, &out, try arena.dupe(u8, resolved));
+            }
+        }
+    }
+    return dedupe(arena, out.items);
+}
+
+fn appendUnremovable(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    root: []const u8,
+) !void {
+    try appendSelfAndAncestors(arena, out, root);
+    try out.append(arena, try std.fs.path.join(arena, &.{ root, ".git" }));
+    if (try linkedGitDir(arena, root)) |git_dir| try out.append(arena, git_dir);
+    var dir: ?[]const u8 = root;
+    while (dir) |d| {
+        const claude = try std.fs.path.join(arena, &.{ d, ".claude" });
+        if (try holdsProtectedMember(arena, claude)) try out.append(arena, claude);
+        dir = parentDir(d);
+    }
+}
+
+/// Does the `.claude` directory at `claude` hold any of group one's members?
+fn holdsProtectedMember(arena: std.mem.Allocator, claude: []const u8) !bool {
+    for (ancestor_claude_members) |member| {
+        if (entryExists(try std.fs.path.join(arena, &.{ claude, member }))) return true;
+    }
+    return false;
+}
+
+fn appendSelfAndAncestors(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    root: []const u8,
+) !void {
+    var dir: ?[]const u8 = root;
+    while (dir) |d| {
+        // `/` itself: nothing renames it, and an entry for it is noise.
+        if (parentDir(d) == null) break;
+        try out.append(arena, d);
+        dir = parentDir(d);
+    }
+}
+
+/// The bwrap half of `collectUnremovable`: the directories to bind onto
+/// themselves, read-write, so that each is a mount point and
+/// `rename(2)`/`rmdir(2)` refuse it with `EBUSY`.
+///
+/// bwrap has no deny primitive, and a read-only bind on `.git` would stop
+/// every commit. A read-write bind of a directory onto itself changes
+/// nothing a command can read or write and makes the directory immovable,
+/// which is the whole requirement. It also moves the read-only members with
+/// it no longer: before, `mv .git _g` carried the `.git/config` mount away
+/// with the directory and left the name `.git` free for a fresh one.
+///
+/// `roots` are the RESOLVED writable roots, as bound. Only a directory that
+/// exists and lies strictly INSIDE a root is returned. A bind of anything
+/// else would make writable a directory the sandbox had left read-only,
+/// which is why the ancestors above the outermost root (that
+/// `collectUnremovable` names on macOS) are left out; and an outermost root
+/// is already a mount point of its own from the bind that grants it. A root
+/// inside another one is not -- the outer root's bind, made after it, covers
+/// it -- so it is returned. Sorted so that a directory comes before
+/// everything under it: bwrap applies binds in order, and a later bind of an
+/// outer directory would cover an inner one.
+pub fn collectPinnedDirs(
+    arena: std.mem.Allocator,
+    roots: []const []const u8,
+) ![]const []const u8 {
+    var candidates: std.ArrayList([]const u8) = .empty;
+    for (roots) |root| {
+        if (!std.fs.path.isAbsolute(root)) continue;
+        try appendUnremovable(arena, &candidates, root);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try dedupe(arena, candidates.items)) |path| {
+        if (!strictlyInsideAnyRoot(path, roots)) continue;
+        const st = std.Io.Dir.cwd().statFile(rt.io, path, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .directory) continue;
+        try out.append(arena, path);
+    }
+    std.mem.sort([]const u8, out.items, {}, shallowerFirst);
+    return out.items;
+}
+
+fn shallowerFirst(_: void, a: []const u8, b: []const u8) bool {
+    const da = std.mem.count(u8, a, "/");
+    const db = std.mem.count(u8, b, "/");
+    if (da != db) return da < db;
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn strictlyInsideAnyRoot(path: []const u8, roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (!std.fs.path.isAbsolute(root)) continue;
+        if (path.len > root.len and std.mem.startsWith(u8, path, root) and
+            (path[root.len] == '/' or std.mem.eql(u8, root, "/"))) return true;
+    }
+    return false;
+}
+
+fn parentDir(path: []const u8) ?[]const u8 {
+    const parent = std.fs.path.dirname(path) orelse return null;
+    if (std.mem.eql(u8, parent, path)) return null;
+    return parent;
+}
+
+/// The git directory a linked worktree's `<root>/.git` file names, as an
+/// absolute path, or null when `.git` is not such a file.
+///
+/// Read with a small cap and no error: the file is one line, and a `.git`
+/// that cannot be read is one whose git directory zcode cannot protect
+/// anyway -- the file itself is still denied by the caller.
+fn linkedGitDir(arena: std.mem.Allocator, root: []const u8) !?[]const u8 {
+    const dot_git = try std.fs.path.join(arena, &.{ root, ".git" });
+    const st = std.Io.Dir.cwd().statFile(rt.io, dot_git, .{ .follow_symlinks = false }) catch return null;
+    if (st.kind != .file) return null;
+    var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const bytes = std.Io.Dir.cwd().readFile(rt.io, dot_git, &buf) catch return null;
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, bytes, prefix)) return null;
+    const target = std.mem.trim(u8, bytes[prefix.len..], " \t\r\n");
+    if (target.len == 0) return null;
+    return try std.fs.path.resolve(arena, &.{ root, target });
 }
 
 /// Group four: "In `~/.claude`, or the directory `CLAUDE_CONFIG_DIR` points
@@ -690,4 +929,148 @@ test "bench-r26 fix-up: every writable root gets its own workspace groups" {
             }
         }
     }
+}
+
+test "the directories holding protected members are containers, at every root" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const list = try collectContainers(arena, &.{ "/work/repo", "/work/repo/.claude/worktrees/wf_1" });
+    for ([_][]const u8{
+        "/work/repo/.git",
+        "/work/repo/.claude",
+        // `.claude` members are protected above the root too.
+        "/work/.claude",
+        "/work/repo/.claude/worktrees/wf_1/.git",
+        "/work/repo/.claude/worktrees/wf_1/.claude",
+    }) |path| {
+        if (!listHas(list, path)) {
+            std.debug.print("missing container: {s}\n", .{path});
+            return error.MissingContainer;
+        }
+    }
+    // A container is the node alone: nothing under `.git` is listed, so a
+    // commit can still write there.
+    for (list) |path| try testing.expect(std.mem.indexOf(u8, path, "/.git/") == null);
+}
+
+test "every root and every directory above it is unremovable" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const list = try collectUnremovable(arena, &.{ "/work/repo", "/work/repo/.claude/worktrees/wf_1" });
+    for ([_][]const u8{
+        "/work/repo",
+        "/work",
+        "/work/repo/.claude/worktrees/wf_1",
+        // The links between an outer root and an inner one: renaming one of
+        // them carries the inner root away with it.
+        "/work/repo/.claude/worktrees",
+        "/work/repo/.claude",
+    }) |path| {
+        if (!listHas(list, path)) {
+            std.debug.print("missing unremovable: {s}\n", .{path});
+            return error.MissingUnremovable;
+        }
+    }
+    try testing.expect(!listHas(list, "/"));
+}
+
+test ".git/commondir is protected: git takes config from wherever it points" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const list = try collect(arena_state.allocator(), "/work/repo");
+    try testing.expect(listHas(list, "/work/repo/.git/commondir"));
+}
+
+test "a linked worktree's .git file and its git directory's commondir are protected" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(rt.io, "main/.git/worktrees/wt");
+    try tmp.dir.createDirPath(rt.io, "wt");
+    const git_dir = try std.fs.path.join(arena, &.{ root, "main/.git/worktrees/wt" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "wt/.git", .data = try std.fmt.allocPrint(arena, "gitdir: {s}\n", .{git_dir}) });
+    const wt = try std.fs.path.join(arena, &.{ root, "wt" });
+
+    const list = try collect(arena, wt);
+    try testing.expect(listHas(list, try std.fs.path.join(arena, &.{ wt, ".git" })));
+    try testing.expect(listHas(list, try std.fs.path.join(arena, &.{ git_dir, "commondir" })));
+
+    // And the git directory itself is a container: renaming it away and
+    // making a new one is the same rebuild as `mv .git _g`.
+    const containers = try collectContainers(arena, &.{wt});
+    try testing.expect(listHas(containers, git_dir));
+
+    // A relative `gitdir:` is taken relative to the worktree.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "wt/.git", .data = "gitdir: ../main/.git/worktrees/wt\n" });
+    const relative = try collect(arena, wt);
+    try testing.expect(listHas(relative, try std.fs.path.join(arena, &.{ git_dir, "commondir" })));
+}
+
+test "bwrap pins only existing directories inside a root, outermost first" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.git/hooks");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude/worktrees/wf_1");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude/hooks");
+    const repo = try std.fs.path.join(arena, &.{ root, "repo" });
+    const wf_1 = try std.fs.path.join(arena, &.{ root, "repo/.claude/worktrees/wf_1" });
+
+    const list = try collectPinnedDirs(arena, &.{ wf_1, repo });
+    // `repo` itself is not here: its own bind already makes it a mount
+    // point. `wf_1` is, because `repo`'s bind covers the one that granted it.
+    const expected = [_][]const u8{
+        try std.fs.path.join(arena, &.{ repo, ".claude" }),
+        try std.fs.path.join(arena, &.{ repo, ".git" }),
+        try std.fs.path.join(arena, &.{ repo, ".claude/worktrees" }),
+        wf_1,
+    };
+    try testing.expectEqual(expected.len, list.len);
+    for (expected, list) |want, got| try testing.expectEqualStrings(want, got);
+
+    // Nothing above the outermost root: a read-write bind there would make a
+    // read-only directory writable.
+    for (list) |path| try testing.expect(std.mem.startsWith(u8, path, repo));
+    // And no container that does not exist (`wf_1/.git`, `wf_1/.claude`):
+    // `--bind-try` would skip it, but a missing entry is also the honest list.
+}
+
+test "a .claude is unremovable only while it holds a protected member" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude = try std.fs.path.join(arena, &.{ root, ".claude" });
+
+    // Only working files in it: `git stash -u` may remove it, and nothing
+    // planted can be renamed back in (that is `collectContainers`' deny).
+    try tmp.dir.createDirPath(rt.io, ".claude/worktrees");
+    try testing.expect(!listHas(try collectUnremovable(arena, &.{root}), claude));
+    try testing.expect(listHas(try collectContainers(arena, &.{root}), claude));
+
+    // A settings file in it: moving the directory away would drop the
+    // project's own deny rules.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}" });
+    try testing.expect(listHas(try collectUnremovable(arena, &.{root}), claude));
+    // `.git` is held either way.
+    try testing.expect(listHas(try collectUnremovable(arena, &.{root}), try std.fs.path.join(arena, &.{ root, ".git" })));
 }

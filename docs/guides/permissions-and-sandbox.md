@@ -139,6 +139,14 @@ see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 | `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, every `mcp__<server>__<tool>` call and every built-in MCP tool (`mcp_invoke`, the resource, prompt, completion, subscription, logging and listing tools, `McpAuth`) |
 | `danger-full-access` | unrestricted | unrestricted |
 
+Workspace containment follows symlinks the way the kernel will, so a link
+inside the workspace that points inside it works and one that points out is
+blocked. `Write`, `Edit`, `MultiEdit` and `NotebookEdit` also hold the write
+itself to the workspace at the moment it happens: the target's directory is
+opened once and checked by handle, so a directory that a running command
+swaps for a symlink while the tool works cannot carry the write outside (the
+tool reports that the path changed and writes nothing).
+
 An unknown profile name is refused outright (`unknown sandbox profile`), not
 treated as permissive. `-y` / `--yolo` skips approval and the file tools'
 workspace containment, but not the OS sandbox around Bash or the Bash
@@ -508,7 +516,9 @@ zcode loads configuration and code from. A command that could edit one of them
 could grant itself permissions, or add a hook or MCP server zcode then runs
 *outside* the sandbox. This is a different list from the permission layer's
 protected paths (`core/path_safety.zig`), which decide what zcode
-auto-approves *before* a tool runs; this one applies to a command that is
+auto-approves *before* a tool runs (matched the way a case-insensitive macOS
+volume compares names, so `.GIT`, or `.zſhrc` with a long s, asks as `.git`
+and `.zshrc` do); this one applies to a command that is
 already running, and has no prompt behind it. Four groups:
 
 - **the working directory and every directory above it** — the `.claude`
@@ -518,8 +528,11 @@ already running, and has no prompt behind it. Four groups:
   `.mcp.json`, and zcode's own workspace config home `.zcode`;
 - **the working directory only** — the shell startup family (`.bashrc`,
   `.bash_profile`, `.bash_login`, `.zshrc`, `.zshenv`, `.zprofile`, `.profile`
-  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks` and `config`
-  inside `.git`;
+  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks`, `config` and
+  `commondir` inside `.git` (git takes its config from whatever directory a
+  `commondir` file names, in any repository). In a linked worktree, where
+  `.git` is a file naming the git directory, that file and the `commondir`
+  in the directory it names;
 - **the files that would turn the working directory into a bare repository** —
   `HEAD`, `objects` and `refs` at the top level, plus a top-level `config` or
   `hooks` when a `HEAD` sits beside them. A top-level `config` that is a plain
@@ -528,8 +541,24 @@ already running, and has no prompt behind it. Four groups:
 - **the config homes** — zcode's own (`~/.zcode` or `$XDG_CONFIG_HOME/zcode`),
   `~/.claude`, `~/.claude.json`, and `$CLAUDE_CONFIG_DIR` when it is set.
 
-Two properties make the list worth having:
+Three properties make the list worth having:
 
+- **The directories that hold it cannot be swapped out.** A deny by path is
+  beaten by renaming the directory above it away and back with new contents
+  (`mv .git _g`, edit `_g/config`, `mv _g .git`), so the sandbox also refuses
+  to create or replace `.git` and `.claude` themselves at each writable root
+  (`.claude` at every directory above it too) by any means -- `mkdir`, a
+  rename, a symlink or a hard link -- and to rename or remove `.git`, the git
+  directory a linked worktree names, a `.claude` that holds one of the
+  protected members, and the writable roots and every directory above them.
+  What is inside `.git` and `.claude` stays writable: `git commit`,
+  `checkout -b`, `stash` (with `-u` too), `gc` and `worktree add` work as
+  before, and a `.claude` holding only working files may still be removed.
+  The one cost is on a root where `.git` or `.claude` does not exist (or no
+  longer does): a sandboxed command cannot create it (`git init` at a root
+  already failed, since `.git/hooks` is protected), so
+  `git worktree add .claude/worktrees/<name>` needs an existing `.claude`;
+  zcode's own `EnterWorktree` creates it outside the sandbox.
 - **An `allowWrite` entry does not stand it down.** The denies are emitted
   after the whole `sandbox.filesystem` policy on both backends, so position
   rather than breadth decides — a protected path is usually *narrower* than the
@@ -547,7 +576,9 @@ mechanism rather than being chosen: Seatbelt denies by path pattern, so a
 protected path that does not exist yet cannot be created either, while bwrap
 expresses a write deny as `--ro-bind-try`, which is a silent no-op for a path
 that is not there. On Linux and WSL2 a sandboxed command can therefore still
-create a protected file that was absent.
+create a protected file that was absent, and the same holds for a `.git` or
+`.claude` that was absent. An existing one is held there by binding it onto
+itself, which makes it a mount point that `rename(2)` and `rmdir(2)` refuse.
 
 ### Repository settings under an admin-required sandbox
 
@@ -712,8 +743,25 @@ Beyond rules, modes and profiles, every tool call also passes:
   and session import follow cross-origin https hops, each one re-checked;
 - **response size**: `WebFetch` and `HttpRequest` return at most 1 MiB whatever
   `max_bytes` asks for, and refuse a declared body over 16 MiB;
-- **resource caps** (`setrlimit`) on memory, CPU seconds, file descriptors and
-  child process count.
+- **resource limits**: core dumps are off for zcode and everything it starts,
+  and a foreground command is bounded by its wall-clock timeout, after which
+  its whole process group is killed (a background command runs until it ends
+  or `TaskStop` stops it). Caps on CPU seconds, memory, process count
+  and open files are **off by default** and switched on per key in
+  `config.toml` (each lockable by managed config):
+
+  | Key | Limit, per process | Why it is not on by default |
+  |---|---|---|
+  | `tool_limit_cpu_seconds` | `RLIMIT_CPU` | CPU time is cumulative, so a Gradle or Bazel daemon started from a Bash call and kept all day reaches any cap a runaway loop would |
+  | `tool_limit_memory_mb` | `RLIMIT_DATA`, in MiB | Linux only. `RLIMIT_AS` would break Go, the JVM and Node, which reserve far more address space than they use, so this counts memory actually made writable. **macOS refuses both**, so on a Mac a configured memory cap stops every command with a message naming the key: set it only on Linux machines |
+  | `tool_limit_processes` | `RLIMIT_NPROC` | it counts every process the user owns, not the command's own tree, so a busy desktop fails a parallel build at any value a fork bomb would notice |
+  | `tool_limit_open_files` | `RLIMIT_NOFILE` | a low value breaks file watchers and package managers |
+
+  They apply to every `Bash` command (foreground and `run_in_background`),
+  `Monitor`, `TaskCreate` and `TaskRun`, inside the OS sandbox when it is on,
+  hard and soft limit together so the command cannot raise them back. A
+  configured cap the system cannot apply stops the command before it runs. A
+  repository's own config cannot set these keys while it is untrusted.
 
 `docs/security/SANDBOXING.md` documents these layers and the known gaps
 (no seccomp-bpf or Landlock filtering on Linux yet).

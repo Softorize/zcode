@@ -3076,7 +3076,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
     if (std.mem.startsWith(u8, command, "/diff ")) {
         const raw_args = std.mem.trim(u8, command["/diff ".len..], " \t");
-        return @as(?[]u8, try runGitCommandWithArgs(allocator, runtime.cwd, &.{ "git", "diff" }, raw_args));
+        return @as(?[]u8, try runGitCommandWithArgs(allocator, runtime.cwd, &.{ "git", "-c", "core.fsmonitor=false", "diff" }, raw_args));
     }
 
     // sessions-storage-09: /fork COPIES the current conversation into a NEW,
@@ -3129,7 +3129,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         else
             "";
         // Quick check: anything to commit?
-        const status = try runGitCommand(allocator, runtime.cwd, &.{ "git", "status", "--short" });
+        const status = try runGitCommand(allocator, runtime.cwd, &.{ "git", "-c", "core.fsmonitor=false", "status", "--short" });
         defer allocator.free(status);
         if (std.mem.trim(u8, status, " \t\r\n").len == 0) {
             return @as(?[]u8, try allocator.dupe(u8, "nothing to commit (working tree clean)"));
@@ -4216,9 +4216,9 @@ fn exportSession(allocator: std.mem.Allocator, runtime: *AgentRuntime, filename:
 /// gained and lost, from `git diff --numstat`. When git cannot answer (not
 /// a repository, no git), the `git diff --stat` path says why.
 fn diffSummaryAnswer(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const fallback = [_][]const u8{ "git", "diff", "--stat", "--summary" };
+    const fallback = [_][]const u8{ "git", "-c", "core.fsmonitor=false", "diff", "--stat", "--summary" };
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "diff", "--numstat" },
+        .argv = &.{ "git", "-c", "core.fsmonitor=false", "diff", "--numstat" },
         .cwd = .{ .path = cwd },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(64 * 1024),

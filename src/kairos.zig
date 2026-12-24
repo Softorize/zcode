@@ -328,7 +328,7 @@ fn buildSelfCheckPrompt(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
 /// when nothing in the repo changed. Uses `git -C <cwd>` so no child cwd needed.
 fn gitDirty(allocator: std.mem.Allocator, cwd: []const u8) bool {
     const r = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "-C", cwd, "status", "--porcelain" },
+        .argv = &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "status", "--porcelain" },
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(4 * 1024),
     }) catch return false;

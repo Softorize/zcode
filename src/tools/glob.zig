@@ -1325,3 +1325,17 @@ fn sortByMtimeAndClip(allocator: std.mem.Allocator, cwd: []const u8, raw_output:
     }
     return out.toOwnedSlice();
 }
+
+test "glob: a pattern or path spelled like a ripgrep flag is never obeyed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "touch RAN\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    if (glob(testing.allocator, cwd, "--pre=/bin/sh", ".", 10)) |out| testing.allocator.free(out) else |_| {}
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+    try tmp.dir.createDirPath(rt.io, "--pre=sh");
+    if (glob(testing.allocator, cwd, "*.txt", "--pre=sh", 10)) |out| testing.allocator.free(out) else |_| {}
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+}

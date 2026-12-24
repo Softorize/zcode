@@ -4471,3 +4471,15 @@ test "PromptDelta logs only what changed since the previous round" {
     try testing.expectEqual(@as(usize, 0), r3.offset);
     try testing.expectEqual(@as(usize, 0), d.prev.len);
 }
+
+test "redacting a long run of token characters takes linear time" {
+    const n = 2 * 1024 * 1024;
+    const buf = try testing.allocator.alloc(u8, n);
+    defer testing.allocator.free(buf);
+    @memset(buf, 'a');
+    const clock_mod = @import("clock.zig");
+    const started = clock_mod.nowMillis();
+    const out = try redactSecrets(testing.allocator, buf);
+    defer testing.allocator.free(out);
+    try testing.expect(clock_mod.nowMillis() - started < 20_000);
+}
