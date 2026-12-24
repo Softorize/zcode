@@ -139,10 +139,10 @@ pub fn loginViaBrowser(allocator: std.mem.Allocator, url_template: []const u8) !
 
     try openBrowserUrl(allocator, auth_url);
 
-    const stream = try acceptWithTimeout(&server, default_timeout_seconds * 1000);
+    const accepted = try oauth_loopback.acceptHttpRequest(allocator, &server, default_timeout_seconds * 1000);
+    const stream = accepted.stream;
     defer stream.close(rt.io);
-
-    const request = try readHttpRequest(allocator, stream);
+    const request = accepted.request;
     defer allocator.free(request);
 
     const query = requestQuery(request) orelse return error.McpOAuthMissingQuery;
@@ -208,10 +208,10 @@ pub fn loginForMcpServer(allocator: std.mem.Allocator, transport_url: []const u8
 
     try openBrowserUrl(allocator, auth_url);
 
-    const stream = try acceptWithTimeout(&server, default_timeout_seconds * 1000);
+    const accepted = try oauth_loopback.acceptHttpRequest(allocator, &server, default_timeout_seconds * 1000);
+    const stream = accepted.stream;
     defer stream.close(rt.io);
-
-    const request = try readHttpRequest(allocator, stream);
+    const request = accepted.request;
     defer allocator.free(request);
 
     const query = requestQuery(request) orelse return error.McpOAuthMissingQuery;
