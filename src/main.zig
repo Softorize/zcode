@@ -2362,6 +2362,15 @@ pub fn main(init: std.process.Init) !void {
     @import("core/sandbox_settings.zig").install(cwd);
 
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
+        // `doctor enterprise --json` is the fleet's compliance gate, and a
+        // gate that prints prose (or nothing) when the config it is meant to
+        // judge cannot even load gives the collector nothing to parse. Emit
+        // the same JSON envelope with one failing check, and exit 1 like any
+        // other failed check.
+        if (opts.command == .doctor_enterprise and opts.json) {
+            enterprise_doctor.writeLoadFailureJson(std_io.stdoutWriter(), @errorName(err)) catch {};
+            std.process.exit(1);
+        }
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
         // targeted line naming the offending file and the 1 MiB limit.
