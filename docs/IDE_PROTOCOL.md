@@ -53,7 +53,7 @@ server stops only at end of input, when it cannot read or write, or after
   default** when neither `api_profile` nor `ZCODE_API_PROFILE` is set, and it is
   also what an unparseable value falls back to -- unset is never more permissive
   than malformed, so `run` and `diff.apply` always require an explicit opt-in.
-- `editor`: default for the VS Code extension; enables prompt execution, review, patch apply, and session handoff/import but blocks raw session export.
+- `editor`: default for the VS Code extension in a trusted workspace; enables prompt execution, review, patch apply, and session handoff/import but blocks raw session export.
 - `full`: all protocol methods. Must be selected explicitly.
 
 Integrations should choose the narrowest profile they need and avoid logging raw request or response bodies unless a user explicitly enables debug logging.
@@ -147,6 +147,25 @@ zcode api serve
 - local desktop wrappers
 - CI or daemon-side orchestration
 - inline review tools that need `review` output without screen scraping
+
+## VS Code extension
+
+The first-party extension (`extensions/vscode`) spawns `zcode api serve` and
+speaks this protocol.
+
+- `zcode.binaryPath` and `zcode.apiProfile` are machine-scoped: they are read
+  from user settings only, so a workspace's `.vscode/settings.json` cannot
+  choose the program that is run or raise the profile.
+- When API auth is on, run **zcode: Set API Token**. The token is kept in VS
+  Code's secret storage, not in settings, and sent as `auth.bearer` on every
+  request (never written to the protocol log, raw mode included). With no
+  saved token the extension sends the `ZCODE_API_BEARER_TOKEN` it was started
+  with, if any. **zcode: Clear API Token** removes it.
+- In Restricted Mode (an untrusted workspace) the extension starts `api serve`
+  with the `read-only` profile: **zcode: Status** works, and the commands that
+  run prompts, reviews, apply patches or share, hand off or import sessions
+  ask you to trust the workspace first. The manifest declares this as
+  `untrustedWorkspaces: limited`. Virtual workspaces are not supported.
 
 ## Share daemon (`session.handoff`)
 
