@@ -459,7 +459,7 @@ pub fn writeSchema(writer: anytype) !void {
     try writer.writeAll("{\n");
     try writer.writeAll("  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n");
     try writer.writeAll("  \"title\": \"zcode config.toml\",\n");
-    try writer.writeAll("  \"description\": \"Keys accepted by zcode config.toml and `config set`. Types follow the parser family for each key.\",\n");
+    try writer.writeAll("  \"description\": \"Keys accepted by zcode config.toml and the in-session `/config set`. Types follow the parser family for each key.\",\n");
     try writer.writeAll("  \"type\": \"object\",\n");
     try writer.writeAll("  \"additionalProperties\": false,\n");
     try writer.writeAll("  \"properties\": {\n");
