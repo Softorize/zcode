@@ -57,6 +57,20 @@ and a tool call also within the idle window described under
 [Time limits on a tool call](#time-limits-on-a-tool-call). One reassembled
 message is capped at 16 MiB.
 
+## Chrome bridge
+
+With `browser_bridge_enabled` (or `--chrome`), zcode listens on
+`127.0.0.1:<browser_bridge_port>` for one browser extension speaking MCP over
+WebSocket. A connection is accepted only when its upgrade request comes from a
+`chrome-extension://` Origin and carries the per-run token as
+`ws://127.0.0.1:<port>/?token=<token>`. While the bridge runs, the port and
+token are in `~/.zcode/chrome-bridge.json` (mode 0600, removed on exit), for a
+native-messaging host or other local companion to hand to the extension. Set
+`ZCODE_CHROME_EXTENSION_ID` to accept only that one extension's Origin. A new
+connection replaces the current one only after it has authenticated and
+finished the MCP handshake; anything else is answered `403` and closed, and a
+connection that sends nothing is dropped after 5 seconds.
+
 ## Inspecting a server
 
 ```bash
