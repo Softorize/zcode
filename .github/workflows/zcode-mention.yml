@@ -1,32 +1,82 @@
 name: zcode-mention
 
+# Two jobs, so the model never holds a token that can write (see
+# scripts/github/bot_common.sh):
+#   respond  runs the model: read-only tools, contents: read, checkout without
+#            persisted credentials, only the provider key in its environment;
+#   post     posts the reply it produced: issues/pull-requests write, no model.
+# Only the repository's owners, members and collaborators can summon it.
+
 on:
   issue_comment:
     types: [created, edited]
   pull_request_review_comment:
     types: [created, edited]
 
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   respond:
-    if: github.actor != 'github-actions[bot]'
-    runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      ZCODE_PROVIDER: openai
+    if: >-
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      github.event.comment.user.type != 'Bot' &&
+      (contains(github.event.comment.body, '@zcode') || contains(github.event.comment.body, '/zcode'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      replied: ${{ steps.run.outputs.replied }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
-      - name: Respond to zcode mention
+      - name: Ask zcode (read-only tools, no GitHub token)
+        id: run
         shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ZCODE_PROVIDER: openai
+          ZCODE_MODEL: ${{ vars.ZCODE_BOT_MODEL || 'gpt-4.1' }}
         run: |
-          bash scripts/github/respond_to_mention.sh
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "OPENAI_API_KEY is not configured; skipping."
+            echo "replied=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash scripts/github/respond_to_mention.sh run reply
+          if [ -s reply/reply.md ]; then echo "replied=1"; else echo "replied=0"; fi >> "$GITHUB_OUTPUT"
+      - if: steps.run.outputs.replied == '1'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zcode-mention-reply
+          path: reply/
+          retention-days: 1
+
+  post:
+    needs: respond
+    if: needs.respond.outputs.replied == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zcode-mention-reply
+          path: reply
+      - name: Post the reply
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/github/respond_to_mention.sh post reply

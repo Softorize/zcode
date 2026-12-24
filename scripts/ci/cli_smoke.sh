@@ -668,6 +668,99 @@ cat >> "$gate_macos_only/.github/workflows/ci.yml" <<'YML'
 YML
 check "ci gate meta-check leaves a macOS-only test job alone" gate_passes "$gate_macos_only"
 
+# (7) A job that runs a model must not be able to reach a write token: the
+# bot workflows persisted the checkout token into .git/config, which the
+# model's Read tool could quote into a public comment.
+gate_model_ok="$(make_gate_fixture model-job-ok)"
+cat > "$gate_model_ok/.github/workflows/bot.yml" <<'YML'
+name: bot
+permissions: {}
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/github/triage_issue.sh run out
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  post:
+    needs: ask
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - run: bash scripts/github/triage_issue.sh post out
+        env:
+          GH_TOKEN: ${{ github.token }}
+YML
+check "ci gate meta-check passes a model job split from its post job" gate_passes "$gate_model_ok"
+gate_model_write="$(make_gate_fixture model-job-write)"
+sed 's/      contents: read/      issues: write/' "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_write/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job with a write token" gate_fails "$gate_model_write"
+gate_model_persist="$(make_gate_fixture model-job-persist)"
+grep -v 'persist-credentials: false' "$gate_model_ok/.github/workflows/bot.yml" | sed '/^        with:$/d' > "$gate_model_persist/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job whose checkout persists the token" gate_fails "$gate_model_persist"
+gate_model_token="$(make_gate_fixture model-job-token)"
+awk '{print} /OPENAI_API_KEY: \$\{\{ secrets.OPENAI_API_KEY \}\}/ {print "          GH_TOKEN: ${{ github.token }}"}' \
+  "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_token/.github/workflows/bot.yml"
+check "ci gate meta-check catches a GitHub token in a model job" gate_fails "$gate_model_token"
+gate_model_inherit="$(make_gate_fixture model-job-inherit)"
+sed -e 's/^permissions: {}$/permissions:\n  contents: read\n  issues: write/' -e '/^    permissions:$/,/^      contents: read$/d' \
+  "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_inherit/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job inheriting workflow write permissions" gate_fails "$gate_model_inherit"
+
+# (8) No package manager in a job that can sign or write.
+gate_npm="$(make_gate_fixture npm-with-id-token)"
+cat > "$gate_npm/.github/workflows/rel.yml" <<'YML'
+name: rel
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm ci && npx @vscode/vsce package
+YML
+check "ci gate meta-check catches npm in a job holding id-token/contents write" gate_fails "$gate_npm"
+gate_npm_ok="$(make_gate_fixture npm-read-only)"
+sed 's/^  contents: write$/  contents: read/; /^  id-token: write$/d' "$gate_npm/.github/workflows/rel.yml" > "$gate_npm_ok/.github/workflows/rel.yml"
+check "ci gate meta-check allows npm in a read-only job" gate_passes "$gate_npm_ok"
+
+# The bot scripts' model half: only the provider key reaches the model
+# process, a non-maintainer cannot summon it, and a model error is never
+# written out as a reply.
+bot_root="$tmp/bot"
+mkdir -p "$bot_root/bin" "$bot_root/home"
+printf '#!/bin/sh\nenv > %s/env.txt\necho "reply from stub"\n' "$bot_root" > "$bot_root/bin/envdump"
+printf '#!/bin/sh\necho "Model error: AuthenticationFailed (provider=openai)"\n' > "$bot_root/bin/modelerror"
+chmod +x "$bot_root/bin/envdump" "$bot_root/bin/modelerror"
+python3 -I - "$bot_root" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+def ev(name, assoc):
+    json.dump({"comment": {"body": "@zcode hello", "user": {"login": "u"}, "id": 1, "author_association": assoc},
+               "issue": {"number": 3, "title": "t", "body": "b"}}, open(os.path.join(root, name), "w"))
+ev("collab.json", "COLLABORATOR")
+ev("stranger.json", "NONE")
+PY
+bot_run() { # bot_run <event> <bin> <outdir>
+  env HOME="$bot_root/home" GITHUB_EVENT_PATH="$bot_root/$1" GITHUB_EVENT_NAME=issue_comment GITHUB_REPOSITORY=o/r \
+    ZCODE_BIN="$bot_root/bin/$2" OPENAI_API_KEY=sk-smoke ZCODE_PROVIDER=openai \
+    GH_TOKEN=ghs_smoke GITHUB_TOKEN=ghs_smoke ACTIONS_RUNTIME_TOKEN=smoke ACTIONS_ID_TOKEN_REQUEST_TOKEN=smoke \
+    bash scripts/github/respond_to_mention.sh run "$bot_root/$3" >/dev/null 2>&1
+}
+check "bot model process gets the provider key and no GitHub or Actions token" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; bot_run collab.json envdump out1 && grep -q '^OPENAI_API_KEY=' '$bot_root/env.txt' && ! grep -qE '^(GH_TOKEN|GITHUB_TOKEN|ACTIONS_[A-Z_]*TOKEN)=' '$bot_root/env.txt' && [ -s '$bot_root/out1/reply.md' ]"
+check "bot ignores a mention from a non-maintainer" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; bot_run stranger.json envdump out2 && [ ! -e '$bot_root/out2/reply.md' ]"
+check "bot never writes a model error out as a reply" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; ! bot_run collab.json modelerror out3 && [ ! -e '$bot_root/out3/reply.md' ]"
+
 # --- 3d. workflow pin gate ------------------------------------------
 # check_workflow_pins.sh used to reject only `@vN`, `@main` and `@master`, and
 # never looked a SHA up, so release.yml pinned softprops/action-gh-release to
