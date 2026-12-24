@@ -157,8 +157,30 @@ pub fn formatSecondsShort(buf: []u8, ms: u64) []const u8 {
 ///
 /// Caller buffer should be at least 32 bytes (worst case
 /// "Wed Feb 29 23:59" = 16 chars + null).
+///
+/// OPS-22: clock times and the "today / this week" cut are LOCAL time (the
+/// zone's offset at each instant, DST included), like the system-prompt date
+/// in `session_date.zig`. They used to be UTC with no zone label, so on a
+/// PST machine a session updated at 13:09 listed as `updated=21:09`.
 pub fn formatBriefTimestamp(buf: []u8, event_ts: i64, now_ts: i64) []const u8 {
     if (event_ts <= 0) return "";
+    const session_date = @import("session_date.zig");
+    return formatBriefTimestampInZone(
+        buf,
+        event_ts,
+        now_ts,
+        session_date.utcOffsetSeconds(event_ts),
+        session_date.utcOffsetSeconds(now_ts),
+    );
+}
+
+/// `formatBriefTimestamp` with the zone offsets (seconds east of UTC) given
+/// explicitly: 0, 0 renders UTC. Pure, for tests and callers that already
+/// know the zone.
+pub fn formatBriefTimestampInZone(buf: []u8, event_ts_utc: i64, now_ts_utc: i64, event_offset: i64, now_offset: i64) []const u8 {
+    if (event_ts_utc <= 0) return "";
+    const event_ts = event_ts_utc +| event_offset;
+    const now_ts = now_ts_utc +| now_offset;
 
     const day_secs: i64 = 24 * 60 * 60;
     // Compute the day index each timestamp falls into (days since epoch).
@@ -888,7 +910,7 @@ test "formatBriefTimestamp same-day renders HH:MM only" {
     // 2024-03-15 00:00 UTC = 1710460800
     const t_1330: i64 = 1710460800 + 13 * 3600 + 30 * 60; // 1710509400
     const t_1745: i64 = 1710460800 + 17 * 3600 + 45 * 60; // 1710524700
-    try testing.expectEqualStrings("13:30", formatBriefTimestamp(&buf, t_1330, t_1745));
+    try testing.expectEqualStrings("13:30", formatBriefTimestampInZone(&buf, t_1330, t_1745, 0, 0));
 }
 
 test "formatBriefTimestamp within-week adds weekday short name" {
@@ -898,7 +920,7 @@ test "formatBriefTimestamp within-week adds weekday short name" {
     // now:   2024-03-15 22:20 UTC         -> 1710541200 (4 days later)
     const event: i64 = 1710234900;
     const now: i64 = 1710541200;
-    const out = formatBriefTimestamp(&buf, event, now);
+    const out = formatBriefTimestampInZone(&buf, event, now, 0, 0);
     try testing.expect(std.mem.indexOf(u8, out, "Tue") != null);
     try testing.expect(std.mem.indexOf(u8, out, "09:15") != null);
 }
@@ -909,11 +931,49 @@ test "formatBriefTimestamp older renders full day-and-month label" {
     // now:   2024-03-15 23:00 UTC -- ~24 days ago
     const event: i64 = 1708416300; // Tue 2024-02-20 08:05 UTC
     const now: i64 = 1710541200;
-    const out = formatBriefTimestamp(&buf, event, now);
+    const out = formatBriefTimestampInZone(&buf, event, now, 0, 0);
     try testing.expect(std.mem.indexOf(u8, out, "Tue") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Feb") != null);
     try testing.expect(std.mem.indexOf(u8, out, "20") != null);
     try testing.expect(std.mem.indexOf(u8, out, "08:05") != null);
+}
+
+extern "c" fn tzset() void;
+
+test "OPS-22: brief timestamps are local wall-clock time" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const env = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+    const prev_tz = env.getOwned(testing.allocator, "TZ") catch null;
+    defer {
+        if (prev_tz) |v| {
+            const z = testing.allocator.dupeSentinel(u8, v, 0) catch null;
+            if (z) |zz| {
+                _ = test_helpers.HomeOverride.setenv("TZ", zz, 1);
+                testing.allocator.free(zz);
+            }
+            testing.allocator.free(v);
+        } else {
+            _ = test_helpers.HomeOverride.unsetenv("TZ");
+        }
+        tzset();
+    }
+    _ = test_helpers.HomeOverride.setenv("TZ", "America/Los_Angeles", 1);
+    tzset();
+
+    var buf: [32]u8 = undefined;
+    // 2024-03-15 21:09 UTC is 14:09 PDT (UTC-7; DST began 2024-03-10).
+    const event: i64 = 1710460800 + 21 * 3600 + 9 * 60;
+    try testing.expectEqualStrings("14:09", formatBriefTimestamp(&buf, event, event + 1));
+    // 2024-01-15 21:09 UTC is 13:09 PST (UTC-8): the offset is the one in
+    // force at that instant.
+    const winter: i64 = 1705276800 + 21 * 3600 + 9 * 60;
+    try testing.expectEqualStrings("13:09", formatBriefTimestamp(&buf, winter, winter + 1));
+    // 2024-03-16 03:00 UTC is still Friday 20:00 in Los Angeles, so an
+    // event that evening is "today", not "yesterday", seen from 23:00 local.
+    const fri_evening: i64 = 1710558000; // 2024-03-16 03:00 UTC
+    const fri_late: i64 = fri_evening + 3 * 3600;
+    try testing.expectEqualStrings("20:00", formatBriefTimestamp(&buf, fri_evening, fri_late));
 }
 
 test "formatBriefTimestamp handles zero and negative timestamps gracefully" {

@@ -91,8 +91,8 @@ pub const HomeOverride = struct {
     prev_xdg: ?[]u8,
     allocator: std.mem.Allocator,
 
-    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    pub extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
     pub fn install(allocator: std.mem.Allocator, home: []const u8) !HomeOverride {
         const env = @import("env.zig");

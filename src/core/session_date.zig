@@ -23,6 +23,17 @@ const c_tm = extern struct {
 
 extern "c" fn localtime_r(timep: *const std.c.time_t, result: *c_tm) ?*c_tm;
 
+/// The local zone's offset from UTC, in seconds east, at Unix time `ts`
+/// (so DST is whatever applied at that instant). 0 when it cannot be had
+/// (Windows, or `localtime_r` failing), i.e. the caller falls back to UTC.
+pub fn utcOffsetSeconds(ts: i64) i64 {
+    if (builtin.os.tag == .windows) return 0;
+    const t: std.c.time_t = std.math.cast(std.c.time_t, ts) orelse return 0;
+    var tm_time: c_tm = undefined;
+    if (localtime_r(&t, &tm_time) == null) return 0;
+    return @intCast(tm_time.tm_gmtoff);
+}
+
 /// Cached YYYY-MM-DD for the current session. Captured on first call so
 /// that repeated system-prompt builds during the same session emit a
 /// stable date string -- otherwise we'd bust the upstream prompt cache
