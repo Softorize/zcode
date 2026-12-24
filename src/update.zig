@@ -835,17 +835,22 @@ fn parseReleaseInfoFromManifestJson(allocator: std.mem.Allocator, manifest_json:
 
         const url = getObjectString(asset.object, "url") orelse continue;
         const sha256 = getObjectString(asset.object, "sha256");
+        const asset_url = try allocator.dupe(u8, url);
+        errdefer allocator.free(asset_url);
+        const checksum = if (sha256) |value| try allocator.dupe(u8, value) else null;
         return .{
             .version = version,
-            .asset_url = try allocator.dupe(u8, url),
-            .checksum = if (sha256) |value| try allocator.dupe(u8, value) else null,
+            .asset_url = asset_url,
+            .checksum = checksum,
             .checksum_manifest_url = checksums_url,
             .source = .manifest,
         };
     }
 
-    allocator.free(version);
-    if (checksums_url) |value| allocator.free(value);
+    // `version` and `checksums_url` are released by the errdefers above.
+    // They used to be freed here as well, so a manifest with no asset for
+    // this platform double-freed and crashed `zcode update` instead of
+    // reporting it.
     return error.AssetNotFound;
 }
 
@@ -870,18 +875,19 @@ fn parseReleaseInfoFromGithubApiJson(allocator: std.mem.Allocator, release_json:
         const name = getObjectString(asset.object, "name") orelse continue;
         const url = getObjectString(asset.object, "browser_download_url") orelse continue;
 
-        if (std.mem.eql(u8, name, asset_name)) {
+        // First match wins; a second asset of the same name would otherwise
+        // overwrite (and leak) the first URL.
+        if (asset_url == null and std.mem.eql(u8, name, asset_name)) {
             asset_url = try allocator.dupe(u8, url);
         } else if (checksum_manifest_url == null and looksLikeChecksumManifest(name)) {
             checksum_manifest_url = try allocator.dupe(u8, url);
         }
     }
 
-    const chosen_url = asset_url orelse {
-        allocator.free(version);
-        if (checksum_manifest_url) |value| allocator.free(value);
-        return error.AssetNotFound;
-    };
+    // No explicit frees: the errdefers above own `version` and
+    // `checksum_manifest_url` on this path (freeing them here too was a
+    // double free when the release lacked this platform's asset).
+    const chosen_url = asset_url orelse return error.AssetNotFound;
 
     return .{
         .version = version,
@@ -1147,6 +1153,56 @@ test "parse github api release info finds checksum manifest fallback" {
     try testing.expect(parsed.checksum == null);
     try testing.expectEqualStrings("https://example.test/SHA256SUMS", parsed.checksum_manifest_url.?);
     try testing.expect(parsed.source == .github_api);
+}
+
+test "a manifest without this platform's asset reports it instead of double-freeing" {
+    // Regression (OPS-17): version/checksums_url were freed explicitly AND by
+    // their errdefers, so testing.allocator panicked with a double free.
+    const raw =
+        \\{
+        \\  "version": "1.2.3",
+        \\  "checksums_url": "https://example.test/SHA256SUMS",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "url": "https://example.test/zcode-linux-x86_64", "sha256": "aa" }
+        \\  ]
+        \\}
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromManifestJson(testing.allocator, raw, "zcode-macos-aarch64"));
+    // Without checksums_url too (the other errdefer arm).
+    const bare =
+        \\{ "version": "1.2.3", "assets": [] }
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromManifestJson(testing.allocator, bare, "zcode-macos-aarch64"));
+}
+
+test "a GitHub release without this platform's asset reports it instead of double-freeing" {
+    // Regression (OPS-17), GitHub API path: version and the checksum
+    // manifest URL were freed twice.
+    const raw =
+        \\{
+        \\  "tag_name": "v2.0.0",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/zcode-linux-x86_64" },
+        \\    { "name": "SHA256SUMS", "browser_download_url": "https://example.test/SHA256SUMS" }
+        \\  ]
+        \\}
+    ;
+    try testing.expectError(error.AssetNotFound, parseReleaseInfoFromGithubApiJson(testing.allocator, raw, "zcode-macos-aarch64"));
+}
+
+test "a GitHub release listing the asset twice keeps the first URL without leaking" {
+    const raw =
+        \\{
+        \\  "tag_name": "v2.0.0",
+        \\  "assets": [
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/first" },
+        \\    { "name": "zcode-linux-x86_64", "browser_download_url": "https://example.test/second" }
+        \\  ]
+        \\}
+    ;
+    var parsed = try parseReleaseInfoFromGithubApiJson(testing.allocator, raw, "zcode-linux-x86_64");
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("https://example.test/first", parsed.asset_url);
 }
 
 test "signature verification is required on a default install" {
