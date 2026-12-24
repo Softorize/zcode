@@ -678,10 +678,36 @@ Beyond rules, modes and profiles, every tool call also passes:
 - the **destructive-shell guard**, which pattern-blocks `rm -rf /`, fork bombs,
   `mkfs` and pipe-to-shell installers before a child spawns;
 - the **SSRF guard**, which refuses RFC1918, link-local, loopback (where not
-  allowed) and cloud metadata endpoints;
+  allowed) and cloud metadata endpoints. An IP address is recognised in every
+  spelling curl connects to -- decimal, octal, hex and short IPv4 forms, an
+  IPv6 literal with a zone id, and the IPv6 forms that carry an IPv4 address
+  (NAT64, IPv4-compatible, 6to4) -- and the metadata services' names
+  (`metadata.google.internal`, `instance-data`, ...) are refused by name. For
+  a URL the model chose (`WebFetch`, `HttpRequest`) the host name is also
+  resolved, every address it resolves to must pass, and curl is pinned to
+  exactly those addresses (`--resolve`), so a second lookup cannot answer
+  differently. Behind `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` the proxy
+  resolves the name and zcode never sees the address: only the literal and
+  metadata-name checks apply there, and destination policy is the proxy's
+  job;
 - the **egress chokepoint**, which combines scheme checks, the SSRF guard, the
   managed `egress_allowlist` / `egress_denylist`, and the
-  `egress_allow_private_network_plaintext` opt-in;
+  `egress_allow_private_network_plaintext` opt-in. List entries match host
+  names case-insensitively with a trailing dot ignored, and an IP-address
+  entry matches every spelling of that address. The lists also decide the
+  `git fetch` of `origin` that `--worktree` makes, and the `/doctor` probe;
+- **redirects**: curl follows none. zcode checks every hop with the same
+  chokepoint, at most five hops, https only for a hop to another origin, and
+  never carries credentials, custom headers, the client certificate or a
+  request body to a different origin. Provider, hook, control-plane, JWKS,
+  telemetry and MCP requests follow a redirect only within the same origin and
+  fail with `RedirectRefused` otherwise; `WebFetch` follows one that stays on
+  the same site (a `www.` added or removed) and reports any other as
+  `REDIRECT DETECTED` without contacting the new host; `HttpRequest` reports a
+  redirect to another origin instead of following it; the updater, marketplace
+  and session import follow cross-origin https hops, each one re-checked;
+- **response size**: `WebFetch` and `HttpRequest` return at most 1 MiB whatever
+  `max_bytes` asks for, and refuse a declared body over 16 MiB;
 - **resource caps** (`setrlimit`) on memory, CPU seconds, file descriptors and
   child process count.
 

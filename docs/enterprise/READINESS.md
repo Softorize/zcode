@@ -19,7 +19,12 @@ or daemon-like surfaces beyond the local user boundary.
 - Set `update_require_signature = true` and use `update_pinned_version`
   during staged rollouts.
 - Set `egress_allowlist` to approved provider, update, marketplace, MCP,
-  and control-plane hosts.
+  and control-plane hosts. Every redirect hop is checked against it as
+  well, and a GitHub release download redirects to GitHub's asset storage,
+  so for `zcode update` list `*.githubusercontent.com` (or
+  `release-assets.githubusercontent.com` and
+  `objects.githubusercontent.com`) next to `github.com` and
+  `api.github.com`; the updater names the host when the list stops it.
 - Keep `cloud_telemetry_opt_in = false` unless remote audit shipping is
   explicitly deployed. If enabled, use an HTTPS `control_plane_url` or a
   loopback HTTP collector only.

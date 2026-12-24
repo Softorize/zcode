@@ -149,7 +149,9 @@ Exit 2 is "invalid configuration, flags, or arguments". Common causes:
 A URL refused by the egress chokepoint reports `UrlPolicyDenied` /
 `NonHttpsUpdateUrl`: plaintext HTTP to a non-loopback host, an SSRF-blocked
 target (RFC1918, link-local, cloud metadata), or a host outside the managed
-`egress_allowlist`.
+`egress_allowlist`. `RedirectRefused` means the endpoint answered with a
+redirect to another origin (or one the egress check refused); the warning above
+it names the target. Point the URL at that final address if you trust it.
 
 Run **`zcode doctor`** to find out which. Its `provider_base_url` check names
 the URL a run would actually use, where it came from, and what the host
