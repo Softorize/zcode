@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -47,8 +47,14 @@ jobs:
       - name: Check dependency-pin allowlist
         run: bash scripts/ci/check_dependency_pin.sh build.zig.zon scripts/ci/allowed_dependencies.txt
 
+      # Offline rules (full SHA + exact `# vX.Y.Z` comment) plus the online
+      # lookup that each SHA exists upstream and is the commit its tag names.
+      # An unreachable API only warns, so this cannot go red on a slow
+      # api.github.com, but a pin to a commit that does not exist fails.
       - name: Check workflow action pins
-        run: bash scripts/ci/check_workflow_pins.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/check_workflow_pins.sh --online
 
       - name: Check CI gate wiring
         run: bash scripts/ci/check_ci_gates.sh
@@ -67,7 +73,7 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -78,12 +84,12 @@ jobs:
           version: 0.17.1
 
       - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
       - name: Cache Zig artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             .zig-cache
@@ -154,10 +160,12 @@ jobs:
           ZCODE_LIVE_COMPAT_REQUIRED: "1"
         run: bash scripts/ci/live_openai_compatible_smoke.sh
 
+      # --ignore-scripts: no dependency's install script runs (the release
+      # builds the VSIX the same way, in an unprivileged job).
       - name: Build VS Code extension
         run: |
           cd extensions/vscode
-          npm ci
+          npm ci --ignore-scripts
           npm run compile
           npm run package
           bash ../../scripts/release/audit_release_artifacts.sh ./*.vsix
@@ -174,7 +182,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -205,6 +213,19 @@ jobs:
           fi
           echo "OK: release binary is byte-for-byte reproducible."
 
+      # The release audit, on the real release-shaped binary. It used to run
+      # only on the VSIX, so its binary checks had never seen a real zcode
+      # binary -- and would have failed every release (unstripped DWARF, and
+      # a secret scan that matched the help text).
+      - name: Audit the release-shaped binary
+        run: bash scripts/release/audit_release_artifacts.sh out-A/zcode-linux-x86_64
+
+      # The shipped Linux binary is a static musl build; run it.
+      - name: Run the release-shaped binary
+        run: |
+          out-A/zcode-linux-x86_64 --version
+          out-A/zcode-linux-x86_64 --version | grep -qx 'zcode 0.0.0-repro'
+
   parity-bench:
     # Non-blocking on purpose: the parity benchmark is a ratchet, not a gate.
     # It fails only when a scenario zcode already passed (bench/baseline.json)
@@ -218,7 +239,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -256,7 +277,7 @@ jobs:
 
       - name: Upload the benchmark report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: parity-bench-zcode
           path: bench/results/zcode.json
@@ -283,7 +304,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -322,7 +343,7 @@ jobs:
 
       - name: Upload the interactive benchmark report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: parity-bench-tui-zcode
           path: bench/tui/results/zcode.json

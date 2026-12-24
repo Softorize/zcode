@@ -28,20 +28,12 @@ in scope for this document.
 
 ## Gap notes
 
-- **Third-party pen test**: annual cadence is policy (see below);
-  engagement vendor and findings summary are published on
-  completion.
+- **Third-party pen test**: none has been performed, and none is
+  scheduled. An internal, AI-assisted source review took place in December
+  2026; it is not an independent assessment and should not be presented as
+  one.
 - **Continuous monitoring**: CodeQL runs weekly + per-PR; fuzz
   harness runs nightly.
 - **Access review**: default local CLI deployments inherit OS account
   access review. When zcode is deployed as an API or daemon, OIDC identity
   claims and the RBAC role table form the access-review substrate.
-
-## Pen test cadence
-
-- **Frequency**: annual.
-- **Scope**: release binary, daemon HTTP surface, MCP client,
-  sandbox escape attempts, supply-chain integrity.
-- **Publication**: executive summary in `docs/compliance/pen-test/`
-  dated-subdirectory, with critical findings tracked to closure
-  before summary publication.

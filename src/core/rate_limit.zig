@@ -2,8 +2,8 @@ const std = @import("std");
 const clock = @import("clock.zig");
 
 /// Token-bucket rate limiter. NOT thread-safe: the caller must hold a lock
-/// or ensure single-threaded access. Current usage in remote_daemon.zig is
-/// single-threaded via the accept loop.
+/// or ensure single-threaded access. remote_daemon.zig serves each
+/// connection on its own thread and serializes on its `limiter_lock`.
 pub const RateLimiter = struct {
     tokens: f64,
     max_tokens: f64,

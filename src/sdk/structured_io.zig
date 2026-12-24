@@ -1398,3 +1398,37 @@ test "runDispatchLoop: update_environment_variables routes through the handler" 
     // The handler logs to stderr (not the dispatch writer), so no diversion here.
     try testing.expectEqual(@as(usize, 0), out.items.len);
 }
+
+test "fuzz the SDK stdin line parsers with malformed input" {
+    // `--input-format stream-json` feeds every stdin line through these
+    // before anything else looks at it; a bad line must become an error,
+    // never a crash or a leak.
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [2048]u8 = undefined;
+            const n = smith.slice(&fuzz_buf);
+            const input = fuzz_buf[0..n];
+            if (classifyLine(testing.allocator, input)) |classified| {
+                var c = classified;
+                c.deinit();
+            } else |_| {}
+            if (control.decodeRequest(testing.allocator, input)) |decoded| {
+                var d = decoded;
+                d.deinit();
+            } else |_| {}
+            _ = control.parseRewindFilesRequest(input);
+            if (control.elicitationActionFromResponse(testing.allocator, input)) |action| {
+                testing.allocator.free(action);
+            } else |_| {}
+        }
+    }.run, .{ .corpus = &.{
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}",
+        "{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"interrupt\"}}",
+        "{\"type\":\"control_request\",\"request_id\":7,\"request\":{}}",
+        "{\"type\":\"user\",\"message\":{\"content\":\"\\ud800\"}}",
+        "{\"user_message_id\":\"x\",\"dry_run\":\"maybe\",\"action\":\"accept\"}",
+        "[]",
+        "{",
+        "",
+    } });
+}

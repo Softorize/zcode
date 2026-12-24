@@ -100,7 +100,7 @@ not taking effect.
 | `model_context_window` | `200000` | Budget used for context selection. Written in a config file it is **kept as set**, in both directions, because an operator naming the window is usually naming a ceiling discovery cannot see. The `200000` default is not such a statement: it loses to a real window the provider reports for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which is the window the model is actually served with. A provider adapter's own fallback window never overrides either, and nor does a reported window far larger than any server serves. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` outranks all of them. See the providers guide. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
 | `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
-| `max_history_turns` | `24` | Conversation turns kept in the prompt. |
+| `max_history_turns` | `0` (no cap) | Most conversation turns kept in the prompt. At `0` the token budget alone decides. |
 | `max_tool_rounds` | `30` | Tool-call rounds allowed in one turn. |
 | `ui_*` | see `zcode config show` | Fullscreen, spinner, theme, transcript limits, status-line contents. |
 
@@ -115,7 +115,7 @@ or a user can override them.
 | `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
 | `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
-| `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
+| `session_encryption_enabled` | `true` | Encrypts session records at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
 | `update_require_signature` | `false` | Refuse an update whose signature cannot be verified. |
@@ -166,7 +166,7 @@ fifth is dropped with a warning. `instruction_import_max_depth` moves the cap.
 
 | Path | Contents |
 | --- | --- |
-| `~/.zcode/sessions/*.jsonl` | Session transcripts |
+| `~/.zcode/projects/<project>/<session_id>.jsonl` | Session transcripts |
 | `~/.zcode/checkpoints/<session_id>/*.json` | Checkpoints |
 | `~/.zcode/shares/*.json` | Share bundles |
 | `~/.zcode/logs/audit-*.jsonl` | HMAC-chained audit log |

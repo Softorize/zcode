@@ -8,6 +8,8 @@ const egress = @import("egress.zig");
 const env = @import("env.zig");
 const file_integrity = @import("file_integrity.zig");
 const jwks_cache = @import("jwks_cache.zig");
+const oidc = @import("oidc.zig");
+const rbac = @import("../policy/rbac.zig");
 const keychain = @import("keychain.zig");
 const paths = @import("paths.zig");
 const private_net = @import("private_net.zig");
@@ -493,12 +495,21 @@ fn checkApiAuth(allocator: std.mem.Allocator, cfg: *const config_mod.Config, che
         return;
     }
 
+    if (cfg.api_role.len > 0 and rbac.Role.parse(cfg.api_role) == null) {
+        try add(checks, allocator, "api_role", .fail, "api_role '{s}' is not a role; api serve refuses to start until it is one of {s}", .{ cfg.api_role, rbac.Role.names });
+    }
+
     if (cfg.api_auth_required and has_auth_material) {
         try add(checks, allocator, "api_auth", .pass, "API auth is required and credentials/OIDC are configured", .{});
     } else if (cfg.api_auth_required) {
         try add(checks, allocator, "api_auth", .fail, "api_auth_required=true but no bearer token or complete OIDC configuration is present", .{});
     } else if (has_auth_material) {
-        try add(checks, allocator, "api_auth", .warn, "API auth material is configured but api_auth_required=false; API requests can still be unauthenticated", .{});
+        // api serve treats any configured credential as mandatory on its own
+        // (api_server.ApiAuthSettings.requiresCredential), so this is not
+        // the open endpoint the old warning described.
+        try add(checks, allocator, "api_auth", .pass, "API credentials are configured, so api serve requires one on every request whether or not api_auth_required is set", .{});
+    } else if (apiOidcAny(cfg)) {
+        try add(checks, allocator, "api_auth", .fail, "OIDC is only partly configured (it needs api_oidc_issuer, api_oidc_audience and a key); api serve refuses every request", .{});
     } else {
         try add(checks, allocator, "api_auth", .warn, "API profile/role is configured without api_auth_required=true; local CLI posture is fine, but API deployments should require auth", .{});
     }
@@ -508,11 +519,23 @@ fn checkApiAuth(allocator: std.mem.Allocator, cfg: *const config_mod.Config, che
         return;
     }
 
+    const has_hs256 = cfg.api_oidc_hs256_secret.len > 0;
+    const has_jwks = cfg.api_oidc_jwks_json.len > 0 or cfg.api_oidc_jwks_file.len > 0 or cfg.api_oidc_jwks_url.len > 0;
+    if (has_hs256 and has_jwks) {
+        try add(checks, allocator, "api_oidc_algorithm", .fail, "api_oidc_hs256_secret and an api_oidc_jwks_* source are both set; api serve refuses every ID token until one is removed", .{});
+        return;
+    }
+    if (has_hs256 and !oidc.hs256SecretStrongEnough(cfg.api_oidc_hs256_secret)) {
+        try add(checks, allocator, "api_oidc_hs256_secret", .fail, "api_oidc_hs256_secret is {d} bytes; HS256 ID tokens are refused until it is at least {d}", .{ cfg.api_oidc_hs256_secret.len, oidc.min_hs256_secret_bytes });
+        return;
+    }
+
     if (cfg.api_oidc_jwks_json.len > 0) {
         const n = jwks_cache.countKeys(allocator, cfg.api_oidc_jwks_json) catch |err| {
             try add(checks, allocator, "api_oidc_jwks", .fail, "inline JWKS is invalid: {s}", .{@errorName(err)});
             return;
         };
+        if (try addWeakJwksCheck(allocator, checks, cfg.api_oidc_jwks_json)) return;
         try add(checks, allocator, "api_oidc_jwks", .pass, "inline RS256 JWKS has {d} keys", .{n});
     } else if (cfg.api_oidc_jwks_file.len > 0) {
         _ = jwks_cache.sourceFileTrusted(cfg.api_oidc_jwks_file) catch |err| {
@@ -528,6 +551,7 @@ fn checkApiAuth(allocator: std.mem.Allocator, cfg: *const config_mod.Config, che
             try add(checks, allocator, "api_oidc_jwks", .fail, "JWKS file is invalid: {s}", .{@errorName(err)});
             return;
         };
+        if (try addWeakJwksCheck(allocator, checks, raw)) return;
         try add(checks, allocator, "api_oidc_jwks", .pass, "JWKS file has {d} keys", .{n});
     } else if (cfg.api_oidc_jwks_url.len > 0) {
         const cache_path = try jwks_cache.cacheFilePath(allocator);
@@ -552,6 +576,19 @@ fn checkApiAuth(allocator: std.mem.Allocator, cfg: *const config_mod.Config, che
     } else {
         try add(checks, allocator, "api_oidc_jwks", .pass, "OIDC uses HS256 shared-secret validation", .{});
     }
+}
+
+/// Reports RSA keys under 2048 bits, which the verifier refuses. Returns
+/// true when it added a failing check (no usable key at all).
+fn addWeakJwksCheck(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check), jwks_json: []const u8) !bool {
+    const strength = oidc.jwksStrength(allocator, jwks_json) catch return false;
+    if (strength.weak == 0) return false;
+    if (strength.usable == 0) {
+        try add(checks, allocator, "api_oidc_jwks_key_size", .fail, "every RSA key in the JWKS is under 2048 bits ({d}); ID tokens they sign are refused", .{strength.weak});
+        return true;
+    }
+    try add(checks, allocator, "api_oidc_jwks_key_size", .warn, "{d} RSA keys in the JWKS are under 2048 bits and are refused; {d} usable", .{ strength.weak, strength.usable });
+    return false;
 }
 
 fn apiOidcAny(cfg: *const config_mod.Config) bool {
@@ -1268,7 +1305,9 @@ test "enterprise doctor treats API auth as optional for local CLI posture" {
     try testing.expectEqualStrings("api_auth", checks.items[0].id);
 }
 
-test "enterprise doctor warns when API auth material is configured but not required" {
+test "enterprise doctor passes configured API auth material even when api_auth_required is false" {
+    // NET-13: the doctor said "API requests can still be unauthenticated"
+    // here, while api serve refused a request without credentials.
     var cfg = try config_mod.Config.init(testing.allocator);
     defer cfg.deinit(testing.allocator);
     try cfg.setOwnedString(testing.allocator, &cfg.api_bearer_token, "test-token");
@@ -1279,10 +1318,61 @@ test "enterprise doctor warns when API auth material is configured but not requi
     try checkApiAuth(testing.allocator, &cfg, &checks);
 
     try testing.expectEqual(@as(usize, 2), checks.items.len);
-    try testing.expectEqual(Status.warn, checks.items[0].status);
+    try testing.expectEqual(Status.pass, checks.items[0].status);
     try testing.expectEqualStrings("api_auth", checks.items[0].id);
     try testing.expectEqual(Status.warn, checks.items[1].status);
     try testing.expectEqualStrings("api_oidc", checks.items[1].id);
+}
+
+fn checkStatusFor(checks: []const Check, id: []const u8) ?Status {
+    for (checks) |c| if (std.mem.eql(u8, c.id, id)) return c.status;
+    return null;
+}
+
+test "enterprise doctor fails a short HS256 secret, a misspelled api_role and mixed algorithms" {
+    const allocator = testing.allocator;
+    {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_issuer, "https://issuer.example");
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_audience, "zcode");
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_hs256_secret, "short"); // sast: allow - test fixture
+        try cfg.setOwnedString(allocator, &cfg.api_role, "veiwer");
+        var checks = std.array_list.Managed(Check).init(allocator);
+        defer deinitChecks(allocator, &checks);
+        try checkApiAuth(allocator, &cfg, &checks);
+        try testing.expectEqual(Status.fail, checkStatusFor(checks.items, "api_role").?);
+        try testing.expectEqual(Status.fail, checkStatusFor(checks.items, "api_oidc_hs256_secret").?);
+    }
+    {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_issuer, "https://issuer.example");
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_audience, "zcode");
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_hs256_secret, "a-shared-secret-that-is-long-enough!"); // sast: allow - test fixture
+        try cfg.setOwnedString(allocator, &cfg.api_oidc_jwks_json, "{\"keys\":[]}");
+        var checks = std.array_list.Managed(Check).init(allocator);
+        defer deinitChecks(allocator, &checks);
+        try checkApiAuth(allocator, &cfg, &checks);
+        try testing.expectEqual(Status.fail, checkStatusFor(checks.items, "api_oidc_algorithm").?);
+    }
+}
+
+test "enterprise doctor fails a JWKS whose only key is under 2048 bits" {
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.api_oidc_issuer, "https://issuer.example");
+    try cfg.setOwnedString(allocator, &cfg.api_oidc_audience, "zcode");
+    // The modulus of a genuine 1024-bit key (openssl genrsa 1024).
+    try cfg.setOwnedString(allocator, &cfg.api_oidc_jwks_json,
+        \\{"keys":[{"kty":"RSA","kid":"weak-1024","n":"1fHXoQQPPG4TPGlaIKThiU8v-fiY5C455WNcXzbzCn4Q8i83wkK66uiVA_2Q5I3xAVy69E4W0XU4V5N_Ay1eF-sjQopDB0_UA4dIFz14J7OEVoAdrwuDUSJmLOIK7qN7ZwQFOZETWoUonr04lN11uIp8uDvQbF3YVyFB1gn9VzU","e":"AQAB"}]}
+    );
+    var checks = std.array_list.Managed(Check).init(allocator);
+    defer deinitChecks(allocator, &checks);
+    try checkApiAuth(allocator, &cfg, &checks);
+    try testing.expectEqual(Status.fail, checkStatusFor(checks.items, "api_oidc_jwks_key_size").?);
+    try testing.expect(checkStatusFor(checks.items, "api_oidc_jwks") == null);
 }
 
 test "enterprise doctor warns on full sandbox bypass" {

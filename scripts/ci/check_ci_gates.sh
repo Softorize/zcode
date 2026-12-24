@@ -18,6 +18,11 @@
 #      `minimum_zig_version` (0.16.0 vs 0.17.1) across eight workflow files.
 #   5. CONTRIBUTING.md listed pre-push commands that did not match CI, and
 #      named gate scripts that did not exist in the tree.
+#   7. The AI bot workflows ran the model in a job whose checkout persisted
+#      the job's write token into .git/config, which the model's read-only
+#      Read tool could quote into a public comment.
+#   8. The release ran `npm ci` (third-party install scripts) in the job that
+#      held id-token and contents: write, i.e. the job that signs releases.
 #
 # Each rule matches the *shape* of its regression, not the exact spelling the
 # regression first wore. The fixtures in scripts/ci/cli_smoke.sh ("ci gate
@@ -244,6 +249,105 @@ if [ -n "$sandboxless_linux_jobs" ]; then
   echo "      bwrap is the only enforced shell-sandbox backend on Linux; without it" >&2
   echo "      the sandbox tests skip and the benchmark measures the fallback." >&2
   echo "$sandboxless_linux_jobs" >&2
+fi
+
+# --------------------------- 7 + 8. what privileged and model-driven jobs run
+# Parsed per JOB, with the job's effective token permissions: its own
+# `permissions:`, else the workflow's, else "undeclared" (the repository
+# default, which may be write, so it counts as write here).
+#
+#   7. A job that runs a model -- it reads a provider API key secret, runs a
+#      bot script in its `run` mode, or uses the ./.github/actions/zcode
+#      action -- must
+#      declare permissions with no `write` scope, must not reference a GitHub
+#      token, and every actions/checkout in it must set
+#      `persist-credentials: false`. The model's tools can read files; a
+#      persisted checkout token is a file.
+#   8. No job whose token has `id-token: write` or `contents: write` may run
+#      a package manager (npm, npx, yarn, pnpm, pip). One compromised build
+#      dependency in such a job can sign as the release workflow.
+job_policy_violations="$(find "$workflows" -type f \( -name '*.yml' -o -name '*.yaml' \) -print0 | sort -z | xargs -0 awk '
+  function perm_line(line,   k, v) {
+    k = line; sub(/^[ \t]*/, "", k); v = k
+    sub(/:.*/, "", k); sub(/^[^:]*:[ \t]*/, "", v); sub(/[ \t]+$/, "", v)
+    if (k == "" || v == "") return
+    if (v == "write") { pw = 1; if (k == "id-token") pid = 1; if (k == "contents") pcw = 1 }
+  }
+  function inline_perm(v) {
+    if (v == "write-all") { pw = 1; pid = 1; pcw = 1 }
+  }
+  function flush(   ew, eid, ecw, where) {
+    if (job != "" && !reusable) {
+      if (jdecl) { ew = jw; eid = jid; ecw = jcw }
+      else if (wdecl) { ew = ww; eid = wid; ecw = wcw }
+      else { ew = 1; eid = 0; ecw = 1 }
+      where = cur ": job \"" job "\""
+      if (model) {
+        if (!jdecl && !wdecl) print "7 " where ": runs a model but declares no permissions"
+        else if (ew) print "7 " where ": runs a model with a write-scoped token"
+        if (tokenref) print "7 " where ": runs a model with a GitHub token in reach (" tokenref ")"
+        if (badco) print "7 " where ": runs a model after a checkout without persist-credentials: false"
+      }
+      if (pkg && (eid || ecw)) print "8 " where ": runs " pkg " with id-token: write or contents: write"
+    }
+    job = ""; reusable = 0; jdecl = 0; jw = 0; jid = 0; jcw = 0
+    model = 0; tokenref = ""; badco = 0; inco = 0; coyes = 0; pkg = ""
+  }
+  function end_step() { if (inco && !coyes) badco = 1; inco = 0; coyes = 0 }
+  FNR == 1 { if (NR != 1) { end_step(); flush() } cur = FILENAME; injobs = 0; wdecl = 0; ww = 0; wid = 0; wcw = 0; mode = "" }
+  {
+    line = $0
+    if (match(line, /(^|[ \t])#/)) line = substr(line, 1, RSTART - 1)
+    if (line ~ /^[ \t]*$/) next
+
+    if (line ~ /^[A-Za-z]/) {
+      mode = ""
+      if (line ~ /^jobs:/) { injobs = 1; next }
+      if (line ~ /^permissions:/) {
+        wdecl = 1; v = line; sub(/^permissions:[ \t]*/, "", v)
+        pw = 0; pid = 0; pcw = 0; inline_perm(v); ww = pw; wid = pid; wcw = pcw
+        if (v == "") mode = "wperm"
+      }
+      next
+    }
+    if (mode == "wperm" && line ~ /^  [A-Za-z]/) { pw = ww; pid = wid; pcw = wcw; perm_line(line); ww = pw; wid = pid; wcw = pcw; next }
+    if (!injobs) next
+
+    if (line ~ /^  [A-Za-z0-9_-]+:[ \t]*$/) {
+      end_step(); flush()
+      job = line; sub(/^  /, "", job); sub(/:[ \t]*$/, "", job); mode = ""
+      next
+    }
+    if (line ~ /^    [A-Za-z]/) mode = ""
+    if (line ~ /^    uses:/) reusable = 1
+    if (line ~ /^    permissions:/) {
+      jdecl = 1; v = line; sub(/^    permissions:[ \t]*/, "", v)
+      pw = 0; pid = 0; pcw = 0; inline_perm(v); jw = pw; jid = pid; jcw = pcw
+      if (v == "") mode = "jperm"
+      next
+    }
+    if (mode == "jperm" && line ~ /^      [A-Za-z]/) { pw = jw; pid = jid; pcw = jcw; perm_line(line); jw = pw; jid = pid; jcw = pcw; next }
+
+    if (line ~ /^      - /) end_step()
+    if (line ~ /uses:[ \t]*actions\/checkout@/) inco = 1
+    if (line ~ /persist-credentials:[ \t]*false/) coyes = 1
+    if (line ~ /secrets\.[A-Z0-9_]*API_KEY|(respond_to_mention|triage_issue|scheduled_review)\.sh[ \t]+run|review_pr\.sh|uses:[ \t]*\.\/\.github\/actions\/zcode/) model = 1
+    if (match(line, /GH_TOKEN|GITHUB_TOKEN|github\.token/)) tokenref = substr(line, RSTART, RLENGTH)
+    if (match(line, /(^|[ \t;&|(])(npm|npx|yarn|pnpm|pip3?)[ \t]/)) { pkg = substr(line, RSTART, RLENGTH); gsub(/[ \t;&|(]/, "", pkg) }
+  }
+  END { end_step(); flush() }
+')"
+if printf '%s\n' "$job_policy_violations" | grep '^7 ' >/dev/null; then
+  fail "a job that runs a model can reach a GitHub write token."
+  echo "      Give it permissions with no write scope, no GH_TOKEN/GITHUB_TOKEN, and" >&2
+  echo "      persist-credentials: false on every checkout; post results from a separate job." >&2
+  printf '%s\n' "$job_policy_violations" | sed -n 's/^7 /      /p' >&2
+fi
+if printf '%s\n' "$job_policy_violations" | grep '^8 ' >/dev/null; then
+  fail "a job that can sign or write runs a package manager."
+  echo "      Build with npm/pip in a separate contents: read job (npm ci --ignore-scripts)" >&2
+  echo "      and pass the output as an artifact." >&2
+  printf '%s\n' "$job_policy_violations" | sed -n 's/^8 /      /p' >&2
 fi
 
 if [ "$failures" -gt 0 ]; then

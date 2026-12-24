@@ -1,5 +1,10 @@
 name: zcode
-description: Build zcode from the current checkout and run a CLI command.
+description: >-
+  Build zcode from the current checkout and run a CLI command with read-only
+  tools. Use it in a job with no write-scoped token, after an actions/checkout
+  with persist-credentials: false, and post its output from a separate job
+  (see .github/workflows/zcode-pr-review.yml): the model reads untrusted text,
+  so it must not be able to reach a token.
 
 inputs:
   command:
@@ -25,6 +30,16 @@ inputs:
     description: Trusted shell-quoted CLI flags appended before the command
     required: false
     default: ""
+  tools:
+    description: >-
+      Comma-separated tool set (zcode --tools). Defaults to read-only tools;
+      set to "default" for zcode's full tool set.
+    required: false
+    default: Read,Grep,Glob,GitDiff,GitLog
+  sandbox:
+    description: Sandbox profile (zcode --sandbox). Empty for the configured default.
+    required: false
+    default: read-only
 
 outputs:
   result:
@@ -46,8 +61,13 @@ runs:
         ZCODE_ACTION_EXTRA_FLAGS: ${{ inputs.extra_flags }}
         ZCODE_ACTION_MODEL: ${{ inputs.model }}
         ZCODE_ACTION_PROVIDER: ${{ inputs.provider }}
+        ZCODE_ACTION_SANDBOX: ${{ inputs.sandbox }}
+        ZCODE_ACTION_TOOLS: ${{ inputs.tools }}
       run: |
         set -euo pipefail
+        # The model reads untrusted text; keep every GitHub and Actions token
+        # out of its process environment.
+        unset GH_TOKEN GITHUB_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         zig build -Doptimize=ReleaseSafe
 
         cmd=(./zig-out/bin/zcode)
@@ -59,6 +79,12 @@ runs:
         fi
         if [[ -n "${ZCODE_ACTION_AGENT}" ]]; then
           cmd+=(--agent "${ZCODE_ACTION_AGENT}")
+        fi
+        if [[ -n "${ZCODE_ACTION_TOOLS}" ]]; then
+          cmd+=(--tools "${ZCODE_ACTION_TOOLS}")
+        fi
+        if [[ -n "${ZCODE_ACTION_SANDBOX}" ]]; then
+          cmd+=(--sandbox "${ZCODE_ACTION_SANDBOX}")
         fi
 
         printf -v cmdline '%q ' "${cmd[@]}"

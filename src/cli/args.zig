@@ -2718,14 +2718,19 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\
                 \\Subcommands:
                 \\  start                           Spawn the daemon on 127.0.0.1:<ephemeral>.
-                \\                                  Prints pid, port, and a bearer token.
+                \\                                  Prints pid, port, and the state file that
+                \\                                  holds its bearer token (mode 0600).
                 \\  status                          Show running daemon pid, port, started time.
                 \\  stop                            SIGTERM the running daemon and clean up state.
-                \\  handoff <session-id> [label]    Publish a one-shot share URL for a session.
+                \\  handoff <session-id> [label]    Publish share URLs for a session that open
+                \\                                  that bundle only and expire in 15 minutes.
                 \\
-                \\The daemon is scoped to the current user, binds to loopback only, and
-                \\requires the printed bearer token on every request. It is session-only -
-                \\it dies with the zcode instance that started it. See docs/security/.
+                \\The daemon is scoped to the current user, binds to loopback only, answers
+                \\only requests addressed to 127.0.0.1, localhost or [::1] on its port, and
+                \\needs the bearer token in an Authorization header on every route except
+                \\/status (handoff links carry their own short-lived token instead). It runs
+                \\until `zcode daemon stop`. ZCODE_DAEMON_ROLE (none, viewer, auditor, editor,
+                \\owner; default owner) sets what that token may do; any other value stops it.
                 \\
             );
             options.command = .help;

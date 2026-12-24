@@ -4,7 +4,7 @@ Generated from `zcode config schema` by `scripts/generate_docs_reference.sh`.
 Do not edit by hand -- `scripts/ci/check_docs_commands.sh` fails CI when this
 file and the binary disagree.
 
-This page is the complete list of keys `config.toml` and `zcode config set`
+This page is the complete list of keys `config.toml` and the in-session `/config set`
 accept; unknown keys are reported as a warning and ignored. For what the keys
 *mean*, which file to put them in, and the precedence between files, see
 [Configuration](configuration.md).
