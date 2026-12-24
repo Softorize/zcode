@@ -3164,15 +3164,90 @@ pub fn main(init: std.process.Init) !void {
         // a model/provider failure. Treat it like standard Unix tools:
         // stop writing and exit cleanly without the provider envelope.
         if (err == error.BrokenPipe) return;
-        const common = @import("providers/common.zig");
-        const stderr = std_io.stderrWriter();
-        const provider = loaded_cfg.config.default_provider;
-        const model = loaded_cfg.config.default_model;
-        const description = common.describeProviderError(err);
-        try stderr.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, description });
+        try writeRunError(std_io.stderrWriter(), err, loaded_cfg.config.default_provider, loaded_cfg.config.default_model);
         requestExitCode(1);
         return;
     };
+}
+
+/// OPS-19: what failed, in the right words. Only an error the provider layer
+/// raises gets the `(provider=..., model=...)` envelope and its advice; a
+/// local failure (disk full, read-only home, a locked state file, a closed
+/// output) is named as one and never blamed on the model -- `session export`
+/// of a large session used to print "An unexpected error occurred while
+/// calling the model" for a local `WriteFailed`. Anything else is reported
+/// as an internal error with where to report it. Exit status stays 1 (a
+/// runtime error) in every case, as documented in `--help`.
+fn writeRunError(writer: anytype, err: anyerror, provider: []const u8, model: []const u8) !void {
+    if (isProviderError(err)) {
+        const common = @import("providers/common.zig");
+        try writer.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, common.describeProviderError(err) });
+        return;
+    }
+    try writer.print("\nerror: {s}\n\n{s}\n", .{ @errorName(err), localErrorDescription(err) });
+}
+
+/// The error kinds the provider/transport layer reports, i.e. the ones
+/// `common.describeProviderError` has specific advice for.
+fn isProviderError(err: anyerror) bool {
+    return switch (err) {
+        error.UserCancelled,
+        error.ConnectionRefused,
+        error.ConnectionTimeout,
+        error.DnsResolutionFailed,
+        error.SslError,
+        error.ModelNotFound,
+        error.AuthenticationFailed,
+        error.RateLimited,
+        error.ServerOverloaded,
+        error.RequestTooLarge,
+        error.MaxTokensOverflow,
+        error.InsufficientBalance,
+        error.MissingApiKey,
+        error.HttpTransport,
+        error.UrlPolicyDenied,
+        error.HttpStatusCode,
+        error.CircuitBreakerOpen,
+        error.BadRequest,
+        => true,
+        else => false,
+    };
+}
+
+fn localErrorDescription(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota => "The disk is full (or over quota), so zcode could not write a file it needs.\n" ++
+            "  - Free space on the volume holding ~/.zcode (or $XDG_CONFIG_HOME/zcode) and the current directory, then retry.",
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => "zcode was not allowed to read or write a file it needs (permission denied or a read-only filesystem).\n" ++
+            "  - Check the owner and mode of ~/.zcode and of the current directory; zcode does not elevate.",
+        error.WriteFailed => "Writing zcode's output failed (the output was closed or is not writable).",
+        error.StateFileLocked => "Another zcode process kept a state file locked; nothing was changed.\n" ++
+            "  - Retry, or check for a stuck zcode process.",
+        error.StateFileTooLarge, error.FileTooBig, error.StreamTooLong => "A file zcode had to read is larger than its size limit.",
+        error.FileNotFound, error.NotDir, error.IsDir => "A file or directory zcode needed is missing, or is not the kind of entry expected.",
+        error.OutOfMemory => "zcode ran out of memory.",
+        error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
+        else => "An internal error stopped zcode. This is not a model or provider failure.\n" ++
+            "  - Run with --verbose for details, and report it at https://github.com/Softorize/zcode/issues",
+    };
+}
+
+/// OPS-19: a text-mode headless run that failed prints its failure as the
+/// result on stdout (the documented Claude Code behaviour, and what the
+/// exit status 1 accompanies). When stdout is NOT a terminal -- captured by
+/// `out=$(zcode -p ...)` or piped -- that text would otherwise never reach
+/// anyone reading the log, so the one-line reason also goes to stderr.
+/// On a terminal both streams are on screen and the line would only repeat.
+fn reportHeadlessFailure(reason: @import("agent_runtime.zig").TerminalReason, body: []const u8) void {
+    if (!sdk_headless.mapTerminalReason(reason).subtype.isError()) return;
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return;
+    const stderr = std_io.stderrWriter();
+    const first_line = std.mem.sliceTo(std.mem.trim(u8, body, " \t\r\n"), '\n');
+    if (reason == .api_error and first_line.len > 0) {
+        stderr.print("error: {f}\n", .{@import("core/display_safe.zig").text(first_line)}) catch {};
+        return;
+    }
+    for (sdk_headless.terminalReasonErrors(reason)) |line| stderr.print("error: {s}\n", .{line}) catch {};
 }
 
 /// The session id the pre-session lifecycle hooks report. `--session-id` pins
@@ -3344,6 +3419,7 @@ fn dispatch(
             // emit no SDK `result` message, so the turn's terminal reason is
             // the only exit-code signal. A run that never reached the model
             // must fail the step that invoked it.
+            reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
             if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .exec => {
@@ -3745,6 +3821,7 @@ fn dispatch(
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
+                reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
                 if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
                 break :blk;
             }
@@ -5927,4 +6004,45 @@ test "bench-r15 startup failure results: both halves of the documented gate" {
 
     try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "0");
     try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+}
+
+test "OPS-19: a local failure is not blamed on the model; a provider failure keeps its envelope" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try writeRunError(buf.writer(), error.NoSpaceLeft, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "error: NoSpaceLeft") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "disk is full") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "model") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.WriteFailed, "anthropic", "claude-opus-4-6");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "calling the model") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.SomethingNobodyClassified, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "not a model or provider failure") != null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.AuthenticationFailed, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "(provider=mock, model=m1)") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "API key") != null);
+}
+
+test "OPS-19: a failed headless text run also names the failure on stderr when stdout is captured" {
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try @import("core/test_helpers.zig").FdCapture.begin(&tmp, std.posix.STDERR_FILENO, "stderr.txt");
+    defer cap.abandon();
+    reportHeadlessFailure(.api_error, "Model error: AuthenticationFailed (provider=mock, model=m1)\n\nAuthentication failed.");
+    reportHeadlessFailure(.completed, "a normal answer");
+    reportHeadlessFailure(.max_turns, "");
+    const got = try cap.finish(testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(
+        "error: Model error: AuthenticationFailed (provider=mock, model=m1)\nerror: max_turns: the turn reached its agentic-turn budget before producing a final answer.\n",
+        got,
+    );
 }

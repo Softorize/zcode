@@ -162,6 +162,19 @@ OpenAI-compatible endpoint over plain HTTP needs the `openai-compatible`
 provider, which permits it when the host resolves to loopback or a private LAN
 address. See [reference/providers.md](reference/providers.md).
 
+## Reading an error
+
+- `error: <Name> (provider=..., model=...)` followed by advice is a provider or
+  network failure: the model request did not succeed.
+- `error: <Name>` with no provider is a local failure (disk full, permission
+  denied or a read-only home, another zcode process holding a state file
+  locked, a closed output pipe), or an internal error, which the message says
+  is not a model failure and asks you to report.
+- Both exit with status 1. Errors go to stderr. A failed `--print` run in text
+  mode also prints the failure as its result on stdout (as Claude Code does);
+  when stdout is captured or piped, the one-line reason is repeated on stderr
+  so a script's log shows it.
+
 ## Provider key not picked up
 
 Resolution order is **environment variable** (e.g. `ANTHROPIC_API_KEY`) →
