@@ -210,6 +210,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "update_pinned_version", .kind = .string },
     // Session / privacy
     .{ .name = "session_encryption_enabled", .kind = .boolean },
+    .{ .name = "keychain_require_os_backend", .kind = .boolean },
     .{ .name = "privacy_redact_prompt_bodies", .kind = .boolean },
     .{ .name = "session_retention_days", .kind = .integer },
     .{ .name = "audit_retention_days", .kind = .integer },

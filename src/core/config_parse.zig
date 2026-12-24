@@ -1807,6 +1807,7 @@ fn isManagedLockableKey(key: []const u8) bool {
         "control_plane_policy_verify_hash",
         "feature_kill_switches",
         "session_encryption_enabled",
+        "keychain_require_os_backend",
         "session_retention_days",
         "audit_retention_days",
         "privacy_redact_prompt_bodies",
@@ -2843,6 +2844,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.update_pinned_version, value);
     } else if (std.mem.eql(u8, key, "session_encryption_enabled")) {
         cfg.session_encryption_enabled = parseBool(value);
+    } else if (std.mem.eql(u8, key, "keychain_require_os_backend")) {
+        cfg.keychain_require_os_backend = parseBool(value);
     } else if (std.mem.eql(u8, key, "privacy_redact_prompt_bodies")) {
         cfg.privacy_redact_prompt_bodies = parseBool(value);
     } else if (std.mem.eql(u8, key, "session_retention_days")) {
