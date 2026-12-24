@@ -300,7 +300,7 @@ pub fn parseSgrMouse(payload: []const u8) ?MouseEvent {
             continue;
         }
         if (ch < '0' or ch > '9') return null;
-        nums[field] = nums[field] * 10 + (ch - '0');
+        nums[field] = nums[field] *| 10 +| (ch - '0');
         saw[field] = true;
     }
     if (!saw[0] or !saw[1] or !saw[2]) return null;
@@ -1174,7 +1174,7 @@ pub fn parseCsiNumeric(payload: []const u8) CsiNumeric {
     var saw_first = false;
     while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
         saw_first = true;
-        first = first * 10 + (payload[i] - '0');
+        first = first *| 10 +| (payload[i] - '0');
     }
     if (!saw_first) return out;
     out.first = first;
@@ -1185,7 +1185,7 @@ pub fn parseCsiNumeric(payload: []const u8) CsiNumeric {
         var saw_second = false;
         while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
             saw_second = true;
-            second = second * 10 + (payload[i] - '0');
+            second = second *| 10 +| (payload[i] - '0');
         }
         if (saw_second) out.second = second;
     }
@@ -1445,7 +1445,7 @@ fn parseEscapeSequenceCursorInternal(
             const ch = seq[i];
             if (ch == ';') break;
             if (ch < '0' or ch > '9') break;
-            num = num * 10 + (ch - '0');
+            num = num *| 10 +| (ch - '0');
         }
         if (num == 64) return .mouse_scroll_up;
         if (num == 65) return .mouse_scroll_down;
@@ -1746,7 +1746,7 @@ pub fn parseKittyKeyPayload(payload: []const u8) ?KittyKeyPayload {
     var saw_codepoint = false;
     while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
         saw_codepoint = true;
-        codepoint = codepoint * 10 + (payload[i] - '0');
+        codepoint = codepoint *| 10 +| (payload[i] - '0');
     }
     if (!saw_codepoint) return null;
 
@@ -1756,7 +1756,7 @@ pub fn parseKittyKeyPayload(payload: []const u8) ?KittyKeyPayload {
         var saw_mods = false;
         while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
             saw_mods = true;
-            mods = mods * 10 + (payload[i] - '0');
+            mods = mods *| 10 +| (payload[i] - '0');
         }
         if (!saw_mods) return null;
     }
@@ -2910,4 +2910,18 @@ test "takeLastMouseEvent consumes and clears the recorded event" {
     try std.testing.expectEqual(@as(u32, 9), taken.row);
     // The slot is cleared after taking.
     try std.testing.expect(takeLastMouseEvent() == null);
+}
+
+// Unsettled (ReleaseSafe panics): a CSI parameter of 21+ digits overflowed
+// `usize` (`n * 10 + d`) -- harmless wrap-around in ReleaseFast, a panic in
+// the shipped ReleaseSafe build and in this Debug test build. A terminal, a
+// paste without bracketed paste, or anything writing to the tty can send it.
+test "overlong CSI, SGR and kitty numbers saturate instead of overflowing" {
+    const huge = "123456789012345678901234567890";
+    const csi = parseCsiNumeric(huge ++ ";" ++ huge);
+    try std.testing.expectEqual(@as(?usize, std.math.maxInt(usize)), csi.first);
+    try std.testing.expectEqual(@as(?usize, std.math.maxInt(usize)), csi.second);
+    _ = parseKittyKeyPayload(huge ++ ";" ++ huge);
+    _ = parseSgrMouse("<" ++ huge ++ ";" ++ huge ++ ";" ++ huge ++ "M");
+    _ = parseSgrMouse("<4294967296;1;1M");
 }

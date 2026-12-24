@@ -2148,7 +2148,7 @@ fn jsonGetInt(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };
@@ -3943,4 +3943,13 @@ test "OPS-18: two task notifications leave two intact lines" {
     try std.testing.expect(std.mem.endsWith(u8, first, "message=first-event-line-is-long"));
     try std.testing.expect(std.mem.indexOf(u8, second, "task_id=2;event=failed;") != null);
     try std.testing.expect(std.mem.endsWith(u8, second, "message=second"));
+}
+
+test "a JSON float outside i64 in a task record clamps instead of panicking" {
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "created_ts", .{ .float = 1e300 });
+    try obj.put(std.testing.allocator, "neg", .{ .float = -1e300 });
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), jsonGetInt(&obj, "created_ts"));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), jsonGetInt(&obj, "neg"));
 }

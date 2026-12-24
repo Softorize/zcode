@@ -663,7 +663,9 @@ fn diagnosticFromValue(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !D
 
 fn posField(obj: std.json.ObjectMap, key: []const u8) u32 {
     if (obj.get(key)) |v| {
-        if (v == .integer and v.integer >= 0) return @intCast(v.integer);
+        // An LSP server's numbers are untrusted: anything past u32 (which
+        // used to panic the reader thread in ReleaseSafe) clamps.
+        if (v == .integer and v.integer >= 0) return std.math.cast(u32, v.integer) orelse std.math.maxInt(u32);
     }
     return 0;
 }
@@ -999,4 +1001,13 @@ test "lsp-03 delivered LRU evicts the oldest URI past MAX_DELIVERED_FILES" {
     defer testing.allocator.free(last_uri);
     try reg.registerPending("zls", last_uri, &diags);
     try testing.expect((try reg.checkForDiagnostics(testing.allocator)) == null);
+}
+
+test "posField clamps an out-of-range LSP position instead of panicking" {
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "line", .{ .integer = 5_000_000_000 });
+    try obj.put(std.testing.allocator, "character", .{ .integer = 7 });
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), posField(obj, "line"));
+    try std.testing.expectEqual(@as(u32, 7), posField(obj, "character"));
 }

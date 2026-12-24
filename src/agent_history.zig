@@ -590,13 +590,16 @@ pub fn recordResponseUsage(
     defer lock.unlock(rt.io);
     token_status.last_input_tokens = input_tokens;
     token_status.last_output_tokens = output_tokens;
-    token_status.total_input_tokens += input_tokens;
-    token_status.total_output_tokens += output_tokens;
+    // Saturating: these counts come from the provider's reply, and a
+    // `"input_tokens": 18446744073709551615` must not overflow the session
+    // totals (a panic in ReleaseSafe).
+    token_status.total_input_tokens +|= input_tokens;
+    token_status.total_output_tokens +|= output_tokens;
     // Cache counters are tracked separately: `input_tokens` excludes them, and
     // a cache read bills at 0.1x while a cache write bills at 1.25x, so folding
     // them into the input total would both double-count and mis-price.
-    token_status.total_cache_read_tokens += cache_read_tokens;
-    token_status.total_cache_creation_tokens += cache_creation_tokens;
+    token_status.total_cache_read_tokens +|= cache_read_tokens;
+    token_status.total_cache_creation_tokens +|= cache_creation_tokens;
     // Keep the last response's split too. `last_input_tokens` stays the
     // billable tail (pricing reads it), while the context-window surfaces add
     // these back on to see the real prompt size -- with a warm cache the tail
@@ -6196,4 +6199,16 @@ test "recordResponseUsage: per-response snapshot and totals are separate quantit
     try testing.expectEqual(@as(usize, 26), status.total_output_tokens);
     try testing.expectEqual(@as(usize, 1265), status.total_cache_read_tokens);
     try testing.expectEqual(@as(usize, 64), status.total_cache_creation_tokens);
+}
+
+test "provider-reported token counts near maxInt saturate the session totals" {
+    var status: agent_runtime.TokenStatus = .{};
+    var lock: std.Io.Mutex = .init;
+    const huge = std.math.maxInt(usize);
+    recordResponseUsage(&status, &lock, huge, 1, huge, 1);
+    recordResponseUsage(&status, &lock, huge, huge, 5, 5);
+    try std.testing.expectEqual(huge, status.total_input_tokens);
+    try std.testing.expectEqual(huge, status.total_output_tokens);
+    try std.testing.expectEqual(huge, status.total_cache_read_tokens);
+    _ = status.contextOccupiedTokens();
 }

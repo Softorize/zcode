@@ -943,7 +943,7 @@ pub const TokenStatus = struct {
     /// wants the billable part alone, with the cache counters billed at their
     /// own rates, so both are kept rather than summed at record time.
     pub fn contextOccupiedTokens(self: TokenStatus) usize {
-        return self.last_input_tokens + self.last_cache_read_tokens + self.last_cache_creation_tokens;
+        return self.last_input_tokens +| self.last_cache_read_tokens +| self.last_cache_creation_tokens;
     }
 };
 

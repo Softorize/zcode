@@ -598,7 +598,7 @@ fn jsonGetInt(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };

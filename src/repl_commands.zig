@@ -8194,7 +8194,7 @@ fn handleUpgrade(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![
 /// wants the billable part alone, with the cache counters billed at their own
 /// rates.
 fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
-    return metrics.last_input_tokens + metrics.last_cache_read_tokens + metrics.last_cache_creation_tokens;
+    return metrics.last_input_tokens +| metrics.last_cache_read_tokens +| metrics.last_cache_creation_tokens;
 }
 
 /// Claude Code's /usage: a richer view of the session's token usage
@@ -8208,8 +8208,8 @@ fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
 fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     const metrics = runtime.statusMetrics();
     const ctx_window = runtime.cfg.model_context_window;
-    const last_total = metrics.last_input_tokens + metrics.last_output_tokens;
-    const session_total = metrics.total_input_tokens + metrics.total_output_tokens;
+    const last_total = metrics.last_input_tokens +| metrics.last_output_tokens;
+    const session_total = metrics.total_input_tokens +| metrics.total_output_tokens;
     const last_prompt_total = contextOccupiedTokens(metrics);
     const pct: f64 = if (ctx_window > 0)
         (@as(f64, @floatFromInt(last_prompt_total)) * 100.0) / @as(f64, @floatFromInt(ctx_window))

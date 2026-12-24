@@ -728,7 +728,7 @@ pub fn parseServerToolTimeout(value: ?std.json.Value) ?u32 {
     const v = value orelse return null;
     const ms: i128 = switch (v) {
         .integer => |n| n,
-        .float => |f| if (std.math.isFinite(f)) @as(i128, @intFromFloat(f)) else return null,
+        .float => |f| if (std.math.isFinite(f)) std.math.lossyCast(i128, f) else return null,
         .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
         else => return null,
     };
@@ -2643,4 +2643,9 @@ test "renderValidationErrors: severity + scope prefixed, server name when presen
     // Warning line without a server name.
     try testing.expect(std.mem.indexOf(u8, out, "warning: mcp:") != null);
     try testing.expect(std.mem.indexOf(u8, out, "[user] config root is not a JSON object") != null);
+}
+
+test "a .mcp.json timeout of 1e300 clamps instead of panicking" {
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseServerToolTimeout(.{ .float = 1e300 }));
+    try std.testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .float = -1e300 }));
 }

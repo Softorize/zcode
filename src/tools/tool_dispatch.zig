@@ -870,7 +870,9 @@ fn parsePageRange(raw: []const u8) ?PageRange {
         const start = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[0..dash], " \t"), 10) catch return null;
         const end = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[dash + 1 ..], " \t"), 10) catch return null;
         if (end < start) return null;
-        return .{ .start = start, .count = end - start + 1 };
+        // Saturating: `pages: "0-18446744073709551615"` from a model used to
+        // overflow usize here (a panic in ReleaseSafe).
+        return .{ .start = start, .count = (end - start) +| 1 };
     }
     const page = std.fmt.parseInt(usize, trimmed, 10) catch return null;
     return .{ .start = page, .count = 1 };
@@ -6055,4 +6057,11 @@ test "bench-r18: a repeated Write to an unread file stays refused" {
     const on_disk = try tmp.dir.readFileAlloc(rt.io, "precious.txt", allocator, .limited(4096));
     defer allocator.free(on_disk);
     try testing.expectEqualStrings("do not lose me\n", on_disk);
+}
+
+test "parsePageRange with an end at maxInt(usize) saturates instead of overflowing" {
+    const r = parsePageRange("0-18446744073709551615").?;
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(std.math.maxInt(usize), r.count);
+    try testing.expectEqual(@as(usize, 5), parsePageRange("1-5").?.count);
 }

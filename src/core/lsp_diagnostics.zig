@@ -134,7 +134,7 @@ fn diagnosticFromValue(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !D
                 if (s == .object) {
                     if (s.object.get("line")) |lv| {
                         if (lv == .integer and lv.integer >= 0)
-                            line = @intCast(lv.integer);
+                            line = std.math.cast(u32, lv.integer) orelse std.math.maxInt(u32);
                     }
                 }
             }
@@ -143,7 +143,7 @@ fn diagnosticFromValue(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !D
 
     var severity: u32 = 0;
     if (obj.get("severity")) |sv| {
-        if (sv == .integer and sv.integer >= 0) severity = @intCast(sv.integer);
+        if (sv == .integer and sv.integer >= 0) severity = std.math.cast(u32, sv.integer) orelse 0;
     }
 
     const message = blk: {
@@ -402,4 +402,15 @@ test "parsePublishDiagnostics returns empty for a clean file (no diagnostics)" {
     const diags = try parsePublishDiagnostics(testing.allocator, raw, "file:///clean.zig");
     defer freeDiagnostics(testing.allocator, diags);
     try testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "an out-of-range diagnostic line or severity from an LSP server does not panic" {
+    const alloc = testing.allocator;
+    const body =
+        \\{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///x.zig","diagnostics":[{"range":{"start":{"line":5000000000,"character":0}},"severity":4294967296,"message":"m"}]}}
+    ;
+    const diags = try parsePublishDiagnostics(alloc, body, "file:///x.zig");
+    defer freeDiagnostics(alloc, diags);
+    try testing.expectEqual(@as(usize, 1), diags.len);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), diags[0].line);
 }

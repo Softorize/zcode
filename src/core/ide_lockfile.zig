@@ -386,7 +386,7 @@ fn parseOptionalI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |i| std.math.cast(i32, i),
-        .float => |f| std.math.cast(i32, @as(i64, @intFromFloat(f))),
+        .float => |f| std.math.cast(i32, std.math.lossyCast(i64, f)),
         else => null,
     };
 }

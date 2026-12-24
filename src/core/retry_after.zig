@@ -51,9 +51,13 @@ pub fn parseRateLimitResetMs(headers: []const HeaderPair, now_unix_ms: i64) ?u64
 
     // reset is unix *seconds*; convert to ms before subtracting now (which is
     // already ms). Guard the multiply against overflow.
+    // A negative reset (a past or hostile header) is "no reset hint", and
+    // checking it before the multiply also keeps `reset_ms - now` from
+    // overflowing for values near minInt (a panic in ReleaseSafe).
+    if (reset_seconds <= 0) return null;
     if (reset_seconds > std.math.maxInt(i64) / 1000) return null;
     const reset_ms = reset_seconds * 1000;
-    const delta = reset_ms - now_unix_ms;
+    const delta = reset_ms -| now_unix_ms;
     if (delta <= 0) return null;
 
     const delta_u: u64 = @intCast(delta);
@@ -166,4 +170,12 @@ test "effectiveDelayMs falls back when reset is in the past but retry-after abse
     const now: i64 = 1_717_000_000_000;
     const headers = [_]HeaderPair{hp("anthropic-ratelimit-unified-reset", "1716999990")};
     try testing.expectEqual(@as(u64, 450), effectiveDelayMs(&headers, now, 450));
+}
+
+test "a negative or huge rate-limit reset header is ignored, not an overflow" {
+    const now: i64 = 1_700_000_000_000;
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "-9223372036854776")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "-9223372036854775808")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "9223372036854775807")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "1700000060")}, std.math.minInt(i64)) != null);
 }

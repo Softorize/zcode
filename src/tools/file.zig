@@ -554,7 +554,7 @@ fn readPdfAsText(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         if (page_count > 0) {
             argv_buf[argc] = "-l";
             argc += 1;
-            argv_buf[argc] = std.fmt.bufPrint(&last_buf, "{d}", .{page_start + page_count - 1}) catch "999";
+            argv_buf[argc] = std.fmt.bufPrint(&last_buf, "{d}", .{(page_start +| page_count) - 1}) catch "999";
             argc += 1;
         }
     }

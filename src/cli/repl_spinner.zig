@@ -1394,9 +1394,9 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                     }
                     if (c < '0' or c > '9') break;
                     if (in_mods) {
-                        mods = mods * 10 + (c - '0');
+                        mods = mods *| 10 +| (c - '0');
                     } else {
-                        cp = cp * 10 + (c - '0');
+                        cp = cp *| 10 +| (c - '0');
                     }
                 }
                 const has_ctrl = mods >= 5 and (((mods - 1) & 4) != 0);
@@ -1455,7 +1455,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                     var btn: usize = 0;
                     var i: usize = 2;
                     while (i < seq_n and seq_buf[i] >= '0' and seq_buf[i] <= '9') : (i += 1) {
-                        btn = btn * 10 + (seq_buf[i] - '0');
+                        btn = btn *| 10 +| (seq_buf[i] - '0');
                     }
                     if (btn == 64) scroll_change = WHEEL_STEP;
                     if (btn == 65) scroll_change = -WHEEL_STEP;

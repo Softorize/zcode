@@ -208,7 +208,7 @@ fn parseRecordLine(allocator: std.mem.Allocator, line: []const u8) !MailboxMessa
     if (jsonGetString(obj, "summary")) |v| try helpers.replaceOwned(allocator, &msg.summary, v);
     if (obj.get("timestamp")) |v| switch (v) {
         .integer => |n| msg.timestamp = n,
-        .float => |f| msg.timestamp = @intFromFloat(f),
+        .float => |f| msg.timestamp = std.math.lossyCast(i64, f),
         else => {},
     };
 

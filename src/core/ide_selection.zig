@@ -189,7 +189,7 @@ fn asInt(v: ?std.json.Value) ?i64 {
     const val = v orelse return null;
     return switch (val) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         else => null,
     };
 }
