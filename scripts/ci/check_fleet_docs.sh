@@ -97,8 +97,13 @@ done
 [ -d "$work/sets" ] || { fail "no <!-- fleet-check: ... --> examples found under $docs_dir"; exit 1; }
 
 # The critical keys READINESS.md tells fleets to lock.
-critical="$(awk '/Managed-lock the critical fleet controls/ { on = 1 } on { print } on && /\.$/ { exit }' "$readiness" |
-  grep -oE '`[a-z_]+`' | tr -d '`' | sort -u)"
+# They are the keys of the ```toml block under "## Required baseline", the
+# same block the doctor's unit test loads.
+critical="$(awk '
+  /^## / { on = ($0 == "## Required baseline") }
+  on && /^```/ { if (block) exit; block = 1; next }
+  on && block { print }
+' "$readiness" | sed -nE 's/^([a-z_]+)[[:space:]]*=.*/\1/p' | sort -u)"
 [ -n "$critical" ] || fail "could not read the critical-lock list from $readiness"
 
 sha256_of() {

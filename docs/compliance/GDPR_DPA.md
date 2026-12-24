@@ -33,9 +33,10 @@ machine**:
 - **Session metadata**: session IDs, timestamps, working-directory paths,
   git branch names, tool call names, tool outcomes, token counts and cost.
 - **Audit-log entries**: event types, timestamps, the OS user name and host
-  name of every entry, and — unless `privacy_redact_prompt_bodies = true` —
-  the full prompt, response and tool-output text, with secrets that match
-  known patterns redacted (see `docs/security/AUDIT_LOG.md`).
+  name of every entry, and the lengths and SHA-256 digests of prompt,
+  response, tool-argument and tool-output text. The text itself is logged only
+  with `privacy_redact_prompt_bodies = false` (the default is `true`), with
+  secrets that match known patterns redacted (see `docs/security/AUDIT_LOG.md`).
 - **Environment data**: OS name and version, terminal capabilities,
   zcode version, git commit of zcode binary.
 
@@ -123,11 +124,13 @@ their configured control plane:
 
   A session open in another zcode process is refused rather than
   half-deleted. **The audit log is not edited** by any of these: it is
-  HMAC-chained, so removing entries would break verification. Prompt and
-  response text stays in it until it expires (`audit_retention_days`)
-  unless `privacy_redact_prompt_bodies = true` kept it out in the first
-  place; deleting a whole day's `~/.zcode/logs/audit-<day>.jsonl` erases
-  it at the cost of that day's audit evidence. Copies a user exported or
+  HMAC-chained, so removing entries would break verification. By default it
+  holds no prompt or response text. Where an operator set
+  `privacy_redact_prompt_bodies = false`, or an older release (0.12.117 and
+  earlier logged bodies by default) wrote the entries, the text stays until it
+  expires (`audit_retention_days`); deleting a whole day's
+  `~/.zcode/logs/audit-<day>.jsonl` erases it at the cost of that day's audit
+  evidence. Each erasure command records a `data_erasure` event. Copies a user exported or
   shared outside `~/.zcode/` are theirs to delete.
 - **Objection / restriction**: disable `cloud_telemetry_opt_in`,
   `control_plane_policy_sync` and `control_plane_managed_settings_sync`.

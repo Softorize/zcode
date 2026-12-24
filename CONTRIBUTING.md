@@ -44,6 +44,7 @@ bash scripts/ci/cli_smoke.sh              # asserts exit codes against the
 bash scripts/ci/gen_man.sh --check        # regenerate: drop --check
 bash scripts/ci/check_docs_commands.sh    # regenerate:
                                           # scripts/generate_docs_reference.sh
+bash scripts/ci/check_fleet_docs.sh       # docs/fleet examples must load
 zig build test
 zig build test-integration
 

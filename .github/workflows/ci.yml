@@ -134,6 +134,11 @@ jobs:
       - name: Check generated command reference is current
         run: bash scripts/ci/check_docs_commands.sh
 
+      # Loads every managed-config example in docs/fleet through the binary
+      # built above, so a playbook a fleet copies verbatim keeps working.
+      - name: Check fleet playbooks load
+        run: bash scripts/ci/check_fleet_docs.sh
+
       # Runs on Linux too. ubuntu is the only platform with a distinct
       # sandbox backend (bubblewrap, installed above) and is the dominant
       # deployment target, so skipping the suite there left it untested. The
