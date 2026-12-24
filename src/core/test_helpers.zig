@@ -29,6 +29,51 @@ pub fn tmpDirPath(
     return allocator.dupe(u8, buf[0..n]);
 }
 
+/// Redirect a standard descriptor (1 or 2) into a file inside `tmp` for the
+/// span of a test, so a test can assert on exactly the bytes a warning wrote
+/// to the terminal. `finish` puts the descriptor back and returns what was
+/// written (caller frees). POSIX only.
+pub const FdCapture = struct {
+    fd: std.posix.fd_t,
+    saved: std.posix.fd_t,
+    file: std.Io.File,
+    dir: std.Io.Dir,
+    name: []const u8,
+    done: bool = false,
+
+    pub fn begin(tmp: *std.testing.TmpDir, fd: std.posix.fd_t, name: []const u8) !FdCapture {
+        const file = try tmp.dir.createFile(rt.io, name, .{ .read = true, .truncate = true });
+        errdefer file.close(rt.io);
+        const saved = std.c.dup(fd);
+        if (saved < 0) return error.DupFailed;
+        if (std.c.dup2(file.handle, fd) < 0) {
+            _ = std.c.close(saved);
+            return error.DupFailed;
+        }
+        return .{ .fd = fd, .saved = saved, .file = file, .dir = tmp.dir, .name = name };
+    }
+
+    fn restore(self: *FdCapture) void {
+        if (self.done) return;
+        self.done = true;
+        _ = std.c.dup2(self.saved, self.fd);
+        _ = std.c.close(self.saved);
+    }
+
+    pub fn finish(self: *FdCapture, allocator: std.mem.Allocator) ![]u8 {
+        self.restore();
+        self.file.close(rt.io);
+        return self.dir.readFileAlloc(rt.io, self.name, allocator, .limited(16 << 20));
+    }
+
+    /// For a `defer` on the error path: restore without reading.
+    pub fn abandon(self: *FdCapture) void {
+        if (self.done) return;
+        self.restore();
+        self.file.close(rt.io);
+    }
+};
+
 /// Point `HOME` at a tmp directory (and clear `XDG_CONFIG_HOME`) for the
 /// lifetime of one test, restoring both on `deinit`.
 ///

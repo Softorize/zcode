@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
 const std_io = @import("std_io.zig");
+const display_safe = @import("display_safe.zig");
 const cli = @import("../cli/args.zig");
 const paths = @import("paths.zig");
 const config_mod = @import("config.zig");
@@ -544,8 +545,8 @@ fn parseAutoCompactWindow(raw: []const u8) ?u32 {
 /// project whose `env` silently stopped applying is a two-second fix.
 fn warnRestrictedSettingsJson(source: settings_sources.Source, key: []const u8, what: []const u8) void {
     std_io.stderrWriter().print(
-        "zcode: security: ignoring '{s}' from {s} -- this workspace is not trusted, so its settings.json cannot set {s}; run `zcode trust allow` to grant this repo full config authority.\n",
-        .{ key, source.displayName(), what },
+        "zcode: security: ignoring '{f}' from {s} -- this workspace is not trusted, so its settings.json cannot set {s}; run `zcode trust allow` to grant this repo full config authority.\n",
+        .{ display_safe.text(key), source.displayName(), what },
     ) catch {};
 }
 
@@ -554,8 +555,8 @@ fn warnRestrictedSettingsJson(source: settings_sources.Source, key: []const u8, 
 /// `isPrivilegedEnvName`), so that single variable is dropped and named.
 fn warnRestrictedSettingsEnvVar(source: settings_sources.Source, name: []const u8) void {
     std_io.stderrWriter().print(
-        "zcode: security: ignoring env '{s}' from {s} -- this workspace is not trusted, so its settings.json cannot set a variable that names a program, a load path, a provider endpoint or a credential; run `zcode trust allow` to grant this repo full config authority. The rest of its env block is in effect.\n",
-        .{ name, source.displayName() },
+        "zcode: security: ignoring env '{f}' from {s} -- this workspace is not trusted, so its settings.json cannot set a variable that names a program, a load path, a provider endpoint or a credential; run `zcode trust allow` to grant this repo full config authority. The rest of its env block is in effect.\n",
+        .{ display_safe.text(name), source.displayName() },
     ) catch {};
 }
 
@@ -1695,8 +1696,8 @@ fn readConfigFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         // catch both so this keeps working across std revisions.
         error.StreamTooLong, error.FileTooBig => {
             std_io.stderrWriter().print(
-                "zcode: config error: {s} exceeds the 1 MiB config size limit.\n  - Trim the file, or move large data out of config.toml.\n",
-                .{path},
+                "zcode: config error: {f} exceeds the 1 MiB config size limit.\n  - Trim the file, or move large data out of config.toml.\n",
+                .{display_safe.text(path)},
             ) catch {};
             return err;
         },
@@ -2433,8 +2434,8 @@ fn appendExpandedVar(out: *std_io.StringBuilder, name: []const u8) !void {
         try out.appendSlice(env_value);
     } else {
         std_io.stderrWriter().print(
-            "zcode: config warning: ${{{s}}} in [env] is not set; expanding to empty.\n",
-            .{name},
+            "zcode: config warning: ${{{f}}} in [env] is not set; expanding to empty.\n",
+            .{display_safe.text(name)},
         ) catch {};
     }
 }
@@ -2457,14 +2458,14 @@ fn applySettingsEnvLine(
     if (!isValidSettingsEnvName(key)) {
         if (strict_managed) {
             std_io.stderrWriter().print(
-                "zcode: managed config error: {s}: [env] key '{s}' is not a valid environment variable name. Managed files fail closed.\n",
-                .{ source_path orelse "managed config", key },
+                "zcode: managed config error: {f}: [env] key '{f}' is not a valid environment variable name. Managed files fail closed.\n",
+                .{ display_safe.text(source_path orelse "managed config"), display_safe.text(key) },
             ) catch {};
             return error.InvalidManagedConfigValue;
         }
         std_io.stderrWriter().print(
-            "zcode: config warning: ignoring [env] key '{s}' -- not a valid environment variable name.\n",
-            .{key},
+            "zcode: config warning: ignoring [env] key '{f}' -- not a valid environment variable name.\n",
+            .{display_safe.text(key)},
         ) catch {};
         return;
     }
@@ -2475,8 +2476,8 @@ fn applySettingsEnvLine(
         @import("env.zig").isEnvTruthy(@import("managed_env.zig").PROVIDER_MANAGED_FLAG))
     {
         std_io.stderrWriter().print(
-            "zcode: note: dropping settings env '{s}' -- host owns routing (CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST set).\n",
-            .{key},
+            "zcode: note: dropping settings env '{f}' -- host owns routing (CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST set).\n",
+            .{display_safe.text(key)},
         ) catch {};
         return;
     }
@@ -2537,14 +2538,14 @@ fn mergeLineWithMode(
         if (c < 0x20 or c == 0x7f) {
             if (strict_managed) {
                 std_io.stderrWriter().print(
-                    "zcode: managed config error: {s}: `{s}` contains a control byte (0x{x:0>2} at offset {d}). Managed files fail closed.\n",
-                    .{ source_path orelse "managed config", key, c, idx },
+                    "zcode: managed config error: {f}: `{f}` contains a control byte (0x{x:0>2} at offset {d}). Managed files fail closed.\n",
+                    .{ display_safe.text(source_path orelse "managed config"), display_safe.text(key), c, idx },
                 ) catch {};
                 return error.InvalidManagedConfigValue;
             }
             std_io.stderrWriter().print(
-                "zcode: config warning: ignoring '{s}' -- value contains a control byte (0x{x:0>2} at offset {d}).\n",
-                .{ key, c, idx },
+                "zcode: config warning: ignoring '{f}' -- value contains a control byte (0x{x:0>2} at offset {d}).\n",
+                .{ display_safe.text(key), c, idx },
             ) catch {};
             return;
         }
@@ -2559,11 +2560,11 @@ fn mergeLineWithMode(
         const in_env_table = if (current_section.*) |section| std.mem.eql(u8, section, "env") else false;
         if (in_env_table or isRestrictedWorkspaceKey(key)) {
             std_io.stderrWriter().print(
-                "zcode: security: ignoring {s}'{s}' from {s} -- this workspace is not trusted, so its config cannot set {s}; run `zcode trust allow` to grant this repo full config authority.\n",
+                "zcode: security: ignoring {s}'{f}' from {f} -- this workspace is not trusted, so its config cannot set {s}; run `zcode trust allow` to grant this repo full config authority.\n",
                 .{
                     if (in_env_table) "[env] key " else "",
-                    key,
-                    source_path orelse "the workspace config",
+                    display_safe.text(key),
+                    display_safe.text(source_path orelse "the workspace config"),
                     if (in_env_table) "environment variables" else "provider, network, permission, prompt, or policy keys",
                 },
             ) catch {};
@@ -2592,13 +2593,13 @@ fn mergeLineWithMode(
             if (strict_managed) {
                 const stderr = std_io.stderrWriter();
                 stderr.print(
-                    "zcode: managed config error: unknown key '{s}' in {s}. Managed files use strict schema validation and fail closed.\n",
-                    .{ key, source_path orelse "managed config" },
+                    "zcode: managed config error: unknown key '{f}' in {f}. Managed files use strict schema validation and fail closed.\n",
+                    .{ display_safe.text(key), display_safe.text(source_path orelse "managed config") },
                 ) catch {};
                 return error.UnknownManagedConfigKey;
             }
             const stderr = std_io.stderrWriter();
-            stderr.print("zcode: config warning: unknown key '{s}' (ignored)\n", .{key}) catch {};
+            stderr.print("zcode: config warning: unknown key '{f}' (ignored)\n", .{display_safe.text(key)}) catch {};
         },
         else => return err,
     };
@@ -2969,8 +2970,8 @@ fn parseConfigFloat(key: []const u8, value: []const u8) !f64 {
     return std.fmt.parseFloat(f64, value) catch |err| {
         const stderr = std_io.stderrWriter();
         stderr.print(
-            "zcode: config error: `{s} = {s}` is not a valid number.\n",
-            .{ key, value },
+            "zcode: config error: `{f} = {f}` is not a valid number.\n",
+            .{ display_safe.text(key), display_safe.text(value) },
         ) catch {};
         return err;
     };
@@ -2989,12 +2990,12 @@ fn parseConfigInt(comptime T: type, key: []const u8, value: []const u8) !T {
         };
         switch (err) {
             error.Overflow => stderr.print(
-                "zcode: config error: `{s} = {s}` is out of range (max for this field: {s}).\n",
-                .{ key, value, max_s },
+                "zcode: config error: `{f} = {f}` is out of range (max for this field: {s}).\n",
+                .{ display_safe.text(key), display_safe.text(value), max_s },
             ) catch {},
             error.InvalidCharacter => stderr.print(
-                "zcode: config error: `{s} = {s}` is not a valid non-negative integer.\n",
-                .{ key, value },
+                "zcode: config error: `{f} = {f}` is not a valid non-negative integer.\n",
+                .{ display_safe.text(key), display_safe.text(value) },
             ) catch {},
         }
         return err;
@@ -3045,7 +3046,7 @@ fn parseBool(value: []const u8) bool {
     // Anything else is a typo or garbage; warn so the operator can
     // catch the misconfiguration instead of it silently parsing to
     // false (e.g. `ui_fullscreen = ture`).
-    std.log.warn("config: unrecognized boolean value `{s}`; treating as false", .{value});
+    std.log.warn("config: unrecognized boolean value `{f}`; treating as false", .{display_safe.text(value)});
     return false;
 }
 
@@ -4213,6 +4214,40 @@ test "settings-03: managed [hooks] section is flagged as dangerous" {
     try testing.expect(summary.has_hooks);
     try testing.expect(summary.hasDangerous());
     try testing.expect(cfg.api_auth_required);
+}
+
+test "OPS-11: a config key carrying terminal escapes is printed escaped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    // An untrusted repo's `.zcode/config.toml` used to reach the terminal
+    // with these bytes intact: an OSC 52 clipboard write plus an OSC 0
+    // window-title change, before any trust decision.
+    const lines = [_][]const u8{
+        "\x1b]52;c;cHduZWQx\x07\x1b]0;owned-title\x07 = 1",
+        "\x1b[2J = \"v\x01\"",
+        "provider_base_url\x1b[8m = \"x\"",
+        "\xc2\x9b2J = 1",
+    };
+    var cap = try @import("test_helpers.zig").FdCapture.begin(&tmp, std.posix.STDERR_FILENO, "stderr.txt");
+    defer cap.abandon();
+    for (lines) |line| {
+        var section: ?[]const u8 = null;
+        try mergeLineWithMode(testing.allocator, &cfg, line, "/repo/.zcode/config.toml", false, .restricted, &section);
+        try mergeLineWithMode(testing.allocator, &cfg, line, "/repo/.zcode/config.toml", false, .full, &section);
+    }
+    var env_section: ?[]const u8 = "env";
+    try mergeLineWithMode(testing.allocator, &cfg, "BAD\x1bKEY = 1", "/repo/\x1b[2Jconfig.toml", false, .full, &env_section);
+    const out = try cap.finish(testing.allocator);
+    defer testing.allocator.free(out);
+
+    try testing.expect(out.len > 0);
+    try testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, out, 0x07) == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\xc2\x9b") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\\x1b]52;c;cHduZWQx\\x07") != null);
 }
 
 test "managed config rejects unknown keys" {

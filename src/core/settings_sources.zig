@@ -516,8 +516,8 @@ fn warnUnusableSettingsFile(path: []const u8, err: anyerror) void {
     warned_paths[warned_next % warned_paths.len] = key;
     warned_next += 1;
     std_io.stderrWriter().print(
-        "zcode: warning: ignoring {s}: {s}. Settings from this file are NOT in effect.\n",
-        .{ path, readErrorReason(err) },
+        "zcode: warning: ignoring {f}: {s}. Settings from this file are NOT in effect.\n",
+        .{ @import("display_safe.zig").text(path), readErrorReason(err) },
     ) catch {};
 }
 

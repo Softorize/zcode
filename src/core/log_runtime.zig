@@ -209,6 +209,41 @@ pub fn setFormatFromString(raw: []const u8) !void {
     }
 }
 
+/// Marker appended when a log message did not fit its buffer.
+const truncated_marker = " [truncated]";
+
+/// Format a log message into `buf`. A message longer than the buffer used to
+/// be dropped without a trace (`print` into a fixed writer fails and the
+/// handler returned); now it is cut, with `truncated_marker` at the end.
+fn renderMessage(buf: []u8, comptime fmt: []const u8, args: anytype) []u8 {
+    std.debug.assert(buf.len > truncated_marker.len);
+    var msg_w = std.Io.Writer.fixed(buf[0 .. buf.len - truncated_marker.len]);
+    msg_w.print(fmt, args) catch {
+        const n = msg_w.buffered().len;
+        @memcpy(buf[n..][0..truncated_marker.len], truncated_marker);
+        return buf[0 .. n + truncated_marker.len];
+    };
+    return msg_w.buffered();
+}
+
+/// Fold terminal control bytes to '?' in place: C0 (except tab and newline),
+/// DEL, and the two-byte UTF-8 encodings of the C1 controls (U+0080..U+009F,
+/// which include the 8-bit CSI and OSC).
+fn scrubControlBytes(msg: []u8) void {
+    var i: usize = 0;
+    while (i < msg.len) : (i += 1) {
+        const b = msg[i];
+        if (b == '\t' or b == '\n') continue;
+        if (b < 0x20 or b == 0x7f) {
+            msg[i] = '?';
+        } else if (b == 0xc2 and i + 1 < msg.len and msg[i + 1] >= 0x80 and msg[i + 1] <= 0x9f) {
+            msg[i] = '?';
+            msg[i + 1] = '?';
+            i += 1;
+        }
+    }
+}
+
 /// Drop-in replacement for std.log.defaultLog that honors the
 /// runtime level + format. Install via `pub const std_options` in
 /// main.zig.
@@ -245,13 +280,8 @@ pub fn logFn(
             // newlines stay legible -- everything else in C0 plus
             // 0x7f gets folded to '?' (no allocations on the hot path).
             var msg_buf: [3072]u8 = undefined;
-            var msg_w = std.Io.Writer.fixed(&msg_buf);
-            msg_w.print(fmt, args) catch return;
-            const msg = msg_w.buffered();
-            for (msg) |*b| {
-                if (b.* == '\t' or b.* == '\n') continue;
-                if (b.* < 0x20 or b.* == 0x7f) b.* = '?';
-            }
+            const msg = renderMessage(&msg_buf, fmt, args);
+            scrubControlBytes(msg);
             w.print("{d} {s} {s}: ", .{ ts, rt_level.toString(), scope_str }) catch return;
             w.writeAll(msg) catch return;
             w.writeByte('\n') catch return;
@@ -260,9 +290,7 @@ pub fn logFn(
             // Render the message into a side buffer first so we can
             // embed it as a JSON string field with proper escaping.
             var msg_buf: [3072]u8 = undefined;
-            var msg_w = std.Io.Writer.fixed(&msg_buf);
-            msg_w.print(fmt, args) catch return;
-            const msg = msg_w.buffered();
+            const msg = renderMessage(&msg_buf, fmt, args);
             w.print("{f}\n", .{std.json.fmt(.{
                 .ts = ts,
                 .level = rt_level.toString(),
@@ -389,4 +417,21 @@ test "cli-flags-14: setCategoryFilter installs a filter that debugCategoryAllowe
     try setCategoryFilter("!file");
     try testing.expect(debugCategoryAllowed(category_filter, "api"));
     try testing.expect(!debugCategoryAllowed(category_filter, "file"));
+}
+
+test "renderMessage keeps an over-long message, cut and marked" {
+    var buf: [64]u8 = undefined;
+    const long = @import("comptime_str.zig").repeat("x", 200);
+    const msg = renderMessage(&buf, "start {s} end", .{long});
+    try testing.expect(std.mem.startsWith(u8, msg, "start xxx"));
+    try testing.expect(std.mem.endsWith(u8, msg, truncated_marker));
+    try testing.expect(msg.len <= buf.len);
+    const short = renderMessage(&buf, "a={d}", .{7});
+    try testing.expectEqualStrings("a=7", short);
+}
+
+test "scrubControlBytes folds C0, DEL and UTF-8 C1 controls but keeps tab, newline and text" {
+    var msg = "a\x1b[2J\tb\nc\x7f\xc2\x9b31m caf\xc3\xa9".*;
+    scrubControlBytes(&msg);
+    try testing.expectEqualStrings("a?[2J\tb\nc???31m caf\xc3\xa9", &msg);
 }
