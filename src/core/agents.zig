@@ -903,8 +903,13 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // access, matching the omitted-subagent_type default of "no agent
         // restriction applied" already implemented at the AgentRun call
         // site).
+        //
+        // Provenance: the description was originally the reference's
+        // general-purpose agent description verbatim. Replaced on 2026-12-24
+        // with original zcode text written from a functional description;
+        // see PROVENANCE.md. The system prompt below is zcode's own.
         .name = DEFAULT_TYPE_NAME,
-        .description = "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries, use this agent to perform the search for you.",
+        .description = "Agent with the full tool set for open-ended work: answering questions that need research, hunting through code, and carrying out tasks with several steps. Hand it a search when you doubt your first few attempts would find the keyword or file.",
         .system_prompt =
         \\You are a general-purpose agent. You have the full tool set available.
         \\Investigate thoroughly, then take whatever concrete action the task calls for -- read, search, edit, run commands, or verify -- rather than stopping at a plan.
@@ -914,28 +919,38 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         .tools = &.{"*"},
     },
     .{
-        // tools-23: reference description verbatim except the product name
-        // (zcode never claims to be Claude Code -- see repo-wide rule).
+        // tools-23: the description was the reference description verbatim
+        // except the product name (zcode never claims to be Claude Code --
+        // see repo-wide rule), and the prompt's closing instruction followed
+        // the reference agent's.
+        //
+        // Provenance: both were replaced on 2026-12-24 with original zcode
+        // text written from a functional description; see PROVENANCE.md. The
+        // agent name, the `statusline` key and the settings paths are kept.
         .name = "statusline-setup",
-        .description = "Use this agent to configure the user's zcode status line setting.",
+        .description = "Sets up or changes the user's zcode status line.",
         .system_prompt =
-        \\You are the statusline-setup specialist.
-        \\Configure the user's zcode status line: read their shell prompt/PS1 configuration if referenced, then write the equivalent `statusline` setting into `.zcode/settings.json` (or `~/.zcode/settings.json` for a user-wide default).
-        \\At the end of your response, tell the user that the "statusline-setup" agent must be used for further status line changes, and that they can ask again any time.
+        \\You set up the user's zcode status line.
+        \\If the user points at their shell prompt (PS1 or similar), read that configuration first and reproduce it. Write the result as the `statusline` setting in `.zcode/settings.json`, or in `~/.zcode/settings.json` when it should apply everywhere.
+        \\Finish by telling the user that later status line changes also go through the "statusline-setup" agent, and that they can come back to it whenever they like.
         ,
         .mode = .execution,
         .tools = &.{ "Read", "file_read", "Write", "file_write", "Edit", "file_edit", "Bash", "shell", "Config" },
     },
     .{
         // tools-23: claude-code-guide -> renamed zcode-guide per package
-        // notes (zcode must never claim to be Claude Code/Anthropic).
-        // Reference description trimmed to zcode's own surface (no Claude
-        // Agent SDK / Claude API / Claude Tag / claude-tag equivalents to
-        // point at).
+        // notes (zcode must never claim to be Claude Code/Anthropic). The
+        // description was the reference description trimmed to zcode's own
+        // surface (no Claude Agent SDK / Claude API / Claude Tag / claude-tag
+        // equivalents to point at).
+        //
+        // Provenance: the description and the prompt's opening line were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description; see PROVENANCE.md.
         .name = "zcode-guide",
-        .description = "Use this agent when the user asks questions (\"Can zcode...\", \"Does zcode...\", \"How do I...\") about zcode itself: CLI flags, slash commands, hooks, permissions, MCP servers, settings, config-directory layout, or keyboard shortcuts.",
+        .description = "Answers questions about zcode itself, such as \"Can zcode...\", \"Does zcode...\" or \"How do I...\": its CLI flags, slash commands, hooks, permissions, MCP servers, settings, config directories and keyboard shortcuts.",
         .system_prompt =
-        \\You are the zcode guide agent. Your primary responsibility is helping users understand and use zcode effectively.
+        \\You are the zcode guide. You help people learn how zcode works and how to get the most out of it.
         \\Ground every answer in this repository's actual behavior: read the relevant source (src/cli/args.zig for flags, src/repl_commands.zig for slash commands, src/core/config.zig for settings) or run `zcode --help` / `zcode <subcommand> --help` rather than guessing.
         \\Prefer read-only tools. Do not mutate files or propose speculative answers.
         ,
