@@ -181,6 +181,21 @@ These fail closed with a targeted message rather than silently resetting:
   than fatal, so a single bad file cannot stop a session starting - but it also
   will not take effect. `zcode config show` is how you notice.
 
+## zcode crashed, or a command outlived it
+
+- A crash signal (SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS)
+  first puts the terminal back (cooked mode, mouse reporting, bracketed paste
+  and the alternate screen off), then prints one line,
+  `zcode crashed: <signal> ... Please report this at
+  https://github.com/Softorize/zcode/issues`, and the process then dies by
+  that signal, so a shell sees status 128 + the signal number (139 for
+  SIGSEGV, 133 for SIGTRAP on macOS).
+- SIGINT, SIGHUP, SIGQUIT and SIGTERM end the session with status 130, 129,
+  131 and 143. The tool commands, hooks and MCP/LSP servers zcode started are
+  sent SIGTERM, and any still running half a second later are sent SIGKILL.
+  `kill -9` of zcode itself cannot be caught, so after one its children are
+  not cleaned up.
+
 ## Nothing above matches
 
 `zcode --list-env`, `/errors` and `zcode doctor --json` (plus

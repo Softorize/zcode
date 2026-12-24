@@ -791,6 +791,22 @@ pub fn killTrackedGroups() void {
     }
 }
 
+/// Copy every tracked async hook's process group into `out` without clearing
+/// the mirror, and return how many were written. Atomic loads only; see
+/// `core/exit_children.zig` for why the exit paths need it before
+/// `killTrackedGroups` empties the table.
+pub fn snapshotGroups(out: []i32) usize {
+    var n: usize = 0;
+    for (&tracked_groups) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0 and n < out.len) {
+            out[n] = pid;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// How many async hooks the emergency sweep can currently reach. Observability
 /// for the tests; the registry's own `count` is the authority on what is
 /// pending.

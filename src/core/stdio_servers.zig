@@ -107,6 +107,23 @@ pub fn killTrackedGroups() void {
     }
 }
 
+/// Copy every tracked server's process group into `out` without clearing the
+/// table, and return how many were written. Atomic loads only; the exit paths
+/// take this before `killTrackedGroups` empties the table so a server that
+/// ignores SIGTERM can still be sent SIGKILL (`core/exit_children.zig`).
+pub fn snapshotGroups(out: []i32) usize {
+    if (builtin.target.os.tag == .windows) return 0;
+    var n: usize = 0;
+    for (&tracked) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0 and n < out.len) {
+            out[n] = pid;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// How many stdio servers the emergency sweep can currently reach. The slots
 /// are reported as they are, with no liveness probe: what is in them is what
 /// the sweep aims at, so what is in them is the thing worth asserting.
