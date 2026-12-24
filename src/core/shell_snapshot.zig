@@ -213,8 +213,9 @@ pub fn createForSessionImpl(
     defer allocator.free(shell_path);
     const kind = shellKindOf(shell_path);
 
-    const home = env.getOwned(allocator, "HOME") catch
-        try allocator.dupe(u8, "/tmp");
+    // Never "/tmp": a `/tmp/.zshrc` belongs to whoever wrote it first, and
+    // the snapshot script sources this file. No known home means no snapshot.
+    const home = paths.homeDirAlloc(allocator) catch return null;
     defer allocator.free(home);
 
     const config_file = try std.fs.path.join(allocator, &.{ home, configFileName(kind) });
