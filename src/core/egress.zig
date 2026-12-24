@@ -279,11 +279,24 @@ fn decideAfterScheme(
         return .deny_ssrf;
     }
 
+    return listsDecision(ssrf_guard.extractHost(url), policy);
+}
+
+/// The managed allow/deny lists alone, for a connection zcode starts that is
+/// not an http(s)/ws(s) URL -- a `git fetch` of the repository's `origin`
+/// over ssh, say -- and so has no scheme gate or SSRF classification to go
+/// through, but must still be one the operator's lists decide. `host` is a
+/// bare host (no port, no brackets).
+pub fn checkHostLists(host: []const u8, policy: Policy) Decision {
+    return listsDecision(host, policy);
+}
+
+fn listsDecision(host_opt: ?[]const u8, policy: Policy) Decision {
     const have_denylist = policy.denylist.len > 0 or policy.denylist_csv.len > 0 or runtime_denylist_csv.len > 0;
     const have_allowlist = policy.allowlist.len > 0 or policy.allowlist_csv.len > 0 or runtime_allowlist_csv.len > 0;
 
     if (have_denylist or have_allowlist) {
-        const host = ssrf_guard.extractHost(url) orelse {
+        const host = host_opt orelse {
             // No parseable host. A configured allowlist defaults to
             // deny (existing behavior); a denylist alone cannot match,
             // so fall through to allow when no allowlist is set.
@@ -1041,4 +1054,17 @@ test "checkModelUrl leaves name resolution to a configured proxy, keeping the li
     try testing.expect(v.pins() == null);
     try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://metadata.google.internal/x", .{}).decision);
     try testing.expectEqual(Decision.deny_ssrf, checkModelUrl(testing.allocator, "https://0xa9fea9fe/x", .{}).decision);
+}
+
+test "checkHostLists applies only the managed lists" {
+    configureRuntimePolicy("github.com,*.corp.example", "evil.example", false);
+    defer resetRuntimePolicyForTesting();
+    try testing.expectEqual(Decision.allow, checkHostLists("github.com", .{}));
+    try testing.expectEqual(Decision.allow, checkHostLists("git.corp.example", .{}));
+    try testing.expectEqual(Decision.deny_allowlist, checkHostLists("gitlab.com", .{}));
+    try testing.expectEqual(Decision.deny_denylist, checkHostLists("EVIL.example.", .{}));
+    // No scheme gate or SSRF classification: a LAN git server is the lists' call.
+    try testing.expectEqual(Decision.deny_allowlist, checkHostLists("10.0.0.5", .{}));
+    resetRuntimePolicyForTesting();
+    try testing.expectEqual(Decision.allow, checkHostLists("10.0.0.5", .{}));
 }

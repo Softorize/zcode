@@ -4707,8 +4707,16 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     if (std.mem.eql(u8, runtime.active_provider, "local") or std.mem.eql(u8, runtime.active_provider, "ollama")) {
         const ollama_url = try std.fmt.allocPrint(allocator, "{s}/api/tags", .{runtime.cfg.local_base_url});
         defer allocator.free(ollama_url);
-        const ollama_ok = checkCommand(allocator, &.{ "curl", "-s", "--max-time", "3", ollama_url });
-        try report.row("ollama", if (ollama_ok) "reachable" else "fail \xc2\xb7 not reachable\ncheck that ollama serve is running");
+        // Through the shared transport, not a bare `curl`: the probe is a
+        // connection zcode makes itself, so the managed egress allow/deny
+        // lists and the plaintext rule decide it like every other one.
+        if (@import("providers/common.zig").callHttp(allocator, .GET, ollama_url, &.{}, null, 3_000)) |body| {
+            allocator.free(body);
+            try report.row("ollama", "reachable");
+        } else |err| switch (err) {
+            error.UrlPolicyDenied => try report.row("ollama", "fail \xc2\xb7 refused by the egress policy\nthe managed egress allowlist / deny list or the plaintext rule does not permit local_base_url"),
+            else => try report.row("ollama", "fail \xc2\xb7 not reachable\ncheck that ollama serve is running"),
+        }
     } else {
         try report.rowFmt("connectivity", "not probed for the cloud provider {s}; check its API key env var", .{runtime.active_provider});
     }
