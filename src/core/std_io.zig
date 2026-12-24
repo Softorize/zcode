@@ -343,6 +343,30 @@ pub fn openFlagsAlloc(allocator: std.mem.Allocator, path: []const u8, flags: std
     return openFlags(path_z.ptr, flags, mode);
 }
 
+/// Open `path` for appending, creating it with `mode` if it does not exist.
+///
+/// `createFile(.{ .truncate = false })` is NOT an append: the new descriptor
+/// starts at offset 0, so every streaming write through it overwrites the
+/// start of the file (two "appends" of `first-event-line-is-long\n` and
+/// `second\n` left `second\nvent-line-is-long\n`). On POSIX this opens with
+/// `O_APPEND`, so each write lands at the current end even with several
+/// writers. Windows has no `O_APPEND` through this API and no seek in 0.17,
+/// so there it is still a plain create-without-truncate (zcode's test and
+/// release targets are macOS and Linux).
+pub fn openAppend(path: []const u8, mode: u16) !std.Io.File {
+    if (@import("builtin").os.tag == .windows) {
+        return std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false });
+    }
+    const flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    };
+    const fd = try openFlagsAlloc(rt.gpa, path, flags, mode);
+    return std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
 /// streamUntilDelimiter shim: read from stdin into a writer until a delimiter byte.
 ///
 /// r3-mock-01: stdin is a pipe or PTY in every REPL invocation, and
@@ -423,4 +447,22 @@ test "FileWriter.print writes output longer than the internal buffer" {
     try testing.expectEqualStrings(big, got[1 .. 1 + big.len]);
     try testing.expectEqualStrings(">42\n", got[1 + big.len .. 5 + big.len]);
     for (got[5 + big.len ..]) |c| try testing.expectEqual(@as(u8, 'z'), c);
+}
+
+test "openAppend appends instead of overwriting from offset 0" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir_path);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir_path, "log.txt" });
+    defer testing.allocator.free(path);
+
+    for ([_][]const u8{ "first-event-line-is-long\n", "second\n" }) |line| {
+        const f = try openAppend(path, 0o600);
+        defer f.close(rt.io);
+        try fileWriter(f).writeAll(line);
+    }
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(4096));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("first-event-line-is-long\nsecond\n", got);
 }

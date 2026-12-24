@@ -13835,9 +13835,9 @@ pub const AgentRuntime = struct {
         defer allocator.free(path);
         const parent = std.fs.path.dirname(path) orelse return;
         @import("core/paths.zig").ensureDir(parent) catch return;
-        const file = std.Io.Dir.cwd().createFile(core_rt.io, path, .{ .truncate = false }) catch return;
+        // O_APPEND, not create-without-truncate (which writes from offset 0).
+        const file = std_io.openAppend(path, 0o600) catch return;
         defer file.close(core_rt.io);
-        // 0.16: no seek;
         const w = std_io.fileWriter(file);
         w.print("<task-notification>\n<result>{s}</result>\n</task-notification>\n", .{message}) catch {};
     }

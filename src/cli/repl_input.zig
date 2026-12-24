@@ -785,8 +785,9 @@ fn debugInputLog() ?std.Io.File {
     _ = path_buf;
     const path = @import("../core/env.zig").getenv("ZCODE_DEBUG_INPUT") orelse return null;
     if (path.len == 0) return null;
-    const file = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return null;
-    // 0.16: no seek; writes go positional
+    // O_APPEND (see `std_io.openAppend`): a create-without-truncate
+    // descriptor writes from offset 0, over the other debug writers' lines.
+    const file = std_io.openAppend(path, 0o600) catch return null;
     debug_input_log = file;
     return debug_input_log;
 }

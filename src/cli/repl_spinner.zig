@@ -3583,8 +3583,9 @@ fn logSpinnerByte(tag: []const u8, byte: u8) void {
         debug_log_spinner_checked = true;
         const path = @import("../core/env.zig").getenv("ZCODE_DEBUG_INPUT") orelse return;
         if (path.len == 0) return;
-        const f = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return;
-        // 0.16: no seek; writes go positional
+        // O_APPEND: the three ZCODE_DEBUG_INPUT writers share one file, and
+        // a create-without-truncate descriptor each wrote from offset 0.
+        const f = @import("../core/std_io.zig").openAppend(path, 0o600) catch return;
         debug_log_spinner = f;
     }
     const log = debug_log_spinner orelse return;

@@ -1521,7 +1521,7 @@ fn debugLlmFile() ?std.Io.File {
     debug_llm_log_checked = true;
     const path = @import("core/env.zig").getenv("ZCODE_DEBUG_LLM") orelse return null;
     if (path.len == 0) return null;
-    debug_llm_log = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return null;
+    debug_llm_log = std_io.openAppend(path, 0o600) catch return null;
     return debug_llm_log;
 }
 

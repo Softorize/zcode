@@ -1775,9 +1775,10 @@ fn appendTaskNotification(
     const escaped_status = try helpers.escapeTextAlloc(allocator, status);
     defer allocator.free(escaped_status);
 
-    const file = try std.Io.Dir.cwd().createFile(rt.io, note_path, .{ .truncate = false, .read = true });
+    // O_APPEND: a create-without-truncate descriptor starts at offset 0 and
+    // overwrote the start of the log with every notification.
+    const file = try std_io.openAppend(note_path, 0o600);
     defer file.close(rt.io);
-    // 0.16: no seek; subsequent writes go positional
     try std_io.fileWriter(file).print(
         "ts={d};task_id={s};event={s};status={s};message={s}\n",
         .{ clock.nowSeconds(), task_id, event, escaped_status, escaped_message },
@@ -3913,4 +3914,33 @@ test "taskOutput restarts from the beginning when the log is truncated" {
     defer allocator.free(after);
     try testing.expect(std.mem.indexOf(u8, after, "truncated or rotated") != null);
     try testing.expect(std.mem.indexOf(u8, after, "fresh") != null);
+}
+
+test "OPS-18: two task notifications leave two intact lines" {
+    const test_helpers = @import("../core/test_helpers.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The first record is longer than the second: with a descriptor that
+    // starts at offset 0, the second overwrote the head of the first.
+    try appendTaskNotification(allocator, cwd, "1", "completed", "completed", "first-event-line-is-long");
+    try appendTaskNotification(allocator, cwd, "2", "failed", "failed", "second");
+
+    const note_path = try helpers.workspacePathAlloc(allocator, cwd, TASK_NOTIFICATIONS_SUBPATH);
+    defer allocator.free(note_path);
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, note_path, allocator, .limited(1 << 16));
+    defer allocator.free(got);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, got, "\n"), '\n');
+    const first = lines.next().?;
+    const second = lines.next().?;
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expect(std.mem.startsWith(u8, first, "ts="));
+    try std.testing.expect(std.mem.indexOf(u8, first, "task_id=1;event=completed;") != null);
+    try std.testing.expect(std.mem.endsWith(u8, first, "message=first-event-line-is-long"));
+    try std.testing.expect(std.mem.indexOf(u8, second, "task_id=2;event=failed;") != null);
+    try std.testing.expect(std.mem.endsWith(u8, second, "message=second"));
 }
