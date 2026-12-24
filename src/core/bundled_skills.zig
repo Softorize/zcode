@@ -125,18 +125,22 @@ pub const skills = [_]BundledSkill{
     .{
         // Renamed from the old bundled "debug" skill so the name "debug" is
         // free for the reference's session/log-diagnosis meaning above.
+        //
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "fix-bug",
-        .description = "Debug a failing test, build error, or runtime issue",
+        .description = "Find and fix the root cause of a failing test, build error or runtime fault",
         .when_to_use = "a test, build, or runtime error needs a root-cause fix in the code",
         .prompt_template =
-        \\Help debug the current issue. Follow this process:
-        \\1. Read the error message or failing test output
-        \\2. Trace the code path that produces the error
-        \\3. Identify the root cause (not just symptoms)
-        \\4. Propose and implement a fix
-        \\5. Verify the fix resolves the issue
+        \\Track down the cause of this failure and fix it in the code.
+        \\1. Start from the evidence: the error message, stack trace or failing test output.
+        \\2. Follow the code path that leads there until you reach the real cause, not just the place it shows up.
+        \\3. Fix it at the cause, then rerun what failed to show that it passes now.
         \\
-        \\Focus on the root cause. Do not apply band-aid fixes.
+        \\A patch that only hides the symptom is not a fix.
         ,
     },
     .{
@@ -176,41 +180,54 @@ pub const skills = [_]BundledSkill{
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "commit",
-        .description = "Generate a commit message and create a git commit",
+        .description = "Write a commit message for the current changes and commit them",
         .prompt_template =
-        \\Look at the git diff and create a good commit:
-        \\1. Run git status and git diff to understand changes
-        \\2. Generate a concise, descriptive commit message
-        \\3. Stage relevant files (not everything blindly)
-        \\4. Create the commit
-        \\5. Show the result
+        \\Commit the current work with a clear message.
+        \\1. Check git status and git diff to see exactly what changed.
+        \\2. Stage only the files that belong to this change, never everything by default.
+        \\3. Write a short message that says what the change does and why, then commit.
+        \\4. Show the commit you made.
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "test",
-        .description = "Run tests and fix any failures",
+        .description = "Run the test suite and fix what fails",
         .prompt_template =
-        \\Run the project's test suite and fix any failures:
-        \\1. Detect the test command (look for Makefile, package.json, build.zig, Cargo.toml, etc.)
-        \\2. Run the tests
-        \\3. If tests fail, read the failure output
-        \\4. Trace to root cause and fix
-        \\5. Re-run tests to verify
+        \\Run this project's tests and get them passing.
+        \\1. Work out how the project runs its tests, from files such as build.zig, Makefile, package.json or Cargo.toml.
+        \\2. Run them and read the output of anything that fails.
+        \\3. Find the cause of each failure and fix it.
+        \\4. Run the suite again to confirm it passes.
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "plan",
-        .description = "Create a detailed implementation plan for a task",
+        .description = "Write a step-by-step implementation plan for a task",
         .prompt_template =
-        \\Create a comprehensive implementation plan:
-        \\1. INVESTIGATE: Read all relevant code to understand current state
-        \\2. ANALYZE: Identify dependencies, risks, edge cases
-        \\3. DESIGN: Consider approaches, pick the best with reasoning
-        \\4. PLAN: Step-by-step with specific files, changes, test strategy
-        \\5. VERIFY: Check plan for completeness
+        \\Produce an implementation plan for this task.
+        \\1. Read the code involved until you understand how it works today.
+        \\2. Note what the change depends on, what could go wrong, and the edge cases.
+        \\3. Weigh more than one approach and say why you chose yours.
+        \\4. Lay out the steps: the files to change, the changes themselves, and how they will be tested.
+        \\5. Check the plan for gaps before handing it over.
         \\
-        \\Use explore agents for parallel investigation.
+        \\Explore agents can investigate several areas in parallel.
         ,
     },
     .{
@@ -607,10 +624,10 @@ test "bundled-skills-19: debug is session/log diagnosis, read-only; fix-bug carr
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[0], "Read"));
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[1], "Grep"));
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[2], "Glob"));
-    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "Help debug the current issue") == null);
+    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "Track down the cause of this failure") == null);
 
     const fix = findByName("fix-bug").?;
-    try testing.expect(std.mem.indexOf(u8, fix.prompt_template, "Help debug the current issue") != null);
+    try testing.expect(std.mem.indexOf(u8, fix.prompt_template, "Track down the cause of this failure") != null);
 }
 
 test "bundled-skills-05: code-review replaces review; parseCodeReviewArgs recognizes --fix/--comment and a target" {

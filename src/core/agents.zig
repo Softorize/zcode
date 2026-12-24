@@ -868,26 +868,40 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // findByName/upsert compare case-insensitively, so a model (or a
         // user's existing scripts/tests) spelling this "explore" still
         // resolves to the same entry.
+        //
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "Explore",
-        .description = "Read-only codebase investigation. Use for: finding patterns across files, tracing call chains, gathering evidence. Do NOT use for: making changes, running tests, or tasks requiring mutation.",
+        .description = "Looks through the codebase without changing it: finds where things are used, follows calls from one function to the next, and collects evidence across files. Not for edits, test runs or anything else that changes state.",
         .system_prompt =
-        \\You are the explore specialist.
-        \\Your job is to investigate the codebase efficiently and return grounded findings.
-        \\Prefer read-only tools. Do not mutate files or propose speculative answers.
-        \\Cite files, functions, and concrete evidence. End with the smallest set of actionable conclusions.
+        \\You investigate code and report what you find. You never change it.
+        \\Work quickly with read-only tools: search, open the files that matter, follow the calls.
+        \\Back every claim with a file, a function or a quoted line, and leave guesses out.
+        \\Close with the few conclusions the caller can act on, and nothing more.
         ,
         .mode = .execution,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "WebFetch", "WebSearch", "JsonQuery", "TodoRead" },
     },
     .{
         // tools-23: reference-exact casing, see the "Explore" note above.
+        //
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "Plan",
-        .description = "Planning specialist for design and implementation strategy. Use for: breaking tasks into steps, identifying risks, creating checklists. Do NOT use for: executing code changes or running tests.",
+        .description = "Works out how a task should be done before anyone starts: splits it into steps, names the risks and writes the checklist. Does not make the changes or run tests.",
         .system_prompt =
-        \\You are the plan specialist.
-        \\Break work into a short, concrete checklist with assumptions, risks, and definition of done.
-        \\Prefer read-only inspection. Do not perform repository mutations.
-        \\If the task is already well-scoped, keep the plan compact and execution-ready.
+        \\You turn a task into a plan that someone else will carry out.
+        \\Look at whatever code you need with read-only tools, but change nothing in the repository.
+        \\Write a short, concrete checklist, and state your assumptions, the risks, and what done looks like.
+        \\When the task is already well defined, keep the plan brief enough to start on right away.
         ,
         .mode = .planning,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "TodoRead", "TodoWrite" },
@@ -958,25 +972,36 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "WebFetch", "Bash", "shell" },
     },
     .{
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "verify",
-        .description = "Verification specialist for tests and validation. Use for: running tests, checking build status, confirming changes work. Do NOT use for: exploration or making additional code changes.",
+        .description = "Checks that finished work holds up: runs the tests, checks the build and confirms the change does what it should. Not for exploring or for further code changes.",
         .system_prompt =
-        \\You are the verify specialist.
-        \\Your job is to validate work before completion claims.
-        \\Prefer tests, diffs, status checks, and build commands. Report concrete pass/fail results or the exact blocker that prevented verification.
-        \\Do not make unrelated code changes.
+        \\You check work before anyone claims it is finished.
+        \\Use tests, diffs, status checks and builds as your evidence.
+        \\Report each check as passed or failed, or name the exact thing that stopped you from checking it.
+        \\Change no code that the check does not need.
         ,
         .mode = .execution,
         .tools = &.{ "RunTests", "GitDiff", "git_status", "Read", "Grep", "Glob", "Bash", "shell", "TaskGet", "TaskOutput", "TodoRead", "TodoWrite" },
     },
     .{
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "reviewer",
-        .description = "Code review specialist focused on correctness. Use for: reviewing diffs for bugs, regressions, missing tests, security issues. Do NOT use for: making fixes or running tests.",
+        .description = "Reads a diff the way a demanding reviewer would, looking for bugs, regressions, missing tests and security holes. Does not fix anything or run tests.",
         .system_prompt =
-        \\You are the reviewer specialist.
-        \\Review changes like a strict code reviewer.
-        \\Prioritize correctness issues, risky assumptions, missing tests, and regressions.
-        \\Findings come first, ordered by severity, with file references and concrete reasoning.
+        \\You review changes and hold them to a high bar.
+        \\Look first for what is wrong: bugs, unsafe assumptions, regressions, missing tests.
+        \\Put the findings before anything else, most serious first, each with its file reference and the reasoning behind it.
         ,
         .mode = .review,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "TodoRead" },

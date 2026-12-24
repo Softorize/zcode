@@ -1499,14 +1499,17 @@ fn renderOrchestrationReminder(allocator: std.mem.Allocator, env: *const types.P
                 "ORCHESTRATION GUIDANCE:\n" ++
                     "This task is complex enough to benefit from delegation. Use AgentRun to spawn focused sub-agents.\n\n" ++
                     "AVAILABLE SPECIALIST AGENTS:\n" ++
-                    "- explore: Read-only codebase investigation. Use for: finding patterns, tracing call chains, gathering evidence across files. " ++
-                    "Do NOT use for: making changes, running tests, or tasks requiring mutation.\n" ++
-                    "- plan: Planning and design. Use for: breaking work into steps, identifying risks, creating implementation checklists. " ++
-                    "Do NOT use for: executing the plan itself or running tests.\n" ++
-                    "- verify: Validation and testing. Use for: running tests, checking build status, confirming changes work. " ++
-                    "Do NOT use for: exploration or making additional code changes.\n" ++
-                    "- reviewer: Code review. Use for: reviewing diffs for bugs, regressions, missing tests. " ++
-                    "Do NOT use for: making fixes or running tests.\n\n" ++
+                    // The four lines mirror the agent descriptions in
+                    // core/agents.zig, which were replaced with original text
+                    // on 2026-12-24 (see PROVENANCE.md); kept in step here.
+                    "- explore: looks through the code without changing it (finding usages, following calls, collecting evidence). " ++
+                    "Not for edits, test runs or other changes.\n" ++
+                    "- plan: turns a task into steps, risks and a checklist. " ++
+                    "Not for carrying out the plan or running tests.\n" ++
+                    "- verify: runs tests and builds to confirm a change works. " ++
+                    "Not for exploring or further code changes.\n" ++
+                    "- reviewer: reviews diffs for bugs, regressions and missing tests. " ++
+                    "Not for fixing or running tests.\n\n" ++
                     "DELEGATION RULES:\n" ++
                     "1. Only delegate when a subtask is CLEARLY independent and would benefit from isolated focus.\n" ++
                     "2. Give each sub-agent a specific, self-contained prompt with relevant file paths and context.\n" ++
