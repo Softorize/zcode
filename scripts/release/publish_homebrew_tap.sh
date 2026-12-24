@@ -9,7 +9,9 @@ fi
 : "${HOMEBREW_TAP_TOKEN:?HOMEBREW_TAP_TOKEN is required}"
 
 formula_path="$1"
-tap_repo="${HOMEBREW_TAP_REPO:-Softorize/homebrew-zcode}"
+# No default: the tap repository does not exist yet, and a default pointed
+# releases at a repository nobody had created.
+tap_repo="${HOMEBREW_TAP_REPO:?HOMEBREW_TAP_REPO is required (owner/name of the tap repository)}"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 

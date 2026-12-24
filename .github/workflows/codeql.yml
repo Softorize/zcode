@@ -21,10 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Zig is not a CodeQL-supported language, so scan the
-        # JS-heavy VS Code extension source and the GitHub Actions
-        # workflow files directly. The Zig core is covered by its
-        # own unit + integration + fuzz coverage.
+        # Zig is not a CodeQL-supported language, so this scans only the
+        # VS Code extension source and the GitHub Actions workflow files.
+        # It does NOT scan the zcode binary's source; that is covered by
+        # its own unit, integration and fuzz tests and scripts/ci/zig_sast.sh.
         include:
           - language: javascript-typescript
           - language: actions
@@ -43,8 +43,29 @@ jobs:
         uses: github/codeql-action/analyze@95e58e9a2cdfd71adc6e0353d5c52f41a045d225 # v4.35.2
         with:
           category: "/language:${{ matrix.language }}"
-          # GitHub Advanced Security is not enabled on this repository,
-          # so SARIF cannot be uploaded to the Security tab. The analysis
-          # still runs and surfaces findings in workflow logs. Enable
-          # Advanced Security on the repo to flip this back to default.
+          output: codeql-results
+          # Results are kept as SARIF and judged by the next step, so this
+          # job fails on a finding whether or not code scanning upload is
+          # available. (It used to set `upload: never` and nothing read the
+          # SARIF, so a finding could not fail anything.)
           upload: never
+
+      - name: Fail on findings
+        run: |
+          python3 -I - codeql-results <<'PY'
+          import glob, json, os, sys
+          found = 0
+          for path in glob.glob(os.path.join(sys.argv[1], "*.sarif")):
+              for run in json.load(open(path)).get("runs", []):
+                  for r in run.get("results", []):
+                      if r.get("level", "warning") in ("error", "warning"):
+                          found += 1
+                          loc = (r.get("locations") or [{}])[0].get("physicalLocation", {})
+                          print("::error file=%s,line=%s::%s: %s" % (
+                              loc.get("artifactLocation", {}).get("uri", "?"),
+                              loc.get("region", {}).get("startLine", 1),
+                              r.get("ruleId", "?"),
+                              r.get("message", {}).get("text", "").splitlines()[0]))
+          print("CodeQL findings at warning or error level: %d" % found)
+          sys.exit(1 if found else 0)
+          PY

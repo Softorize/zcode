@@ -2,8 +2,9 @@
 
 > **Status: no release published yet.** This repository has no tags, so every
 > `https://github.com/Softorize/zcode/releases/...` URL on this page returns
-> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
-> here are implemented and will work from the first tag onwards. Until then,
+> 404 today. The packaging, checksum, Sigstore signature, provenance
+> attestation and air-gap paths described here are implemented and will work
+> from the first tag onwards. Until then,
 > build from source -- see
 > [getting started](../getting-started.md).
 
@@ -24,6 +25,11 @@ roles/zcode/
 ```yaml
 zcode_version: "0.10.337"
 zcode_arch: x86_64
+# SHA-256 of zcode-<version>-linux-<arch>-airgap.tar.gz, taken from that
+# release's SHA256SUMS AFTER verifying SHA256SUMS.sigstore.json (or the
+# tarball's own .sigstore.json) on a connected machine, as
+# docs/security/VERIFY_RELEASE.md describes. This is the role's trust anchor.
+zcode_airgap_sha256: "<sha256 from the verified SHA256SUMS>"
 zcode_install_dir: /usr/local/bin
 zcode_managed_dir: /etc/zcode
 zcode_update_pinned: "0.10.337"
@@ -59,23 +65,35 @@ or daemon-like surfaces beyond the local user boundary.
 ## `tasks/main.yml`
 
 ```yaml
-- name: Download air-gapped bundle
+- name: Private staging directory (root-owned, mode 0700)
+  tempfile:
+    state: directory
+    suffix: zcode
+  register: zcode_stage
+
+- name: Download air-gapped bundle, pinned to its verified checksum
   get_url:
     url: "https://github.com/Softorize/zcode/releases/download/v{{ zcode_version }}/zcode-{{ zcode_version }}-linux-{{ zcode_arch }}-airgap.tar.gz"
-    dest: "/tmp/zcode-airgap.tar.gz"
-    mode: "0644"
+    dest: "{{ zcode_stage.path }}/zcode-airgap.tar.gz"
+    checksum: "sha256:{{ zcode_airgap_sha256 }}"
+    mode: "0600"
 
 - name: Extract
   unarchive:
-    src: "/tmp/zcode-airgap.tar.gz"
-    dest: "/tmp"
+    src: "{{ zcode_stage.path }}/zcode-airgap.tar.gz"
+    dest: "{{ zcode_stage.path }}"
     remote_src: yes
 
 - name: Run verifying installer
   command: >
-    /tmp/zcode-{{ zcode_version }}-linux-{{ zcode_arch }}-airgap/install.sh
+    {{ zcode_stage.path }}/zcode-{{ zcode_version }}-linux-{{ zcode_arch }}-airgap/install.sh
   environment:
     ZCODE_INSTALL_DIR: "{{ zcode_install_dir }}"
+
+- name: Remove staging directory
+  file:
+    path: "{{ zcode_stage.path }}"
+    state: absent
 
 - name: Ensure managed config dir
   file:
@@ -130,10 +148,22 @@ ansible all -m shell -a 'zcode --version && zcode doctor enterprise --json && zc
 
 ## Notes
 
-- The `install.sh` inside the air-gapped bundle runs checksum, cosign,
-  SBOM signature, and SLSA verification before copying the binary, so
-  deployment fails closed if a tampered or incomplete bundle is shipped.
-- On locked-down hosts without outbound HTTPS, mirror the bundle on
-  an internal artifact store and change the `get_url` step.
+- The trust anchor is `zcode_airgap_sha256`. `get_url` refuses a tarball
+  whose SHA-256 differs, so a swapped or tampered bundle is stopped before
+  anything in it runs. Take the value from a `SHA256SUMS` whose
+  `SHA256SUMS.sigstore.json` you verified (or verify the tarball's own
+  `.sigstore.json`) on a connected machine; never copy it from the same place
+  you download the tarball from without verifying it.
+- The bundle's `install.sh` then re-verifies the binary offline: the
+  bundle-local `SHA256SUMS`, `cosign verify-blob --trusted-root` and/or
+  `gh attestation verify --custom-trusted-root`, whichever of cosign 2.4+ and
+  gh is installed on the host. It refuses to install if any of them fails, or
+  if neither is present (`ZCODE_AIRGAP_ALLOW_UNVERIFIED=1` is break-glass for
+  a missing tool only). It cannot vouch for itself, which is why the pinned
+  checksum comes first.
+- The bundle is staged in a root-owned private temporary directory, not a
+  predictable path in world-writable `/tmp`.
+- On locked-down hosts without outbound HTTPS, mirror the bundle on an
+  internal artifact store and change the `get_url` URL; keep the checksum.
 - Combine with `/etc/zcode/policy.toml` for tool-level policy (see
   the main README).

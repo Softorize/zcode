@@ -160,10 +160,12 @@ jobs:
           ZCODE_LIVE_COMPAT_REQUIRED: "1"
         run: bash scripts/ci/live_openai_compatible_smoke.sh
 
+      # --ignore-scripts: no dependency's install script runs (the release
+      # builds the VSIX the same way, in an unprivileged job).
       - name: Build VS Code extension
         run: |
           cd extensions/vscode
-          npm ci
+          npm ci --ignore-scripts
           npm run compile
           npm run package
           bash ../../scripts/release/audit_release_artifacts.sh ./*.vsix
@@ -210,6 +212,19 @@ jobs:
             exit 1
           fi
           echo "OK: release binary is byte-for-byte reproducible."
+
+      # The release audit, on the real release-shaped binary. It used to run
+      # only on the VSIX, so its binary checks had never seen a real zcode
+      # binary -- and would have failed every release (unstripped DWARF, and
+      # a secret scan that matched the help text).
+      - name: Audit the release-shaped binary
+        run: bash scripts/release/audit_release_artifacts.sh out-A/zcode-linux-x86_64
+
+      # The shipped Linux binary is a static musl build; run it.
+      - name: Run the release-shaped binary
+        run: |
+          out-A/zcode-linux-x86_64 --version
+          out-A/zcode-linux-x86_64 --version | grep -qx 'zcode 0.0.0-repro'
 
   parity-bench:
     # Non-blocking on purpose: the parity benchmark is a ratchet, not a gate.

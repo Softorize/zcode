@@ -229,53 +229,158 @@ check "prompt inspect summary omits prompt packets" \
 check "prompt inspect tolerates closed stdout pipe" \
   bash -o pipefail -c '"$1" prompt inspect --json "fix tests" | head -c 80 >/dev/null' bash "$BIN"
 
-release_dist="$tmp/release-dist"
-release_out="$tmp/release-out"
-mkdir -p "$release_dist" "$release_out"
-for asset in zcode-linux-x86_64 zcode-linux-aarch64 zcode-macos-x86_64 zcode-macos-aarch64; do
-  printf 'fake binary %s\n' "$asset" > "$release_dist/$asset"
-  printf 'fake signature %s\n' "$asset" > "$release_dist/$asset.sig"
-  printf 'fake cert %s\n' "$asset" > "$release_dist/$asset.pem"
-  printf 'fake sigstore bundle %s\n' "$asset" > "$release_dist/$asset.bundle"
+# --- 3a. release assembly ---------------------------------------------
+# The publish phases (scripts/release/assemble_release.sh) run here exactly as
+# the release workflow runs them, with placeholder signatures and attestations
+# (ZCODE_RELEASE_SIGNER=dummy, the dry-run mode): sign, attest, air-gap
+# bundles, then the manifest, the formula, SHA256SUMS over every file, the
+# signed SHA256SUMS, the full release-set audit and the notes. The binaries
+# are tiny ELF/Mach-O fixtures with the right headers for the audit's
+# platform check.
+release_root="$tmp/release"
+release_dist="$release_root/dist"
+mkdir -p "$release_dist"
+python3 -I - "$release_dist" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+def elf(machine):
+    ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+    return ident + struct.pack("<HHIQQQIHHHHHH", 2, machine, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0)
+def macho(cputype):
+    return struct.pack("<IiiIIII", 0xFEEDFACF, cputype, 0, 2, 0, 0, 0) + bytes(4)
+for name, data in (("zcode-linux-x86_64", elf(62)), ("zcode-linux-aarch64", elf(183)),
+                   ("zcode-macos-x86_64", macho(0x01000007)), ("zcode-macos-aarch64", macho(0x0100000C))):
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+PY
+for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+  asset="zcode-${t#*-}-${t%%-*}"
+  # The SBOM generator needs the toolchain that built the binary; the smoke
+  # suite runs where zig may be absent (a release runner has it).
+  if command -v zig >/dev/null 2>&1; then
+    bash scripts/release/generate_sbom.sh 1.2.3 "$t" "$release_dist/$asset" "$release_dist/$asset.cdx.json" >/dev/null
+  else
+    python3 -I scripts/release/sbom.py generate 1.2.3 "$t" "$release_dist/$asset" 0.17.1 1.2.5 "$release_dist/$asset.cdx.json"
+  fi
 done
-printf 'fake slsa provenance\n' > "$release_dist/zcode.intoto.jsonl"
-printf '{"bomFormat":"CycloneDX"}\n' > "$release_out/sbom.cdx.json"
-printf 'fake sbom signature\n' > "$release_out/sbom.cdx.json.sig"
-printf 'fake sbom cert\n' > "$release_out/sbom.cdx.json.pem"
-printf 'fake sbom bundle\n' > "$release_out/sbom.cdx.json.bundle"
-printf '.TH ZCODE 1\n' > "$release_out/zcode.1"
-bash scripts/release/generate_release_metadata.sh 1.2.3 example/zcode "$release_dist" "$release_out" >/dev/null 2>/dev/null
-check "release update manifest excludes signature sidecars" \
-  bash -c "! grep -qE '\\.(sig|pem|bundle)' '$release_out/update.json'"
-check "release checksums include signature sidecars" \
-  bash -c "grep -q 'zcode-linux-x86_64.sig' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.pem' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.bundle' '$release_out/SHA256SUMS'"
-check "release checksums include provenance and SBOM" \
-  bash -c "grep -q 'zcode.intoto.jsonl' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.sig' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.bundle' '$release_out/SHA256SUMS'"
-# install.sh refuses to install an unhashed man page, so the page must carry a
-# SHA256SUMS entry of its own. It is not an installable asset, so it must stay
-# out of update.json.
-check "release checksums include the man page" \
-  bash -c "grep -qE '[0-9a-f]{64}  zcode\\.1\$' '$release_out/SHA256SUMS'"
-check "release update manifest excludes the man page" \
-  bash -c "! grep -q 'zcode\\.1' '$release_out/update.json'"
+check "release SBOM names the binary's hash, Zig and musl" \
+  bash -c "python3 -I scripts/release/sbom.py check '$release_dist/zcode-linux-x86_64.cdx.json' '$release_dist/zcode-linux-x86_64' >/dev/null && grep -q '\"name\": \"musl\"' '$release_dist/zcode-linux-x86_64.cdx.json'"
+check "release SBOM check rejects an SBOM for another binary" \
+  bash -c "! python3 -I scripts/release/sbom.py check '$release_dist/zcode-linux-x86_64.cdx.json' '$release_dist/zcode-linux-aarch64' >/dev/null 2>&1"
+release_phases() { # release_phases <log>: every publish phase, dry-run signer
+  (
+    cd "$release_root" &&
+      export ZCODE_RELEASE_SIGNER=dummy ZCODE_RELEASE_DRY_RUN=1 ZCODE_RELEASE_PRERELEASE=false GITHUB_REF=refs/heads/smoke &&
+      a="$repo_root/scripts/release/assemble_release.sh" &&
+      bash "$a" sign 1.2.3 dist &&
+      bash "$a" dummy-attest 1.2.3 dist build &&
+      bash "$a" trusted-root 1.2.3 dist &&
+      bash "$a" airgap 1.2.3 dist &&
+      bash "$a" dummy-attest 1.2.3 dist airgap &&
+      ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash "$a" finalize 1.2.3 dist
+  ) >"$1" 2>&1
+}
+# A real (tiny) zip with the entries the audit's VSIX check needs.
+( cd "$release_root" && mkdir -p vsix/extension && printf '<Types/>' > 'vsix/[Content_Types].xml' && printf 'x' > vsix/extension/package.json \
+  && (cd vsix && python3 -I -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); [z.write(p) for p in sys.argv[2:]]' ../dist/zcode-vscode-v1.2.3.vsix '[Content_Types].xml' extension/package.json) )
+check "release assembly runs every publish phase and passes its audit" release_phases "$tmp/release-phases.log"
+check "release update manifest lists no signature or SBOM sidecars" \
+  bash -c "! grep -qE '\\.(sigstore\\.json|cdx\\.json)\"' '$release_dist/update.json'"
+check "release SHA256SUMS covers the air-gap tarballs and the attestation bundle" \
+  bash -c "grep -qE '  zcode-1\\.2\\.3-linux-x86_64-airgap\\.tar\\.gz\$' '$release_dist/SHA256SUMS' && grep -q '  zcode-attestations.jsonl\$' '$release_dist/SHA256SUMS'"
+check "release SHA256SUMS covers install.sh, the man page, the manifest and the formula" \
+  bash -c "for f in install.sh zcode.1 update.json zcode.rb; do grep -q \"  \$f\\\$\" '$release_dist/SHA256SUMS' || exit 1; done"
+check "release SHA256SUMS is itself signed" test -s "$release_dist/SHA256SUMS.sigstore.json"
+check "release keeps build-only files out of the published set" \
+  bash -c "[ ! -e '$release_dist/trusted_root.jsonl' ] && [ -s '$release_root/release-meta/trusted_root.jsonl' ]"
+check "release audit refuses dry-run signatures outside the dry run" \
+  bash -c "! bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+cp "$release_dist/SHA256SUMS" "$tmp/sums.bak"
+grep -v 'airgap.tar.gz$' "$tmp/sums.bak" > "$release_dist/SHA256SUMS"
+check "release audit fails a tarball missing from SHA256SUMS" \
+  bash -c "! ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+cp "$tmp/sums.bak" "$release_dist/SHA256SUMS"
+mv "$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz.sigstore.json" "$tmp/tarball-bundle.bak"
+check "release audit fails an unsigned air-gap tarball" \
+  bash -c "! ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+mv "$tmp/tarball-bundle.bak" "$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz.sigstore.json"
+check "release notes say the macOS binaries are unsigned on a pre-release" \
+  bash -c "mkdir -p '$tmp/notes' && printf x > '$tmp/notes/zcode-macos-aarch64.unsigned-macos' && bash scripts/release/release_notes.sh 1.2.3-rc.1 true '$tmp/notes' '$tmp/notes.md' >/dev/null && grep -q 'NOT Developer ID signed' '$tmp/notes.md' && grep -q 'pre-release' '$tmp/notes.md'"
+check "release notes refuse unsigned macOS binaries on a release" \
+  bash -c "! ZCODE_RELEASE_DRY_RUN=0 bash scripts/release/release_notes.sh 1.2.3 false '$tmp/notes' '$tmp/notes2.md' >/dev/null 2>&1"
+check "dummy signatures are refused on a tag ref" \
+  bash -c "! GITHUB_REF=refs/tags/v1.2.3 ZCODE_RELEASE_SIGNER=dummy bash scripts/release/sign_artifact.sh '$release_dist/zcode.1' >/dev/null 2>&1"
 
+# The air-gap installer, run offline the way an operator runs it: refuses
+# without a verifier, refuses a failed verification even under break-glass,
+# and refuses a swapped binary. Its own SHA256SUMS covers install.sh.
+check "air-gap installer fails closed offline" \
+  bash -c "bash scripts/release/check_airgap_bundle.sh '$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz' >'$tmp/airgap-check.log' 2>&1"
 airgap_src="$tmp/airgap-src"
-airgap_out="$tmp/airgap-out"
-mkdir -p "$airgap_src/release" "$airgap_out"
-printf 'fake binary\n' > "$airgap_src/zcode-linux-x86_64"
-printf 'fake signature\n' > "$airgap_src/zcode-linux-x86_64.sig"
-printf 'fake cert\n' > "$airgap_src/zcode-linux-x86_64.pem"
-printf 'fake sigstore bundle\n' > "$airgap_src/zcode-linux-x86_64.bundle"
-check "airgap bundle requires SBOM/provenance artifacts" \
-  bash -c "! bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 '$airgap_src' '$airgap_out' >/dev/null 2>'$tmp/airgap_missing.err' && grep -q 'missing required supply-chain artifact' '$tmp/airgap_missing.err'"
-printf '{"bomFormat":"CycloneDX"}\n' > "$airgap_src/release/sbom.cdx.json"
-printf 'fake sbom signature\n' > "$airgap_src/release/sbom.cdx.json.sig"
-printf 'fake sbom cert\n' > "$airgap_src/release/sbom.cdx.json.pem"
-printf 'fake sbom bundle\n' > "$airgap_src/release/sbom.cdx.json.bundle"
-printf 'fake slsa provenance\n' > "$airgap_src/zcode.intoto.jsonl"
-bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 "$airgap_src" "$airgap_out" >/dev/null 2>/dev/null
-check "airgap bundle creates strict installer archive" \
-  bash -c "tar -xzf '$airgap_out/zcode-1.2.3-linux-x86_64-airgap.tar.gz' -C '$tmp' && grep -q 'refusing air-gap install' '$tmp/zcode-1.2.3-linux-x86_64-airgap/install.sh'"
+mkdir -p "$airgap_src"
+cp "$release_dist/zcode-linux-x86_64" "$release_dist/zcode-linux-x86_64.sigstore.json" "$airgap_src/"
+check "airgap bundle requires SBOM, attestation and trust-root artifacts" \
+  bash -c "! bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 '$airgap_src' '$tmp/airgap-out' >/dev/null 2>'$tmp/airgap_missing.err' && grep -q 'missing required' '$tmp/airgap_missing.err'"
+
+# The release gate. Each regression it exists for is a tag that used to
+# publish: a short version, a tag that disagrees with build.zig.zon, an rc
+# that became "latest", and a commit that was never merged to main.
+gate_repo="$tmp/gate-repo"
+mkdir -p "$gate_repo"
+(
+  cd "$gate_repo" && git init -q -b main && printf '.{\n    .version = "1.2.3",\n}\n' > build.zig.zon && git add build.zig.zon &&
+    git -c user.name=smoke -c user.email=smoke@example.invalid commit -qm one && git update-ref refs/remotes/origin/main HEAD &&
+    git checkout -q -b side && printf '// side\n' >> build.zig.zon && git -c user.name=smoke -c user.email=smoke@example.invalid commit -qam side &&
+    git checkout -q main
+)
+gate_sh="$repo_root/scripts/release/release_gate.sh"
+gate_main_sha="$(git -C "$gate_repo" rev-parse main)"
+gate_side_sha="$(git -C "$gate_repo" rev-parse side)"
+release_gate_ok() { ( cd "$gate_repo" && git checkout -q "$2" && bash "$gate_sh" "$1" "$2" >"$tmp/gate.out" 2>&1 ); }
+release_gate_refuses() { ! release_gate_ok "$@"; }
+check "release gate passes a merged commit tagged with the manifest version" release_gate_ok v1.2.3 "$gate_main_sha"
+check "release gate marks a final release as latest" bash -c "grep -q '^prerelease=false' '$tmp/gate.out' && grep -q '^make_latest=true' '$tmp/gate.out'"
+check "release gate refuses v1.2" release_gate_refuses v1.2 "$gate_main_sha"
+check "release gate refuses vfoo" release_gate_refuses vfoo "$gate_main_sha"
+check "release gate refuses a tag that disagrees with build.zig.zon" release_gate_refuses v9.9.9 "$gate_main_sha"
+check "release gate refuses a commit that is not on main" \
+  bash -c "cd '$gate_repo' && git checkout -q side && printf '.{\n    .version = \"1.2.3\",\n}\n' > build.zig.zon && ! bash '$gate_sh' v1.2.3 '$gate_side_sha' >/dev/null 2>&1; rc=\$?; git checkout -q -- build.zig.zon; git checkout -q main; exit \$rc"
+check "release gate makes an rc a pre-release that is never latest" \
+  bash -c "cd '$gate_repo' && sed 's/1.2.3/1.3.0-rc.1/' build.zig.zon > z && ZCODE_RELEASE_MANIFEST=z bash '$gate_sh' v1.3.0-rc.1 x --dry-run 2>/dev/null | grep -q '^make_latest=false' && rm z"
+
+# require_ci_green.sh against a stub gh: a red, missing or still-running
+# required check blocks the release; all green passes.
+ci_root="$tmp/ci-green"
+mkdir -p "$ci_root/bin"
+cat > "$ci_root/bin/gh" <<'GHSTUB'
+#!/usr/bin/env bash
+# Prints check runs as require_ci_green.sh's --jq would: id, name, status, conclusion.
+cat "$CI_STUB_RUNS"
+GHSTUB
+chmod +x "$ci_root/bin/gh"
+printf 'build\ntest\n' > "$ci_root/required.txt"
+ci_green() { PATH="$ci_root/bin:$PATH" CI_STUB_RUNS="$1" ZCODE_RELEASE_REQUIRED_CHECKS_FILE="$ci_root/required.txt" \
+  bash scripts/release/require_ci_green.sh o/r deadbeef >/dev/null 2>&1; }
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tsuccess\n' > "$ci_root/green"
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tfailure\n' > "$ci_root/red"
+printf '1\tbuild\tcompleted\tsuccess\n' > "$ci_root/missing"
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tfailure\n3\ttest\tcompleted\tsuccess\n' > "$ci_root/rerun"
+check "release CI gate passes when every required check is green" ci_green "$ci_root/green"
+check "release CI gate refuses a failed required check" bash -c "! PATH='$ci_root/bin:$PATH' CI_STUB_RUNS='$ci_root/red' ZCODE_RELEASE_REQUIRED_CHECKS_FILE='$ci_root/required.txt' bash scripts/release/require_ci_green.sh o/r x >/dev/null 2>&1"
+check "release CI gate refuses a required check that never ran" bash -c "! PATH='$ci_root/bin:$PATH' CI_STUB_RUNS='$ci_root/missing' ZCODE_RELEASE_REQUIRED_CHECKS_FILE='$ci_root/required.txt' bash scripts/release/require_ci_green.sh o/r x >/dev/null 2>&1"
+check "release CI gate judges a re-run by its latest attempt" ci_green "$ci_root/rerun"
+
+# macOS signing fails closed on a release without the Apple secrets, and may
+# only skip on a pre-release, saying so. (Darwin only: the script refuses to
+# run anywhere else.)
+if [ "$(uname -s)" = "Darwin" ]; then
+  mac_asset="$tmp/mac-sign/zcode-macos-aarch64"
+  mkdir -p "$(dirname "$mac_asset")" && printf 'x' > "$mac_asset"
+  check "macOS signing without secrets fails a release tag" \
+    bash -c "! env -u APPLE_SIGNING_CERT_B64 ZCODE_RELEASE_PRERELEASE=false bash scripts/release/macos_sign_and_notarize.sh '$mac_asset' >/dev/null 2>&1 && [ ! -e '$mac_asset.unsigned-macos' ]"
+  check "macOS signing without secrets marks a pre-release unsigned" \
+    bash -c "env -u APPLE_SIGNING_CERT_B64 ZCODE_RELEASE_PRERELEASE=true bash scripts/release/macos_sign_and_notarize.sh '$mac_asset' >/dev/null 2>&1 && grep -q 'NOT Developer ID signed' '$mac_asset.unsigned-macos'"
+fi
 
 # --- 3b. install.sh verify-before-install ----------------------------
 # install.sh's contract is that nothing lands on disk unverified. The man
@@ -346,7 +451,7 @@ make_install_fixture() {
 # verification is REQUIRED by default, so without the opt-out every fixture
 # below aborts at the signature gate ("no Sigstore bundle published ...
 # refusing to install") before the man-page block is ever reached -- the
-# fixtures serve no .bundle, because what they exercise is the man page's
+# fixtures serve no .sigstore.json bundle, because what they exercise is the man page's
 # SHA256SUMS gate, not the signature gate. The signature gate keeps its own
 # coverage in scripts/ci/check_install_sh.sh ("missing bundle refuses with the
 # documented message" / "ZCODE_ALLOW_UNSIGNED_INSTALL=1 installs with a

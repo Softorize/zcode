@@ -1,242 +1,172 @@
 name: Release
 
+# A `v*` tag becomes a release only through these three stages:
+#
+#   gate     the tag is vX.Y.Z[-alpha|beta|rc.N], equals build.zig.zon's
+#            version, points at a commit already merged to main, and that
+#            commit's required CI checks passed
+#            (scripts/release/release_gate.sh, require_ci_green.sh);
+#   build    every target is built, macOS is Developer ID signed and
+#            notarized, and each published binary is executed on a matching
+#            hosted runner (release-build.yml, unprivileged);
+#   publish  Sigstore signing, GitHub build-provenance attestations, air-gap
+#            bundles, the signed SHA256SUMS, the audit and the release itself.
+#            It runs in the `release` environment, so required reviewers on
+#            that environment approve every publication.
+#
+# Provenance: GitHub artifact attestations made in this workflow, which GitHub
+# documents as SLSA v1.0 Build Level 2. Nothing here claims Build Level 3.
+
 on:
   push:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  attestations: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-assets:
-    name: build (${{ matrix.asset_name }})
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: x86_64-linux
-            asset_name: zcode-linux-x86_64
-          - runner: ubuntu-latest
-            target: aarch64-linux
-            asset_name: zcode-linux-aarch64
-          - runner: macos-latest
-            target: x86_64-macos
-            asset_name: zcode-macos-x86_64
-          - runner: macos-latest
-            target: aarch64-macos
-            asset_name: zcode-macos-aarch64
-    runs-on: ${{ matrix.runner }}
+  gate:
+    name: release gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+      prerelease: ${{ steps.gate.outputs.prerelease }}
+      make_latest: ${{ steps.gate.outputs.make_latest }}
     defaults:
       run:
         shell: bash
-
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: Tag, version and ancestry
+        id: gate
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash scripts/release/release_gate.sh "$TAG" "$GITHUB_SHA"
+
+      - name: Required CI checks passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/require_ci_green.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+
+  build:
+    needs: gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
+      sign_macos: true
+    secrets:
+      APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+      APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+      APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+      APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+      APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+      APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+
+  publish:
+    name: sign, attest and publish
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    # The only job that can sign or write. It runs no npm, no Zig build and no
+    # other third-party build tooling: only this repository's scripts, cosign
+    # (pinned) and the GitHub actions below.
+    permissions:
+      contents: write # create the release
+      id-token: write # keyless Sigstore signing and attestations
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      ZCODE_RELEASE_PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          version: 0.17.1
+          fetch-depth: 1
+          persist-credentials: false
 
-      - name: Build release asset
-        env:
-          VERSION: ${{ github.ref_name }}
-          TARGET: ${{ matrix.target }}
-          ASSET_NAME: ${{ matrix.asset_name }}
-        run: |
-          version="${VERSION#v}"
-          bash scripts/release/build_release_asset.sh "$version" "$TARGET" "$ASSET_NAME" dist
-
-      - name: Sign and notarize macOS asset
-        if: runner.os == 'macOS'
-        env:
-          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
-          APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
-          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
-          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
-          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
-          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
-        run: |
-          bash scripts/release/macos_sign_and_notarize.sh "dist/${{ matrix.asset_name }}"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: v2.4.1
+          cosign-release: v3.1.5
 
-      - name: Sign release artifact with cosign
-        run: bash scripts/release/sign_artifact.sh "dist/${{ matrix.asset_name }}"
+      - name: Sign binaries, SBOMs and the VSIX
+        run: bash scripts/release/assemble_release.sh sign "$VERSION" dist
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ${{ matrix.asset_name }}
-          path: |
-            dist/${{ matrix.asset_name }}
-            dist/${{ matrix.asset_name }}.sig
-            dist/${{ matrix.asset_name }}.pem
-            dist/${{ matrix.asset_name }}.bundle
-          if-no-files-found: error
-
-      - name: Generate artifact attestation
+      - name: Attest binaries, SBOMs and the VSIX
+        id: attest-build
         uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
         with:
-          subject-path: dist/${{ matrix.asset_name }}
+          subject-path: |
+            dist/zcode-linux-x86_64
+            dist/zcode-linux-aarch64
+            dist/zcode-macos-x86_64
+            dist/zcode-macos-aarch64
+            dist/*.cdx.json
+            dist/zcode-vscode-*.vsix
 
-  hashes:
-    name: compute artifact hashes for SLSA
-    needs: build-assets
-    runs-on: ubuntu-latest
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Compute SHA256 subjects (binaries only)
-        id: hash
-        shell: bash
-        run: |
-          cd dist
-          # Provenance covers the binaries themselves. The .sig / .pem
-          # files are covered transitively because they are generated
-          # inside this workflow run; verifiers check provenance against
-          # the binary hash, then cosign against the signature.
-          sha256sum \
-            zcode-linux-x86_64 \
-            zcode-linux-aarch64 \
-            zcode-macos-x86_64 \
-            zcode-macos-aarch64 \
-            > slsa-subjects.txt
-          echo "hashes=$(base64 -w0 < slsa-subjects.txt)" >> "$GITHUB_OUTPUT"
-
-  provenance:
-    name: SLSA3 provenance
-    needs: hashes
-    permissions:
-      actions: read
-      id-token: write
-      contents: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@5a775b367a56d5bd118a224a811bba288150a563 # v2.0.0
-    with:
-      base64-subjects: "${{ needs.hashes.outputs.hashes }}"
-      provenance-name: zcode.intoto.jsonl
-      upload-assets: false
-
-  publish-release:
-    name: publish release
-    needs: [build-assets, provenance]
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Build VS Code extension bundle
-        run: |
-          cd extensions/vscode
-          npm ci
-          npm run compile
-          version="${GITHUB_REF_NAME#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          npx @vscode/vsce package --out ../../dist/zcode-vscode-${{ github.ref_name }}.vsix
-
-      - name: Generate SBOM
+      - name: Collect the attestation and the trust roots for offline use
         env:
-          VERSION: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest-build.outputs.bundle-path }}
         run: |
-          version="${VERSION#v}"
-          bash scripts/release/generate_sbom.sh "$version" dist/release
+          bash scripts/release/assemble_release.sh collect-attestation "$VERSION" dist "$BUNDLE"
+          gh attestation trusted-root > dist/trusted_root.jsonl
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+      - name: Build and sign the air-gap bundles
+        run: bash scripts/release/assemble_release.sh airgap "$VERSION" dist
+
+      - name: Attest the air-gap bundles
+        id: attest-airgap
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
         with:
-          cosign-release: v2.4.1
+          subject-path: dist/*-airgap.tar.gz
 
-      - name: Sign SBOM with cosign
-        run: bash scripts/release/sign_sbom.sh dist/release/sbom.cdx.json
-
-      # Must precede metadata generation: install.sh verifies the man page
-      # against SHA256SUMS before writing it into a shared man directory, so
-      # the page has to be in the directory generate_release_metadata.sh
-      # hashes. Shipping it straight from docs/man/ left it unhashed and
-      # therefore uninstallable.
-      - name: Stage man page for hashing
-        run: |
-          mkdir -p dist/release
-          cp docs/man/zcode.1 dist/release/zcode.1
-
-      - name: Generate release metadata
+      - name: Collect the air-gap attestation
         env:
-          VERSION: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          version="${VERSION#v}"
-          bash scripts/release/generate_release_metadata.sh "$version" "$REPO" dist dist/release
+          BUNDLE: ${{ steps.attest-airgap.outputs.bundle-path }}
+        run: bash scripts/release/assemble_release.sh collect-attestation "$VERSION" dist "$BUNDLE"
 
-      - name: Audit release artifacts
-        run: |
-          bash scripts/release/audit_release_artifacts.sh dist
-
-      - name: Build air-gapped install bundles
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          version="${VERSION#v}"
-          mkdir -p dist/airgap
-          for arch in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64; do
-            bash scripts/release/airgap_bundle.sh "$version" "$arch" dist dist/airgap
-          done
+      - name: Checksums, manifest, signed SHA256SUMS, audit and notes
+        run: bash scripts/release/assemble_release.sh finalize "$VERSION" dist
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          files: |
-            dist/zcode-*
-            dist/zcode-vscode-*.vsix
-            dist/release/SHA256SUMS
-            dist/release/update.json
-            dist/release/zcode.rb
-            dist/release/sbom.cdx.json
-            dist/release/sbom.cdx.json.sig
-            dist/release/sbom.cdx.json.pem
-            dist/release/sbom.cdx.json.bundle
-            dist/zcode.intoto.jsonl
-            dist/airgap/*.tar.gz
-            install.sh
-            dist/release/zcode.1
+          files: dist/*
+          fail_on_unmatched_files: true
+          body_path: release-meta/RELEASE_NOTES.md
+          prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.gate.outputs.make_latest }}
 
+      # Only for releases, and only once the tap repository and its token
+      # exist (vars.HOMEBREW_TAP_REPO and secrets.HOMEBREW_TAP_TOKEN).
       - name: Publish Homebrew tap
-        if: env.HOMEBREW_TAP_TOKEN != ''
+        if: needs.gate.outputs.prerelease != 'true' && env.HOMEBREW_TAP_TOKEN != '' && env.HOMEBREW_TAP_REPO != ''
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'Softorize/homebrew-zcode' }}
-        run: |
-          bash scripts/release/publish_homebrew_tap.sh dist/release/zcode.rb
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: bash scripts/release/publish_homebrew_tap.sh dist/zcode.rb

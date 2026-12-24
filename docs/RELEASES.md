@@ -2,47 +2,95 @@
 
 > **Status: no release published yet.** This repository has no tags, so every
 > `https://github.com/Softorize/zcode/releases/...` URL on this page returns
-> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
-> here are implemented and will work from the first tag onwards. Until then,
-> build from source -- see
+> 404 today. The packaging, checksum, Sigstore signature, provenance
+> attestation and air-gap paths described here are implemented and will work
+> from the first tag onwards. Until then, build from source -- see
 > [getting started](getting-started.md).
 
 `zcode` release packaging is driven from the repository itself.
+[docs/security/VERIFY_RELEASE.md](security/VERIFY_RELEASE.md) is the
+verification guide for everything listed here.
 
 ## What Ships
 
-- Per-platform release binaries:
-  - `zcode-linux-x86_64`
-  - `zcode-linux-aarch64`
-  - `zcode-macos-x86_64`
-  - `zcode-macos-aarch64`
-- VS Code extension bundle:
-  - `zcode-vscode-vX.Y.Z.vsix`
-- `SHA256SUMS`
-- `update.json`
-- `zcode.rb` Homebrew formula artifact
-- `install.sh`
-- `zcode.1` man page (hashed into `SHA256SUMS`, so `install.sh` can verify it
-  before writing it into a shared man directory)
-- `zcode.intoto.jsonl` SLSA provenance
-- `sbom.cdx.json` plus cosign signature/certificate/bundle
-- Air-gapped tarballs with fail-closed verification installers
-- GitHub artifact attestations for release binaries
+- Per-platform release binaries, stripped, built ReleaseSafe with a plain
+  semantic version (`-Dapp_version_override`):
+  - `zcode-linux-x86_64`, `zcode-linux-aarch64` (static, musl libc)
+  - `zcode-macos-x86_64`, `zcode-macos-aarch64` (Developer ID signed and
+    notarized on a release; see [macOS signing](#macos-signing))
+- `<file>.sigstore.json` beside every binary, SBOM, the VSIX, every air-gap
+  tarball and `SHA256SUMS`: a cosign keyless Sigstore bundle
+- `zcode-<os>-<arch>.cdx.json`: a CycloneDX SBOM per binary, with its SHA-256,
+  the Zig version and (Linux) the bundled musl version
+- `zcode-vscode-vX.Y.Z.vsix`: VS Code extension bundle
+- `zcode-X.Y.Z-<os>-<arch>-airgap.tar.gz`: air-gap bundles with an offline,
+  fail-closed verifying installer
+- `zcode-attestations.jsonl`: GitHub build-provenance attestations (SLSA v1.0
+  Build Level 2, as GitHub documents them) for the binaries, SBOMs, VSIX and
+  air-gap tarballs, for offline `gh attestation verify --bundle`
+- `install.sh`, `zcode.1` (man page), `update.json`, `zcode.rb`
+- `SHA256SUMS` over every file above, and its signature
+  `SHA256SUMS.sigstore.json`
 
 ## Workflow
 
-- Tag a release as `vX.Y.Z`
-- GitHub Actions runs [.github/workflows/release.yml](../.github/workflows/release.yml)
-- Matrix builds the release binaries with a plain semantic version via `-Dapp_version_override`
-- macOS runners can sign and notarize release binaries when Apple Developer ID and notary secrets are configured
-- Release jobs generate GitHub artifact attestations for the shipped binaries
-- SBOM generation and signing, and staging the man page, all happen before
-  metadata generation, so `SHA256SUMS` covers binaries, binary
-  signatures/certs/bundles, provenance, SBOM artifacts, and `zcode.1`
-- Metadata generation writes the manifest consumed by `zcode update` and
-  the Homebrew formula consumed by the tap sync step
-- Release artifact audit fails the workflow if required signatures,
-  provenance, SBOM files, or checksum entries are missing
+A pushed `v*` tag runs [.github/workflows/release.yml](../.github/workflows/release.yml):
+
+1. **Gate** (`scripts/release/release_gate.sh`, `require_ci_green.sh`). The
+   release stops unless:
+   - the tag is `vX.Y.Z`, or `vX.Y.Z-alpha.N` / `-beta.N` / `-rc.N`;
+   - the tag without `v` equals `.version` in `build.zig.zon`;
+   - the tagged commit is an ancestor of `main` (merged before tagging);
+   - every check in `scripts/release/required_checks.txt` passed on that
+     exact commit.
+
+   A tag with a `-alpha`/`-beta`/`-rc` suffix is published as a GitHub
+   pre-release and never marked latest, so `zcode update` and `install.sh`
+   do not move users to it.
+2. **Build** ([release-build.yml](../.github/workflows/release-build.yml),
+   `contents: read` only). Each target is built on a hosted runner of its own
+   OS and architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`,
+   `macos-15`), macOS binaries are signed and notarized, and then **the
+   finished binary is executed**: `--version` must report the release
+   version and `scripts/ci/cli_smoke.sh` must pass against it. Each target's
+   SBOM is generated there, from the Zig that built it. The VSIX is built in
+   its own job with `npm ci --ignore-scripts`.
+3. **Publish** (runs in the `release` environment; the only job with
+   `id-token: write` and `contents: write`, and it runs no npm or other
+   third-party build tooling). Sigstore-signs every binary, SBOM and the
+   VSIX; attests them; builds, signs and attests the air-gap tarballs; writes
+   `update.json`, `zcode.rb` and `SHA256SUMS` over every file; signs
+   `SHA256SUMS`; runs the full release audit
+   (`scripts/release/audit_release_artifacts.sh`); then creates the release.
+
+The same build and publish phases run on every pull request that touches the
+release path, in [release-dryrun.yml](../.github/workflows/release-dryrun.yml),
+with placeholder signatures and no publishing, so a release that would fail
+is found before anyone tags it.
+
+### What the repository owner configures
+
+These are GitHub settings, not files in this repository:
+
+- a `release` environment with required reviewers, and deployment limited
+  to tags matching `v*`;
+- a tag ruleset on `refs/tags/v*` restricting who may create or move release
+  tags;
+- the checks in `scripts/release/required_checks.txt` as required status
+  checks on `main`, without an "always" bypass, and a second reviewer;
+- the Apple secrets below, and `vars.HOMEBREW_TAP_REPO` plus
+  `secrets.HOMEBREW_TAP_TOKEN` once a tap repository exists.
+
+### macOS signing
+
+A release (not a pre-release) **fails** unless these repository secrets are
+set: `APPLE_DEVELOPER_ID_APPLICATION`, `APPLE_SIGNING_CERT_B64`,
+`APPLE_SIGNING_CERT_PASSWORD`, `APPLE_NOTARY_APPLE_ID`,
+`APPLE_NOTARY_TEAM_ID`, `APPLE_NOTARY_PASSWORD`. After signing, the build
+checks that `codesign` reports a Team ID and the hardened runtime, and that
+`notarytool` reports the submission `Accepted`. A pre-release may ship
+unsigned macOS binaries; its release notes then say, at the top, that they are
+not Developer ID signed or notarized.
 
 ## Updater
 
@@ -148,16 +196,22 @@ checked.
 
 ## Homebrew
 
-The release workflow generates `zcode.rb` and can optionally push it to a tap repo when `HOMEBREW_TAP_TOKEN` is configured.
-
-Default tap target:
-
-- `Softorize/homebrew-zcode`
+The release workflow generates `zcode.rb` (and lists it in `SHA256SUMS`). It
+pushes the formula to a tap only for a release (not a pre-release), and only
+when both `vars.HOMEBREW_TAP_REPO` and `secrets.HOMEBREW_TAP_TOKEN` are set.
+No tap repository exists yet, so there is no default.
 
 ## Provenance Verification
 
-GitHub artifact attestations can be verified with the GitHub CLI:
-
 ```bash
-gh attestation verify zcode-macos-aarch64 --repo Softorize/zcode
+gh attestation verify zcode-macos-aarch64 \
+  --repo Softorize/zcode \
+  --signer-workflow Softorize/zcode/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z \
+  --deny-self-hosted-runners
 ```
+
+Offline, add `--bundle zcode-attestations.jsonl --custom-trusted-root
+trusted_root.jsonl` (create the trust root on a connected machine with
+`gh attestation trusted-root > trusted_root.jsonl`). See
+[VERIFY_RELEASE.md](security/VERIFY_RELEASE.md).
