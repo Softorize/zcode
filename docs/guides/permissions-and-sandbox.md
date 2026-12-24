@@ -147,6 +147,11 @@ opened once and checked by handle, so a directory that a running command
 swaps for a symlink while the tool works cannot carry the write outside (the
 tool reports that the path changed and writes nothing).
 
+`no-network` governs what the model can do, not zcode's own connections: the
+model API, and the remote MCP servers you configured, which zcode still
+contacts at startup to list their tools. To limit those hosts as well, set
+`egress_allowlist`, or start with `--strict-mcp-config` and no servers.
+
 An unknown profile name is refused outright (`unknown sandbox profile`), not
 treated as permissive. `-y` / `--yolo` skips approval and the file tools'
 workspace containment, but not the OS sandbox around Bash or the Bash

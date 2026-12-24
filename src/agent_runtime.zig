@@ -3673,6 +3673,17 @@ pub const AgentRuntime = struct {
         self.syncAudit("permission_mode_change", payload) catch {};
     }
 
+    /// The `trust_change` record for a workspace trusted from the startup
+    /// dialog. Same shape as `zcode trust allow`'s.
+    pub fn recordTrustAccepted(self: *AgentRuntime) void {
+        const payload = std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+            .command = "startup trust dialog",
+            .subject = self.shell_cwd,
+        }, .{})}) catch return;
+        defer self.allocator.free(payload);
+        self.syncAudit("trust_change", payload) catch {};
+    }
+
     // --- `updatedPermissions`: a PermissionRequest hook's session updates ---
     //
     // The three documented entry types zcode applies, each routed to the

@@ -365,6 +365,10 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         runtime.recordPermissionModeChange("", "yolo", "/yolo");
         return null;
     }
+    if (std.mem.eql(u8, command, "__trust_accepted")) {
+        runtime.recordTrustAccepted();
+        return null;
+    }
     if (std.mem.eql(u8, command, "__yolo_off")) {
         if (runtime.yolo_mode) runtime.recordPermissionModeChange("yolo", "", "/yolo");
         runtime.yolo_mode = false;

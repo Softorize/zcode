@@ -129,7 +129,7 @@ place), `head_missing`, `head_seal_broken`, `head_rolled_back`,
 | `permission_grant` | A person chose "always allow" at a permission prompt | `tool_name`, `scope` (`local_settings` when the rule is written to `.claude/settings.local.json`, else `session`), `file`, `cwd` |
 | `credential_change` | `zcode keychain set` / `keychain delete`, `zcode login`, `providers login` / `logout` | `command`, `subject` (the provider or account name; never the secret) |
 | `data_erasure` | `zcode session delete`, `zcode project purge` | `command`, `subject` (the session id or path; empty for `--all` and `--older-than`) |
-| `trust_change` | `zcode trust allow` / `revoke`, `trust hook-allow` / `hook-revoke`, `trust marketplace allow` / `block` / `unblock` | `command`, `subject` (the path or prefix) |
+| `trust_change` | `zcode trust allow` / `revoke`, accepting the startup trust dialog, `trust hook-allow` / `hook-revoke`, `trust marketplace allow` / `block` / `unblock` | `command`, `subject` (the path or prefix) |
 | `config_write` | `/config set` or the `Config` tool wrote a key to the user config file | `key`, `file` (never the value) |
 | `key_rotation` | `zcode session rotate-key` | `command` |
 | `policy_sync` | A policy bundle or managed settings were fetched from the control plane and applied | `kind`, `path` of the verified cache, `sha256` of the payload, `version`, `signature_verified` |

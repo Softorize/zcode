@@ -7571,7 +7571,7 @@ fn buildTrustGateBodyLines(list: *std.array_list.Managed([]const u8), capability
     list.append(TRUST_GATE_CLOSING) catch {};
 }
 
-fn runTrustGate(allocator: std.mem.Allocator, cwd: []const u8, bottom_margin_rows: usize) !bool {
+fn runTrustGate(allocator: std.mem.Allocator, handler: Handler, cwd: []const u8, bottom_margin_rows: usize) !bool {
     // Fast path: a workspace already in the user trust store never re-prompts
     // (the `checkHasTrustDialogAccepted` equivalent).
     var trust_status = trust_mod.status(allocator, cwd) catch return false;
@@ -7608,6 +7608,11 @@ fn runTrustGate(allocator: std.mem.Allocator, cwd: []const u8, bottom_margin_row
         // Accepted: persist trust so future launches skip the gate.
         const msg = trust_mod.allow(allocator, cwd, null) catch return false;
         allocator.free(msg);
+        // The runtime owns the audit log; `zcode trust allow` records the same
+        // event for the same decision taken on the command line.
+        if (handler.command) |command| {
+            if (command(handler.ctx, allocator, "__trust_accepted") catch null) |reply| allocator.free(reply);
+        }
         return false;
     }
     // Declined ("No, exit" or Esc): tell the caller to exit.
@@ -7796,7 +7801,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     // `trust.allow`, so a trusted repo never re-prompts. Mirrors the trust-first
     // gate ordering in interactiveHelpers.tsx:131-144.
     if (use_fullscreen and options.status_workspace.len > 0) {
-        if (try runTrustGate(allocator, options.status_workspace, options.bottom_margin_rows)) {
+        if (try runTrustGate(allocator, handler, options.status_workspace, options.bottom_margin_rows)) {
             // Declined: exit the REPL cleanly. The terminal-cleanup defers above
             // restore the screen; returning here matches the reference's
             // gracefulShutdown on decline (no tool ever runs). The flag makes
