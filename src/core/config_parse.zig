@@ -122,6 +122,10 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     const load_user = if (opts.setting_sources) |s| s.user else true;
     const load_workspace = if (opts.setting_sources) |s| s.project else true;
     const load_local = if (opts.setting_sources) |s| s.local else true;
+    // Started in the home directory, "the workspace's config" IS the user's
+    // own file, already merged with full authority. Reading it again as a
+    // repository's file only printed warnings about keys that do apply.
+    const workspace_is_user_file = load_user and std.mem.eql(u8, ws_cfg_path, resolved_paths.user_config_path);
 
     const user_found = if (load_user) (mergeFromFile(allocator, &cfg, resolved_paths.user_config_path) catch |err| switch (err) {
         error.FileNotFound => false,
@@ -156,13 +160,13 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     // when neither repo-supplied file exists -- the overwhelmingly common case,
     // and `zcode` startup latency is user-visible.
     const workspace_authority: LayerAuthority = blk: {
-        const has_repo_layer = (load_workspace and fileExists(ws_cfg_path)) or
+        const has_repo_layer = (load_workspace and !workspace_is_user_file and fileExists(ws_cfg_path)) or
             (load_local and fileExists(local_cfg_path));
         if (!has_repo_layer) break :blk .restricted;
         break :blk ws_trust.authority();
     };
 
-    const workspace_found = if (load_workspace) (mergeLayerFromFile(allocator, &cfg, ws_cfg_path, workspace_authority) catch |err| switch (err) {
+    const workspace_found = if (load_workspace and !workspace_is_user_file) (mergeLayerFromFile(allocator, &cfg, ws_cfg_path, workspace_authority) catch |err| switch (err) {
         error.FileNotFound => false,
         else => return err,
     }) else false;

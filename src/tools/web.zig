@@ -255,6 +255,10 @@ fn webFetchUnsanitized(
             return allocator.dupe(u8, "web fetch cancelled by user");
         }
 
+        // 63: larger than `max_filesize_arg`. Ask for the first part instead.
+        if (term == .exited and term.exited == 63) {
+            return webFetchRanged(allocator, cwd, hops.url(), hops.pins(), max_bytes, prompt, fetch_ctx);
+        }
         if (!(term == .exited and term.exited == 0)) {
             return std.fmt.allocPrint(allocator, "web fetch failed\n{s}", .{stderr_items});
         }

@@ -294,6 +294,16 @@ fn allowSuppressedByManagedLock(rule: *const Rule) bool {
     return managed_lock.allowRulesMustBeManaged(managed_lock.current());
 }
 
+/// Does the managed sandbox lock keep this `allow` rule from reaching outside
+/// the workspace? "Nothing below the managed tier can widen the writable
+/// roots" (`docs/enterprise/READINESS.md`), and a bare `Write`, or an
+/// `Edit(//dir/**)`, is one more way to widen them. The rule still approves
+/// calls inside the workspace.
+fn outsideGrantSuppressedByManagedLock(rule: *const Rule) bool {
+    if (rule.action != .allow or rule.managed) return false;
+    return managed_lock.sandboxWideningRefused(managed_lock.current());
+}
+
 /// Name a repository settings scope's granting key that was not applied
 /// because the workspace is not in the trust store. Once per scope and key.
 var warned_untrusted_grants: [8]u64 = @splat(0);
@@ -1127,6 +1137,8 @@ pub const Store = struct {
                 const tool_wide = rule.args_contains.len == 0 or
                     std.mem.eql(u8, rule.args_contains, "*");
                 if (allow_needs_pattern and want == .allow and tool_wide) continue;
+                // Only the outside-the-workspace floor asks with this flag.
+                if (allow_needs_pattern and outsideGrantSuppressedByManagedLock(rule)) continue;
                 // A tool-wide rule (a bare `Read`, or a `*` content) covers
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
@@ -1704,6 +1716,7 @@ pub const Store = struct {
             if (rule.action != .allow) continue;
             if (allowSuppressedByManagedLock(rule)) continue;
             if (!rule.widens_outside_workspace) continue;
+            if (outsideGrantSuppressedByManagedLock(rule)) continue;
             if (rule.args_contains.len != 0) continue;
             if (!std.mem.eql(u8, rule.tool, call_tool)) continue;
             if (!scopeMatches(rule.scope, cwd)) continue;
@@ -8485,6 +8498,26 @@ test "POLICY-04: under a managed sandbox lock only the managed tier adds working
         }
         try testing.expectEqual(@as(usize, 0), dirs.len);
     }
+}
+
+test "POLICY-04: under a sandbox lock only a managed allow rule reaches outside the workspace" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRuleFlagged(.allow, .global, "Write", "", "", 0, "user settings", .{ .widens_outside_workspace = true });
+    try store.addRuleFlagged(.allow, .global, "Edit", "//elsewhere/**", "", 0, "user settings", .{});
+    try testing.expect(store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expectEqual(Action.allow, store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x").?.action);
+
+    managed_lock.install(.{ .sandbox = "workspace-write", .managed = true });
+    defer managed_lock.resetForTest();
+    try testing.expect(!store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expect(store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x") == null);
+
+    try store.addRuleFlagged(.allow, .global, "Write", "", "", 0, "managed", .{ .widens_outside_workspace = true, .managed = true });
+    try store.addRuleFlagged(.allow, .global, "Edit", "//elsewhere/**", "", 0, "managed", .{ .managed = true });
+    try testing.expect(store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expectEqual(Action.allow, store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x").?.action);
 }
 
 test "a managed approval lock is the first reason bypass is refused" {

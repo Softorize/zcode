@@ -106,7 +106,10 @@ Current profile is coarse. Refinement plan:
   destructive-shell) and defers the OS-specific work to the end
   because its value compounds only after everything above is
   already in place.
-- Egress allowlists are process-wide managed policy; include every
+- Egress allowlists are managed policy for the connections zcode itself
+  makes. Programs it starts (Bash commands, stdio MCP servers, command
+  hooks, plugins, language servers) are not covered by them; use the
+  `no-network` sandbox or a host firewall for those. Include every
   provider, update, MCP, marketplace, and internal control-plane host
   needed by the fleet before enforcing a non-empty list. A redirect
   hop is checked against the list too, so `zcode update` also needs

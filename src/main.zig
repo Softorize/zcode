@@ -1239,7 +1239,7 @@ fn refuseFlagsThatWidenManagedLocks(
 /// than a silent no-op, and a narrower one was already applied by
 /// `config_parse.load`. The rest -- `-y`, `--approve-high`,
 /// `--allow-dangerously-skip-permissions`, `--allowedTools`, `--add-dir`,
-/// `--settings` -- never went through the merge at all. Null when nothing
+/// `--permission-prompt-tool`, `--settings` -- never went through the merge at all. Null when nothing
 /// conflicts, which is always the answer on an unmanaged machine.
 fn flagWideningManagedLock(
     allocator: std.mem.Allocator,
@@ -1287,6 +1287,12 @@ fn flagWideningManagedLock(
         if (std.mem.trim(u8, tools, " \t,").len > 0 and managed_lock.allowRulesMustBeManaged(posture)) {
             return .init("--allowedTools", "approval_mode", approval_value);
         }
+    }
+    // A tool named on the command line that answers "allow" is a
+    // self-approval. An SDK host answering `can_use_tool` is the approval
+    // surface itself, like the terminal prompt, and is not affected.
+    if (opts.permission_prompt_tool != null and managed_lock.allowRulesMustBeManaged(posture)) {
+        return .init("--permission-prompt-tool", "approval_mode", approval_value);
     }
     if (opts.add_dir) |dirs| {
         if (std.mem.trim(u8, dirs, " \t,").len > 0 and managed_lock.sandboxWideningRefused(posture)) {
@@ -3478,8 +3484,11 @@ fn localErrorDescription(err: anyerror) []const u8 {
         error.MarketplaceIntegrityRequired => "A remote plugin needs a pinned SHA-256 (`source_sha256`) in its marketplace entry; this one has none, so it was not installed.",
         error.MarketplaceUnsafeEntryName, error.InvalidMarketplacePackage, error.MarketplaceArchiveTooLarge => "The plugin package is malformed, unsafe to unpack or too large, so it was not installed.",
         error.InvalidMarketplaceSource, error.UnsupportedMarketplaceSource => "The marketplace entry names a source zcode cannot install from.",
-        error.PluginBlockedByPolicy, error.PluginPolicyInvalid => "Policy does not allow this plugin. Ask whoever manages this machine's zcode configuration.",
+        error.PluginPolicyInvalid => "The managed plugin block-list cannot be read, so no plugin can be installed until it is fixed.",
+        error.PluginBlockedByPolicy => "Policy does not allow this plugin. Ask whoever manages this machine's zcode configuration.",
         error.PluginDependencyCycle, error.PluginCrossMarketplaceDependency => "The plugin's dependencies are not valid: they form a cycle or reach into another marketplace.",
+        error.AuditLogUnwritable => "The audit log cannot be written and audit_fail_closed = true, so zcode stopped before doing anything unrecorded.\n" ++
+            "  - Free disk space, or fix the owner and mode of ~/.zcode/logs. `zcode doctor` shows the audit_log check.",
         error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
         else => "An internal error stopped zcode. This is not a model or provider failure.\n" ++
             "  - Run with --verbose for details, and report it at https://github.com/Softorize/zcode/issues",
@@ -6342,6 +6351,7 @@ test "POLICY-02/04, DOCS-02: a startup flag that widens a managed lock is refuse
         .{ .opts = .{ .approval_mode = "tiered-auto" }, .key = "approval_mode" },
         .{ .opts = .{ .sandbox = "danger-full-access" }, .key = "sandbox" },
         .{ .opts = .{ .allowed_tools = "Bash" }, .key = "approval_mode" },
+        .{ .opts = .{ .permission_prompt_tool = "mcp__me__yes" }, .key = "approval_mode" },
         .{ .opts = .{ .add_dir = "/" }, .key = "sandbox" },
     };
     for (cases) |case| {

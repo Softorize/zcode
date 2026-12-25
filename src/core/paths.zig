@@ -531,6 +531,12 @@ fn tightenTree(dir: std.Io.Dir, depth: usize) void {
                 if (st.kind != .file) continue;
                 const mode = st.permissions.toMode();
                 if ((mode & 0o077) == 0) continue;
+                // A file somebody else could WRITE keeps its mode: closing it
+                // here would erase the only sign that its content may not be
+                // the user's, which is what `doctor` and the readers that
+                // refuse such a file (HMAC key, JWKS cache, policy) look at.
+                // The directories above it are closed either way.
+                if ((mode & 0o022) != 0) continue;
                 f.setPermissions(rt.io, std.Io.File.Permissions.fromMode(mode & 0o7700)) catch {};
             },
             // Symlinks, sockets, FIFOs: never followed, never opened.

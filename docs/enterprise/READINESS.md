@@ -42,7 +42,9 @@ Adjust the values to the fleet, within these limits:
 - `egress_allowlist`: the approved provider, update, marketplace, MCP and
   control-plane hosts, comma-separated, never empty. Redirect targets are
   checked too: GitHub release downloads need `github.com` and
-  `*.githubusercontent.com`.
+  `*.githubusercontent.com`. The list covers connections zcode itself makes.
+  It does not cover programs zcode starts: Bash commands, local (stdio) MCP
+  servers, command hooks, plugins and language servers.
 - `cloud_telemetry_opt_in`: keep it `false` unless remote audit shipping is
   deployed. If `true`, `control_plane_url` must be `https://` or a loopback
   `http://` collector.
@@ -84,7 +86,10 @@ With `approval_mode` locked:
   project settings, the user's permission rules file, a hook's `addRules` or a
   skill's `allowed-tools` are ignored, `/permissions add allow` is refused,
   and `--allowedTools` or a `--settings` value carrying `permissions.allow` is
-  refused at startup. `deny` and `ask` rules from every source still apply. A
+  refused at startup. `deny` and `ask` rules from every source still apply.
+  The same holds for hooks: an `allow` from a hook that is not in the managed
+  settings file has no effect, while its `deny` and `ask` do.
+  `--permission-prompt-tool` is refused at startup. A
   non-managed `sandbox.autoAllowBashIfSandboxed` is ignored too.
 
 With `sandbox` locked:
@@ -97,6 +102,8 @@ With `sandbox` locked:
   `addDirectories` are refused in a session. `permissions.additionalDirectories`,
   the persisted `/add-dir` list and `sandbox.filesystem.allowRead` and
   `allowWrite` are ignored unless they come from the managed settings file.
+  So is the part of an `allow` rule that reaches outside the workspace (a bare
+  `Write`, an `Edit(//dir/**)`); the rule still applies inside it.
 - Nothing can take a command out of the sandbox: `excludedCommands`,
   `sandbox.filesystem.disabled` and a Bash call's `dangerouslyDisableSandbox`
   are ignored from every source, the managed settings file included.
@@ -202,10 +209,12 @@ system that ships managed config.
 
 ## Residual risks
 
-- Trusted hooks and plugins run with the local user's privileges. A
-  `PreToolUse` hook from user settings can still answer `allow` for a call
-  under a `strict` lock. To stop that, deploy `"allowManagedHooksOnly": true`
-  in the managed settings file.
+- Trusted hooks and plugins run with the local user's privileges, outside
+  zcode's approval of tool calls. To run only your own hooks, deploy
+  `"allowManagedHooksOnly": true` in the managed settings file.
+- An SDK host program that answers permission requests stands in for the user
+  at the prompt. The `strict` lock makes zcode ask it; it cannot know who
+  answered.
 - Secret detection is pattern-based and can miss novel token formats.
 - Shell sandboxing is a boundary-reduction control, not a complete host
   confidentiality boundary.

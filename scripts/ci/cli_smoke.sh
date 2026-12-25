@@ -1531,7 +1531,7 @@ check "config.toml value with ESC byte falls back to default" \
 check "--list-env escapes newline in OLLAMA_BASE_URL" \
   bash -c "out=\$(env OLLAMA_BASE_URL=\$'http://x\\nevil' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'OLLAMA_BASE_URL.*http://x\\\\x0aevil'"
 check "--list-env escapes ESC in env value" \
-  bash -c "out=\$(env XDG_DATA_HOME=\$'dir\\x1b[31m' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'XDG_DATA_HOME.*dir\\\\x1b\\[31m'"
+  bash -c "out=\$(env XDG_DATA_HOME=\$'/dir\\x1b[31m' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'XDG_DATA_HOME.*/dir\\\\x1b\\[31m'"
 check "--list-env preserves clean values unchanged" \
   bash -c "out=\$(env OLLAMA_BASE_URL='http://127.0.0.1:11434' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'http://127.0.0.1:11434'"
 
@@ -1672,10 +1672,11 @@ upd_root="$tmp/update"
 mkdir -p "$upd_root/bin" "$upd_root/nocosign" "$upd_root/serve"
 cat > "$upd_root/bin/curl" <<'CURLSH'
 #!/usr/bin/env bash
-out=""; url=""
+out=""; url=""; trailer=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    --write-out) trailer="$2"; shift 2 ;;
     -H|--proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
@@ -1685,6 +1686,8 @@ printf '%s\n' "$url" >> "$UPD_LOG"
 src="$UPD_SERVE/${url##*/}"
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
+trailer="${trailer//'%{redirect_url}'/}"
+printf '%s' "${trailer//'%{http_code}'/200}"
 CURLSH
 cp "$upd_root/bin/curl" "$upd_root/nocosign/curl"
 cat > "$upd_root/bin/cosign" <<'COSIGN'

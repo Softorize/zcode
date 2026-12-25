@@ -13,6 +13,7 @@ const hook_output_cap = @import("hook_output_cap.zig");
 const hook_notice = @import("hook_notice.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
+const managed_lock = @import("managed_lock.zig");
 const session_env = @import("session_env.zig");
 const env_mod = @import("env.zig");
 const trace_context = @import("trace_context.zig");
@@ -1184,6 +1185,9 @@ pub const HookRunResult = struct {
     /// able to inject a user turn.
     initial_user_message: ?[]u8 = null,
     permission: HookPermission = .none,
+    /// Did the answer come from the administrator-owned managed settings file?
+    /// Set only by the settings dispatch; see `settleEarly`.
+    managed: bool = false,
     permission_reason: ?[]u8 = null,
     /// The `decision.updatedPermissions` array a `PermissionRequest` hook
     /// attached to an `allow`, verbatim JSON. Parsed and dispatched by
@@ -1304,6 +1308,64 @@ fn isElicitationEvent(event: HookEvent) bool {
 /// dispatch, so an answer an EARLIER hook gave is neither lost nor leaked
 /// when a later hook ends dispatch for some unrelated reason (an injected
 /// context, a permission decision, a failure).
+/// Finish a hook answer that ends the dispatch before the managed hooks, which
+/// are last in `sourceOrder`, have run.
+///
+/// Two rules an administrator relies on:
+///
+///   * a managed hook always gets its say. Any answer used to end the dispatch,
+///     so a user's hook that merely added context kept a managed `deny` hook
+///     from running at all. Deny wins over ask, and ask over allow, whichever
+///     hook said it.
+///   * under a managed `strict` or `manual` approval lock only the managed tier
+///     may approve a call, exactly as for `allow` rules. Another hook's `allow`
+///     is dropped with the updates it carries; its deny and ask stand.
+fn settleEarly(allocator: std.mem.Allocator, ctx: HookContext, gate: hooks_snapshot.Gate, early: HookRunResult, source: ?settings_sources.Source) HookRunResult {
+    var out = early;
+    if (source) |s| {
+        if (s == .policy) {
+            out.managed = settings_sources.policySourceIsAdminOwned();
+            return dropUnmanagedAllow(allocator, out);
+        }
+        // Plugin and session hooks (`source == null`) run after the managed
+        // ones, which therefore had nothing to say.
+        if (!gate.policy_scope_only and !out.blocked and out.permission != .deny) {
+            var policy_gate = gate;
+            policy_gate.policy_scope_only = true;
+            policy_gate.plugin_hooks_allowed = false;
+            if (runConfiguredFromSources(allocator, ctx, policy_gate)) |result| {
+                var managed = result;
+                const overrides = managed.blocked or managed.permission == .deny or
+                    (managed.permission == .ask and out.permission != .ask) or
+                    managed.continue_run == false;
+                if (overrides) {
+                    out.deinit(allocator);
+                    return managed;
+                }
+                managed.deinit(allocator);
+            } else |_| {}
+        }
+    }
+    return dropUnmanagedAllow(allocator, out);
+}
+
+fn dropUnmanagedAllow(allocator: std.mem.Allocator, result: HookRunResult) HookRunResult {
+    var out = result;
+    if (out.permission != .allow or out.managed) return out;
+    if (!managed_lock.allowRulesMustBeManaged(managed_lock.current())) return out;
+    out.permission = .none;
+    if (out.permission_updates) |u| allocator.free(u);
+    out.permission_updates = null;
+    if (!warned_hook_allow) {
+        warned_hook_allow = true;
+        std_io.stderrWriter().print("zcode: a hook answered \"allow\", which has no effect here: approval_mode is locked by managed config, so only managed hooks and rules can approve a call.\n", .{}) catch {};
+    }
+    return out;
+}
+
+/// Once per process: the hook answers the same way on every call.
+var warned_hook_allow = false;
+
 fn withElicitation(result: HookRunResult, elicit: *ElicitationAccumulator) HookRunResult {
     var out = result;
     if (out.elicitation == null) out.elicitation = elicit.take();
@@ -2700,7 +2762,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
 
             for (cfg.defs) |def| {
                 if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
-                    return withElicitation(early, &elicit);
+                    return withElicitation(settleEarly(allocator, ctx, gate, early, source), &elicit);
                 }
             }
         }
@@ -2728,7 +2790,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // switch off.
     if (gate.plugin_hooks_allowed) {
         if (try runPluginFileHooks(allocator, ctx, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit)) |early| {
-            return withElicitation(early, &elicit);
+            return withElicitation(settleEarly(allocator, ctx, gate, early, null), &elicit);
         }
     }
 
@@ -2760,7 +2822,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         defer allocator.free(session_defs);
         for (session_defs) |def| {
             if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
-                return withElicitation(early, &elicit);
+                return withElicitation(settleEarly(allocator, ctx, gate, early, null), &elicit);
             }
         }
     }
@@ -5268,6 +5330,54 @@ test "policy allowManagedHooksOnly stops legacy file, plugin and session hooks" 
     try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
+}
+
+test "POLICY-02: a user hook's allow neither hides a managed deny nor passes a strict lock" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    defer managed_lock.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const answer =
+        \\{{"hooks":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"echo '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"{s}\"}}}}'"}}]}}]}}}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", std.fmt.comptimePrint(answer, .{"allow"}));
+    const ctx: HookContext = .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" };
+
+    // Unmanaged: the hook approves, as documented.
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.allow, r.permission);
+    }
+    // Under a strict lock the same answer decides nothing.
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.none, r.permission);
+    }
+    managed_lock.resetForTest();
+    // The managed hook runs last, and its deny wins whatever the lock is.
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json", std.fmt.comptimePrint(answer, .{"deny"}));
+    hooks_snapshot.resetForTest();
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.deny, r.permission);
+    }
+    // An allow from the administrator-owned tier stands under the lock.
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    try testing.expectEqual(HookPermission.allow, dropUnmanagedAllow(alloc, .{ .ran = true, .blocked = false, .output = &.{}, .permission = .allow, .managed = true }).permission);
 }
 
 test "Task 4: policy allowManagedHooksOnly keeps only the policy hook" {

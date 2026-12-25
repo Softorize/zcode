@@ -1132,6 +1132,11 @@ fn checkSessionEncryption(allocator: std.mem.Allocator, cfg: *const config_mod.C
         for (accounts) |a| allocator.free(a);
         allocator.free(accounts);
     }
+    // Before the first session there is no key yet; say where it will go.
+    if (accounts.len == 0 and keychain.osBackendProblem(keychain.Backend.detect()) != null) {
+        try add(checks, allocator, "session_encryption", if (cfg.keychain_require_os_backend) .fail else .warn, "encryption at rest is on, but no OS keychain is usable here, so the session key will be kept in zcode's file store (~/.zcode): anyone who can read ~/.zcode can decrypt the sessions", .{});
+        return;
+    }
     for (accounts) |a| {
         if (std.mem.startsWith(u8, a, "__session_key")) {
             try add(checks, allocator, "session_encryption", if (cfg.keychain_require_os_backend) .fail else .warn, "encryption at rest is on, but the session key is in zcode's file store next to its seed (~/.zcode/keychain.seed): anyone who can read ~/.zcode can decrypt the sessions", .{});

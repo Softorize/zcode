@@ -675,8 +675,15 @@ test "data-at-rest: an older install's 0755 tree is tightened once, without foll
     const link = try std.fs.path.join(a, &.{ spill, "link.txt" });
     defer a.free(link);
     try std.Io.Dir.cwd().symLink(rt.io, outside, link, .{});
+    // A file others could write keeps its mode, as evidence for the doctor
+    // and for the readers that refuse it.
+    const writable = try std.fs.path.join(a, &.{ spill, "writable.json" });
+    defer a.free(writable);
+    try writeAll(writable, "{}");
+    try std.Io.Dir.cwd().setFilePermissions(rt.io, writable, std.Io.File.Permissions.fromMode(0o666), .{});
 
     paths.tightenStateDirs(sb.zhome);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o666), try modeOf(writable));
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), try modeOf(sb.zhome));
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), try modeOf(sub));
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), try modeOf(spill));

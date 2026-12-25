@@ -31,10 +31,10 @@ organisation that already deploys Claude Code managed settings is therefore
 governing zcode with them too, and deploying this file for zcode changes Claude
 Code's policy as well. It is the only place for these controls:
 
-- `permissions.disableBypassPermissionsMode: "disable"` -- the one setting that
-  stops `-y` / `--dangerously-skip-permissions` /
-  `--permission-mode bypassPermissions`. A managed `approval_mode = "strict"`
-  in `managed.toml` does not;
+- `permissions.disableBypassPermissionsMode: "disable"` -- stops `-y` /
+  `--dangerously-skip-permissions` / `--permission-mode bypassPermissions` on
+  its own. A managed `approval_mode = "strict"` in `managed.toml` refuses them
+  too;
 - `allowManagedPermissionRulesOnly`, `allowManagedHooksOnly`,
   `allowManagedMcpServersOnly` -- only rules, hooks and MCP servers from this
   file apply;

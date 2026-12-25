@@ -1932,7 +1932,10 @@ pub fn syncAudit(audit: *logger_mod.AuditLogger, cfg: *const config_mod.Config, 
         // The logger has already warned (once) and will record the gap at
         // its next successful write. Only `audit_fail_closed` turns a lost
         // record into a failed turn.
-        if (audit.fail_closed) return err;
+        if (audit.fail_closed) {
+            std.log.debug("audit write failed: {s}", .{@errorName(err)});
+            return error.AuditLogUnwritable;
+        }
         return;
     };
     entry.deinit();

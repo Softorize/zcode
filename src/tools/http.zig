@@ -160,6 +160,9 @@ fn requestUnsanitized(
 
         if (!(term == .exited and term.exited == 0)) {
             const exit_code: u32 = if (term == .exited) term.exited else 0;
+            if (exit_code == 63) {
+                return allocator.dupe(u8, "http_request failed: the response is larger than 16 MB and was not downloaded. Ask for less: a narrower query, a page parameter, or a `Range` header.");
+            }
             return std.fmt.allocPrint(allocator, "http_request failed (curl exit={d}): {s}", .{ exit_code, stderr_items });
         }
 

@@ -1701,12 +1701,25 @@ fn loadOrCreateHmacKey(allocator: std.mem.Allocator, log_dir: []const u8) !Loade
         else => return err,
     }
 
+    // Several sessions can start at once on a fresh home. Each used to write a
+    // key of its own, the last one won, and everything the others had already
+    // recorded failed `zcode audit verify`. So: one creator at a time, and look
+    // again once it is our turn.
+    const parent = std.fs.path.dirname(key_path) orelse return error.InvalidPath;
+    try paths.ensureDir(parent);
+    var lock = try @import("state_file.zig").Lock.hold(allocator, key_path);
+    defer lock.release();
+    if (loadHmacKeyFile(allocator, key_path)) |existing| {
+        return .{ .key = existing, .created = false };
+    } else |err| switch (err) {
+        error.HmacKeyMissing => {},
+        else => return err,
+    }
+
     // Generate new key.
     var key: [32]u8 = undefined;
     rng.secureBytes(&key);
 
-    const parent = std.fs.path.dirname(key_path) orelse return error.InvalidPath;
-    try paths.ensureDir(parent);
     // Atomic write: a SIGINT between createFile (which truncates to
     // 0 bytes) and writeAll would leave a 0-byte hmac.key, and on
     // next start loadOrCreateHmacKey would generate a *new* random
@@ -3448,6 +3461,25 @@ test "audit HMAC key permissions reject group/world access" {
     try testing.expectError(error.InsecureHmacKeyPermissions, validateHmacKeyFilePermissions(key_path));
     try file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600));
     try validateHmacKeyFilePermissions(key_path);
+}
+
+test "DATA-02: sessions that start together on a fresh home share one audit key" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(std.testing.allocator, &tmp);
+    defer std.testing.allocator.free(root);
+    const Starter = struct {
+        fn go(dir: []const u8, out: *[32]u8) void {
+            const loaded = loadOrCreateHmacKey(std.heap.page_allocator, dir) catch return;
+            out.* = loaded.key;
+        }
+    };
+    var keys: [8][32]u8 = @splat(@splat(0));
+    var threads: [8]std.Thread = undefined;
+    for (&threads, &keys) |*t, *k| t.* = try std.Thread.spawn(.{}, Starter.go, .{ root, k });
+    for (threads) |t| t.join();
+    const on_disk = try loadHmacKeyReadOnly(std.testing.allocator, root);
+    for (keys) |k| try std.testing.expectEqualSlices(u8, &on_disk, &k);
 }
 
 test "audit HMAC key loader rejects malformed existing key" {
