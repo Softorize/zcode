@@ -263,7 +263,10 @@ const HistoryLock = struct {
         const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true };
         const fd = std_io.openFlagsAlloc(rt.gpa, lock_path, flags, 0o600) catch return .{ .file = null };
         const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
-        file.lock(rt.io, .exclusive) catch {};
+        lockBounded(file, lock_path) catch |err| {
+            file.close(rt.io);
+            return err;
+        };
         return .{ .file = file };
     }
 
@@ -275,6 +278,16 @@ const HistoryLock = struct {
         self.file = null;
     }
 };
+
+/// Wait a bounded time for the lock. Only "another process holds it" is a
+/// failure: a filesystem without locks leaves the write unserialised.
+fn lockBounded(file: std.Io.File, what: []const u8) error{StateFileLocked}!void {
+    const state_file = @import("../core/state_file.zig");
+    state_file.lockFile(file, what, state_file.default_lock_wait_ns) catch |err| switch (err) {
+        error.StateFileLocked => return error.StateFileLocked,
+        else => {},
+    };
+}
 
 /// A history line, opened. `entry_json` is the reference-shaped JSON whether
 /// the line was sealed or not; `sealed` says which. Null for a line that is

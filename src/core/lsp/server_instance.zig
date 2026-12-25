@@ -710,20 +710,9 @@ pub const ServerInstance = struct {
 
     fn killChild(self: *ServerInstance) void {
         if (self.child) |*c| {
-            // Release the sweep registry's slot before the pid becomes a
-            // number somebody else may be given, and take the server's whole
-            // process group rather than only the direct child -- a language
-            // server started through a wrapper script is the grandchild.
-            stdio_servers.forget(c.id);
-            if (c.id) |raw| {
-                if (std.math.cast(i32, raw)) |child_pid| {
-                    if (detached_commands.mayBeSignalled(child_pid)) {
-                        std.posix.kill(-@as(std.posix.pid_t, @intCast(child_pid)), std.posix.SIG.TERM) catch {};
-                    }
-                }
-            }
-            // 0.16 footgun: kill reaps internally; do NOT call wait() after.
-            c.kill(self.io);
+            // The server's whole process group: a language server started
+            // through a wrapper script is the grandchild.
+            @import("../child_stop.zig").stop(c);
             self.child = null;
         }
     }

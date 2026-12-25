@@ -405,7 +405,7 @@ pub const Store = struct {
     pub fn rotateSessionKey(allocator: std.mem.Allocator, zcode_home: []const u8, current: ?*at_rest.Keyring, replace_lost: bool) !RotateResult {
         if (current == null and !replace_lost) return error.SessionKeyMissing;
         // One rotation (or first-run mint) at a time across processes.
-        var lock = at_rest.KeyLock.acquire(allocator, zcode_home);
+        var lock = try at_rest.KeyLock.acquire(allocator, zcode_home);
         defer lock.release();
         var new_key: at_rest.Key = undefined;
         rng.secureBytes(&new_key);

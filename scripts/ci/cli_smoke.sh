@@ -92,6 +92,11 @@ smoke_timeout="${ZCODE_SMOKE_TIMEOUT:-60}"
 # line that says which invocation hung.
 exec 9>&2
 
+# `--print` reads a stdin that is not a terminal. Whatever started this script
+# may hold its stdin open and never write to it (a background job), so start
+# from an empty one; the tests that need input pipe it in themselves.
+exec </dev/null
+
 # A stock macOS runner has neither `timeout` nor `gtimeout`, so this is the
 # portable stand-in. `set -m` puts the command in its own process group so the
 # kill reaps grandchildren too -- a `zcode` blocked on a /usr/bin/security

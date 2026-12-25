@@ -84,6 +84,7 @@ pub const Backend = enum {
                 if (builtin.is_test and backend == .macos_security) return .file_fallback;
                 return backend;
             }
+            if (v.len > 0) warnUnknownBackendOnce(v);
         }
         // Nor, by default, any OS keychain: tests that exercise the Linux
         // backend's failure path ask for it explicitly, with no secret-tool
@@ -117,6 +118,17 @@ pub fn lastStoreName() []const u8 {
         .linux_secret_tool => "the Secret Service keyring (secret-tool)",
         .windows_dpapi, .file_fallback => "zcode's file store (~/.zcode/keychain/, key beside it in keychain.seed)",
     };
+}
+
+var unknown_backend_warned: bool = false;
+
+fn warnUnknownBackendOnce(value: []const u8) void {
+    if (unknown_backend_warned or builtin.is_test) return;
+    unknown_backend_warned = true;
+    @import("std_io.zig").stderrWriter().print(
+        "warning: ZCODE_KEYCHAIN_BACKEND={f} is not one of file, macos, linux, windows; using this system's default.\n",
+        .{@import("display_safe.zig").text(value)},
+    ) catch {};
 }
 
 var fallback_warned: bool = false;
@@ -622,6 +634,25 @@ fn stateDir(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, path_set.zcode_home);
 }
 
+/// What is wrong with the file store's seed, for the doctor, or null. Reads
+/// but never creates it.
+pub fn fileStoreProblem(allocator: std.mem.Allocator) ?[]const u8 {
+    const state_dir = stateDir(allocator) catch return null;
+    defer allocator.free(state_dir);
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, key_file_name }) catch return null;
+    defer allocator.free(path);
+    const seed = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64)) catch |err| switch (err) {
+        error.FileNotFound => return if (fileStoreHoldsSecrets(allocator, state_dir)) "keychain.seed is missing but secrets sealed under it remain in keychain/; restore the seed from a backup" else null,
+        error.StreamTooLong => return "keychain.seed is damaged (not 32 bytes); restore it from a backup",
+        else => return "keychain.seed cannot be read",
+    };
+    defer {
+        std.crypto.secureZero(u8, seed);
+        allocator.free(seed);
+    }
+    return if (seed.len == 32) null else "keychain.seed is damaged (not 32 bytes); restore it from a backup";
+}
+
 /// Why the last file-store call failed, for messages. Static strings.
 pub var file_store_detail: []const u8 = "";
 
@@ -661,7 +692,7 @@ fn loadOrCreateSeed(allocator: std.mem.Allocator) Error![32]u8 {
     // that each wrote their own seed used to leave the loser's secrets
     // sealed under a seed that no longer existed. Under the lock, re-read --
     // the winner's seed may be there now.
-    var lock = SeedLock.acquire(allocator, state_dir);
+    var lock = try SeedLock.acquire(allocator, state_dir);
     defer lock.release();
     if (std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64))) |existing| {
         defer {
@@ -707,13 +738,21 @@ fn loadOrCreateSeed(allocator: std.mem.Allocator) Error![32]u8 {
 const SeedLock = struct {
     file: ?std.Io.File = null,
 
-    fn acquire(allocator: std.mem.Allocator, state_dir: []const u8) SeedLock {
+    fn acquire(allocator: std.mem.Allocator, state_dir: []const u8) Error!SeedLock {
         const lock_path = std.fmt.allocPrint(allocator, "{s}/keychain.lock", .{state_dir}) catch return .{};
         defer allocator.free(lock_path);
         const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true };
         const fd = @import("std_io.zig").openFlagsAlloc(rt.gpa, lock_path, flags, 0o600) catch return .{};
         const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
-        file.lock(rt.io, .exclusive) catch {};
+        const state_file = @import("state_file.zig");
+        state_file.lockFile(file, lock_path, state_file.default_lock_wait_ns) catch |err| switch (err) {
+            error.StateFileLocked => {
+                file.close(rt.io);
+                file_store_detail = "another zcode process kept keychain.lock for too long";
+                return Error.BackendUnavailable;
+            },
+            else => {},
+        };
         return .{ .file = file };
     }
 

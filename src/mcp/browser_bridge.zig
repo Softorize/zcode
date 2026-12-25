@@ -526,7 +526,9 @@ test "NET-08: a foreign connection is refused and the current peer stays" {
     const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 19341 } };
 
     // The token was published 0600 for a companion to read.
-    const path = bridge.token_path orelse return error.TestUnexpectedResult;
+    // `stop` frees the bridge's own copy.
+    const path = try testing.allocator.dupe(u8, bridge.token_path orelse return error.TestUnexpectedResult);
+    defer testing.allocator.free(path);
     const published = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(4096));
     defer testing.allocator.free(published);
     try testing.expect(std.mem.indexOf(u8, published, &bridge.token) != null);

@@ -759,14 +759,23 @@ fn parseBase64Key(encoded: []const u8) !Key {
 pub const KeyLock = struct {
     file: ?std.Io.File = null,
 
-    pub fn acquire(allocator: std.mem.Allocator, zcode_home: []const u8) KeyLock {
+    /// Waits at most `state_file.default_lock_wait_ns`: going on without the
+    /// lock could mint a second key, so a stuck holder is an error.
+    pub fn acquire(allocator: std.mem.Allocator, zcode_home: []const u8) error{StateFileLocked}!KeyLock {
         @import("../core/paths.zig").ensureDir(zcode_home) catch {};
         const lock_path = std.fs.path.join(allocator, &.{ zcode_home, "session-keys.lock" }) catch return .{};
         defer allocator.free(lock_path);
         const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true };
         const fd = @import("../core/std_io.zig").openFlagsAlloc(rt.gpa, lock_path, flags, 0o600) catch return .{};
         const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
-        file.lock(rt.io, .exclusive) catch {};
+        const state_file = @import("../core/state_file.zig");
+        state_file.lockFile(file, lock_path, state_file.default_lock_wait_ns) catch |err| switch (err) {
+            error.StateFileLocked => {
+                file.close(rt.io);
+                return error.StateFileLocked;
+            },
+            else => {},
+        };
         return .{ .file = file };
     }
 
@@ -790,6 +799,8 @@ pub const LoadError = error{
     SessionKeyUnavailable,
     /// A fresh key could not be stored.
     SessionKeyPersistFailed,
+    /// Another zcode process held the key lock past the wait.
+    StateFileLocked,
     InvalidSessionKey,
     OutOfMemory,
 };
@@ -848,7 +859,7 @@ pub fn load(allocator: std.mem.Allocator, zcode_home: []const u8, required: bool
     // a key, so it runs under the key lock -- and first re-reads, because
     // another process may have minted or recovered one while this one
     // waited for the lock.
-    var lock = KeyLock.acquire(allocator, zcode_home);
+    var lock = try KeyLock.acquire(allocator, zcode_home);
     defer lock.release();
     if (keychain.get(allocator, current_key_account)) |raw_key| {
         defer {
@@ -935,7 +946,7 @@ fn settleIndex(allocator: std.mem.Allocator, kr: *Keyring) void {
         }
     } else |_| {}
 
-    var lock = KeyLock.acquire(allocator, kr.zcode_home);
+    var lock = KeyLock.acquire(allocator, kr.zcode_home) catch return;
     defer lock.release();
     if (keychain.get(allocator, current_key_account)) |raw| {
         defer {
@@ -1065,6 +1076,10 @@ pub fn writeLoadErrorHelp(writer: anytype, err: anyerror) !void {
                 "  zcode will not create a replacement key while the existing one may still be there.\n",
             .{if (last_load_detail.len > 0) last_load_detail else "unknown error"},
         ),
+        error.StateFileLocked => try writer.writeAll(
+            "error: another zcode process has held the session key lock (~/.zcode/session-keys.lock) for too long.\n" ++
+                "  - Try again, or check for a stuck zcode process.\n",
+        ),
         error.SessionKeyPersistFailed => try writer.writeAll(
             "error: cannot persist the session encryption key and cannot continue with encryption enabled.\n" ++
                 "  - Install/start an OS keychain backend (Keychain on macOS, libsecret on Linux),\n" ++
@@ -1078,6 +1093,9 @@ pub fn writeLoadErrorHelp(writer: anytype, err: anyerror) !void {
         ),
         else => try writer.print("error: could not load the session encryption key: {s}\n", .{@errorName(err)}),
     }
+    // What the file store itself found (a damaged or missing seed), which
+    // "fix the keychain backend" alone does not say.
+    if (keychain.file_store_detail.len > 0) try writer.print("  file store: {s}\n", .{keychain.file_store_detail});
 }
 
 // --- tests ------------------------------------------------------------------

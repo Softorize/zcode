@@ -28,6 +28,13 @@ found. Several defaults changed; read "What behaves differently" first.
   refuses to downgrade without `ZCODE_UPDATE_ALLOW_DOWNGRADE=1`.
 - Inside the macOS sandbox a command can no longer create `.claude` or `.git`
   at a workspace root.
+- An approval of a project MCP server covers the definition you saw: when its
+  command, URL, environment or headers change, it needs approval again. Until
+  approved, it no longer hides your own server of the same name.
+- `zcode mcp auth login <server> 'oauth:<url>'` needs a `{{state}}` placeholder
+  in the URL, and refuses a callback that does not return it.
+- Under a managed `strict` or `manual` lock, only a managed hook can approve a
+  call, and `--permission-prompt-tool` is refused.
 
 #### Code execution and files
 
@@ -47,6 +54,10 @@ found. Several defaults changed; read "What behaves differently" first.
   Unicode look-alikes such as `.zſhrc` ask for approval.
 - Added: opt-in `tool_limit_cpu_seconds`, `tool_limit_memory_mb`,
   `tool_limit_processes` and `tool_limit_open_files`.
+
+- Fixed: an MCP or language server that ignored the stop signal made `/exit`
+  wait forever, and a hook that ignored it outlived its timeout. Both are now
+  killed after half a second, with everything they started.
 
 #### Administration
 

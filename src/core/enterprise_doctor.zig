@@ -1127,6 +1127,10 @@ fn checkSessionEncryption(allocator: std.mem.Allocator, cfg: *const config_mod.C
             return;
         }
     }
+    if (keychain.fileStoreProblem(allocator)) |problem| {
+        try add(checks, allocator, "session_encryption", .fail, "the file keychain cannot be used: {s}", .{problem});
+        return;
+    }
     const accounts = keychain.fileStoreAccounts(allocator) catch try allocator.alloc([]u8, 0);
     defer {
         for (accounts) |a| allocator.free(a);

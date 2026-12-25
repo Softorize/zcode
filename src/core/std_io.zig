@@ -365,7 +365,18 @@ pub fn streamReadTimeout(stream: std.Io.net.Stream, dst: []u8, timeout_ms: i32) 
 /// Caller passes a NUL-terminated path; the buffer must outlive this call.
 pub fn openFlags(path_z: [*:0]const u8, flags: std.posix.O, mode: u16) !std.posix.fd_t {
     const fd = std.c.open(path_z, @bitCast(flags), mode);
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return switch (std.posix.errno(fd)) {
+        .NOENT => error.FileNotFound,
+        .ACCES, .PERM => error.AccessDenied,
+        .ROFS => error.ReadOnlyFileSystem,
+        .NOSPC => error.NoSpaceLeft,
+        .DQUOT => error.DiskQuota,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .LOOP => error.SymLinkLoop,
+        .MFILE, .NFILE => error.ProcessFdQuotaExceeded,
+        else => error.OpenFailed,
+    };
     return fd;
 }
 

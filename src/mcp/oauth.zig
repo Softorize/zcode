@@ -138,13 +138,19 @@ const CallbackPayload = union(enum) {
     }
 };
 
+/// The `oauth:<url>` login: the page returns the token straight to the
+/// loopback callback. `{{state}}` in the template becomes a one-time value the
+/// callback has to carry back; without it any web page or local process could
+/// hand zcode a token of its own choosing while the login waits.
 pub fn loginViaBrowser(allocator: std.mem.Allocator, url_template: []const u8) !OAuthLoginOutcome {
+    if (std.mem.indexOf(u8, url_template, "{{state}}") == null) return error.McpOAuthTemplateNeedsState;
+    const state = try randomUrlToken(allocator, 24);
+    defer allocator.free(state);
     const callback_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/callback", .{default_callback_port});
     errdefer allocator.free(callback_url);
-    const auth_url = if (std.mem.indexOf(u8, url_template, "{{callback_url}}") != null)
-        try std.mem.replaceOwned(u8, allocator, url_template, "{{callback_url}}", callback_url)
-    else
-        try allocator.dupe(u8, url_template);
+    const with_callback = try std.mem.replaceOwned(u8, allocator, url_template, "{{callback_url}}", callback_url);
+    defer allocator.free(with_callback);
+    const auth_url = try std.mem.replaceOwned(u8, allocator, with_callback, "{{state}}", state);
     errdefer allocator.free(auth_url);
 
     const _addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = default_callback_port } };
@@ -160,6 +166,10 @@ pub fn loginViaBrowser(allocator: std.mem.Allocator, url_template: []const u8) !
     defer allocator.free(request);
 
     const query = requestQuery(request) orelse return error.McpOAuthMissingQuery;
+    if (!try callbackStateMatches(allocator, query, state)) {
+        writeHttpResponse(stream, "zcode MCP auth refused: this page did not come from the login zcode started.") catch {};
+        return error.McpOAuthStateMismatch;
+    }
     var payload = try parseCallbackPayload(allocator, query);
     errdefer payload.deinit(allocator);
 
@@ -923,6 +933,21 @@ fn decodeForDisplay(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     const decoded = try percentDecodeAlloc(allocator, raw);
     defer allocator.free(decoded);
     return display_safe.stripTerminalControls(allocator, decoded);
+}
+
+fn callbackStateMatches(allocator: std.mem.Allocator, query: []const u8, expected: []const u8) !bool {
+    const raw = getQueryParam(query, "state") orelse return false;
+    const got = try percentDecodeAlloc(allocator, raw);
+    defer allocator.free(got);
+    return std.mem.eql(u8, got, expected);
+}
+
+test "an oauth: template login needs a state and the callback must return it" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.McpOAuthTemplateNeedsState, loginViaBrowser(a, "https://x.example/auth?redirect_uri={{callback_url}}"));
+    try std.testing.expect(try callbackStateMatches(a, "access_token=t&state=abc", "abc"));
+    try std.testing.expect(!try callbackStateMatches(a, "access_token=t&state=abd", "abc"));
+    try std.testing.expect(!try callbackStateMatches(a, "access_token=t", "abc"));
 }
 
 fn parseCallbackPayload(allocator: std.mem.Allocator, query: []const u8) !CallbackPayload {

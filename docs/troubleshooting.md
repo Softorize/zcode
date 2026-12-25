@@ -216,9 +216,12 @@ These fail closed with a targeted message rather than silently resetting:
   https://github.com/Softorize/zcode/issues`, and the process then dies by
   that signal, so a shell sees status 128 + the signal number (139 for
   SIGSEGV, 133 for SIGTRAP on macOS).
-- SIGINT, SIGHUP, SIGQUIT and SIGTERM end the session with status 130, 129,
-  131 and 143. The tool commands, hooks and MCP/LSP servers zcode started are
-  sent SIGTERM, and any still running half a second later are sent SIGKILL.
+- SIGHUP, SIGQUIT and SIGTERM end the session with status 129, 131 and 143.
+  SIGINT ends a headless run with status 130; in the interactive screen it
+  cancels the current turn. However zcode ends, `/exit` included, the tool
+  commands, hooks and MCP/LSP servers it started are sent SIGTERM, and any
+  still running half a second later are sent SIGKILL. A hook that passes its
+  timeout is stopped the same way.
   `kill -9` of zcode itself cannot be caught, so after one its children are
   not cleaned up.
 

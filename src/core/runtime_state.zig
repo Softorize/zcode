@@ -255,6 +255,25 @@ pub fn setProjectOnboardingAtPath(backing: std.mem.Allocator, path: []const u8, 
     updateAtPath(backing, path, Ctx{ .key = project_key, .onboarding = onboarding }, Ctx.edit) catch {};
 }
 
+/// Change one project's onboarding state from what the file holds at that
+/// moment, not from an earlier read. Best-effort.
+pub fn editProjectOnboardingAtPath(
+    backing: std.mem.Allocator,
+    path: []const u8,
+    project_key: []const u8,
+    comptime change: fn (*ProjectOnboarding) void,
+) void {
+    const Ctx = struct {
+        key: []const u8,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            var ob = getProjectOnboarding(state, c.key);
+            change(&ob);
+            try state.projects.put(state.alloc(), try state.alloc().dupe(u8, c.key), ob);
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .key = project_key }, Ctx.edit) catch {};
+}
+
 /// Stamp `version` as the last release notes seen, under the lock. Best-effort.
 pub fn recordReleaseNotesSeen(backing: std.mem.Allocator, version: []const u8) void {
     const path = resolveStatePath(backing) catch return;

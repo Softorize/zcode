@@ -222,10 +222,11 @@ pub fn maybeMarkCompleteAtPath(allocator: std.mem.Allocator, cwd: []const u8, st
     if (ob.completed) return; // already marked; avoid a needless write
     if (!isProjectOnboardingComplete(cwd)) return;
 
-    runtime_state.setProjectOnboardingAtPath(allocator, state_path, key, .{
-        .seen_count = ob.seen_count,
-        .completed = true,
-    });
+    runtime_state.editProjectOnboardingAtPath(allocator, state_path, key, struct {
+        fn change(o: *runtime_state.ProjectOnboarding) void {
+            o.completed = true;
+        }
+    }.change);
 }
 
 /// Public entry point resolving the real state.json path.
@@ -241,14 +242,11 @@ pub fn incrementSeenCountAtPath(allocator: std.mem.Allocator, cwd: []const u8, s
     const key = kairos_lock.projectKey(allocator, cwd) catch return;
     defer allocator.free(key);
 
-    var state = runtime_state.loadAtPath(allocator, state_path);
-    defer state.deinit();
-
-    const ob = runtime_state.getProjectOnboarding(&state, key);
-    runtime_state.setProjectOnboardingAtPath(allocator, state_path, key, .{
-        .seen_count = ob.seen_count + 1,
-        .completed = ob.completed,
-    });
+    runtime_state.editProjectOnboardingAtPath(allocator, state_path, key, struct {
+        fn change(o: *runtime_state.ProjectOnboarding) void {
+            o.seen_count +|= 1;
+        }
+    }.change);
 }
 
 /// Public entry point resolving the real state.json path.

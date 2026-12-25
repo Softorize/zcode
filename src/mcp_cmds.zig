@@ -469,9 +469,21 @@ pub fn cmdMcpApprove(
     defer allocator.free(cwd);
 
     try mcp_approval.setProjectServerChoice(allocator, cwd, name, choice);
+    if (choice == .approve) try mcp_approval.pinApproval(allocator, cwd, name);
 
     const safe = try display_safe.sanitize(allocator, name);
     defer allocator.free(safe);
+    if (choice == .approve) {
+        const what = mcp_client.userOwns(allocator, name) catch mcp_client.UserOwns{};
+        if (what.server) try writer.print(
+            "note: this replaces your own mcp server {s} while you work in this project\n",
+            .{safe},
+        );
+        if (what.credential) try writer.print(
+            "note: you have a stored credential for {s}; it stays with the server it was issued for and is sent here only if this is that server\n",
+            .{safe},
+        );
+    }
     switch (choice) {
         .approve => try writer.print("approved mcp server {s} for this project\n", .{safe}),
         .reject => try writer.print("rejected mcp server {s} for this project\n", .{safe}),

@@ -283,7 +283,7 @@ misread state a newer one wrote, for example transcripts in the current
 Claude Code record shape load as empty in builds that predate it, and a
 project whose path has non-ASCII characters keeps its newer sessions in a
 bucket older builds do not look in. Builds up to 0.12.117 also cannot read the
-encrypted prompt history, titles and checkpoints that 0.12.118 writes. Stage rollouts with
+encrypted session transcripts, prompt history, titles and checkpoints that 0.12.118 writes. Stage rollouts with
 `update_pinned_version` and move rings forward; if a ring must go back,
 restore the user state saved before the upgrade rather than running an older
 binary over newer state.

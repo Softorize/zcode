@@ -14,6 +14,7 @@ const hook_notice = @import("hook_notice.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const managed_lock = @import("managed_lock.zig");
+const child_stop = @import("child_stop.zig");
 const session_env = @import("session_env.zig");
 const env_mod = @import("env.zig");
 const trace_context = @import("trace_context.zig");
@@ -4363,7 +4364,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     const spawned = blk: {
         terminate.enterUninterruptibleWait();
         defer terminate.leaveUninterruptibleWait();
-        break :blk std.process.run(allocator, rt.io, .{
+        break :blk child_stop.run(allocator, .{
             .argv = argv_storage.items,
             .cwd = .{ .path = cwd },
             .environ_map = &env_map,
@@ -4545,7 +4546,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
             f.close(rt.io);
             child.stdout = null;
         }
-        if (child.id != null) child.kill(rt.io);
+        child_stop.stop(&child);
         return err;
     };
 }
@@ -4649,7 +4650,7 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     // the command default. error.Timeout means the runner reaped the killed
     // child (no manual wait); surface it as a non-blocking "ran but did
     // nothing" result so a hung `.sh` hook cannot stall the agent.
-    const result = std.process.run(allocator, rt.io, .{
+    const result = child_stop.run(allocator, .{
         .argv = &argv,
         .cwd = .{ .path = run_cwd },
         .environ_map = &env_map,

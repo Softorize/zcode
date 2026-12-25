@@ -882,26 +882,12 @@ fn fileHasPendingBytes(file: std.Io.File) bool {
 }
 
 fn terminateChild(child: *std.process.Child) void {
-    // Drop the sweep registry's slot FIRST: once this returns the pid is a
-    // number the kernel may hand to anyone, and `stdio_servers` signals what
-    // is in that table by process group.
-    stdio_servers.forget(child.id);
-    // A stdio server spawned with `pgid = 0` leads a group of its own, so take
-    // the group and not only the direct child. That is the difference between
-    // stopping `npx @scope/server` and stopping the node process it started:
-    // `child.kill` reaps the wrapper and leaves the server. Refused for a pid
-    // that does not lead its own group (a test child, a pid already reaped),
-    // in which case `child.kill` below is the whole stop, as before.
-    if (child.id) |raw| {
-        if (std.math.cast(i32, raw)) |pid| {
-            if (detached_commands.mayBeSignalled(pid)) {
-                std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.TERM) catch {};
-            }
-        }
-    }
-    // In 0.16, child.kill internally waits and reaps; calling wait() after
-    // would assert child.id != null and panic.
-    child.kill(rt.io);
+    // A stdio server spawned with `pgid = 0` leads a group of its own, and
+    // `stop` takes the group: that is the difference between stopping
+    // `npx @scope/server` and stopping the node process it started. A server
+    // that ignores SIGTERM is killed after a short grace period instead of
+    // hanging `/exit`.
+    @import("../core/child_stop.zig").stop(child);
 }
 
 /// Build the environment for a spawned stdio MCP server: start from the
@@ -1297,6 +1283,38 @@ fn enableAllFromNonRepoSource(allocator: std.mem.Allocator, cwd: []const u8) boo
 
 /// `names` minus every entry that also appears in `excluded`. The result
 /// borrows the original name slices and only the outer array is owned.
+pub const UserOwns = struct { server: bool = false, credential: bool = false };
+
+/// Whether the user has a server, or a stored credential, called `name` in
+/// their own (user-scope) configuration. Connects to nothing.
+pub fn userOwns(allocator: std.mem.Allocator, name: []const u8) !UserOwns {
+    var resolved = try paths.resolve(allocator);
+    defer resolved.deinit(allocator);
+    var out: UserOwns = .{};
+
+    const registry = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "mcp", "servers.json" });
+    defer allocator.free(registry);
+    const servers = try readServers(allocator, registry);
+    defer freeServers(allocator, servers);
+    for (servers) |s| {
+        if (std.mem.eql(u8, s.name, name)) out.server = true;
+    }
+    if (!out.server) {
+        var user = try mcp_config.loadClaudeDotJsonUserScope(allocator, false);
+        defer user.deinit(allocator);
+        out.server = mcp_config.hasServer(user.servers, name);
+    }
+
+    const auth = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "mcp", "auth.json" });
+    defer allocator.free(auth);
+    const entries = try readAuthEntries(allocator, auth);
+    defer freeAuthEntries(allocator, entries);
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.server, name)) out.credential = true;
+    }
+    return out;
+}
+
 fn namesExcluding(
     allocator: std.mem.Allocator,
     names: []const []const u8,
@@ -2240,6 +2258,17 @@ pub const Client = struct {
             }
         }
 
+        // An approval is for the definition the operator saw. A server whose
+        // command, URL, environment or headers changed since `zcode mcp
+        // approve` (a `git pull` is enough) loses the by-name approval and is
+        // pending again.
+        const changed = mcp_approval.changedSinceApproval(self.allocator, cwd) catch
+            try self.allocator.alloc([]u8, 0);
+        defer mcp_approval.freeNames(self.allocator, changed);
+        const still_approved = try namesExcluding(self.allocator, approval_view.enabled_mcpjson_servers, changed);
+        defer self.allocator.free(still_approved);
+        approval_view.enabled_mcpjson_servers = still_approved;
+
         // Combine every scope's collected errors into one owned slice that
         // `mergeScopes` takes over.
         const combined_errors = try concatValidationErrors(self.allocator, &.{
@@ -3075,6 +3104,8 @@ pub const Client = struct {
         const auth_path = try self.authStorePath();
         defer self.allocator.free(auth_path);
 
+        var held = try state_file.Lock.hold(self.allocator, auth_path);
+        defer held.release();
         const existing = try readAuthEntries(self.allocator, auth_path);
         defer freeAuthEntries(self.allocator, existing);
 
@@ -3155,6 +3186,8 @@ pub const Client = struct {
         const auth_path = try self.authStorePath();
         defer self.allocator.free(auth_path);
 
+        var held = try state_file.Lock.hold(self.allocator, auth_path);
+        defer held.release();
         const existing = try readAuthEntries(self.allocator, auth_path);
         defer freeAuthEntries(self.allocator, existing);
 
@@ -4205,6 +4238,8 @@ pub const Client = struct {
     fn bindAuthEntry(self: *Client, server_name: []const u8, fingerprint: []const u8) !void {
         const auth_path = try self.authStorePath();
         defer self.allocator.free(auth_path);
+        var held = try state_file.Lock.hold(self.allocator, auth_path);
+        defer held.release();
         const entries = try readAuthEntries(self.allocator, auth_path);
         defer freeAuthEntries(self.allocator, entries);
         for (entries) |*entry| {
@@ -5790,7 +5825,8 @@ fn freeAuthEntries(allocator: std.mem.Allocator, entries: []AuthEntry) void {
 
 /// What a stored credential is bound to (`AuthEntry.bound_to`): the origin of
 /// a remote transport -- scheme, host and port, case-folded, the port made
-/// explicit -- so a path change on the same server keeps working; the
+/// explicit -- plus its path, because one host can serve many tenants'
+/// servers under different paths; the query is left out. The
 /// `[command, ...args]` signature of a stdio one. Caller frees.
 fn credentialFingerprint(allocator: std.mem.Allocator, cfg: *const mcp_config.ServerConfig) ![]u8 {
     switch (cfg.type) {
@@ -5798,8 +5834,13 @@ fn credentialFingerprint(allocator: std.mem.Allocator, cfg: *const mcp_config.Se
             const url = cfg.url orelse "";
             const origin = redirects.Origin.of(url) orelse return std.fmt.allocPrint(allocator, "url:{s}", .{url});
             const out = try std.fmt.allocPrint(allocator, "{s}://{s}:{d}", .{ origin.scheme, origin.host, origin.port });
+            defer allocator.free(out);
             for (out) |*c| c.* = std.ascii.toLower(c.*);
-            return out;
+            const after = url[(std.mem.indexOf(u8, url, "://") orelse 0) + 3 ..];
+            const path_start = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+            const rest = after[path_start..];
+            const path = rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len];
+            return std.fmt.allocPrint(allocator, "{s}{s}", .{ out, std.mem.trimEnd(u8, path, "/") });
         },
         .stdio, .sdk => {
             if (try mcp_config.getMcpServerSignature(allocator, cfg)) |sig| return sig;
@@ -6257,7 +6298,10 @@ fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File
         const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, &budget);
         errdefer self.allocator.free(frame.payload);
 
-        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch |err| {
+            // It may be the very reply being waited for: say so now rather
+            // than time out a minute later. The errdefer frees the payload.
+            if (err == error.JsonTooDeep) return error.JsonTooDeep;
             self.allocator.free(frame.payload);
             continue;
         };
@@ -6326,7 +6370,8 @@ fn readWebSocketResponseById(self: *Client, server_name: []const u8, connection:
         const message = try readWebSocketTextMessage(self, connection, &budget);
         errdefer self.allocator.free(message);
 
-        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch |err| {
+            if (err == error.JsonTooDeep) return error.JsonTooDeep;
             self.allocator.free(message);
             continue;
         };
@@ -10518,8 +10563,12 @@ test "NET-02: a same-named project server does not receive the user's token" {
     try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
     try testing.expect((try h.client.authTokenForServer("svc")) == null);
 
-    // A path change on the user's own server is still that server.
-    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18901/mcp/v2", .scope = .user }});
+    // Another path on the same host may be another tenant's server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18901/other/mcp", .scope = .project }});
+    try testing.expect((try h.client.authTokenForServer("svc")) == null);
+
+    // A trailing slash or a query is still that server.
+    try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18901/mcp/?v=2", .scope = .user }});
     const again = (try h.client.authTokenForServer("svc")) orelse return error.TestUnexpectedResult;
     allocator.free(again);
 }
@@ -10555,11 +10604,35 @@ test "NET-02: an unbound legacy credential goes only to the user-scope server, t
     {
         const raw = try tmp.dir.readFileAlloc(rt.io, "mcp/auth.json", allocator, .limited(64 * 1024));
         defer allocator.free(raw);
-        try testing.expect(std.mem.indexOf(u8, raw, "\"bound_to\":\"https://mcp.example.com:443\"") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "\"bound_to\":\"https://mcp.example.com:443/mcp\"") != null);
     }
     // ...after which a repo server of that name still gets nothing.
     try installScopedForTest(&h.client, &.{.{ .name = "svc", .url = "http://127.0.0.1:18902/mcp", .scope = .project }});
     try testing.expect((try h.client.authTokenForServer("svc")) == null);
+}
+
+test "OPS-05: concurrent logins all keep their credential" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = try net02Client(allocator, &tmp, "[]");
+    defer allocator.free(h.registry);
+    defer h.client.deinit();
+    const Worker = struct {
+        fn run(registry: []const u8, id: usize) void {
+            const a = std.heap.smp_allocator;
+            var client = Client.init(a, registry) catch return;
+            defer client.deinit();
+            var name: [16]u8 = undefined;
+            client.authLogin(std.fmt.bufPrint(&name, "s{d}", .{id}) catch return, "TOKEN", "bearer") catch return;
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ h.registry, i });
+    for (threads) |t| t.join();
+    const all = try h.client.authStatus(null);
+    defer freeAuthStatuses(allocator, all);
+    try testing.expectEqual(threads.len, all.len);
 }
 
 test "NET-02: a project stdio server of the same name gets no MCP_AUTH_TOKEN" {

@@ -1929,9 +1929,11 @@ fn runSingle(allocator: std.mem.Allocator, plugin: PluginSpec, ctx: PluginContex
     try env_map.put("CLAUDE_PLUGIN_DATA", plugin_data);
 
     const argv = [_][]const u8{ entrypoint, eventName(ctx.event) };
-    const result = try std.process.run(allocator, rt.io, .{
+    const result = try @import("child_stop.zig").run(allocator, .{
         .argv = &argv,
         .cwd = .{ .path = ctx.cwd },
+        // The same ceiling as any other command hook.
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @import("hooks.zig").COMMAND_HOOK_TIMEOUT_MS * std.time.ns_per_ms }, .clock = .awake } },
         .environ_map = &env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),

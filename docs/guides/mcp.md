@@ -116,23 +116,33 @@ When discovery cannot find the endpoints, pass the authorization URL
 explicitly:
 
 ```bash
-zcode mcp auth login <server> 'oauth:https://example.com/auth?redirect_uri={{callback_url}}'
+zcode mcp auth login <server> 'oauth:https://example.com/auth?redirect_uri={{callback_url}}&state={{state}}'
 ```
+
+The page has to send the token back to that callback together with the same
+`state`; a callback without it is refused.
 
 Credentials are persisted in `~/.zcode/mcp/auth.json` and refreshed when the
 server supports it. HTTP servers get the auth header propagated on every call;
 stdio servers get it through the environment.
 
-A credential is bound to the server it was issued for: the origin (scheme, host
-and port) of a remote server, or the command line of a stdio one, as that name
+A credential is bound to the server it was issued for: the URL (scheme, host,
+port and path) of a remote server, or the command line of a stdio one, as that name
 resolved when you logged in. It is sent only to a server with the same binding,
 never to another server that merely has the same name -- a cloned repository's
 `.mcp.json`, a plugin or an agent file can declare a `github` server too, and
-project scope wins the name. When the binding does not match, zcode logs a
+an approved project server wins the name (until you approve it, your own server
+of that name stays in use). When the binding does not match, zcode logs a
 warning and connects without the credential; run `zcode mcp auth login <server>`
 for that server if you mean to trust it. A credential stored by an older zcode
 (no binding yet) is used only for your own user-scope server of that name, and
 is bound to it on first use.
+
+`zcode mcp approve <name>` records the server's definition as `.mcp.json` holds
+it at that moment (`~/.zcode/mcp/approvals.json`). If the command, arguments,
+environment, URL or headers change later, the approval no longer counts and the
+server waits for a new one. In a folder you trust (`zcode trust allow`), its
+servers start without per-server approval, changed or not.
 
 ## Client capabilities zcode offers servers
 

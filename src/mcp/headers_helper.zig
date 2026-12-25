@@ -285,7 +285,7 @@ fn runHelper(
     // helper fail silently and fall back to static headers. `/bin/sh` is
     // POSIX-mandated.
     // `std.process.Child.init` is gone in 0.16; use the one-shot `run`.
-    const result = std.process.run(allocator, rt.io, .{
+    const result = @import("../core/child_stop.zig").run(allocator, .{
         .argv = &.{ "/bin/sh", "-c", helper },
         .environ_map = &env_map,
         .stdout_limit = .limited(HELPER_STDOUT_LIMIT),

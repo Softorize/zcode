@@ -121,7 +121,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - OAuth authentication with PKCE flow for authenticated MCP servers
 - Bounded message parsing with size limits
 
-**Residual risk:** MCP servers with broad tool permissions could still perform authorized but unintended actions.
+**Residual risk:** MCP servers with broad tool permissions could still perform authorized but unintended actions. zcode passes request headers to `curl` through a private (0600) temporary file that it deletes when the request ends; if zcode itself is killed with SIGKILL at that moment, the file stays in the temporary directory until the system clears it.
 
 ### 7. Control Plane Trust
 

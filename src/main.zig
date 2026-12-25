@@ -3489,9 +3489,25 @@ fn localErrorDescription(err: anyerror) []const u8 {
         error.PluginDependencyCycle, error.PluginCrossMarketplaceDependency => "The plugin's dependencies are not valid: they form a cycle or reach into another marketplace.",
         error.AuditLogUnwritable => "The audit log cannot be written and audit_fail_closed = true, so zcode stopped before doing anything unrecorded.\n" ++
             "  - Free disk space, or fix the owner and mode of ~/.zcode/logs. `zcode doctor` shows the audit_log check.",
+        error.SettingsFileInvalid => "The project's .claude settings file is not valid JSON, so it was left as it is.\n" ++
+            "  - Fix the file (settings.json or settings.local.json in .claude/) and run the command again.",
         error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
-        else => "An internal error stopped zcode. This is not a model or provider failure.\n" ++
-            "  - Run with --verbose for details, and report it at https://github.com/Softorize/zcode/issues",
+        error.OpenFailed, error.ProcessFdQuotaExceeded, error.SymLinkLoop => "A file zcode needed could not be opened.\n" ++
+            "  - Check the owner, mode and type (not a symlink) of the files in ~/.zcode, and the open-file limit.",
+        error.RedirectRefused => "A server redirected zcode to an address it does not follow (another host with credentials, a private network, or plain http), so the request was refused.",
+        error.McpOAuthResourceMismatch => "The MCP server's OAuth metadata names a different resource than the server itself, so the login was refused. The server's operator has to fix it.",
+        error.McpOAuthStateMismatch => "The browser came back without this login's state value, so its token was not accepted. Start the login again from zcode.",
+        error.McpOAuthTemplateNeedsState => "The `oauth:` URL needs a {{state}} placeholder, so zcode can tell its own login from someone else's token.\n" ++
+            "  - For example: 'oauth:https://example.com/auth?redirect_uri={{callback_url}}&state={{state}}'",
+        error.MarketplaceSourceDenied => "Policy does not allow this marketplace source. Ask whoever manages this machine's zcode configuration.",
+        error.McpResponseTimeout, error.McpToolIdleTimeout => "The MCP server did not answer in time.\n" ++
+            "  - Check the server with `zcode mcp test <name>`, or raise its `timeout`.",
+        error.MessageTooLarge => "The other side sent a message larger than zcode accepts, so it was refused.",
+        error.ServerNotFound, error.McpServerNotFound => "No MCP server of that name is configured, or it is not approved for this project.\n" ++
+            "  - Run `zcode mcp list` to see the servers in use.",
+        error.InvalidArgument => "An argument is not valid. Run `zcode --help` for the accepted forms.",
+        else => "zcode stopped on an error it has no specific advice for. It is not a model or provider failure.\n" ++
+            "  - Run with --verbose for details.",
     };
 }
 

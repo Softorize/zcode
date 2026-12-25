@@ -1947,7 +1947,7 @@ test "openShareNoFollow refuses symlinks and non-files, reads real shares" {
     // Note the argument: this is the *pre-resolution* name, i.e. exactly
     // what the old code passed to readFileAlloc after the check had passed
     // on a then-regular file. It must not resolve through the symlink.
-    try testing.expectError(error.OpenFailed, openShareNoFollow(allocator, swapped, 8 * 1024 * 1024));
+    try testing.expectError(error.SymLinkLoop, openShareNoFollow(allocator, swapped, 8 * 1024 * 1024));
 }
 
 test "requestTarget parses target" {

@@ -198,10 +198,14 @@ fn currentPid() i64 {
 pub const Lock = struct {
     file: std.Io.File,
 
-    /// Lock `path` with the default wait, creating its directory first.
+    /// Lock `path` with the default wait, creating its directory first. A
+    /// symlinked file is locked by the name it points to, as `update` does,
+    /// so a holder and an updater of one file agree on the lock.
     pub fn hold(allocator: std.mem.Allocator, path: []const u8) !Lock {
-        if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(rt.io, parent);
-        return acquire(allocator, path, (Options{}).lock_wait_ns);
+        const target = try resolveTarget(allocator, path, .follow);
+        defer allocator.free(target);
+        if (std.fs.path.dirname(target)) |parent| try std.Io.Dir.cwd().createDirPath(rt.io, parent);
+        return acquire(allocator, target, default_lock_wait_ns);
     }
 
     fn acquire(allocator: std.mem.Allocator, target: []const u8, wait_ns: u64) !Lock {
@@ -213,21 +217,8 @@ pub const Lock = struct {
             .permissions = std.Io.File.Permissions.fromMode(0o600),
         });
         errdefer file.close(rt.io);
-
-        const deadline = clock.nowNanos() +| @as(i128, wait_ns);
-        var pause_ns: u64 = 2 * std.time.ns_per_ms;
-        while (true) {
-            if (try file.tryLock(rt.io, .exclusive)) return .{ .file = file };
-            if (clock.nowNanos() >= deadline) {
-                std_io.stderrWriter().print(
-                    "zcode: {f} is being updated by another zcode process and stayed locked for {d}s; nothing was changed. Try again, or check for a stuck zcode process.\n",
-                    .{ display_safe.text(target), wait_ns / std.time.ns_per_s },
-                ) catch {};
-                return error.StateFileLocked;
-            }
-            clock.sleepNanos(pause_ns);
-            pause_ns = @min(pause_ns * 2, 50 * std.time.ns_per_ms);
-        }
+        try lockFile(file, target, wait_ns);
+        return .{ .file = file };
     }
 
     pub fn release(self: *Lock) void {
@@ -235,6 +226,29 @@ pub const Lock = struct {
         self.file.close(rt.io);
     }
 };
+
+/// How long any zcode process waits for another one's lock.
+pub const default_lock_wait_ns: u64 = (Options{}).lock_wait_ns;
+
+/// Take the exclusive lock on an already open lock file, waiting at most
+/// `wait_ns`. `what` names the locked thing in the message. A filesystem that
+/// cannot lock at all reports its own error.
+pub fn lockFile(file: std.Io.File, what: []const u8, wait_ns: u64) !void {
+    const deadline = clock.nowNanos() +| @as(i128, wait_ns);
+    var pause_ns: u64 = 2 * std.time.ns_per_ms;
+    while (true) {
+        if (try file.tryLock(rt.io, .exclusive)) return;
+        if (clock.nowNanos() >= deadline) {
+            std_io.stderrWriter().print(
+                "zcode: {f} is being updated by another zcode process and stayed locked for {d}s; nothing was changed. Try again, or check for a stuck zcode process.\n",
+                .{ display_safe.text(what), wait_ns / std.time.ns_per_s },
+            ) catch {};
+            return error.StateFileLocked;
+        }
+        clock.sleepNanos(pause_ns);
+        pause_ns = @min(pause_ns * 2, 50 * std.time.ns_per_ms);
+    }
+}
 
 /// `<file>.lock` for a file in zcode's own home. Any other file (a project's
 /// `.claude/settings.local.json`, say) is locked through

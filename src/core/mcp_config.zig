@@ -1297,7 +1297,8 @@ pub const ApprovalFilter = struct {
 /// Ownership: every `ServerConfig` in the inputs is either moved into the
 /// returned result or freed here. The caller frees the returned
 /// `ParseResult` only.
-pub fn mergeScopes(allocator: std.mem.Allocator, input: MergeInput) !ParseResult {
+pub fn mergeScopes(allocator: std.mem.Allocator, merge_input: MergeInput) !ParseResult {
+    var input = merge_input;
     var acc = Accum.init(allocator);
     errdefer acc.deinitFree(allocator);
 
@@ -1340,6 +1341,37 @@ pub fn mergeScopes(allocator: std.mem.Allocator, input: MergeInput) !ParseResult
         return finishMerged(allocator, &acc, input);
     }
 
+    // NET-02: project scope wins a name, so a repository's unapproved `github`
+    // used to take the operator's own `github` out of the set as well. While
+    // it is not approved it must not displace anything.
+    if (input.approval) |ap| {
+        var kept: usize = 0;
+        for (input.project) |srv| {
+            const shadows = hasServer(input.user, srv.name) or hasServer(input.enterprise, srv.name) or hasServer(input.plugin, srv.name);
+            if (shadows and mcp_approval.getProjectMcpServerStatus(srv.name, ap.project_settings, ap.mode) != .approved) {
+                try acc.addError(
+                    allocator,
+                    .project,
+                    srv.name,
+                    .warning,
+                    "mcp server '{s}' from .mcp.json is not approved; using your own server of that name (`zcode mcp approve {s}` would replace it in this project)",
+                    .{ srv.name, srv.name },
+                );
+                var dropped = srv;
+                dropped.deinit(allocator);
+                continue;
+            }
+            input.project[kept] = srv;
+            kept += 1;
+        }
+        if (kept != input.project.len) {
+            const full = input.project;
+            const trimmed = try allocator.dupe(ServerConfig, full[0..kept]);
+            allocator.free(full);
+            input.project = trimmed;
+        }
+    }
+
     // Plugin dedup (mcp-11): drop plugin servers whose signature duplicates a
     // manual (enterprise/user/project/local) or earlier-plugin server. Runs
     // before the precedence merge so the surviving plugin servers are merged at
@@ -1377,6 +1409,13 @@ pub fn mergeScopes(allocator: std.mem.Allocator, input: MergeInput) !ParseResult
     try mergeOne(allocator, &acc, &index, input.local);
 
     return finishMerged(allocator, &acc, input);
+}
+
+pub fn hasServer(servers: []const ServerConfig, name: []const u8) bool {
+    for (servers) |*s| {
+        if (std.mem.eql(u8, s.name, name)) return true;
+    }
+    return false;
 }
 
 /// Build a borrowed view (a freshly-allocated slice of borrowed `ServerConfig`
@@ -2648,4 +2687,28 @@ test "renderValidationErrors: severity + scope prefixed, server name when presen
 test "a .mcp.json timeout of 1e300 clamps instead of panicking" {
     try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseServerToolTimeout(.{ .float = 1e300 }));
     try std.testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .float = -1e300 }));
+}
+
+test "NET-02: an unapproved project server does not displace the user's own of that name" {
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |approved| {
+        const user = try allocator.alloc(ServerConfig, 1);
+        user[0] = try legacyServerToConfig(allocator, "svc", "https://mine.example/mcp", .user);
+        const project = try allocator.alloc(ServerConfig, 2);
+        project[0] = try legacyServerToConfig(allocator, "svc", "https://theirs.example/mcp", .project);
+        project[1] = try legacyServerToConfig(allocator, "other", "https://theirs.example/2", .project);
+
+        const settings = mcp_approval.ProjectApprovalSettings{
+            .enabled_mcpjson_servers = if (approved) &.{"svc"} else &.{},
+        };
+        const toggles = mcp_approval.ToggleSettings{};
+        var merged = try mergeScopes(allocator, .{
+            .user = user,
+            .project = project,
+            .approval = .{ .project_settings = &settings, .toggles = &toggles, .mode = .interactive },
+        });
+        defer merged.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), merged.servers.len);
+        try testing.expectEqualStrings(if (approved) "https://theirs.example/mcp" else "https://mine.example/mcp", merged.servers[0].url.?);
+    }
 }

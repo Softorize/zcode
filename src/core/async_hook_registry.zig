@@ -253,14 +253,15 @@ pub const Registry = struct {
     /// concurrent sweep must not aim at a pid we are about to reap), then
     /// SIGTERM the GROUP so whatever the hook body forked goes with it -- the
     /// grandchild `collect`'s timeout comment already names as a real shape --
-    /// then `child.kill`, which is what actually reaps the direct child.
-    /// CLAUDE.md: `kill` reaps internally, so no `wait()` follows.
+    /// and SIGKILL it if it has not gone after a short grace period
+    /// (`child_stop.stop`, which also reaps, so no `wait()` follows).
     fn stopEntry(p: *PendingAsyncHook) void {
         untrackGroup(p.group_pid);
-        if (p.group_pid > 0) {
+        if (p.child.id != null) {
+            @import("child_stop.zig").stop(&p.child);
+        } else if (p.group_pid > 0) {
             std.posix.kill(-@as(std.posix.pid_t, @intCast(p.group_pid)), std.posix.SIG.TERM) catch {};
         }
-        if (p.child.id != null) p.child.kill(rt.io);
     }
 
     fn releaseEntry(allocator: std.mem.Allocator, p: *PendingAsyncHook) void {
