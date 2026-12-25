@@ -64,6 +64,14 @@ found. Several defaults changed; read "What behaves differently" first.
 - Added: managed locks hold for the whole session, whatever route tries to
   change them; an administrator `policy.toml` floor; ed25519-signed
   control-plane bundles; managed plugin sources and `workspace_trust`.
+- Fixed: on Linux, a sandboxed command that was cancelled, timed out or stopped
+  could keep running after zcode said it had stopped.
+- Security: on Linux, sandboxed commands no longer see other processes, so they
+  cannot read their environment. Stop a background task with the task tools; a
+  `kill` from a later command cannot reach it.
+- Fixed: in a container without an init process, a finished background command
+  was reported as running forever. In an image without `ps`, stopping a task
+  could report success and leave the process running.
 - Fixed: the managed-settings sync did not obey the managed network lists.
 - Fixed: subscribing to a resource started an MCP server before checking that
   policy allows it.

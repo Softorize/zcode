@@ -800,7 +800,7 @@ test "curlGet sends a secret header from a 0600 config file, not argv, and remov
     defer a.deinit(testing.allocator);
     try a.respond(testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nBUNDLE", .{});
     try a.start();
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir);

@@ -42,6 +42,9 @@ case "$BIN" in
   */*) BIN="$PWD/$BIN" ;;
 esac
 
+# Ubuntu's default umask makes files group-writable, and zcode refuses to trust
+# a checksum file in that state.
+umask 022
 tmp="$(mktemp -d)"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -2136,6 +2139,34 @@ check "bench-r22: the backgrounded command stopped ticking once the run exited" 
 # is the difference the model and the operator both need.
 check "bench-r22: the run reports stopping it at the background time limit" \
   has_text "$orph_stderr" "reached the background time limit"
+
+# The same promise INSIDE the sandbox. The run above has none: skipping
+# permissions selects danger-full-access. On Linux bwrap gives the command a
+# session of its own, so the group signal that stops zcode's side of it never
+# reached the command, and it ticked on for ever under pid 1.
+sbx_probe() { # sbx_probe <background|foreground>: 0 = it ran, and it stopped
+  local kind="$1" ws="$tmp/sbx_$1" cmd resp bg=false pid before
+  mkdir -p "$ws/home"
+  cmd="sh -c 'while :; do date +%s > $ws/tick; sleep 1; done'; echo end"
+  [ "$kind" = background ] && bg=true
+  resp="[\"{\\\"assistant\\\":\\\"go\\\",\\\"tool_calls\\\":[{\\\"name\\\":\\\"Bash\\\",\\\"args\\\":{\\\"command\\\":\\\"$cmd\\\",\\\"run_in_background\\\":$bg,\\\"description\\\":\\\"watch\\\"}}]}\",\"{\\\"assistant\\\":\\\"done\\\",\\\"tool_calls\\\":[]}\"]"
+  ( cd "$ws" && exec env HOME="$ws/home" XDG_CONFIG_HOME="$ws/home/.config" \
+      ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=2000 ZCODE_MOCK_RESPONSES="$resp" \
+      "$BIN" --provider mock --model mock-agent --yolo --sandbox workspace-write \
+      --print "watch" >"$ws/out" 2>&1 ) &
+  pid=$!
+  for _ in $(seq 1 40); do [ -s "$ws/tick" ] && break; sleep 0.25; done
+  [ -s "$ws/tick" ] || { echo "the $kind command never started: $(cat "$ws/out")"; kill -9 "$pid" 2>/dev/null; return 1; }
+  [ "$kind" = foreground ] && kill -TERM "$pid"
+  for _ in $(seq 1 80); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+  kill -9 "$pid" 2>/dev/null && { echo "zcode did not exit"; return 1; }
+  wait "$pid" 2>/dev/null
+  before="$(cat "$ws/tick")"
+  sleep 3
+  [ "$(cat "$ws/tick")" = "$before" ] || { echo "still ticking after zcode exited"; return 1; }
+}
+check "a sandboxed background command does not outlive the run" sbx_probe background
+check "a sandboxed command stops when zcode is terminated" sbx_probe foreground
 
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"

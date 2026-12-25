@@ -49,7 +49,10 @@ if [[ -z "${REPO_FULL}" ]]; then
   exit 1
 fi
 
-eval "$(python3 - "${EVENT_PATH}" "${EVENT_NAME}" "${REPO_FULL}" <<'PY'
+# A function, not a heredoc inside "$( )": bash 3.2 (macOS) cannot parse that
+# when the heredoc holds quotes.
+parse_event() {
+  python3 - "${EVENT_PATH}" "${EVENT_NAME}" "${REPO_FULL}" <<'PY'
 import json, re, shlex, sys
 
 path, event_name, repo_full = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -144,7 +147,8 @@ emit("ZCODE_ISSUE_NUMBER", issue_number)
 emit("ZCODE_PR_NUMBER", pr_number)
 emit("ZCODE_COMMENT_ID", comment_id)
 PY
-)"
+}
+eval "$(parse_event)"
 
 if [[ "${ZCODE_TRIGGERED}" != "1" ]]; then
   echo "No @zcode or /zcode trigger found; nothing to do."

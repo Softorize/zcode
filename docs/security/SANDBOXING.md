@@ -77,7 +77,7 @@ looks like.
 
 ### Linux: seccomp-bpf + Landlock
 
-Today's `bwrap` profile isolates filesystem and network namespaces
+Today's `bwrap` profile isolates filesystem, network and process namespaces
 but doesn't filter syscalls. A compromised tool that breaks out of
 a chroot or accesses `/proc` via a clever path can still invoke
 arbitrary syscalls.

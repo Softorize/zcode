@@ -979,7 +979,7 @@ pub fn taskRun(
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
     defer rec.deinit(allocator);
 
-    if (rec.run_pid > 0 and isProcessRunning(allocator, cwd, rec.run_pid)) {
+    if (rec.run_pid > 0 and taskPidAlive(rec.run_pid)) {
         return std.fmt.allocPrint(allocator, "task already running\nid={s}\npid={d}", .{ rec.id, rec.run_pid });
     }
 
@@ -1632,22 +1632,6 @@ fn taskRunLogSnapshot(allocator: std.mem.Allocator, cwd: []const u8, run_result:
     return raw;
 }
 
-fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) bool {
-    if (pid <= 0) return false;
-    const cmd = std.fmt.allocPrint(allocator, "kill -0 {d} >/dev/null 2>&1", .{pid}) catch return false;
-    defer allocator.free(cmd);
-    const argv = [_][]const u8{ "/bin/sh", "-lc", cmd };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
-    }) catch return false;
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    return result.term == .exited and result.term.exited == 0;
-}
-
 /// The kill script, minus its `pid=` first line (prepended by
 /// `killProcessTree`). Kept as a plain literal rather than a format string so
 /// the embedded awk needs no brace escaping.
@@ -1669,15 +1653,29 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
 ///
 /// Enumerating first is load-bearing: the moment the wrapper dies its children
 /// are reparented to init, so the ppid chain that identifies them is gone and
-/// a list gathered afterwards is empty. `ps ax -o pid=,ppid=` is the spelling
-/// both procps (Linux) and BSD ps (macOS) accept.
+/// a list gathered afterwards is empty.
 ///
 /// The group is still signalled too, which costs nothing and catches a process
 /// forked after the enumeration. Zombies are treated as gone: `kill -0`
 /// cannot tell an unreaped zombie from a live process, so a KILLed tree whose
 /// parent has not reaped it yet would otherwise be reported as a failed stop.
 const KILL_TREE_SCRIPT =
-    \\targets="$pid $(ps ax -o pid=,ppid= 2>/dev/null | awk -v root=$pid '
+    \\# Slim container images have no ps; Linux has /proc either way.
+    \\table() {
+    \\  if [ -r /proc/self/stat ]; then
+    \\    cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) (.*) [A-Za-z] \([0-9]*\) .*/\1 \2/p'
+    \\  else
+    \\    ps ax -o pid=,ppid= 2>/dev/null
+    \\  fi
+    \\}
+    \\state() {
+    \\  if [ -r /proc/self/stat ]; then
+    \\    sed -n 's/^.*) \([A-Za-z]\) .*/\1/p' "/proc/$1/stat" 2>/dev/null
+    \\  else
+    \\    ps -o stat= -p "$1" 2>/dev/null | tr -d ' '
+    \\  fi
+    \\}
+    \\targets="$pid $(table | awk -v root=$pid '
     \\  { kid[NR]=$1+0; par[NR]=$2+0; n=NR }
     \\  END {
     \\    want[root]=1
@@ -1691,7 +1689,7 @@ const KILL_TREE_SCRIPT =
     \\live() {
     \\  for t in $targets; do
     \\    kill -0 "$t" 2>/dev/null || continue
-    \\    st=$(ps -o stat= -p "$t" 2>/dev/null | tr -d ' ')
+    \\    st=$(state "$t")
     \\    case "$st" in Z*) continue ;; "") continue ;; esac
     \\    return 0
     \\  done
@@ -1880,8 +1878,7 @@ fn readExitCodeAt(allocator: std.mem.Allocator, exit_abs: []const u8) ?i32 {
 
 /// Is the task's own process still there?
 ///
-/// `detached_commands.pidAlive` and not `isProcessRunning`, for two reasons.
-/// It is the function the AGENT LOOP asks about the very same command, so a
+/// `detached_commands.pidAlive`, for two reasons. It is the function the AGENT LOOP asks about the very same command, so a
 /// poll and the loop can no longer give the model opposite answers about one
 /// pid -- which is exactly what the `run_state=running` defect did. And it is
 /// a bare `kill(pid, 0)` rather than a `/bin/sh -lc "kill -0 N"` subprocess,
@@ -3402,7 +3399,7 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
     // enough to publish a pid, the reason is in the task's own captured
     // output (a shell that parsed the command differently, a missing
     // interpreter), and a `TestUnexpectedResult` hides it.
-    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+    if (grandchild_pid <= 0 or !taskPidAlive(grandchild_pid)) {
         const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
         defer allocator.free(wr_state);
         const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
@@ -3423,8 +3420,8 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
     // sees a live process.
     if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
         std.mem.indexOf(u8, stop_result, "stopped") == null or
-        isProcessRunning(allocator, cwd, grandchild_pid) or
-        isProcessRunning(allocator, cwd, wrapper_pid))
+        taskPidAlive(grandchild_pid) or
+        taskPidAlive(wrapper_pid))
     {
         const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
         defer allocator.free(gc_state);
@@ -3435,10 +3432,10 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
             .{
                 stop_result,
                 grandchild_pid,
-                isProcessRunning(allocator, cwd, grandchild_pid),
+                taskPidAlive(grandchild_pid),
                 gc_state,
                 wrapper_pid,
-                isProcessRunning(allocator, cwd, wrapper_pid),
+                taskPidAlive(wrapper_pid),
                 wr_state,
             },
         );
@@ -3603,7 +3600,7 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
     // enough to publish a pid, the reason is in the task's own captured
     // output (a shell that parsed the command differently, a missing
     // interpreter), and a `TestUnexpectedResult` hides it.
-    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+    if (grandchild_pid <= 0 or !taskPidAlive(grandchild_pid)) {
         const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
         defer allocator.free(wr_state);
         const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
@@ -3624,8 +3621,8 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
     // sees a live process.
     if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
         std.mem.indexOf(u8, stop_result, "stopped") == null or
-        isProcessRunning(allocator, cwd, grandchild_pid) or
-        isProcessRunning(allocator, cwd, wrapper_pid))
+        taskPidAlive(grandchild_pid) or
+        taskPidAlive(wrapper_pid))
     {
         const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
         defer allocator.free(gc_state);
@@ -3636,10 +3633,10 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
             .{
                 stop_result,
                 grandchild_pid,
-                isProcessRunning(allocator, cwd, grandchild_pid),
+                taskPidAlive(grandchild_pid),
                 gc_state,
                 wrapper_pid,
-                isProcessRunning(allocator, cwd, wrapper_pid),
+                taskPidAlive(wrapper_pid),
                 wr_state,
             },
         );

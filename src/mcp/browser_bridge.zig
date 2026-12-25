@@ -542,7 +542,9 @@ test "NET-08: a foreign connection is refused and the current peer stays" {
     var head: [512]u8 = undefined;
     var head_len: usize = 0;
     while (std.mem.indexOf(u8, head[0..head_len], "\r\n\r\n") == null) {
-        head_len += try std_io.streamReadTimeout(good, head[head_len..], 5_000);
+        // One byte at a time: the first frame may arrive with the headers,
+        // and what this read swallows, readFrame below waits for in vain.
+        head_len += try std_io.streamReadTimeout(good, head[head_len..][0..1], 5_000);
     }
     try testing.expect(std.mem.startsWith(u8, head[0..head_len], "HTTP/1.1 101"));
     // RFC 6455's accept for that key: the bridge's 101 is one a browser accepts.

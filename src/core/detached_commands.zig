@@ -439,9 +439,9 @@ pub fn stopAllBackgroundWork() u32 {
 /// existence. Success -> alive. EPERM -> alive (it exists, it is just not ours
 /// to signal). ESRCH / anything else -> gone.
 ///
-/// A zombie reads as alive, which is the right answer for the only pid shape
-/// that reaches here: an adopted command is reparented to init, so init reaps
-/// it promptly and the zombie window is not ours to observe.
+/// A zombie is gone. An adopted command is reparented to pid 1, and a real init
+/// reaps it at once -- but a container's pid 1 is often a plain command that
+/// never does, and there a finished command answered signal 0 forever.
 pub fn pidAlive(pid: i32) bool {
     if (pid <= 0) return false;
     const pid_t: std.posix.pid_t = @intCast(pid);
@@ -449,7 +449,52 @@ pub fn pidAlive(pid: i32) bool {
         error.PermissionDenied => return true,
         else => return false,
     };
-    return true;
+    return !isZombie(pid);
+}
+
+/// Linux only: does /proc say this pid has exited and is waiting to be reaped?
+/// Async-signal-safe -- three raw syscalls and a stack buffer.
+fn isZombie(pid: i32) bool {
+    if (comptime builtin.target.os.tag != .linux) return false;
+    const linux = std.os.linux;
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return false;
+    const opened = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    const fd: i32 = @intCast(opened);
+    defer _ = linux.close(fd);
+    var buf: [128]u8 = undefined;
+    const got = linux.read(fd, &buf, buf.len);
+    if (linux.errno(got) != .SUCCESS) return false;
+    return statStateIsZombie(buf[0..got]);
+}
+
+/// `/proc/<pid>/stat` is "pid (comm) state ...", and comm may itself hold
+/// parentheses, so the state is what follows the LAST one.
+fn statStateIsZombie(stat: []const u8) bool {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+    if (close + 2 >= stat.len) return false;
+    return stat[close + 2] == 'Z' or stat[close + 2] == 'X';
+}
+
+test "a zombie's /proc stat line reads as gone, whatever its name holds" {
+    try testing.expect(statStateIsZombie("42 (sh) Z 1 42 42 0"));
+    try testing.expect(statStateIsZombie("42 (a) S (b) Z 1 42"));
+    try testing.expect(!statStateIsZombie("42 (Z) S 1 42 42 0"));
+    try testing.expect(!statStateIsZombie("42 (sh"));
+}
+
+test "pidAlive: an exited child that nobody has reaped is gone" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const rt = @import("zcode_runtime");
+    var child = try std.process.spawn(rt.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
+    const pid: i32 = @intCast(child.id.?);
+    defer _ = child.wait(rt.io) catch {};
+    var tries: usize = 0;
+    while (pidAlive(pid) and tries < 200) : (tries += 1) clock.sleepNanos(10 * std.time.ns_per_ms);
+    try testing.expect(!pidAlive(pid));
+    // Still in the table: signal 0 alone would have said alive.
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
 }
 
 /// Start tracking a double-forked background command. Returns false when

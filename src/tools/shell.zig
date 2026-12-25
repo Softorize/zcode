@@ -661,19 +661,10 @@ const ShellBackend = enum {
 ///     either (see `buildBackgroundCommandStringWithSnapshot`), so the
 ///     directory was writable and unreachable.
 ///
-///   * bwrap's `--die-with-parent`. It is right for a command that is STOPPED
-///     if it overruns: when zcode goes away nobody is left to read the output,
-///     so a surviving sandbox would be a leak. It is wrong for every command
-///     that is documented to outlive the call that started it -- a background
-///     task "keeps running" while Claude works on, and a foreground command
-///     that reaches its timeout is "moved to the background instead of
-///     stopping it", with a `-p` run staying open until it exits. The switch
-///     kills the whole sandbox the moment bwrap's parent is gone, which made
-///     such a command write its first line and never its last, on Linux only:
-///     macOS's Seatbelt has no equivalent, so the same tool call finished
-///     there. Those children are not orphaned instead -- `streaming_child`
-///     records each one's process group and `killActiveGroup` /
-///     `terminateDetached` take them down on the way out of the process.
+///   * What bwrap's `--die-with-parent` is tied to. The switch is always on,
+///     because it is what ends the command when bwrap is stopped. For a
+///     `.foreground_detachable` command the parent is a shell of its own, so
+///     the command can outlive the call and the thread that started it.
 ///
 /// Neither difference changes what a command may DO: the read-only root, the
 /// unshared network, `--new-session` and the workspace-only writes are
@@ -690,10 +681,6 @@ const PlanKind = enum {
 
     fn wantsScratchDir(self: PlanKind) bool {
         return self != .background;
-    }
-
-    fn diesWithParent(self: PlanKind) bool {
-        return self == .foreground_stopped;
     }
 };
 
@@ -948,7 +935,7 @@ pub fn runWithSnapshotEnvAndTools(
         // along by a timeout may be moved along by the user, and no others:
         // `timeout_action` is already the answer to "may this command outlive
         // its call?", and it is what chose the plan kind -- a command built as
-        // `foreground_stopped` has `--die-with-parent` on its sandbox and no
+        // `foreground_stopped` has its sandbox tied to this thread and no
         // adopted scratch directory, so backgrounding it would hand the model
         // a command that cannot finish. It is also how
         // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS says no.
@@ -2056,19 +2043,9 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
     return path;
 }
 
-/// Check whether a PID is still alive. Uses `kill(pid, 0)` which
-/// posts no signal but returns EPERM/ESRCH based on whether the
-/// process exists. ESRCH means the process is gone; anything else
-/// (including EPERM for "not yours") means it's still around.
+/// The same answer the agent loop and the task tools give about this pid.
 fn backgroundPidIsAlive(pid: i32) bool {
-    const pid_t: std.posix.pid_t = @intCast(pid);
-    if (std.c.kill(pid_t, @fromBackingInt(@intCast(0))) != 0) {
-        // ESRCH means the process is gone; anything else (EPERM etc.)
-        // implies it exists. Treat any non-ESRCH errno as alive.
-        const e = std.posix.errno(@as(c_int, -1));
-        if (e == .SRCH) return false;
-    }
-    return true;
+    return @import("../core/detached_commands.zig").pidAlive(pid);
 }
 
 /// `extra_dirs` is the session's additional working directories for THIS call
@@ -2658,12 +2635,22 @@ fn appendLinuxBwrapArgv(
     kind: PlanKind,
     policy: sandbox_settings.Policy,
 ) !void {
+    // "Parent" below is the THREAD that started bwrap, and a command that may
+    // outlive its call must not hang on a zcode thread. A shell of its own
+    // stands in between; `exit $?` keeps it from exec'ing bwrap in its place.
+    // A `.background` command already runs under its task script.
+    if (kind == .foreground_detachable) {
+        for ([_][]const u8{ "/bin/sh", "-c", "\"$@\"; exit $?", "sh" }) |arg| try appendOwnedArg(argv, allocator, arg);
+    }
     try appendOwnedArg(argv, allocator, bwrap_path);
-    // Only a FOREGROUND command dies with zcode. A backgrounded one is meant
-    // to outlive the tool call that started it -- see `PlanKind` -- and bwrap
-    // SIGKILLing it on zcode's exit made the same tool call finish on macOS
-    // and not on Linux. Every other confinement flag is unconditional.
-    if (kind.diesWithParent()) try appendOwnedArg(argv, allocator, "--die-with-parent");
+    // `--new-session` takes the command out of the process group zcode
+    // signals, so stopping bwrap is the only way to stop the command: these two
+    // make that take everything inside with it, whatever it forked. Without
+    // them a cancelled or timed-out command ran on under pid 1 while zcode
+    // reported it stopped. The pid namespace also keeps the environment of
+    // other processes (API keys included) out of the command's /proc.
+    try appendOwnedArg(argv, allocator, "--unshare-pid");
+    try appendOwnedArg(argv, allocator, "--die-with-parent");
     try appendOwnedArg(argv, allocator, "--new-session");
     // Namespace flags are position-independent: bwrap parses the whole argv,
     // then unshares, then builds the new root. Mount operations are not.
@@ -5797,9 +5784,6 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
         // are the properties that make the sandbox a sandbox, and a future
         // reorder that loses one has to fail here.
         try testing.expect(argvIndexOf(items, "--unshare-net") != null);
-        // A command that is STOPPED at its timeout dies with zcode: nobody
-        // is left to read its output. The other two kinds must not, and the
-        // next test is where all three are pinned.
         try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
         try testing.expect(argvIndexOf(items, "--new-session") != null);
         // The root is bound READ-ONLY, never writably.
@@ -5821,26 +5805,12 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
     }
 }
 
-test "only a command that is STOPPED at its timeout dies with zcode" {
-    // Runs on every OS, like the ordering test above and for the same reason:
-    // the bug it pins only shows up where bwrap is real, and that is nowhere
-    // this suite runs.
-    //
-    // `--die-with-parent` kills the whole sandbox as soon as bwrap's parent is
-    // gone. That is right for a command zcode stops anyway, and fatal for the
-    // two kinds that are documented to outlive their call: a background task
-    // "keeps running", and a foreground command that reaches its timeout is
-    // "moved to the background instead of stopping it", with a `-p` run
-    // staying open until it exits. With the switch on, such a command wrote
-    // its first line and never its last -- on Linux only, since macOS's
-    // Seatbelt has no equivalent.
-    //
-    // What may NOT change with it is anything the command is allowed to do, so
-    // every kind is checked for the full confinement.
-    const cases = [_]struct { kind: PlanKind, dies: bool }{
-        .{ .kind = .foreground_stopped, .dies = true },
-        .{ .kind = .foreground_detachable, .dies = false },
-        .{ .kind = .background, .dies = false },
+test "every sandboxed command dies with its bwrap, and a detachable one not with a zcode thread" {
+    // Runs on every OS: it pins the argv, and bwrap itself is Linux only.
+    const cases = [_]struct { kind: PlanKind, own_shell: bool }{
+        .{ .kind = .foreground_stopped, .own_shell = false },
+        .{ .kind = .foreground_detachable, .own_shell = true },
+        .{ .kind = .background, .own_shell = false },
     };
     for (cases) |case| {
         var argv = std.array_list.Managed([]const u8).init(testing.allocator);
@@ -5863,7 +5833,9 @@ test "only a command that is STOPPED at its timeout dies with zcode" {
         );
         const items = argv.items;
 
-        try testing.expectEqual(case.dies, argvIndexOf(items, "--die-with-parent") != null);
+        try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
+        try testing.expect(argvIndexOf(items, "--unshare-pid") != null);
+        try testing.expectEqualStrings(if (case.own_shell) "/bin/sh" else "/usr/bin/bwrap", items[0]);
 
         // ...and nothing else moved. These are the properties that make it a
         // sandbox: a future "background commands don't need the sandbox"
@@ -5890,9 +5862,6 @@ test "the plan kind follows the timeout action, which is what the carve-outs set
     // handling from drifting apart.
     try testing.expectEqual(PlanKind.foreground_detachable, planKindForTimeoutAction(.detach));
     try testing.expectEqual(PlanKind.foreground_stopped, planKindForTimeoutAction(.terminate));
-    try testing.expect(PlanKind.foreground_stopped.diesWithParent());
-    try testing.expect(!PlanKind.foreground_detachable.diesWithParent());
-    try testing.expect(!PlanKind.background.diesWithParent());
     // Only the rendered-and-dropped plan goes without a scratch dir.
     try testing.expect(PlanKind.foreground_stopped.wantsScratchDir());
     try testing.expect(PlanKind.foreground_detachable.wantsScratchDir());

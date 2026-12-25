@@ -210,6 +210,9 @@ fn snapshotEnviron(fallback: std.process.Environ) std.process.Environ {
 }
 
 pub fn main(init: std.process.Init.Minimal) void {
+    // Ubuntu's default umask makes new files group-writable, which the
+    // integrity checks under test rightly refuse to trust.
+    if (@import("builtin").target.os.tag != .windows and @import("builtin").link_libc) _ = std.c.umask(0o022);
     // Isolate before anything (including the IO backends below) reads the
     // environment.
     const sandbox = createSandbox();

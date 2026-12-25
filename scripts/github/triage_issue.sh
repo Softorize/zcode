@@ -65,7 +65,8 @@ fi
 TITLE="$(event_field title)"
 BODY="$(event_field body)"
 
-PROMPT=$(cat <<EOF
+# read, not "$(cat <<EOF)": bash 3.2 (macOS) cannot parse the apostrophe there.
+IFS= read -r -d '' PROMPT <<EOF || true
 Triage this GitHub issue for the repository.
 
 Return:
@@ -83,7 +84,6 @@ ${TITLE}
 Issue body:
 ${BODY}
 EOF
-)
 
 mkdir -p "${OUTDIR}"
 zcode_bot_cmd "${BIN}"

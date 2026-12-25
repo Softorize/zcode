@@ -88,6 +88,14 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update -q && sudo apt-get install -yq ripgrep bubblewrap
+          elif [ "$RUNNER_ARCH" = "X64" ]; then
+            # Homebrew no longer ships Intel builds; compiling ripgrep and its
+            # dependencies there outlasts the job. Take the upstream binary.
+            rg=ripgrep-16.0.0-x86_64-apple-darwin
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/rg.tar.gz" "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/$rg.tar.gz"
+            echo "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa  $RUNNER_TEMP/rg.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$RUNNER_TEMP/rg.tar.gz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/$rg" >> "$GITHUB_PATH"
           else
             brew install ripgrep
           fi
