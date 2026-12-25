@@ -292,7 +292,7 @@ Concurrent zcode processes on one machine are expected (several terminals,
 an IDE and a CLI, parallel CI jobs). The MCP server registry, the trust store,
 settings saved to `config.toml`, `state.json`, the prompt history, plugin
 enable/disable settings and the saved output style are updated under a
-per-file lock (`<file>.lock`, released
+per-file lock (`<file>.lock`, or `~/.zcode/locks/` for a file in a project; released
 by the kernel if a process dies), so parallel `zcode mcp add` or
 `zcode trust allow` runs keep every entry; a lock held for more than 10
 seconds fails the command with a message naming the file.

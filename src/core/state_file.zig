@@ -11,7 +11,8 @@
 //!
 //! The rules every caller gets from `update`:
 //!
-//!  * **Serialised.** An exclusive advisory lock on `<file>.lock` (flock on
+//!  * **Serialised.** An exclusive advisory lock on `<file>.lock` (for a file
+//!    outside zcode's home, a lock under `<zcode home>/locks/`; flock on
 //!    POSIX, LockFileEx on Windows) is held from before the read until after
 //!    the rename. The kernel drops it when the holder exits, however it
 //!    exits, so a crashed zcode never leaves the file locked. The lock file
@@ -36,6 +37,7 @@ const clock = @import("clock.zig");
 const rng = @import("rng.zig");
 const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
+const paths = @import("paths.zig");
 
 pub const Options = struct {
     /// Permission bits for a file this call creates. An existing file keeps
@@ -189,11 +191,21 @@ fn currentPid() i64 {
     return std.c.getpid();
 }
 
-const Lock = struct {
+/// The lock `update` takes, for a store whose read-modify-write does not fit
+/// one `modify` callback. Hold it from before the read until after the rename.
+/// Not re-entrant: a second `acquire` of the same path in one process waits
+/// for the first like any other process would.
+pub const Lock = struct {
     file: std.Io.File,
 
+    /// Lock `path` with the default wait, creating its directory first.
+    pub fn hold(allocator: std.mem.Allocator, path: []const u8) !Lock {
+        if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(rt.io, parent);
+        return acquire(allocator, path, (Options{}).lock_wait_ns);
+    }
+
     fn acquire(allocator: std.mem.Allocator, target: []const u8, wait_ns: u64) !Lock {
-        const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{target});
+        const lock_path = try lockPathFor(allocator, target);
         defer allocator.free(lock_path);
         const file = try std.Io.Dir.cwd().createFile(rt.io, lock_path, .{
             .truncate = false,
@@ -218,11 +230,39 @@ const Lock = struct {
         }
     }
 
-    fn release(self: *Lock) void {
+    pub fn release(self: *Lock) void {
         self.file.unlock(rt.io);
         self.file.close(rt.io);
     }
 };
+
+/// `<file>.lock` for a file in zcode's own home. Any other file (a project's
+/// `.claude/settings.local.json`, say) is locked through
+/// `<zcode home>/locks/<hash of its real path>.lock`: a lock file beside it
+/// would turn up as an untracked file in the user's repository.
+fn lockPathFor(allocator: std.mem.Allocator, target: []const u8) ![]u8 {
+    var resolved = paths.resolve(allocator) catch return std.fmt.allocPrint(allocator, "{s}.lock", .{target});
+    defer resolved.deinit(allocator);
+    const home = resolved.zcode_home;
+    if (home.len == 0 or (std.mem.startsWith(u8, target, home) and target.len > home.len and target[home.len] == '/'))
+        return std.fmt.allocPrint(allocator, "{s}.lock", .{target});
+
+    // Two spellings of one directory must agree on the lock.
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.fs.path.dirname(target) orelse ".";
+    const real_dir = if (std.Io.Dir.cwd().realPathFile(rt.io, dir, &dir_buf)) |n| dir_buf[0..n] else |_| dir;
+    hasher.update(real_dir);
+    hasher.update("/");
+    hasher.update(std.fs.path.basename(target));
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest[0..16].*, .lower);
+    const locks_dir = try std.fs.path.join(allocator, &.{ home, "locks" });
+    defer allocator.free(locks_dir);
+    try paths.ensureDir(locks_dir);
+    return std.fmt.allocPrint(allocator, "{s}/{s}.lock", .{ locks_dir, &hex });
+}
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
@@ -375,4 +415,16 @@ test "update: null from modify leaves the file untouched" {
     };
     try update(testing.allocator, path, .{}, {}, Keep.modify);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, path, .{}));
+}
+
+test "a file outside zcode's home gets no lock file beside it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "settings.local.json" });
+    defer testing.allocator.free(path);
+    try write(testing.allocator, path, "{}\n", .{});
+    try tmp.dir.access(rt.io, "settings.local.json", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "settings.local.json.lock", .{}));
 }

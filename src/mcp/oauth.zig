@@ -709,7 +709,7 @@ fn parseTokenResponse(allocator: std.mem.Allocator, raw: []const u8) !OAuthRefre
     const access_token = getString(parsed.value.object, "access_token") orelse return error.McpOAuthMissingToken;
     const refresh_token = getString(parsed.value.object, "refresh_token");
     const expires_ts = if (getIntField(parsed.value.object, "expires_in")) |seconds|
-        clock.nowSeconds() + seconds
+        clock.nowSeconds() +| seconds
     else
         null;
 
@@ -892,14 +892,17 @@ fn parseBearerChallenge(allocator: std.mem.Allocator, header: []const u8) !Unaut
         }
 
         if (std.mem.eql(u8, key, "resource_metadata")) {
+            const copy = try allocator.dupe(u8, value);
             if (out.resource_metadata_url) |existing| allocator.free(existing);
-            out.resource_metadata_url = try allocator.dupe(u8, value);
+            out.resource_metadata_url = copy;
         } else if (std.mem.eql(u8, key, "authorization_uri")) {
+            const copy = try allocator.dupe(u8, value);
             if (out.authorization_metadata_url) |existing| allocator.free(existing);
-            out.authorization_metadata_url = try allocator.dupe(u8, value);
+            out.authorization_metadata_url = copy;
         } else if (std.mem.eql(u8, key, "scope")) {
+            const copy = try allocator.dupe(u8, value);
             allocator.free(out.scope);
-            out.scope = try allocator.dupe(u8, value);
+            out.scope = copy;
         }
     }
 
@@ -960,7 +963,7 @@ fn parseCallbackPayload(allocator: std.mem.Allocator, query: []const u8) !Callba
         const decoded = try percentDecodeAlloc(allocator, value);
         defer allocator.free(decoded);
         const seconds = std.fmt.parseInt(i64, decoded, 10) catch break :blk null;
-        break :blk clock.nowSeconds() + seconds;
+        break :blk clock.nowSeconds() +| seconds;
     } else null;
 
     return .{ .token_success = .{

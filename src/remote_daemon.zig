@@ -1096,8 +1096,13 @@ fn handleCreateSession(
         return;
     };
     // Duplicate for the registry; the response body borrows the local copies.
-    const reg_id = try allocator.dupe(u8, session_id);
-    errdefer allocator.free(reg_id);
+    // `registerSession` owns both once it succeeds, so nothing after it may
+    // free them: a client that hung up before the response was written used to
+    // leave the registry holding freed memory.
+    const reg_id = allocator.dupe(u8, session_id) catch |err| {
+        allocator.free(work_dir);
+        return err;
+    };
     const skip = bodySkipsPermissions(allocator, body);
 
     registerSession(allocator, .{

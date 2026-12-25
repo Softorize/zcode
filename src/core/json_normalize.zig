@@ -120,6 +120,13 @@ pub fn normalizeJsLikeJson(allocator: std.mem.Allocator, input: []const u8) !?[]
                 i = j;
                 continue;
             }
+            // Not a key, so no tail of it is one either (the byte before a
+            // tail is a letter, never `{` or `,`). Copy it whole: rescanning
+            // from each of its characters made a long hex or base64 run cost
+            // the square of its length.
+            try out.appendSlice(input[i..j]);
+            i = j;
+            continue;
         }
 
         try out.append(ch);
@@ -192,4 +199,13 @@ test "normalizeJsLikeJson escapes embedded double quotes when rewriting single-q
     try testing.expect(res != null);
     defer testing.allocator.free(res.?);
     try testing.expect(std.mem.indexOf(u8, res.?, "\\\"hi\\\"") != null);
+}
+
+test "OPS-06: a long run of letters is normalised in linear time" {
+    const alloc = testing.allocator;
+    const run = try alloc.alloc(u8, 4 * 1024 * 1024);
+    defer alloc.free(run);
+    for (run, 0..) |*c, i| c.* = "deadbeef"[i % 8];
+    // The quadratic scan needed about 10^13 steps for this input.
+    try testing.expect((try normalizeJsLikeJson(alloc, run)) == null);
 }

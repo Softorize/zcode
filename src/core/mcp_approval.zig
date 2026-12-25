@@ -41,6 +41,7 @@
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const settings_sources = @import("settings_sources.zig");
 const mcp_config = @import("mcp_config.zig");
 const parse_helpers = @import("parse_helpers.zig");
@@ -576,6 +577,8 @@ fn rewriteLocalChoices(
     const path = try localSettingsPath(allocator, cwd);
     defer allocator.free(path);
 
+    var held = try state_file.Lock.hold(allocator, path);
+    defer held.release();
     var doc = try LocalSettings.load(allocator, path);
     defer doc.deinit();
 
@@ -603,6 +606,8 @@ fn rewriteLocalChoicesReset(allocator: std.mem.Allocator, cwd: []const u8) !usiz
     const path = try localSettingsPath(allocator, cwd);
     defer allocator.free(path);
 
+    var held = try state_file.Lock.hold(allocator, path);
+    defer held.release();
     var doc = try LocalSettings.load(allocator, path);
     defer doc.deinit();
 

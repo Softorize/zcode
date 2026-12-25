@@ -255,7 +255,14 @@ pub const Store = struct {
         // zcode home is touched: a store opened on some other directory (a
         // test's temp dir) must not re-mode its parent's tree.
         if (paths.isPrivateStatePath(home)) paths.tightenStateDirs(home);
-        try paths.ensureDir(sessions_dir);
+        // A home that cannot be written (read-only mount, wrong owner) must not
+        // stop the commands that only read or diagnose. Whatever needs to
+        // write reports it then: a missing session key just below, a turn
+        // that cannot be saved in `appendTurn`.
+        paths.ensureDir(sessions_dir) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => {},
+            else => return err,
+        };
         const kr = try at_rest.load(allocator, home, encryption_enabled);
         errdefer if (kr) |k| at_rest.destroy(k);
         // The prompt history is sealed with the same ring by code that never

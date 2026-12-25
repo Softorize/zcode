@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const settings_sources = @import("settings_sources.zig");
 const env_mod = @import("env.zig");
 const mcp_name = @import("mcp_name.zig");
@@ -473,6 +474,10 @@ pub const RuleSpec = struct {
 pub const Store = struct {
     allocator: std.mem.Allocator,
     rules: std.array_list.Managed(Rule),
+    /// The rules file as this store last read or wrote it, so a save can tell
+    /// a rule another zcode added or removed since from one this store did.
+    /// Null until a file is loaded.
+    file_base: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) Store {
         return .{
@@ -484,6 +489,8 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.clear();
         self.rules.deinit();
+        if (self.file_base) |base| self.allocator.free(base);
+        self.file_base = null;
     }
 
     pub fn clear(self: *Store) void {
@@ -501,7 +508,8 @@ pub const Store = struct {
             error.FileNotFound => return false,
             else => return err,
         };
-        defer self.allocator.free(bytes);
+        if (self.file_base) |base| self.allocator.free(base);
+        self.file_base = bytes;
 
         var line_no: usize = 0;
         var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -1270,10 +1278,23 @@ pub const Store = struct {
     }
 
     /// Serialise the store. Ephemeral rules are skipped: see `Rule.ephemeral`.
+    ///
+    /// Merged with the file under its lock: a rule another zcode added since
+    /// this store read the file is kept, and one it removed stays removed.
+    /// Writing the in-memory copy over the file dropped both silently, and the
+    /// rule dropped could be a deny.
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
             try std.Io.Dir.cwd().createDirPath(rt.io, dir);
         }
+        var held = try state_file.Lock.hold(self.allocator, path);
+        defer held.release();
+        const on_disk: []u8 = std.Io.Dir.cwd().readFileAlloc(rt.io, path, self.allocator, .limited(512 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => try self.allocator.alloc(u8, 0),
+            else => return err,
+        };
+        defer self.allocator.free(on_disk);
+        const base = self.file_base orelse "";
 
         var out = std_io.StringBuilder.init(self.allocator);
         defer out.deinit();
@@ -1282,12 +1303,22 @@ pub const Store = struct {
         try writer.writeAll("# action\tscope\ttool\targs_contains\tsource\n");
         for (self.rules.items) |rule| {
             if (rule.ephemeral) continue;
+            const start = out.items().len;
             try writer.print("{s}\t", .{rule.action.toString()});
             switch (rule.scope) {
                 .global => try writer.writeAll("global"),
                 .workspace => |path_buf| try writer.print("workspace:{s}", .{path_buf}),
             }
             try writer.print("\t{s}\t{s}\t{s}\n", .{ rule.tool, rule.args_contains, rule.source_label });
+            const line = out.items()[start..];
+            if (hasLine(base, line) and !hasLine(on_disk, line)) out.shrinkRetainingCapacity(start);
+        }
+        var disk_lines = std.mem.splitScalar(u8, on_disk, '\n');
+        while (disk_lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (hasLine(base, line) or hasLine(out.items(), line)) continue;
+            try writer.print("{s}\n", .{line});
         }
 
         const bytes = try out.toOwnedSlice();
@@ -4176,6 +4207,16 @@ pub fn pathWithin(path: []const u8, root: []const u8) bool {
 
 fn isPathSep(ch: u8) bool {
     return ch == '/' or ch == '\\';
+}
+
+/// True when `text` has a line equal to `line`, whitespace at the ends aside.
+fn hasLine(text: []const u8, line: []const u8) bool {
+    const want = std.mem.trim(u8, line, " \t\r\n");
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r"), want)) return true;
+    }
+    return false;
 }
 
 fn validateField(name: []const u8, value: []const u8, allow_empty: bool) !void {
@@ -8450,4 +8491,49 @@ test "a managed approval lock is the first reason bypass is refused" {
     managed_lock.install(.{ .approval_mode = "strict", .managed = true });
     defer managed_lock.resetForTest();
     try testing.expectEqual(BypassBlock.managed_lock, bypassBlock(testing.allocator, "/nonexistent").?);
+}
+
+test "OPS-05: saving one session's rules keeps what another session changed" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const path = try std.fs.path.join(allocator, &.{ root, "permissions", "rules.tsv" });
+    defer allocator.free(path);
+
+    var seed = Store.init(allocator);
+    defer seed.deinit();
+    try seed.addRule(.allow, .global, "Bash", "git status", path, 0, "user");
+    try seed.addRule(.allow, .global, "Bash", "make", path, 0, "user");
+    try seed.saveToFile(path);
+
+    var a = Store.init(allocator);
+    defer a.deinit();
+    _ = try a.loadFromFile(path);
+    var b = Store.init(allocator);
+    defer b.deinit();
+    _ = try b.loadFromFile(path);
+
+    // B adds a deny and removes `make`; A, still on its older copy, then
+    // removes `git status` and adds a rule of its own.
+    try b.addRule(.deny, .global, "Bash", "rm", path, 0, "user");
+    for (b.rules.items, 0..) |*rule, i| {
+        if (!std.mem.eql(u8, rule.args_contains, "make")) continue;
+        rule.deinit(allocator);
+        _ = b.rules.orderedRemove(i);
+        break;
+    }
+    try b.saveToFile(path);
+    a.clear();
+    try a.addRule(.allow, .global, "Bash", "make", path, 0, "user");
+    try a.addRule(.allow, .global, "Bash", "ls", path, 0, "user");
+    try a.saveToFile(path);
+
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(4096));
+    defer allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "deny\tglobal\tBash\trm") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "allow\tglobal\tBash\tls") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "make") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "git status") == null);
 }

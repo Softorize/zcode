@@ -1,5 +1,6 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const rng = @import("rng.zig");
 const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
@@ -169,6 +170,8 @@ pub fn allowHook(allocator: std.mem.Allocator, cwd: []const u8, raw_path: []cons
 
     const store_path = try hookTrustStorePath(allocator);
     defer allocator.free(store_path);
+    var held = try state_file.Lock.hold(allocator, store_path);
+    defer held.release();
     const existing = try loadHookTrustEntries(allocator, store_path);
     defer freeHookTrustEntries(allocator, existing);
 
@@ -204,6 +207,8 @@ pub fn revokeHook(allocator: std.mem.Allocator, cwd: []const u8, raw_path: []con
 
     const store_path = try hookTrustStorePath(allocator);
     defer allocator.free(store_path);
+    var held = try state_file.Lock.hold(allocator, store_path);
+    defer held.release();
     const existing = try loadHookTrustEntries(allocator, store_path);
     defer freeHookTrustEntries(allocator, existing);
 
@@ -698,6 +703,8 @@ fn mutateMarketplacePrefixes(
 ) ![]u8 {
     const path = try marketplacePolicyPath(allocator);
     defer allocator.free(path);
+    var held = try state_file.Lock.hold(allocator, path);
+    defer held.release();
     var policy = try loadMarketplacePolicy(allocator);
     defer policy.deinit(allocator);
 

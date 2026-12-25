@@ -16,6 +16,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const rng = @import("rng.zig");
 const xdg = @import("xdg.zig");
 const answer_text = @import("answer_text.zig");
@@ -159,6 +160,10 @@ pub fn add(allocator: std.mem.Allocator, dir_raw: []const u8) !bool {
     var stat_dir = std.Io.Dir.cwd().openDir(rt.io, abs, .{}) catch return error.DirectoryNotFound;
     stat_dir.close(rt.io);
 
+    const list_path = try listFilePathForWrite(allocator);
+    defer allocator.free(list_path);
+    var held = try state_file.Lock.hold(allocator, list_path);
+    defer held.release();
     const current = try load(allocator);
     defer freeList(allocator, current);
 
@@ -184,6 +189,10 @@ pub fn remove(allocator: std.mem.Allocator, target: []const u8) !bool {
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) return false;
 
+    const list_path = try listFilePathForWrite(allocator);
+    defer allocator.free(list_path);
+    var held = try state_file.Lock.hold(allocator, list_path);
+    defer held.release();
     const current = try load(allocator);
     defer freeList(allocator, current);
     if (current.len == 0) return false;

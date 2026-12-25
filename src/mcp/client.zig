@@ -4740,30 +4740,22 @@ pub const Client = struct {
     }
 
     fn putHttpSession(self: *Client, server_name: []const u8, session_id: ?[]const u8, protocol_version: ?[]const u8) !void {
+        // Every allocation comes first: past the last `try` the map is only
+        // ever moved from one valid state to another.
+        const existing = self.http_sessions.getPtr(server_name);
+        const new_id: ?[]u8 = if (session_id orelse (if (existing) |e| e.session_id else null)) |v| try self.allocator.dupe(u8, v) else null;
+        errdefer if (new_id) |v| self.allocator.free(v);
+        const new_protocol: ?[]u8 = if (protocol_version orelse (if (existing) |e| e.protocol_version else null)) |v| try self.allocator.dupe(u8, v) else null;
+        errdefer if (new_protocol) |v| self.allocator.free(v);
+
+        if (existing) |entry| {
+            entry.deinit(self.allocator);
+            entry.* = .{ .initialized = true, .session_id = new_id, .protocol_version = new_protocol };
+            return;
+        }
         const owned_key = try self.allocator.dupe(u8, server_name);
         errdefer self.allocator.free(owned_key);
-
-        const gop = try self.http_sessions.getOrPut(self.allocator, owned_key);
-        const preserved_session_id = if (gop.found_existing and session_id == null and gop.value_ptr.session_id != null)
-            try self.allocator.dupe(u8, gop.value_ptr.session_id.?)
-        else
-            null;
-        errdefer if (preserved_session_id) |value| self.allocator.free(value);
-        const preserved_protocol = if (gop.found_existing and protocol_version == null and gop.value_ptr.protocol_version != null)
-            try self.allocator.dupe(u8, gop.value_ptr.protocol_version.?)
-        else
-            null;
-        errdefer if (preserved_protocol) |value| self.allocator.free(value);
-        if (gop.found_existing) {
-            self.allocator.free(owned_key);
-            gop.value_ptr.deinit(self.allocator);
-        }
-
-        gop.value_ptr.* = .{
-            .initialized = true,
-            .session_id = if (session_id) |value| try self.allocator.dupe(u8, value) else preserved_session_id,
-            .protocol_version = if (protocol_version) |value| try self.allocator.dupe(u8, value) else preserved_protocol,
-        };
+        try self.http_sessions.put(self.allocator, owned_key, .{ .initialized = true, .session_id = new_id, .protocol_version = new_protocol });
     }
 
     fn clearHttpSession(self: *Client, server_name: []const u8) void {
@@ -6141,8 +6133,9 @@ fn extractRpcEnvelopeFromSse(self: *Client, server_name: []const u8, raw: []cons
         try maybeReplyToClientRequestFromJson(self, server_name, frame_data.items(), http_ctx);
         try maybeRecordNotificationFromJson(self, server_name, frame_data.items());
         if (jsonRpcMatchesId(frame_data.items(), expected_id)) {
+            const reply = try self.allocator.dupe(u8, std.mem.trim(u8, frame_data.items(), " \t\r\n"));
             if (fallback) |value| self.allocator.free(value);
-            return try self.allocator.dupe(u8, std.mem.trim(u8, frame_data.items(), " \t\r\n"));
+            return reply;
         }
         if (fallback == null and looksLikeJsonDocument(frame_data.items())) {
             fallback = try self.allocator.dupe(u8, std.mem.trim(u8, frame_data.items(), " \t\r\n"));

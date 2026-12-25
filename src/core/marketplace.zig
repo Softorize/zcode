@@ -1357,6 +1357,7 @@ fn installArchivePlugin(allocator: std.mem.Allocator, entry: Entry, root: []cons
     const tmp_root = try marketplaceTempRoot(allocator);
     defer allocator.free(tmp_root);
     try paths.ensureDir(tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(rt.io, tmp_root) catch {};
 
     const archive_path = try std.fs.path.join(allocator, &.{ tmp_root, "plugin.tar.gz" });
     defer allocator.free(archive_path);
@@ -1400,6 +1401,7 @@ fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry, root: []cons
     const tmp_root = try marketplaceTempRoot(allocator);
     defer allocator.free(tmp_root);
     try paths.ensureDir(tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(rt.io, tmp_root) catch {};
 
     const download_name = try std.fmt.allocPrint(allocator, "{s}.md", .{entry.name});
     defer allocator.free(download_name);
@@ -1592,7 +1594,11 @@ fn cacheRoot(allocator: std.mem.Allocator) ![]u8 {
 fn marketplaceTempRoot(allocator: std.mem.Allocator) ![]u8 {
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
-    return std.fs.path.join(allocator, &.{ resolved.zcode_home, "marketplace", "tmp" });
+    // A directory of its own for each install, so two zcode processes
+    // installing at once never unpack into, or delete, each other's files.
+    const id = try rng.hexId(allocator, 8);
+    defer allocator.free(id);
+    return std.fs.path.join(allocator, &.{ resolved.zcode_home, "marketplace", "tmp", id });
 }
 
 fn cachePathForSource(allocator: std.mem.Allocator, name: []const u8) ![]u8 {

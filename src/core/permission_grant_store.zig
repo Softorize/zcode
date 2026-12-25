@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const std_io = @import("std_io.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const command_prefix = @import("command_prefix.zig");
@@ -341,6 +342,8 @@ pub fn appendAllowRule(
     if (std.fs.path.dirname(settings_path)) |dir| {
         if (dir.len > 0) std.Io.Dir.cwd().createDirPath(rt.io, dir) catch {};
     }
+    var held = try state_file.Lock.hold(allocator, settings_path);
+    defer held.release();
 
     const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try allocator.dupe(u8, ""),
