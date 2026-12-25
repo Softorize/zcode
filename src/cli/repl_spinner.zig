@@ -558,7 +558,7 @@ pub const SpinnerState = struct {
     /// return an owned copy of the popped bytes. Returns null when
     /// the queue is empty. Caller owns the returned slice.
     pub fn dequeuePromptOwned(self: *SpinnerState, allocator: std.mem.Allocator) !?[]u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.prompt_queue_count == 0) return null;
         const first_len = self.prompt_queue_lens[0];
@@ -582,7 +582,7 @@ pub const SpinnerState = struct {
     /// Snapshot the current queue depth. Used by the status line
     /// builder to show a "| N queued" indicator.
     pub fn queuedPromptCount(self: *SpinnerState) usize {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.prompt_queue_count;
     }
@@ -605,7 +605,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn reset(self: *SpinnerState) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.latest_len = 0;
         self.summary_count = 0;
@@ -659,7 +659,7 @@ pub const SpinnerState = struct {
 
     /// Show `text` in place of the indicator's verb phrase for `duration_ms`.
     pub fn setNotice(self: *SpinnerState, text: []const u8, duration_ms: u64) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         const take = @min(text.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..take], text[0..take]);
@@ -668,7 +668,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn incrementToolCount(self: *SpinnerState) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.tool_use_count += 1;
     }
@@ -698,7 +698,7 @@ pub const SpinnerState = struct {
         const normalized = normalizeSummary(message, &normalized_buf);
         if (normalized.len == 0) return;
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         self.latest_len = latest.len;
@@ -751,7 +751,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn latestText(self: *SpinnerState, out: *[192]u8) []const u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         if (self.latest_len == 0) return "working";
@@ -766,7 +766,7 @@ pub const SpinnerState = struct {
     pub fn setTip(self: *SpinnerState, text: []const u8) void {
         var clean_buf: [80]u8 = undefined;
         const clean = normalizeSummary(text, &clean_buf);
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         const take = @min(clean.len, self.tip_buf.len);
         if (take > 0) @memcpy(self.tip_buf[0..take], clean[0..take]);
@@ -776,7 +776,7 @@ pub const SpinnerState = struct {
     /// Copy the current spinner tip into `out`, returning the slice (empty when
     /// no tip is set). Used by the spinner thread to render the tip row.
     pub fn tipText(self: *SpinnerState, out: *[200]u8) []const u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.tip_len == 0) return "";
         @memcpy(out[0..self.tip_len], self.tip_buf[0..self.tip_len]);
@@ -784,7 +784,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn startedTimestampNs(self: *SpinnerState) i128 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.started_ns;
     }
@@ -804,7 +804,7 @@ pub const SpinnerState = struct {
         var local_lens: [6]u8 = @splat(0);
         var count: usize = 0;
 
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         count = self.summary_count;
         var i: usize = 0;
         while (i < count) : (i += 1) {
@@ -840,7 +840,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn isStreaming(self: *SpinnerState) bool {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.streaming_active;
     }
@@ -964,7 +964,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
                 resize_generation = now_generation;
                 repl_agent.repaintTurnFrame(state);
             } else if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
-            state.write_mutex.lock(rt.io) catch {};
+            state.write_mutex.lockUncancelable(rt.io);
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
         } else if (state.isStreaming()) {
@@ -972,7 +972,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
             // indicator would use. Flush it in readable batches and leave
             // the line to the text until the stream ends.
             if (state.indicator_frame.load(.monotonic) % 4 == 0) {
-                state.write_mutex.lock(rt.io) catch {};
+                state.write_mutex.lockUncancelable(rt.io);
                 if (state.stream_buf_len > 0) {
                     state.flushStreamBuf();
                     // flushStreamBuf stops at the last newline, so a reply
@@ -983,7 +983,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
                 state.write_mutex.unlock(rt.io);
             }
         } else {
-            state.write_mutex.lock(rt.io) catch {};
+            state.write_mutex.lockUncancelable(rt.io);
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
         }
@@ -1055,7 +1055,7 @@ pub fn writeIndicatorLocked(state: *SpinnerState, w: *std.Io.Writer) !void {
     // after this is pure.
     var draft_buf: [512]u8 = undefined;
     var notice_buf: [96]u8 = undefined;
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const queued_count = state.prompt_queue_count;
     // The end of what was typed, when there is more than the copy holds:
     // the composer row shows the end, where the newest key landed.
@@ -1217,7 +1217,7 @@ fn drainInputDuringThinking(state: *SpinnerState) usize {
         } else repaint = false;
     }
     if (repaint and state.use_fullscreen and state.indicator_active.load(.acquire)) {
-        state.write_mutex.lock(rt.io) catch {};
+        state.write_mutex.lockUncancelable(rt.io);
         paintIndicatorLocked(state);
         state.write_mutex.unlock(rt.io);
     }
@@ -1394,9 +1394,9 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                     }
                     if (c < '0' or c > '9') break;
                     if (in_mods) {
-                        mods = mods * 10 + (c - '0');
+                        mods = mods *| 10 +| (c - '0');
                     } else {
-                        cp = cp * 10 + (c - '0');
+                        cp = cp *| 10 +| (c - '0');
                     }
                 }
                 const has_ctrl = mods >= 5 and (((mods - 1) & 4) != 0);
@@ -1415,7 +1415,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                 // behaviour and for why the answer has to be given here.
                 // With nothing queued Up falls through to the scroll
                 // handling below, which is its other documented job.
-                state.mutex.lock(rt.io) catch {};
+                state.mutex.lockUncancelable(rt.io);
                 const took_back = state.takeBackQueuedPromptsLocked();
                 state.mutex.unlock(rt.io);
                 if (took_back) {
@@ -1455,7 +1455,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
                     var btn: usize = 0;
                     var i: usize = 2;
                     while (i < seq_n and seq_buf[i] >= '0' and seq_buf[i] <= '9') : (i += 1) {
-                        btn = btn * 10 + (seq_buf[i] - '0');
+                        btn = btn *| 10 +| (seq_buf[i] - '0');
                     }
                     if (btn == 64) scroll_change = WHEEL_STEP;
                     if (btn == 65) scroll_change = -WHEEL_STEP;
@@ -1488,7 +1488,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
         if (is_cancel_key) {
             // Leave the alternate screen first, so the one line that says
             // what happened is written where it stays readable.
-            state.write_mutex.lock(rt.io) catch {};
+            state.write_mutex.lockUncancelable(rt.io);
             const stdout_h = std.Io.File.stdout().handle;
             _ = std.c.write(stdout_h, ("\x1b[?1049l").ptr, ("\x1b[?1049l").len);
             const msg = "\r\x1b[J\x1b[0mzcode quit before the turn ended\n";
@@ -1541,7 +1541,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
         // it now so the key is answered at once. Inline, a streaming reply
         // owns the current line, so it waits for the next frame there.
         if (state.indicator_active.load(.acquire) and (state.use_fullscreen or !state.isStreaming())) {
-            state.write_mutex.lock(rt.io) catch {};
+            state.write_mutex.lockUncancelable(rt.io);
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
         }
@@ -1555,7 +1555,7 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
         // from claude-code-main's messageQueueManager.ts FIFO model
         // -- stack up as many messages as they want, the agent
         // drains them in order after the current turn completes.
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         const pushed = state.enqueuePromptFromBufferLocked();
         state.mutex.unlock(rt.io);
 
@@ -1586,15 +1586,15 @@ fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
         // taken back out of the queue but never actually dropped. See
         // `deleteToLineStartLocked` for what "to line start" means in a
         // buffer that may now be several lines deep.
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         state.deleteToLineStartLocked();
         state.mutex.unlock(rt.io);
     } else if (byte[0] == 0x7f or byte[0] == 0x08) {
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         if (state.queued_input_len > 0) state.queued_input_len -= 1;
         state.mutex.unlock(rt.io);
     } else if (byte[0] >= 0x20 and byte[0] != 0x7f) {
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         if (state.queued_input_len < state.queued_input.len) {
             state.queued_input[state.queued_input_len] = byte[0];
             state.queued_input_len += 1;
@@ -1929,64 +1929,66 @@ fn ansiEscapeSkipLength(text: []const u8) usize {
     return @min(text.len, @as(usize, 2));
 }
 
-/// Colourful fallback verbs for the spinner header when there's no
-/// structured phase label ("Running Tools", "Calling Model", etc) to
-/// show. Ported verbatim from Claude Code's
-/// src/constants/spinnerVerbs.ts SPINNER_VERBS list. The reference
-/// picks one verb per turn and holds it for the duration; zcode does
-/// the same by seeding the pick off the turn's started_ns timestamp.
-/// Single-call deriveThinkingTopicTitle paths that don't have a seed
-/// available still get a deterministic "Thinking" -- the variety is
-/// strictly additive.
+/// Fallback words for the spinner header when there is no structured
+/// phase label ("Running Tools", "Calling Model", etc) to show. One word
+/// is picked per turn by seeding the pick off the turn's started_ns
+/// timestamp, and it is held for the whole turn. Single-call
+/// deriveThinkingTopicTitle paths that have no seed still get a
+/// deterministic "Thinking"; the variety is strictly additive.
+///
+/// Provenance: originally ported verbatim from Claude Code's
+/// src/constants/spinnerVerbs.ts SPINNER_VERBS list. Replaced on
+/// 2026-12-24 with an original zcode list (workshop, garden, sea, map,
+/// music, reading, kitchen and textile words) chosen from a functional
+/// description of the list; see PROVENANCE.md.
 pub const SPINNER_VERBS = [_][]const u8{
-    "Accomplishing",   "Actioning",         "Actualizing",        "Architecting",       "Baking",
-    "Beaming",         "Beboppin'",         "Befuddling",         "Billowing",          "Blanching",
-    "Bloviating",      "Boogieing",         "Boondoggling",       "Booping",            "Bootstrapping",
-    "Brewing",         "Bunning",           "Burrowing",          "Calculating",        "Canoodling",
-    "Caramelizing",    "Cascading",         "Catapulting",        "Cerebrating",        "Channeling",
-    "Channelling",     "Choreographing",    "Churning",           "Clauding",           "Coalescing",
-    "Cogitating",      "Combobulating",     "Composing",          "Computing",          "Concocting",
-    "Considering",     "Contemplating",     "Cooking",            "Crafting",           "Creating",
-    "Crunching",       "Crystallizing",     "Cultivating",        "Deciphering",        "Deliberating",
-    "Determining",     "Dilly-dallying",    "Discombobulating",   "Doing",              "Doodling",
-    "Drizzling",       "Ebbing",            "Effecting",          "Elucidating",        "Embellishing",
-    "Enchanting",      "Envisioning",       "Evaporating",        "Fermenting",         "Fiddle-faddling",
-    "Finagling",       "Flamb\xc3\xa9ing",  "Flibbertigibbeting", "Flowing",            "Flummoxing",
-    "Fluttering",      "Forging",           "Forming",            "Frolicking",         "Frosting",
-    "Gallivanting",    "Galloping",         "Garnishing",         "Generating",         "Gesticulating",
-    "Germinating",     "Gitifying",         "Grooving",           "Gusting",            "Harmonizing",
-    "Hashing",         "Hatching",          "Herding",            "Honking",            "Hullaballooing",
-    "Hyperspacing",    "Ideating",          "Imagining",          "Improvising",        "Incubating",
-    "Inferring",       "Infusing",          "Ionizing",           "Jitterbugging",      "Julienning",
-    "Kneading",        "Leavening",         "Levitating",         "Lollygagging",       "Manifesting",
-    "Marinating",      "Meandering",        "Metamorphosing",     "Misting",            "Moonwalking",
-    "Moseying",        "Mulling",           "Mustering",          "Musing",             "Nebulizing",
-    "Nesting",         "Newspapering",      "Noodling",           "Nucleating",         "Orbiting",
-    "Orchestrating",   "Osmosing",          "Perambulating",      "Percolating",        "Perusing",
-    "Philosophising",  "Photosynthesizing", "Pollinating",        "Pondering",          "Pontificating",
-    "Pouncing",        "Precipitating",     "Prestidigitating",   "Processing",         "Proofing",
-    "Propagating",     "Puttering",         "Puzzling",           "Quantumizing",       "Razzle-dazzling",
-    "Razzmatazzing",   "Recombobulating",   "Reticulating",       "Roosting",           "Ruminating",
-    "Saut\xc3\xa9ing", "Scampering",        "Schlepping",         "Scurrying",          "Seasoning",
-    "Shenaniganing",   "Shimmying",         "Simmering",          "Skedaddling",        "Sketching",
-    "Slithering",      "Smooshing",         "Sock-hopping",       "Spelunking",         "Spinning",
-    "Sprouting",       "Stewing",           "Sublimating",        "Swirling",           "Swooping",
-    "Symbioting",      "Synthesizing",      "Tempering",          "Thinking",           "Thundering",
-    "Tinkering",       "Tomfoolering",      "Topsy-turvying",     "Transfiguring",      "Transmuting",
-    "Twisting",        "Undulating",        "Unfurling",          "Unravelling",        "Vibing",
-    "Waddling",        "Wandering",         "Warping",            "Whatchamacalliting", "Whirlpooling",
-    "Whirring",        "Whisking",          "Wibbling",           "Working",            "Wrangling",
-    "Zesting",         "Zigzagging",
+    "Anchoring",   "Annotating",    "Assembling",     "Basting",      "Blending",
+    "Blooming",    "Bolting",       "Bouncing",       "Bracing",      "Brainstorming",
+    "Breezing",    "Browsing",      "Budding",        "Buffing",      "Building",
+    "Calibrating", "Carving",       "Cataloguing",    "Charting",     "Checking",
+    "Chiseling",   "Collating",     "Combing",        "Compiling",    "Composting",
+    "Conducting",  "Crocheting",    "Cross-checking", "Dawning",      "Daydreaming",
+    "Decoding",    "Deducing",      "Digging",        "Docking",      "Drafting",
+    "Drifting",    "Drilling",      "Drumming",       "Embroidering", "Estimating",
+    "Examining",   "Exploring",     "Ferrying",       "Fiddling",     "Figuring",
+    "Filing",      "Fitting",       "Folding",        "Framing",      "Glazing",
+    "Gleaning",    "Gliding",       "Glowing",        "Gluing",       "Grafting",
+    "Grating",     "Hammering",     "Harvesting",     "Hiking",       "Hoeing",
+    "Honing",      "Hovering",      "Humming",        "Indexing",     "Inlaying",
+    "Inspecting",  "Investigating", "Jamming",        "Joining",      "Juggling",
+    "Knitting",    "Ladling",       "Leveling",       "Mapping",      "Measuring",
+    "Milling",     "Mixing",        "Mooring",        "Mulching",     "Navigating",
+    "Organizing",  "Outlining",     "Paddling",       "Parsing",      "Peeling",
+    "Planing",     "Planting",      "Plotting",       "Polishing",    "Preparing",
+    "Prospecting", "Pruning",       "Questioning",    "Quilting",     "Raking",
+    "Reading",     "Reaping",       "Reasoning",      "Reckoning",    "Refining",
+    "Reflecting",  "Rehearsing",    "Researching",    "Reviewing",    "Riveting",
+    "Roaming",     "Roasting",      "Rowing",         "Rummaging",    "Sailing",
+    "Sanding",     "Sawing",        "Scanning",       "Scouting",     "Shaping",
+    "Sharpening",  "Sifting",       "Skipping",       "Slicing",      "Smoothing",
+    "Soaring",     "Soldering",     "Solving",        "Sorting",      "Sounding",
+    "Sowing",      "Sparkling",     "Splicing",       "Spooling",     "Stacking",
+    "Steeping",    "Steering",      "Stirring",       "Stitching",    "Straightening",
+    "Strumming",   "Studying",      "Surveying",      "Tacking",      "Tallying",
+    "Tending",     "Testing",       "Theorizing",     "Thinking",     "Threading",
+    "Tidying",     "Tightening",    "Tiptoeing",      "Toasting",     "Tracing",
+    "Tracking",    "Trekking",      "Tuning",         "Tweaking",     "Twinkling",
+    "Unpacking",   "Untangling",    "Varnishing",     "Watering",     "Weaving",
+    "Weeding",     "Weighing",      "Welding",        "Whistling",    "Whittling",
+    "Wiggling",    "Wondering",     "Working",        "Wrapping",     "Zooming",
 };
 
-/// Past-tense verbs used when a turn finishes. Reads naturally as
-/// "Worked for 5s" / "Brewed for 12s". Ported verbatim from
-/// claude-code-main/src/constants/turnCompletionVerbs.ts. The
-/// reference picks one per turn-completion message; we do the same
-/// via getTurnCompletionVerb, seeded off the turn's start timestamp.
+/// Past-tense verbs used when a turn finishes, read as "Honed for 5s" /
+/// "Stitched for 12s". One is picked per turn-completion message via
+/// getTurnCompletionVerb, seeded off the turn's start timestamp.
+///
+/// Provenance: originally ported verbatim from
+/// claude-code-main/src/constants/turnCompletionVerbs.ts. Replaced on
+/// 2026-12-24 with an original zcode list written from a functional
+/// description of the list; see PROVENANCE.md.
 pub const TURN_COMPLETION_VERBS = [_][]const u8{
-    "Baked",  "Brewed",   "Churned",        "Cogitated",
-    "Cooked", "Crunched", "Saut\xc3\xa9ed", "Worked",
+    "Built",  "Carved",   "Honed",    "Polished",
+    "Shaped", "Stitched", "Whittled", "Worked",
 };
 
 /// Deterministically pick a past-tense completion verb for the given
@@ -2005,7 +2007,7 @@ pub fn getTurnCompletionVerb(seed: i128) []const u8 {
 }
 
 /// Pick a spinner verb deterministically from a seed (usually the
-/// turn's started_ns timestamp). A seed of 0 picks index 0 ("Accomplishing").
+/// turn's started_ns timestamp). A seed of 0 picks index 0 ("Anchoring").
 /// Deterministic-per-seed means the chosen verb stays stable while the
 /// spinner ticks through a single turn; advancing to the next turn
 /// (which updates started_ns) rolls a fresh verb.
@@ -2044,7 +2046,7 @@ pub fn deriveThinkingTopicTitleWithSeed(summary: []const u8, seed: i128, out: *[
     }
     if (clip.len == 0) {
         // No structured phase and no latest progress line -- fall back
-        // to a Claude-Code-style colourful verb keyed off the turn's
+        // to a colourful verb keyed off the turn's
         // started_ns seed. If seed == 0 (older callers), return a
         // stable default so existing tests stay deterministic.
         return if (seed == 0) "Thinking" else getSpinnerVerb(seed);
@@ -3025,18 +3027,21 @@ test "SpinnerState.update merges interleaved progressive updates" {
 
 test "SPINNER_VERBS contains colourful fallbacks" {
     try testing.expect(SPINNER_VERBS.len > 100);
-    // Spot-check a few entries to catch accidental truncation.
+    // Spot-check the first, a middle and the last entry to catch
+    // accidental truncation, and that every entry reads as an -ing word.
     var has_thinking = false;
-    var has_actioning = false;
-    var has_perambulating = false;
+    var has_anchoring = false;
+    var has_zooming = false;
     for (SPINNER_VERBS) |v| {
         if (std.mem.eql(u8, v, "Thinking")) has_thinking = true;
-        if (std.mem.eql(u8, v, "Actioning")) has_actioning = true;
-        if (std.mem.eql(u8, v, "Perambulating")) has_perambulating = true;
+        if (std.mem.eql(u8, v, "Anchoring")) has_anchoring = true;
+        if (std.mem.eql(u8, v, "Zooming")) has_zooming = true;
+        try testing.expect(std.mem.endsWith(u8, v, "ing"));
+        try testing.expect(std.ascii.isUpper(v[0]));
     }
     try testing.expect(has_thinking);
-    try testing.expect(has_actioning);
-    try testing.expect(has_perambulating);
+    try testing.expect(has_anchoring);
+    try testing.expect(has_zooming);
 }
 
 test "getSpinnerVerb is deterministic per seed and varies between seeds" {
@@ -3099,7 +3104,7 @@ test "retryStatusCallback routes a provider retry-status line into the spinner's
     var status_buf: [96]u8 = undefined;
     cb.on_retry(cb.ctx, http_common.formatRetryStatus(&status_buf, 4_000, 3));
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const latest = state.latest[0..state.latest_len];
     state.mutex.unlock(rt.io);
     try testing.expect(std.mem.indexOf(u8, latest, "attempt 3") != null);
@@ -3112,7 +3117,7 @@ test "prompt queue enqueues the buffered input as a new slot" {
     const first = "first prompt";
     @memcpy(state.queued_input[0..first.len], first);
     state.queued_input_len = first.len;
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const pushed = state.enqueuePromptFromBufferLocked();
     state.mutex.unlock(rt.io);
     try testing.expect(pushed);
@@ -3127,7 +3132,7 @@ test "prompt queue supports multiple FIFO slots" {
     for (prompts) |p| {
         @memcpy(state.queued_input[0..p.len], p);
         state.queued_input_len = p.len;
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         const pushed = state.enqueuePromptFromBufferLocked();
         state.mutex.unlock(rt.io);
         try testing.expect(pushed);
@@ -3162,13 +3167,13 @@ test "Up takes every queued prompt back into the input box as one entry" {
     for ([_][]const u8{ "first", "second" }) |p| {
         @memcpy(state.queued_input[0..p.len], p);
         state.queued_input_len = p.len;
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         try testing.expect(state.enqueuePromptFromBufferLocked());
         state.mutex.unlock(rt.io);
     }
     try testing.expectEqual(@as(usize, 2), state.queuedPromptCount());
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const took_back = state.takeBackQueuedPromptsLocked();
     state.mutex.unlock(rt.io);
 
@@ -3185,7 +3190,7 @@ test "a take-back keeps a draft already in the input box" {
     const queued = "queued line";
     @memcpy(state.queued_input[0..queued.len], queued);
     state.queued_input_len = queued.len;
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     try testing.expect(state.enqueuePromptFromBufferLocked());
     state.mutex.unlock(rt.io);
 
@@ -3194,7 +3199,7 @@ test "a take-back keeps a draft already in the input box" {
     @memcpy(state.queued_input[0..draft.len], draft);
     state.queued_input_len = draft.len;
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     try testing.expect(state.takeBackQueuedPromptsLocked());
     state.mutex.unlock(rt.io);
 
@@ -3212,7 +3217,7 @@ test "a take-back with nothing queued leaves Up free to mean scroll" {
     @memcpy(state.queued_input[0..draft.len], draft);
     state.queued_input_len = draft.len;
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const took_back = state.takeBackQueuedPromptsLocked();
     state.mutex.unlock(rt.io);
 
@@ -3327,19 +3332,19 @@ test "Ctrl+U deletes to the start of the line, and always reaches an empty box" 
     @memcpy(state.queued_input[0..text.len], text);
     state.queued_input_len = text.len;
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     state.deleteToLineStartLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqualStrings("first\n", state.queued_input[0..state.queued_input_len]);
 
     // The box now ends on a bare separator, so this press takes that too --
     // otherwise "clear the input box to drop it" would never terminate.
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     state.deleteToLineStartLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqualStrings("first", state.queued_input[0..state.queued_input_len]);
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     state.deleteToLineStartLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 0), state.queued_input_len);
@@ -3351,7 +3356,7 @@ test "Ctrl+U clears a single-line draft in one press" {
     @memcpy(state.queued_input[0..text.len], text);
     state.queued_input_len = text.len;
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     state.deleteToLineStartLocked();
     state.mutex.unlock(rt.io);
 
@@ -3360,7 +3365,7 @@ test "Ctrl+U clears a single-line draft in one press" {
 
 test "prompt queue enqueue returns false when buffer is empty" {
     var state: SpinnerState = .{};
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const pushed = state.enqueuePromptFromBufferLocked();
     state.mutex.unlock(rt.io);
     try testing.expect(!pushed);
@@ -3375,7 +3380,7 @@ test "prompt queue enqueue returns false when queue is full" {
         const body = "filler";
         @memcpy(state.queued_input[0..body.len], body);
         state.queued_input_len = body.len;
-        state.mutex.lock(rt.io) catch {};
+        state.mutex.lockUncancelable(rt.io);
         const ok = state.enqueuePromptFromBufferLocked();
         state.mutex.unlock(rt.io);
         try testing.expect(ok);
@@ -3386,7 +3391,7 @@ test "prompt queue enqueue returns false when queue is full" {
     const extra = "overflow";
     @memcpy(state.queued_input[0..extra.len], extra);
     state.queued_input_len = extra.len;
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     const overflow = state.enqueuePromptFromBufferLocked();
     state.mutex.unlock(rt.io);
     try testing.expect(!overflow);
@@ -3476,12 +3481,12 @@ test "clearPromptQueueLocked drops everything" {
     const p = "item";
     @memcpy(state.queued_input[0..p.len], p);
     state.queued_input_len = p.len;
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     _ = state.enqueuePromptFromBufferLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 1), state.queuedPromptCount());
 
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     state.clearPromptQueueLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
@@ -3583,8 +3588,9 @@ fn logSpinnerByte(tag: []const u8, byte: u8) void {
         debug_log_spinner_checked = true;
         const path = @import("../core/env.zig").getenv("ZCODE_DEBUG_INPUT") orelse return;
         if (path.len == 0) return;
-        const f = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return;
-        // 0.16: no seek; writes go positional
+        // O_APPEND: the three ZCODE_DEBUG_INPUT writers share one file, and
+        // a create-without-truncate descriptor each wrote from offset 0.
+        const f = @import("../core/std_io.zig").openAppend(path, 0o600) catch return;
         debug_log_spinner = f;
     }
     const log = debug_log_spinner orelse return;

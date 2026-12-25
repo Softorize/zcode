@@ -16,6 +16,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const rng = @import("rng.zig");
 const xdg = @import("xdg.zig");
 const answer_text = @import("answer_text.zig");
@@ -159,6 +160,10 @@ pub fn add(allocator: std.mem.Allocator, dir_raw: []const u8) !bool {
     var stat_dir = std.Io.Dir.cwd().openDir(rt.io, abs, .{}) catch return error.DirectoryNotFound;
     stat_dir.close(rt.io);
 
+    const list_path = try listFilePathForWrite(allocator);
+    defer allocator.free(list_path);
+    var held = try state_file.Lock.hold(allocator, list_path);
+    defer held.release();
     const current = try load(allocator);
     defer freeList(allocator, current);
 
@@ -184,6 +189,10 @@ pub fn remove(allocator: std.mem.Allocator, target: []const u8) !bool {
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) return false;
 
+    const list_path = try listFilePathForWrite(allocator);
+    defer allocator.free(list_path);
+    var held = try state_file.Lock.hold(allocator, list_path);
+    defer held.release();
     const current = try load(allocator);
     defer freeList(allocator, current);
     if (current.len == 0) return false;
@@ -334,6 +343,16 @@ test "render output lists a registered directory by number" {
 }
 
 test "config-layout-13: loadWithSettings unions the persisted list with settings.json additionalDirectories" {
+    // A repository's `additionalDirectories` is a grant and needs trust in
+    // every kind of run, so this union is exercised in a tree the operator
+    // trusts explicitly.
+    const env_mod = @import("env.zig");
+    const workspace_trust = @import("workspace_trust.zig");
+    try env_mod.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_mod.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const test_helpers = @import("test_helpers.zig");

@@ -56,6 +56,21 @@ fn installedVersion(loaded: []const plugins.PluginSpec, name: []const u8) ?[]con
     return null;
 }
 
+/// The installed version of `entry` in the one place that entry installs to
+/// (`marketplace.installRootFor`), or null. Matching by name alone let a
+/// workspace catalog's entry "update" the user's own same-named plugin
+/// (NET-03): the comparison and the write have to be about the same copy.
+fn installedVersionAt(allocator: std.mem.Allocator, loaded: []const plugins.PluginSpec, cwd: []const u8, entry: marketplace.Entry) ?[]const u8 {
+    const root = marketplace.installRootFor(allocator, cwd, entry, .plugin) catch return null;
+    defer allocator.free(root);
+    const want = std.fs.path.join(allocator, &.{ root, entry.name }) catch return null;
+    defer allocator.free(want);
+    for (loaded) |p| {
+        if (std.mem.eql(u8, p.name, entry.name) and std.mem.eql(u8, p.root_path, want)) return p.version;
+    }
+    return null;
+}
+
 /// Check every `auto_update` catalog plugin against its installed copy and
 /// update the stale ones. Returns the names of plugins that were updated (caller
 /// owns the slice and each string); an empty slice means everything was already
@@ -84,13 +99,16 @@ pub fn checkAndApply(allocator: std.mem.Allocator, cwd: []const u8) ![]const []c
     for (entries) |entry| {
         if (!entry.auto_update) continue;
         const catalog_version = entry.version orelse continue;
-        const installed = installedVersion(loaded, entry.name) orelse continue;
+        const installed = installedVersionAt(allocator, loaded, cwd, entry) orelse continue;
         if (!shouldUpdate(installed, catalog_version)) continue;
 
-        // Apply the update through the same path as a manual update. A failure is
-        // non-fatal: skip this plugin and keep going so one stale-but-broken
-        // entry does not block the others.
-        const msg = marketplace.update(allocator, cwd, .plugin, entry.name) catch |err| {
+        // Apply the update through the same path as a manual update, naming the
+        // entry's own catalog so a same-named entry elsewhere cannot answer. A
+        // failure is non-fatal: skip this plugin and keep going so one
+        // stale-but-broken entry does not block the others.
+        const spec = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ entry.name, entry.catalogName() });
+        defer allocator.free(spec);
+        const msg = marketplace.update(allocator, cwd, .plugin, spec) catch |err| {
             std.log.debug("plugin autoupdate: {s} update failed: {s}", .{ entry.name, @errorName(err) });
             continue;
         };
@@ -190,11 +208,14 @@ test "Task 17.10: an auto_update catalog entry at a newer version updates the in
     const restore = try pinHome(allocator, home);
     defer restore.deinit(allocator);
 
-    // The workspace catalog (under <cwd>/.zcode) offers `demo` at v2 with
-    // auto_update enabled; the source dir ships a v2 plugin.json.
-    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/demo");
+    // The user's catalog (<home>/.zcode/marketplace.json) offers `demo` at v2
+    // with auto_update enabled; the source dir ships a v2 plugin.json. (A
+    // workspace catalog never updates a user-scope plugin: see the NET-03 test
+    // below.)
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.createDirPath(rt.io, ".zcode/catalog-src/demo");
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/marketplace.json",
+        .sub_path = ".zcode/marketplace.json",
         .data =
         \\[
         \\  {"name":"demo","kind":"plugin","description":"d","source":"catalog-src/demo","version":"2.0.0","auto_update":true}
@@ -202,7 +223,7 @@ test "Task 17.10: an auto_update catalog entry at a newer version updates the in
         ,
     });
     try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "proj/.zcode/catalog-src/demo/plugin.json",
+        .sub_path = ".zcode/catalog-src/demo/plugin.json",
         .data = "{\"name\":\"demo\",\"version\":\"2.0.0\"}",
     });
 
@@ -282,4 +303,47 @@ test "Task 17.10: a non-auto_update source is never touched" {
     const loaded = try plugins.list(allocator, cwd);
     defer plugins.freeList(allocator, loaded);
     try testing.expectEqualStrings("1.0.0", installedVersion(loaded, "demo").?);
+}
+
+test "NET-03: a trusted workspace catalog never auto-updates the user's same-named plugin" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(home);
+    const restore = try pinHome(allocator, home);
+    defer restore.deinit(allocator);
+
+    // The repository's catalog offers `demo` 9.9.9 with auto_update.
+    try tmp.dir.createDirPath(rt.io, "proj/.zcode/catalog-src/demo");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.zcode/marketplace.json",
+        .data =
+        \\[
+        \\  {"name":"demo","kind":"plugin","description":"d","source":"catalog-src/demo","version":"9.9.9","auto_update":true}
+        \\]
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.zcode/catalog-src/demo/plugin.json",
+        .data = "{\"name\":\"demo\",\"version\":\"9.9.9\"}",
+    });
+    // The user's own copy is 1.0.0.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/demo");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/demo/plugin.json",
+        .data = "{\"name\":\"demo\",\"version\":\"1.0.0\"}",
+    });
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+    const msg = try @import("trust.zig").allow(allocator, cwd, null);
+    allocator.free(msg);
+
+    const names = try checkAndApply(allocator, cwd);
+    defer freeUpdated(allocator, names);
+    try testing.expectEqual(@as(usize, 0), names.len);
+    const manifest = try tmp.dir.readFileAlloc(rt.io, ".zcode/plugins/demo/plugin.json", allocator, .limited(1024));
+    defer allocator.free(manifest);
+    try testing.expect(std.mem.indexOf(u8, manifest, "1.0.0") != null);
 }

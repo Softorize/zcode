@@ -23,12 +23,16 @@ const types = @import("types.zig");
 /// System prompt for the side-question. The model is told it is answering a
 /// quick aside that will NOT become part of the running conversation, so it
 /// should answer directly and not assume any follow-up.
+///
+/// Provenance: this module was modelled on Claude Code's /btw side question
+/// (see the header). On 2026-12-24 the prompt was replaced with original zcode
+/// text written from a functional description of it; see PROVENANCE.md.
 pub const SYSTEM_PROMPT =
-    "You are answering a quick side question from the user. The prior " ++
-    "conversation is provided only as background context. Your answer will " ++
-    "NOT be added to that conversation -- it is a one-off aside. Answer the " ++
-    "side question directly and concisely. Do not ask the user to continue, " ++
-    "and do not assume the side question changes the main task.";
+    "The user has a quick question on the side. Answer it directly and briefly. " ++
+    "The earlier conversation is there only for background, and neither the " ++
+    "question nor your answer will be added to it. The main task stays as it " ++
+    "was, so do not treat the question as changing it, and do not invite the " ++
+    "user to keep going.";
 
 /// How many of the most recent history turns to include as background context.
 /// Capped so a long session does not bloat the side-question request; the

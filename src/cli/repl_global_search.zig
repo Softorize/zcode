@@ -55,6 +55,7 @@ pub fn search(
     const result = std.process.run(allocator, rt.io, .{
         .argv = &.{
             "rg",
+            "--no-config",
             "-n",
             "--no-heading",
             "-i",

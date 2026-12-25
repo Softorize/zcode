@@ -9,6 +9,11 @@
 //!
 //! Pure module: a string in, an optional static error message out. No
 //! allocation, no IO.
+//!
+//! Provenance: the three rejection messages first followed the reference's
+//! wording. Replaced on 2026-12-24 with original zcode text written from a
+//! functional description of each (what is wrong, the corrected form); see
+//! PROVENANCE.md. The validation rules themselves are unchanged.
 
 const std = @import("std");
 
@@ -26,16 +31,16 @@ pub fn validate(tool: []const u8, content: []const u8) ?ValidationError {
     if (std.mem.eql(u8, tool, "WebFetch")) {
         if (content.len == 0) return null; // tool-wide rule: no content to check.
         if (std.mem.indexOf(u8, content, "://") != null or std.mem.startsWith(u8, content, "http")) {
-            return .{ .message = "WebFetch permissions use domain format, not URLs. Use WebFetch(domain:example.com) instead of a full URL." };
+            return .{ .message = "A WebFetch rule names a domain, not a URL: write WebFetch(domain:example.com) rather than a full address." };
         }
         if (!std.mem.startsWith(u8, content, "domain:")) {
-            return .{ .message = "WebFetch permissions must use a \"domain:\" prefix, e.g. WebFetch(domain:example.com) or WebFetch(domain:*.google.com)." };
+            return .{ .message = "A WebFetch rule needs the \"domain:\" prefix, as in WebFetch(domain:example.com) or WebFetch(domain:*.google.com)." };
         }
         return null;
     }
     if (std.mem.eql(u8, tool, "WebSearch")) {
         if (std.mem.indexOfScalar(u8, content, '*') != null or std.mem.indexOfScalar(u8, content, '?') != null) {
-            return .{ .message = "WebSearch does not support wildcards. Use plain text, e.g. WebSearch(claude ai)." };
+            return .{ .message = "A WebSearch rule is plain search text and cannot hold * or ? wildcards, as in WebSearch(claude ai)." };
         }
         return null;
     }

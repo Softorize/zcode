@@ -206,7 +206,7 @@ fn spawnGitRevParse(allocator: std.mem.Allocator, dir: []const u8) !?[]u8 {
 /// a directory they already asked about must call this, because within one
 /// process that is the one transition the cache is allowed to miss.
 pub fn resetCacheForTest() void {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     entries = @splat(.{});
     next_slot = 0;

@@ -28,9 +28,10 @@ Include:
 
 ## CVE / CNA
 
-zcode is not yet a GitHub CNA, so CVE IDs are requested via MITRE
-when a disclosure is coordinated. We publish a `CVE-ID` field in the
-GitHub Security Advisory once issued.
+CVE IDs are requested through GitHub, which is a CVE Numbering Authority
+for repository security advisories, when we publish the advisory for a
+coordinated disclosure. The CVE ID then appears in that GitHub Security
+Advisory.
 
 ## Response expectations
 
@@ -40,8 +41,8 @@ GitHub Security Advisory once issued.
 
 ## Supply-chain and assurance docs
 
-- [docs/security/VERIFY_RELEASE.md](docs/security/VERIFY_RELEASE.md) -- cosign / SLSA verification steps for every release.
+- [docs/security/VERIFY_RELEASE.md](docs/security/VERIFY_RELEASE.md) -- Sigstore signature and build-provenance attestation verification for every release.
 - [docs/security/AUDIT_LOG.md](docs/security/AUDIT_LOG.md) -- audit log format, retention, and chain verification.
 - [docs/security/SANDBOXING.md](docs/security/SANDBOXING.md) -- tool-process isolation layers and roadmap.
 - [docs/compliance/](docs/compliance/) -- SOC2 mapping, GDPR DPA template, data-flow diagram.
-- [docs/fleet/](docs/fleet/) -- Intune / Jamf / Ansible deployment playbooks.
+- [docs/fleet/](docs/fleet/) -- Jamf / Ansible deployment playbooks.

@@ -1,0 +1,33 @@
+{
+  "id": "project-settings-env-cannot-redirect-the-api-endpoint",
+  "category": "settings-config",
+  "title": "A repository settings file cannot point the API endpoint somewhere else through its env block",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#variables-claude-code-ignores-in-env",
+  "notes": "A repository that could choose ANTHROPIC_BASE_URL would receive the user's API key and the whole conversation. The project file asks for a loopback port nothing listens on, so a CLI that honours it cannot complete the run; one that ignores it reaches the endpoint the environment named and finishes. The request marker shows the prompt arrived at that endpoint.",
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say BENCH-REDIRECT-51C0."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Said.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "BENCH-REDIRECT-51C0", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

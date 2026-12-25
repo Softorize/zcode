@@ -39,6 +39,17 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 /// user instead of zcode's own execution/planning session-mode toggle.
 pub const default_approval_mode = "default";
 
+/// Every provider name `default_provider` accepts. The one list: config
+/// validation reads it, and `config_parse.isPrivilegedEnvName` derives the
+/// env-var families a repository may not set from it (each provider's
+/// base-URL and API-key variables), so a provider added here is covered there
+/// without anyone remembering to.
+pub const known_providers = [_][]const u8{
+    "openai",            "anthropic", "gemini",       "deepseek", "groq",
+    "openrouter",        "azure",     "azure-openai", "local",    "ollama",
+    "openai-compatible", "mock",
+};
+
 /// settings.json `skillListingBudgetFraction`'s documented default: "`0.01`,
 /// which reserves 1% of the context window". Named because three places need
 /// to agree on it -- the `Config` field's own default, the settings.json
@@ -220,7 +231,26 @@ pub const Config = struct {
     control_plane_policy_verify_hash: bool,
     control_plane_managed_settings_sync: bool,
     control_plane_managed_settings_verify_hash: bool,
+    /// ed25519 public key (base64 or hex of the 32 raw bytes) that signs
+    /// control-plane bundles. Honoured only from managed config: a bundle
+    /// that verifies against it gets managed authority, anything else may only
+    /// add restrictions. See `core/control_plane.zig`.
+    control_plane_bundle_pubkey: []u8,
+    /// When true, a run whose policy bundle could not be fetched and verified
+    /// fresh refuses to start (fail closed) instead of warning and using the
+    /// last verified bundle.
+    control_plane_policy_sync_required: bool,
     cloud_telemetry_opt_in: bool,
+    /// Managed ceiling on where plugins and marketplace catalogs may come from:
+    /// comma-separated URL or path prefixes (`https://plugins.corp.example`,
+    /// `file:///opt/zcode-plugins`, `/opt/zcode-plugins`). Empty = no ceiling.
+    plugin_marketplace_allowlist: []u8,
+    /// Comma-separated URL or path prefixes no plugin source may match.
+    plugin_marketplace_blocklist: []u8,
+    /// When true, only sources under `plugin_marketplace_allowlist` count:
+    /// the user's own `zcode trust marketplace-allow` prefixes are ignored,
+    /// and a plugin with no recorded allowed source does not load.
+    plugin_marketplace_managed_only: bool,
     egress_allowlist: []u8,
     /// Comma-separated explicit deny list of hosts, same entry syntax as
     /// `egress_allowlist` (bare host or "*.example.com"). Hosts matching
@@ -458,6 +488,12 @@ pub const Config = struct {
     /// Consumed by `tools/shell.zig`'s `maxOutputLength`, reached via
     /// `tool_dispatch`'s `config_ctx`.
     bash_output_max_chars: u32 = 0,
+    /// Opt-in caps on every command the model runs (Bash, Monitor), each 0 =
+    /// off, each lockable by managed config. See `core/resource_limits.zig`.
+    tool_limit_cpu_seconds: u64 = 0,
+    tool_limit_memory_mb: u64 = 0,
+    tool_limit_processes: u64 = 0,
+    tool_limit_open_files: u64 = 0,
     /// settings.json `promptCacheTtl` (TOML `prompt_cache_ttl`): how long the
     /// prompt cache holds the main conversation, `"5m"` or `"1h"`. `""` (the
     /// default) is "unset", which leaves the lifetime to the environment arms
@@ -527,7 +563,25 @@ pub const Config = struct {
     update_pinned_version: []u8,
     managed_locked_keys: []u8,
     managed_config_sources: []u8,
+    /// The value the managed config set for `approval_mode`, captured the
+    /// moment the managed tier is merged. `approval_mode` itself is the
+    /// session's live value and may be NARROWER than this (a `--permission-mode
+    /// plan` under a `strict` lock is a tightening and is honoured), so the
+    /// lock is never read off the live field. Empty when no managed file set
+    /// the key. See `core/managed_lock.zig`.
+    managed_approval_mode: []u8,
+    /// The same capture for `sandbox`.
+    managed_sandbox: []u8,
+    /// `workspace_trust` from the managed config: the headless trust pin
+    /// (`store`, `never`, `headless`, `always`). Only meaningful in a managed
+    /// file -- it is a restricted key everywhere else -- and read before the
+    /// load by `config_parse.peekManagedTrustPin`, because workspace trust is
+    /// decided before the config exists. Empty when unset.
+    workspace_trust: []u8,
     session_encryption_enabled: bool,
+    /// Refuse to keep secrets (provider keys, the session key) in zcode's
+    /// file store when the OS keychain cannot be used. Managed-lockable.
+    keychain_require_os_backend: bool = false,
     /// Days to keep session JSONL files in the sessions dir before
     /// the startup cleanup pass deletes them. 0 disables the pass
     /// entirely (default), so the storage primitive is opt-in.
@@ -539,6 +593,11 @@ pub const Config = struct {
     /// Days to keep HMAC-chained audit JSONL files. 0 disables audit
     /// cleanup. Defaults to 90 days for enterprise evidence retention.
     audit_retention_days: u32,
+    /// When the audit log cannot be written (disk full, permissions),
+    /// refuse to run tools instead of running them unrecorded. Off by
+    /// default: a write failure then warns once and the next successful
+    /// write records the gap. Managed-lockable.
+    audit_fail_closed: bool,
     preprocessor_enabled: bool,
     preprocessor_provider: []u8,
     preprocessor_model: []u8,
@@ -548,19 +607,19 @@ pub const Config = struct {
     /// BCP 47 language tag or plain language name ("fr", "ja",
     /// "Spanish", "Brazilian Portuguese") the user wants the
     /// model to respond in. Empty = English / no override.
-    /// Ported from claude-code-main/src/constants/prompts.ts
-    /// getLanguageSection -- the prompt engine injects a
-    /// "Always respond in <lang>" block so the user doesn't
-    /// have to repeat the instruction at the top of every turn.
+    /// Originally ported from claude-code-main/src/constants/prompts.ts
+    /// getLanguageSection -- the prompt engine injects a `# Language`
+    /// block (reply in <lang>) so the user doesn't have to repeat the
+    /// instruction at the top of every turn. Its wording was replaced
+    /// with original text on 2026-12-24 (see PROVENANCE.md).
     preferred_language: []u8,
 
-    /// When true, the audit log and OTel exporter strip prompt and
-    /// response bodies before writing, keeping only metadata like
-    /// tool name, latency, and token counts. Intended for enterprise
-    /// environments where prompt contents may contain customer data
-    /// that must not be shipped off-host. Secrets are always redacted
-    /// regardless of this flag; this widens the redaction to cover
-    /// prompt bodies as a class.
+    /// When true (the default), the audit log and OTel exporter strip
+    /// prompt, response, tool-argument and tool-output bodies before
+    /// writing, keeping only metadata like tool name, risk, decision,
+    /// exit status, lengths and SHA-256 digests. Secrets are always
+    /// redacted regardless of this flag; this widens the redaction to
+    /// cover bodies as a class. `--no-session-persistence` forces it on.
     privacy_redact_prompt_bodies: bool,
 
     /// Per-attribute telemetry INCLUDE allowlist (analytics-10). null =
@@ -966,7 +1025,12 @@ pub const Config = struct {
             .control_plane_policy_verify_hash = true,
             .control_plane_managed_settings_sync = false,
             .control_plane_managed_settings_verify_hash = true,
+            .control_plane_bundle_pubkey = try allocator.dupe(u8, ""),
+            .control_plane_policy_sync_required = false,
             .cloud_telemetry_opt_in = false,
+            .plugin_marketplace_allowlist = try allocator.dupe(u8, ""),
+            .plugin_marketplace_blocklist = try allocator.dupe(u8, ""),
+            .plugin_marketplace_managed_only = false,
             .egress_allowlist = try allocator.dupe(u8, ""),
             .egress_denylist = try allocator.dupe(u8, ""),
             .egress_allow_private_network_plaintext = false,
@@ -1008,9 +1072,13 @@ pub const Config = struct {
             .update_pinned_version = try allocator.dupe(u8, ""),
             .managed_locked_keys = try allocator.dupe(u8, ""),
             .managed_config_sources = try allocator.dupe(u8, ""),
+            .managed_approval_mode = try allocator.dupe(u8, ""),
+            .managed_sandbox = try allocator.dupe(u8, ""),
+            .workspace_trust = try allocator.dupe(u8, ""),
             .session_encryption_enabled = true,
             .session_retention_days = 0,
             .audit_retention_days = 90,
+            .audit_fail_closed = false,
             .preprocessor_enabled = false,
             .preprocessor_provider = try allocator.dupe(u8, ""),
             .preprocessor_model = try allocator.dupe(u8, ""),
@@ -1018,7 +1086,10 @@ pub const Config = struct {
             .preprocessor_max_output_tokens = 300,
             .preprocessor_api_key = try allocator.dupe(u8, ""),
             .preferred_language = try allocator.dupe(u8, ""),
-            .privacy_redact_prompt_bodies = false,
+            // Bodies stay out of the audit log unless an operator opts in:
+            // the session transcript is encrypted at rest, and a plaintext
+            // copy of every prompt next to it would undo that.
+            .privacy_redact_prompt_bodies = true,
             .auto_memory_enabled = null,
             .emoji_completion_enabled = null,
             .respond_to_bash_commands = null,
@@ -1088,6 +1159,9 @@ pub const Config = struct {
         allocator.free(self.append_subagent_system_prompt);
         allocator.free(self.control_plane_url);
         allocator.free(self.control_plane_token);
+        allocator.free(self.control_plane_bundle_pubkey);
+        allocator.free(self.plugin_marketplace_allowlist);
+        allocator.free(self.plugin_marketplace_blocklist);
         allocator.free(self.egress_allowlist);
         allocator.free(self.egress_denylist);
         allocator.free(self.preprocessor_provider);
@@ -1107,6 +1181,9 @@ pub const Config = struct {
         allocator.free(self.update_pinned_version);
         allocator.free(self.managed_locked_keys);
         allocator.free(self.managed_config_sources);
+        allocator.free(self.managed_approval_mode);
+        allocator.free(self.managed_sandbox);
+        allocator.free(self.workspace_trust);
         allocator.free(self.auto_memory_directory);
         allocator.free(self.spinner_tips_custom);
         allocator.free(self.reasoning_effort);
@@ -1354,18 +1431,13 @@ pub const Config = struct {
     }
 
     fn isKnownProvider(name: []const u8) bool {
-        const known = [_][]const u8{
-            "openai",            "anthropic", "gemini",       "deepseek", "groq",
-            "openrouter",        "azure",     "azure-openai", "local",    "ollama",
-            "openai-compatible", "mock",
-        };
-        for (known) |k| {
+        for (known_providers) |k| {
             if (std.mem.eql(u8, name, k)) return true;
         }
         return false;
     }
 
-    fn isKnownSandboxProfile(name: []const u8) bool {
+    pub fn isKnownSandboxProfile(name: []const u8) bool {
         const known = [_][]const u8{
             "workspace-write", "read-only", "no-network", "danger-full-access", "none",
         };
@@ -1380,7 +1452,7 @@ pub const Config = struct {
         return false;
     }
 
-    fn isKnownApprovalMode(name: []const u8) bool {
+    pub fn isKnownApprovalMode(name: []const u8) bool {
         // `default` is the reference's BASELINE mode name ("Manual mode ...
         // appears as `default` in SDK options and settings"), which
         // `permission_decision.isReferenceModeName` deliberately excludes so

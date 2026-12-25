@@ -177,7 +177,7 @@ test "mcp args: flattened key=value pairs are rebuilt as the declared object" {
         probe_schema,
     )).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/tmp/probe.txt", parsed.value.object.get("path").?.string);
     try testing.expectEqualStrings("BENCH-MCP-ALLOWED-2F55", parsed.value.object.get("note").?.string);
@@ -193,7 +193,7 @@ test "mcp args: numbers and booleans take their declared JSON type" {
         schema,
     )).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 60000), parsed.value.object.get("chars").?.integer);
     try testing.expect(parsed.value.object.get("seconds").? == .float);
@@ -204,7 +204,7 @@ test "mcp args: numbers and booleans take their declared JSON type" {
 test "mcp args: a property the call omitted stays absent" {
     const out = (try buildArgumentsJson(testing.allocator, "path=/tmp/x", probe_schema)).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("note") == null);
     try testing.expect(parsed.value.object.get("path") != null);
@@ -233,7 +233,7 @@ test "mcp args: a tool that declares `input` keeps every supplied argument" {
         schema,
     )).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("py", parsed.value.object.get("lang").?.string);
     const nested = parsed.value.object.get("input").?;
@@ -251,7 +251,7 @@ test "mcp args: a tool that declares `arguments` keeps every supplied argument" 
         schema,
     )).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("run", parsed.value.object.get("cmd").?.string);
     try testing.expectEqual(@as(usize, 2), parsed.value.object.get("arguments").?.array.items.len);
@@ -269,7 +269,7 @@ test "mcp args: a tool that declares `payload` keeps every supplied argument" {
         schema,
     )).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("hi", parsed.value.object.get("note").?.string);
     try testing.expectEqual(true, parsed.value.object.get("payload").?.object.get("a").?.bool);
@@ -300,7 +300,7 @@ test "mcp args: a value containing the kv separators survives the round trip" {
     const flat = "path#8=/tmp/a;b;note#7=x=1;y=2";
     const out = (try buildArgumentsJson(testing.allocator, flat, probe_schema)).?;
     defer testing.allocator.free(out);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/tmp/a;b", parsed.value.object.get("path").?.string);
     try testing.expectEqualStrings("x=1;y=2", parsed.value.object.get("note").?.string);

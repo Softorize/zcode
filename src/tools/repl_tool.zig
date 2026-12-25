@@ -39,7 +39,7 @@ pub fn execute(allocator: std.mem.Allocator, args: []const u8) ![]u8 {
         return allocator.dupe(u8, "REPL requires a 'calls' argument (JSON array of {tool, args})");
     };
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, calls_json, .{});
     defer parsed.deinit();
     if (parsed.value != .array) {
         return allocator.dupe(u8, "REPL 'calls' must be a JSON array of {tool, args}");

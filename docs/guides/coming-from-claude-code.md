@@ -102,3 +102,6 @@ zcode --safe-mode run "what provider and model am I on?"
 
 `--setting-sources user,project,local` restricts which settings layers load at
 all, and `--settings <file-or-json>` adds a one-off layer on top.
+
+zcode is an independent project, not affiliated with or endorsed by Anthropic.
+Claude and Claude Code are trademarks of Anthropic.

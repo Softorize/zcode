@@ -185,7 +185,7 @@ fn parseRecords(allocator: std.mem.Allocator, data: []const u8) ![]MailboxMessag
 }
 
 fn parseRecordLine(allocator: std.mem.Allocator, line: []const u8) !MailboxMessage {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRecord;
     // CLAUDE.md ObjectMap rule: take the object by pointer; do not value-copy it.
@@ -208,7 +208,7 @@ fn parseRecordLine(allocator: std.mem.Allocator, line: []const u8) !MailboxMessa
     if (jsonGetString(obj, "summary")) |v| try helpers.replaceOwned(allocator, &msg.summary, v);
     if (obj.get("timestamp")) |v| switch (v) {
         .integer => |n| msg.timestamp = n,
-        .float => |f| msg.timestamp = @intFromFloat(f),
+        .float => |f| msg.timestamp = std.math.lossyCast(i64, f),
         else => {},
     };
 

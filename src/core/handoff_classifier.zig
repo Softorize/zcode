@@ -23,8 +23,10 @@
 //!   - The gate mirrors `feature('TRANSCRIPT_CLASSIFIER')` AND
 //!     `toolPermissionContext.mode === 'auto'` (agentToolUtils.ts:404-405).
 //!     Both must hold or we skip classification entirely.
-//!   - The warning text mirrors the two reference strings verbatim
-//!     (agentToolUtils.ts:471, :476), minus any long dashes.
+//!   - The warning text was originally the two reference strings verbatim
+//!     (agentToolUtils.ts:471, :476), minus any long dashes. On 2026-12-24
+//!     it was replaced with original zcode text written from a functional
+//!     description (same markers, same reason slot); see PROVENANCE.md.
 //!   - Prepend format is `${warning}\n\n${output}` (agentToolUtils.ts:618).
 
 const std = @import("std");
@@ -84,22 +86,24 @@ pub fn shouldClassify(gate: Gate) bool {
 ///
 /// Caller owns the returned slice (when non-null) and must free it.
 ///
-/// Reference strings (agentToolUtils.ts):
-///   - blocked     -> ":476" SECURITY WARNING ... Reason: <reason>. Review ...
-///   - unavailable -> ":471" Note: the safety classifier was unavailable ...
+/// The two texts were originally ported verbatim from the reference
+/// (agentToolUtils.ts :476 for blocked, :471 for unavailable) and were
+/// replaced on 2026-12-24 with original zcode text. What stays fixed:
+///   - blocked     -> starts "SECURITY WARNING:" and carries "Reason: <reason>."
+///   - unavailable -> starts "Note:" and asks for the work to be checked
 pub fn renderWarning(allocator: std.mem.Allocator, verdict: Verdict, reason: []const u8) !?[]u8 {
     return switch (verdict) {
         .allowed => null,
         .unavailable => try allocator.dupe(
             u8,
-            "Note: The safety classifier was unavailable when reviewing this sub-agent's work. Please carefully verify the sub-agent's actions and output before acting on them.",
+            "Note: The safety check could not run on this sub-agent's work, so nothing has vetted it. Confirm what the sub-agent did and what it returned before you rely on either.",
         ),
         .blocked => blk: {
             const trimmed = std.mem.trim(u8, reason, " \t\r\n");
             const reason_text = if (trimmed.len == 0) "unspecified" else trimmed;
             break :blk try std.fmt.allocPrint(
                 allocator,
-                "SECURITY WARNING: This sub-agent performed actions that may violate security policy. Reason: {s}. Review the sub-agent's actions carefully before acting on its output.",
+                "SECURITY WARNING: Do not act on the output below until you have checked what this sub-agent did. The safety check flagged its actions as a possible breach of security policy. Reason: {s}.",
                 .{reason_text},
             );
         },
@@ -143,7 +147,9 @@ test "renderWarning: blocked verdict prefixes SECURITY WARNING with reason" {
     const w = (try renderWarning(testing.allocator, .blocked, "wrote to /etc/passwd")).?;
     defer testing.allocator.free(w);
     try testing.expect(std.mem.startsWith(u8, w, "SECURITY WARNING:"));
-    try testing.expect(std.mem.indexOf(u8, w, "wrote to /etc/passwd") != null);
+    try testing.expect(std.mem.indexOf(u8, w, "Reason: wrote to /etc/passwd.") != null);
+    // It tells the parent not to act before checking the sub-agent's actions.
+    try testing.expect(std.mem.indexOf(u8, w, "Do not act on the output") != null);
 }
 
 test "renderWarning: blocked verdict with empty reason falls back to unspecified" {
@@ -155,7 +161,13 @@ test "renderWarning: blocked verdict with empty reason falls back to unspecified
 test "renderWarning: unavailable verdict yields the soft verify note" {
     const w = (try renderWarning(testing.allocator, .unavailable, "ignored")).?;
     defer testing.allocator.free(w);
-    try testing.expect(std.mem.startsWith(u8, w, "Note: The safety classifier was unavailable"));
+    // A soft note, not a warning: it says the check did not run and asks the
+    // parent to confirm the work itself. The reason argument is not used.
+    try testing.expect(std.mem.startsWith(u8, w, "Note:"));
+    try testing.expect(std.mem.indexOf(u8, w, "could not run") != null);
+    try testing.expect(std.mem.indexOf(u8, w, "Confirm") != null);
+    try testing.expect(std.mem.indexOf(u8, w, "SECURITY WARNING") == null);
+    try testing.expect(std.mem.indexOf(u8, w, "ignored") == null);
 }
 
 test "prependWarning joins warning and output with a blank line" {

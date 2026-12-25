@@ -56,8 +56,11 @@ pub const registry = [_]Tip{
     .{ .id = "rewind", .text = "/rewind restores the conversation to an earlier turn when a direction went wrong." },
     // sessions-storage-11: the reference's primary rewind-discovery path is
     // this gesture, not the slash command (cc_strings.txt tip registry:
-    // id:'double-esc', cooldownSessions:10).
-    .{ .id = "double-esc", .text = "Double-tap Esc at an empty prompt to rewind the conversation to a previous point in time.", .cooldown_sessions = 10 },
+    // id:'double-esc', cooldownSessions:10). The id and cooldown stay as the
+    // history key and timing. Provenance: the tip text was originally ported
+    // from that registry entry; replaced on 2026-12-24 with original zcode
+    // text written from a functional description; see PROVENANCE.md.
+    .{ .id = "double-esc", .text = "Press Esc twice on an empty prompt to step back to an earlier turn of the conversation.", .cooldown_sessions = 10 },
     .{ .id = "resume", .text = "Resume past work with /resume; export a transcript with `session export <id> md` for a readable Markdown copy." },
     .{ .id = "mcp", .text = "MCP servers extend zcode with extra tools - manage them with /mcp." },
     .{ .id = "at-mention", .text = "Use @file mentions in your prompt to pull a file into context quickly." },

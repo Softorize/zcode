@@ -59,6 +59,7 @@ const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
 const permission_decision_mod = @import("core/permission_decision.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const permission_updates_mod = @import("core/permission_updates.zig");
 const approval_mod = @import("core/approval.zig");
 const denial_tracking_mod = @import("core/denial_tracking.zig");
@@ -943,7 +944,7 @@ pub const TokenStatus = struct {
     /// wants the billable part alone, with the cache counters billed at their
     /// own rates, so both are kept rather than summed at record time.
     pub fn contextOccupiedTokens(self: TokenStatus) usize {
-        return self.last_input_tokens + self.last_cache_read_tokens + self.last_cache_creation_tokens;
+        return self.last_input_tokens +| self.last_cache_read_tokens +| self.last_cache_creation_tokens;
     }
 };
 
@@ -1267,10 +1268,46 @@ const McpInstructionDelta = struct {
 /// that specific case. Getting that exactly right needs a dedicated "was this
 /// explicit" bit threaded through `Config`, out of scope for this fix.
 fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?permission_decision_mod.Mode) ?permission_decision_mod.Mode {
+    return resolveInitialPermissionModeLocked(cfg_approval_mode, from_settings, .{});
+}
+
+/// `resolveInitialPermissionMode` under a managed posture.
+///
+/// A settings `permissions.defaultMode` used to beat a managed-locked
+/// `approval_mode` outright: the managed value only ever reached
+/// `cfg.approval_mode`, and this function let `from_settings` replace it
+/// whenever that held a legacy name -- which `strict` is. So a user's (or,
+/// before the trust gate, a cloned repository's) `defaultMode: acceptEdits`
+/// switched a `strict` fleet to accept-edits (POLICY-01/02).
+///
+/// Under an approval lock the settings mode now counts only when it is a
+/// tightening (`plan` or `dontAsk` under `strict`); a wider or equivalent one
+/// leaves the session on the locked mode. A reference-mode `cfg_approval_mode`
+/// under a lock can only be a tightening `config_parse.load` already judged.
+fn resolveInitialPermissionModeLocked(
+    cfg_approval_mode: []const u8,
+    from_settings: ?permission_decision_mod.Mode,
+    posture: managed_lock.Posture,
+) ?permission_decision_mod.Mode {
     if (permission_decision_mod.isReferenceModeName(cfg_approval_mode)) {
         return permission_decision_mod.modeFromString(cfg_approval_mode);
     }
-    return from_settings;
+    const settings_mode = from_settings orelse return null;
+    if (posture.approval_mode) |locked| {
+        const name = permission_decision_mod.modeToString(settings_mode);
+        switch (managed_lock.checkApprovalMode(posture, name)) {
+            .allowed => return settings_mode,
+            .locked_equivalent => return null,
+            .refused => {
+                std_io.stderrWriter().print(
+                    "zcode: warning: ignoring permissions.defaultMode \"{s}\": `approval_mode` is locked to \"{s}\" by this machine's managed configuration.\n",
+                    .{ name, locked },
+                ) catch {};
+                return null;
+            },
+        }
+    }
+    return settings_mode;
 }
 
 /// Was the `bypassPermissions` posture available to this session at LAUNCH?
@@ -1424,7 +1461,7 @@ fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
     if (trimmed.len == 0) return null;
     const max_detail = 2048;
 
-    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+    if (@import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
         defer parsed.deinit();
         if (parsed.value == .object) {
             if (parsed.value.object.get("error")) |err_val| {
@@ -2006,10 +2043,11 @@ pub const AgentRuntime = struct {
     output_style: []u8,
     /// Per-session override for cfg.preferred_language -- set via
     /// /lang in the REPL. When non-empty the prompt engine pins
-    /// a "Always respond in <lang>" section at the tail of the
+    /// a `# Language` section (reply in <lang>) at the tail of the
     /// system prompt so the user doesn't have to repeat it every
-    /// turn. Ported from claude-code-main/src/constants/prompts.ts
-    /// getLanguageSection.
+    /// turn. Originally ported from claude-code-main/src/constants/
+    /// prompts.ts getLanguageSection; the section's wording was
+    /// replaced with original text on 2026-12-24 (see PROVENANCE.md).
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
     /// Per-run USD ceiling from `--max-budget-usd`, when the driver passed one.
@@ -2391,6 +2429,11 @@ pub const AgentRuntime = struct {
     /// its tool set and its context are its own.
     disclosed_tools: tool_registry.DisclosedToolSet = .{},
 
+    /// Where the previous round's rendered prompt ended, so `model_prompt`
+    /// records only what each round adds (see the audit block in the turn
+    /// loop). Per runtime: a sub-agent's prompt is its own.
+    audit_prompt_delta: logger_mod.PromptDelta = .{},
+
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
     /// write must not stop a session from starting, and the logger has
@@ -2403,6 +2446,7 @@ pub const AgentRuntime = struct {
         cwd: []const u8,
         cfg: *const config_mod.Config,
         interactive: bool,
+        posture: SessionPosture,
     ) void {
         if (std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
             .session = session_id,
@@ -2410,10 +2454,40 @@ pub const AgentRuntime = struct {
             .provider = cfg.default_provider,
             .model = cfg.default_model,
             .interactive = interactive,
+            // The posture the session's tool calls run under: without it a
+            // SIEM could not tell a supervised session from one with every
+            // prompt switched off.
+            .permission_mode = posture.permission_mode,
+            .bypass_permissions = posture.bypass_permissions,
+            .auto_approve_high = posture.auto_approve_high,
+            .strict = posture.strict,
+            .sandbox = posture.sandbox,
+            .persist_session = !cfg.no_session_persistence,
+            .bodies_redacted = audit.redactsPromptBodies(),
         }, .{})})) |payload| {
             defer allocator.free(payload);
             audit.log(event, payload) catch {};
         } else |_| {}
+    }
+
+    /// What `session_start` / `session_resume` record about permissions.
+    const SessionPosture = struct {
+        permission_mode: []const u8,
+        bypass_permissions: bool,
+        auto_approve_high: bool,
+        strict: bool,
+        sandbox: []const u8,
+    };
+
+    fn sessionPosture(cfg: *const config_mod.Config, mode: ?permission_decision_mod.Mode, yolo_mode: bool, auto_approve_high: bool, strict: bool) SessionPosture {
+        return .{
+            .permission_mode = if (mode) |m| permission_decision_mod.modeToString(m) else cfg.approval_mode,
+            .bypass_permissions = yolo_mode or (mode != null and mode.? == .bypassPermissions) or
+                permission_rules_mod.isBypassModeName(cfg.approval_mode),
+            .auto_approve_high = auto_approve_high,
+            .strict = strict,
+            .sandbox = cfg.sandbox,
+        };
     }
 
     /// bench-r17: has the startup context-window probe already run in this
@@ -2632,7 +2706,16 @@ pub const AgentRuntime = struct {
             // `permissions.additionalDirectories` so a checked-in team
             // declaration widens the workspace without a `/add-dir` ever
             // having been run.
-            const from_settings = workspace_dirs_mod.loadWithSettings(allocator, cwd, null) catch empty;
+            // Under a managed `sandbox` lock the writable roots come from the
+            // managed tier alone: the persisted `/add-dir` list and
+            // `--add-dir` are the user's, and `readAdditionalDirectoriesFromSettings`
+            // already drops every non-managed settings scope (POLICY-04).
+            // `main` refuses `--add-dir` at startup under the same lock, so
+            // the CLI carrier below is empty there anyway.
+            const from_settings = if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(cfg)))
+                permission_rules_mod.readAdditionalDirectoriesFromSettings(allocator, cwd, null) catch empty
+            else
+                workspace_dirs_mod.loadWithSettings(allocator, cwd, null) catch empty;
             // config-layout-13: consume the wp4 CLI carrier `cfg.additional_directories`
             // (a comma-joined list built from repeated `--add-dir <path>` flags,
             // src/main.zig / src/cli/args.zig) directly now that it exists,
@@ -2695,8 +2778,19 @@ pub const AgentRuntime = struct {
         //
         // Suppressed on the resume path, which emits `session_resume`
         // for the resumed id instead; see `initInternal`'s doc comment.
+        // Hoisted out of the struct literal below because THREE things need
+        // it: the live permission mode starts here, `bypass_available`
+        // latches whether that start was the bypass posture, and the
+        // session-start record names it. See `.permission_mode_override`
+        // below for the precedence itself.
+        const initial_permission_mode = resolveInitialPermissionModeLocked(
+            cfg.approval_mode,
+            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
+            managed_lock.Posture.fromConfig(cfg),
+        );
+
         if (emit_session_start) {
-            logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive);
+            logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive, sessionPosture(cfg, initial_permission_mode, yolo_mode, auto_approve_high, strict));
         }
 
         // The documented startup wait, done ONCE here at session start rather
@@ -2713,15 +2807,6 @@ pub const AgentRuntime = struct {
         // whole phase; a server that never came up is simply absent from the
         // tool set. Idempotent, so a sub-agent's runtime costs nothing.
         if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
-
-        // Hoisted out of the struct literal below because TWO fields need it:
-        // the live permission mode starts here, and `bypass_available` latches
-        // whether that start was the bypass posture. See
-        // `.permission_mode_override` below for the precedence itself.
-        const initial_permission_mode = resolveInitialPermissionMode(
-            cfg.approval_mode,
-            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
-        );
 
         return .{
             .allocator = allocator,
@@ -2858,7 +2943,7 @@ pub const AgentRuntime = struct {
         // `session_start` so a SIEM can treat the two uniformly, under a
         // distinct event name so "opened fresh" and "reopened" stay
         // distinguishable.
-        logSessionLifecycleEvent(allocator, audit, "session_resume", sid, cwd, cfg, interactive);
+        logSessionLifecycleEvent(allocator, audit, "session_resume", sid, cwd, cfg, interactive, sessionPosture(cfg, rt.permission_mode_override, yolo_mode, auto_approve_high, strict));
 
         // cost-limits-03: restore the accumulated input/output token totals for
         // this resumed session so /cost reflects the whole session, not just the
@@ -2896,6 +2981,7 @@ pub const AgentRuntime = struct {
         // inspect the transcript). Best-effort and is_test-gated inside.
         self.fireSessionEnd();
         self.finalizeAsyncHooks();
+        self.audit_prompt_delta.deinit(self.allocator);
         // An `initialUserMessage` nobody claimed: the interactive REPL never
         // does, because the documented field is scoped to `-p` runs.
         if (self.pending_initial_user_message) |m| {
@@ -3515,7 +3601,43 @@ pub const AgentRuntime = struct {
     /// control channel.
     pub const BypassModeRefused = error{PermissionBypassDisabled};
 
+    /// A mode asked for mid-session that would widen a managed-locked
+    /// `approval_mode`. `sdk/control.zig` turns it into a `control_response`
+    /// error naming the key; a hook's `setMode` reports it as "not applied".
+    pub const ManagedLockRefused = error{ApprovalModeLockedByManagedConfig};
+
+    /// Every in-session route into a permission mode lands here -- the SDK's
+    /// `set_permission_mode`, a `PermissionRequest` hook's `setMode`, the plan
+    /// approval flow -- so the managed approval lock is checked here, once,
+    /// through `core/managed_lock.zig`: a wider mode is refused, an equivalent
+    /// one returns the session to the locked mode itself, a tighter one is
+    /// applied as asked. With no lock nothing changes.
     pub fn setApprovalMode(self: *AgentRuntime, name: []const u8) !void {
+        const posture = managed_lock.Posture.fromConfig(self.cfg);
+        switch (managed_lock.checkApprovalMode(posture, name)) {
+            .refused => return ManagedLockRefused.ApprovalModeLockedByManagedConfig,
+            .locked_equivalent => {
+                // Back onto the locked mode: no override, and the live field
+                // restored if a tightening had narrowed it.
+                const old_mode = self.permission_mode_override orelse .default;
+                self.permission_mode_override = null;
+                if (posture.approval_mode) |locked| {
+                    if (!std.ascii.eqlIgnoreCase(self.cfg.approval_mode, locked)) {
+                        const mutable_cfg: *config_mod.Config = @constCast(self.cfg);
+                        try mutable_cfg.setOwnedString(self.allocator, &mutable_cfg.approval_mode, locked);
+                    }
+                }
+                try applyModeTransitionToStore(
+                    self.allocator,
+                    &self.permission_rules,
+                    &self.stripped_dangerous_stash,
+                    old_mode,
+                    .default,
+                );
+                return;
+            },
+            .allowed => {},
+        }
         if (permission_rules_mod.isBypassModeName(name) and
             permission_rules_mod.bypassBlock(self.allocator, self.cwd) != null)
         {
@@ -3531,6 +3653,36 @@ pub const AgentRuntime = struct {
             old_mode,
             new_mode,
         );
+        // The SDK `set_permission_mode` control and a hook's `setMode` land
+        // here, so this is their record of "the posture changed at this point".
+        if (old_mode != new_mode) {
+            self.recordPermissionModeChange(permission_decision_mod.modeToString(old_mode), permission_decision_mod.modeToString(new_mode), "set_permission_mode");
+        }
+    }
+
+    /// One `permission_mode_change` audit record. Public so every route that
+    /// changes the posture without `setApprovalMode` (the REPL's mode cycle,
+    /// `/yolo`, an approved plan) records it the same way.
+    pub fn recordPermissionModeChange(self: *AgentRuntime, from: []const u8, to: []const u8, source: []const u8) void {
+        const payload = std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+            .from = from,
+            .to = to,
+            .source = source,
+            .bypass_permissions = std.mem.eql(u8, to, "bypassPermissions") or std.mem.eql(u8, to, "yolo"),
+        }, .{})}) catch return;
+        defer self.allocator.free(payload);
+        self.syncAudit("permission_mode_change", payload) catch {};
+    }
+
+    /// The `trust_change` record for a workspace trusted from the startup
+    /// dialog. Same shape as `zcode trust allow`'s.
+    pub fn recordTrustAccepted(self: *AgentRuntime) void {
+        const payload = std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+            .command = "startup trust dialog",
+            .subject = self.shell_cwd,
+        }, .{})}) catch return;
+        defer self.allocator.free(payload);
+        self.syncAudit("trust_change", payload) catch {};
     }
 
     // --- `updatedPermissions`: a PermissionRequest hook's session updates ---
@@ -3642,6 +3794,9 @@ pub const AgentRuntime = struct {
     pub fn addSessionWorkingDirectory(self: *AgentRuntime, raw: []const u8) !bool {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) return false;
+        // A managed `sandbox` lock pins the writable roots: a hook's
+        // `addDirectories` is one more route that would widen them.
+        if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(self.cfg))) return false;
 
         // Resolve relative to the workspace: the list holds absolute roots
         // (`sandbox.pathWithinWorkspace` compares them as such), so a
@@ -3856,7 +4011,7 @@ pub const AgentRuntime = struct {
     fn resolveMcpElicitation(self: *AgentRuntime, server_name: []const u8, params_json: []const u8) ![]u8 {
         var request_fields: agent_history.ElicitationRequestFields = .{};
         defer request_fields.deinit(self.allocator);
-        var parsed_request: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
+        var parsed_request: ?std.json.Parsed(std.json.Value) = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
         defer if (parsed_request) |*p| p.deinit();
         if (parsed_request) |p| {
             if (p.value == .object) {
@@ -3882,7 +4037,7 @@ pub const AgentRuntime = struct {
         // `action` replaces the one the response carried.
         var answer_fields: agent_history.ElicitationAnswerFields = .{};
         defer answer_fields.deinit(self.allocator);
-        var parsed_result: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
+        var parsed_result: ?std.json.Parsed(std.json.Value) = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
         defer if (parsed_result) |*p| p.deinit();
         if (parsed_result) |p| {
             if (p.value == .object) {
@@ -3968,7 +4123,7 @@ pub const AgentRuntime = struct {
     /// is absent or unknown (matches elicitationHandler.ts:173-207). Returns
     /// true when an id matched a pending elicitation. Exposed for routing tests.
     pub fn handleElicitationCompleteNotification(self: *AgentRuntime, params_json: []const u8) !bool {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch return false;
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
         const id = agent_history.parseElicitationCompleteId(parsed.value.object) orelse return false;
@@ -4633,8 +4788,11 @@ pub const AgentRuntime = struct {
                 strict_violation_any = true;
                 const msg = "Strict mode violation: direct shell command was denied or blocked.";
                 try self.appendHistoryTurn(.assistant, msg);
+                // Allocate before freeing: the errdefer on `final_text` would free
+                // the old value again if this failed after the free.
+                const replacement = try self.allocator.dupe(u8, msg);
                 self.allocator.free(final_text);
-                final_text = try self.allocator.dupe(u8, msg);
+                final_text = replacement;
                 skip_model_loop = true;
             } else {
                 try self.appendHistoryTurn(
@@ -4813,8 +4971,11 @@ pub const AgentRuntime = struct {
                     self.clearInterrupt();
                     terminal_reason = .aborted;
                     try self.appendHistoryTurn(.assistant, "Interrupted by host.");
+                    // Allocate before freeing: the errdefer on `final_text` would free
+                    // the old value again if this failed after the free.
+                    const replacement = try self.allocator.dupe(u8, "Interrupted by host.");
                     self.allocator.free(final_text);
-                    final_text = try self.allocator.dupe(u8, "Interrupted by host.");
+                    final_text = replacement;
                     break;
                 }
                 // A hook returned `continue: false`: "Claude stops processing
@@ -4853,8 +5014,11 @@ pub const AgentRuntime = struct {
                             // context. A hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -5073,8 +5237,9 @@ pub const AgentRuntime = struct {
                                 try sb.writer().print(" {s}={d}", .{ cs.block_id, cs.relevance });
                             }
                         }
+                        const summary = try sb.toOwnedSlice();
                         self.allocator.free(pp_summary);
-                        pp_summary = try sb.toOwnedSlice();
+                        pp_summary = summary;
                     }
                 }
 
@@ -5693,21 +5858,37 @@ pub const AgentRuntime = struct {
                 // logger.sanitizeUtf8Alloc). `chars` stays the length of
                 // the real body, so the metadata does not lie about what
                 // was sent.
+                //
+                // The rendered prompt is the whole conversation, so logging it
+                // every round made the log grow with the square of the
+                // conversation. A round records the prompt's digest and length,
+                // and -- only when bodies are logged at all -- the part that
+                // changed since the previous round (`prompt_offset` /
+                // `prompt_tail` bytes are kept from its head and tail). With
+                // bodies redacted, the default, nothing of the text is
+                // serialised.
                 {
-                    const prompt_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, rendered_prompt.full);
+                    const bodies = !self.audit.redactsPromptBodies();
+                    const full = rendered_prompt.full;
+                    const step = self.audit_prompt_delta.advance(self.allocator, full, bodies);
+                    const prompt_text = if (bodies) try logger_mod.sanitizeUtf8Alloc(self.allocator, step.delta(full)) else try self.allocator.dupe(u8, "");
                     defer self.allocator.free(prompt_text);
                     const prompt_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
                         .prompt = prompt_text,
-                        .chars = rendered_prompt.full.len,
+                        .prompt_offset = step.offset,
+                        .prompt_tail = step.tail,
+                        .chars = full.len,
+                        .prompt_sha256 = std.fmt.bytesToHex(step.sha256, .lower),
                     }, .{})});
                     defer self.allocator.free(prompt_payload);
                     try self.syncAudit("model_prompt", prompt_payload);
 
-                    const response_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, response.text);
+                    const response_text = if (bodies) try logger_mod.sanitizeUtf8Alloc(self.allocator, response.text) else try self.allocator.dupe(u8, "");
                     defer self.allocator.free(response_text);
                     const response_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
                         .response = response_text,
                         .chars = response.text.len,
+                        .response_sha256 = logger_mod.sha256Hex(response.text),
                     }, .{})});
                     defer self.allocator.free(response_payload);
                     try self.syncAudit("model_response", response_payload);
@@ -5751,8 +5932,11 @@ pub const AgentRuntime = struct {
                             // a hard interrupt still records it.
                             if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
                                 try self.appendHistoryTurn(.assistant, "Cancelled by user.");
+                                // Allocate before freeing: the errdefer on `final_text` would free
+                                // the old value again if this failed after the free.
+                                const replacement = try self.allocator.dupe(u8, "Cancelled by user.");
                                 self.allocator.free(final_text);
-                                final_text = try self.allocator.dupe(u8, "Cancelled by user.");
+                                final_text = replacement;
                             }
                             break;
                         }
@@ -6036,8 +6220,11 @@ pub const AgentRuntime = struct {
                         // answer, so the turn must not report success.
                         if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                         try self.appendHistoryTurn(.assistant, EMPTY_FINAL_MSG);
+                        // Allocate before freeing: the errdefer on `final_text` would free
+                        // the old value again if this failed after the free.
+                        const replacement = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
                         self.allocator.free(final_text);
-                        final_text = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
+                        final_text = replacement;
                         emitProgress(reporter, "preparing final response");
                         break;
                     }
@@ -6388,7 +6575,13 @@ pub const AgentRuntime = struct {
                         if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                             truncation_continuations += 1;
                             emitProgress(reporter, "response truncated, continuing");
-                            try self.appendRoundDirective("Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
+                            // Provenance: this nudge and the longer one below
+                            // had no port marker but may have followed Claude
+                            // Code's output-limit recovery message; both were
+                            // replaced on 2026-12-24 with original zcode text
+                            // written from a functional description; see
+                            // PROVENANCE.md.
+                            try self.appendRoundDirective("Your last reply stopped partway. Pick it up at the exact point where it ended, without starting over or setting the topic up again.");
                             continue;
                         }
                         // Question-stall recovery: model announced clarifying
@@ -6492,7 +6685,7 @@ pub const AgentRuntime = struct {
                         truncation_continuations += 1;
                         emitProgress(reporter, "response truncated, continuing");
                         try self.appendRoundDirective(
-                            "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart, do NOT apologize, do NOT re-introduce the topic. Resume on the next character that should follow your last output. If the cut-off was in the middle of work that requires tool_calls, emit the next tool_call now; if it was in the middle of an explanation, continue the sentence naturally.",
+                            "Your last reply stopped partway. Pick it up at the exact point where it ended: the first thing you write is whatever should have come next. No apology, no fresh start, no new introduction. If the cut came during work that needs tool_calls, send the next tool_call now. If it came mid-explanation, finish the sentence as if nothing happened.",
                         );
                         continue;
                     }
@@ -6724,7 +6917,10 @@ pub const AgentRuntime = struct {
                 const round_results = try round_alloc.alloc(?RoundResult, parsed.tool_calls.len);
                 @memset(round_results, null);
 
-                if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round) {
+                // Under `audit_fail_closed` every call takes the sequential
+                // path, where a call whose `tool_start` cannot be recorded is
+                // refused on its own; the batch has no per-call refusal.
+                if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round and !self.audit.fail_closed) {
                     const concurrent = @import("tools/concurrent_executor.zig");
                     var ro_calls = std.array_list.Managed(concurrent.ToolCall).init(self.allocator);
                     defer ro_calls.deinit();
@@ -6835,6 +7031,10 @@ pub const AgentRuntime = struct {
                             // schema of a tool this session does not have.
                             // Read-only on the workers; this frame owns it.
                             const batch_visibility = self.toolVisibility(read_only_tools);
+                            // Each call's `tool_start`, before any of them runs.
+                            for (approved.items, 0..) |c, i| {
+                                if (agent_tools.recordToolStart(self.audit, self.allocator, c.name, c.args, approved_risk.items[i], approved_state.items[i])) |refusal| self.allocator.free(refusal);
+                            }
                             var batch = try concurrent.executeParallel(
                                 self.allocator,
                                 approved.items,
@@ -7661,7 +7861,7 @@ pub const AgentRuntime = struct {
         }
 
         // Compute turn duration so we can emit a Claude-Code-style
-        // completion message ("Brewed for 12s") instead of a bland
+        // completion message ("Whittled for 12s") instead of a bland
         // "done". Uses the turn_start_ns sampled at function entry.
         const turn_elapsed_ns: i128 = clock.nowNanos() - turn_start_ns;
         const turn_elapsed_secs: u64 = blk: {
@@ -8188,7 +8388,7 @@ pub const AgentRuntime = struct {
     fn tryExecuteSkillRun(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
         const skills_mod = @import("core/skills.zig");
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, args, .{}) catch return null;
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, args, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         const action_v = parsed.value.object.get("action") orelse return null;
@@ -11407,6 +11607,9 @@ pub const AgentRuntime = struct {
     /// mid-session without restarting. Frees the previous slice and swaps in
     /// the freshly-loaded one; on load failure the list is reset to empty.
     pub fn reloadAdditionalDirectories(self: *AgentRuntime) void {
+        // Under a managed `sandbox` lock the list was built from the managed
+        // tier alone at startup and nothing below it may change that.
+        if (managed_lock.sandboxWideningRefused(managed_lock.Posture.fromConfig(self.cfg))) return;
         const empty: [][]u8 = &.{};
         const next = workspace_dirs_mod.load(self.allocator) catch empty;
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
@@ -13413,7 +13616,7 @@ pub const AgentRuntime = struct {
     /// hands the next case a clean slate. `deinit` does the same thing
     /// inline, because it must also free the list itself.
     fn joinBackgroundThreadsForTest(self: *AgentRuntime) void {
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         for (self.background_threads.items) |t| {
             t.handle.join();
@@ -13776,7 +13979,18 @@ pub const AgentRuntime = struct {
         // of the session, at the cost of wedging any long session for good.
         // Reaping covers it without that cost: the list length stays within
         // one of the number of agents actually running.
-        self.background_threads_lock.lock(core_rt.io) catch {};
+        // The answer is built BEFORE the thread starts: once it runs, the
+        // context owns every buffer the errdefers above cover, so an
+        // allocation failure after the spawn used to free them under the
+        // running agent (and remove its worktree).
+        const spawned_msg = try std.fmt.allocPrint(
+            self.allocator,
+            "Agent spawned in background.\nbackground_agent_id={s}\nUse `/tasks`, TaskGet, or TaskOutput to inspect it.",
+            .{task_id_for_return},
+        );
+        errdefer self.allocator.free(spawned_msg);
+
+        self.background_threads_lock.lockUncancelable(core_rt.io);
         defer self.background_threads_lock.unlock(core_rt.io);
         self.reapFinishedBackgroundThreadsLocked();
 
@@ -13798,11 +14012,7 @@ pub const AgentRuntime = struct {
             // moment that is known to be after that write.
         };
 
-        return std.fmt.allocPrint(
-            self.allocator,
-            "Agent spawned in background.\nbackground_agent_id={s}\nUse `/tasks`, TaskGet, or TaskOutput to inspect it.",
-            .{task_id_for_return},
-        );
+        return spawned_msg;
     }
 
     fn extractTaskField(text: []const u8, field: []const u8) ?[]const u8 {
@@ -13835,9 +14045,9 @@ pub const AgentRuntime = struct {
         defer allocator.free(path);
         const parent = std.fs.path.dirname(path) orelse return;
         @import("core/paths.zig").ensureDir(parent) catch return;
-        const file = std.Io.Dir.cwd().createFile(core_rt.io, path, .{ .truncate = false }) catch return;
+        // O_APPEND, not create-without-truncate (which writes from offset 0).
+        const file = std_io.openAppend(path, 0o600) catch return;
         defer file.close(core_rt.io);
-        // 0.16: no seek;
         const w = std_io.fileWriter(file);
         w.print("<task-notification>\n<result>{s}</result>\n</task-notification>\n", .{message}) catch {};
     }
@@ -13864,7 +14074,7 @@ pub const AgentRuntime = struct {
         // Accumulate the per-model breakdown under the same lock so /cost can
         // render "Usage by model:". Best-effort: an allocation failure here must
         // not derail the turn, so a failed dupe is silently dropped.
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         self.model_usage.addTokensWithCache(
             self.active_provider,
@@ -13885,7 +14095,7 @@ pub const AgentRuntime = struct {
     /// sent), and at the end of a turn (the response that produced the final
     /// text is the newest one). Zero when no response has come back at all.
     pub fn lastResponseUsage(self: *AgentRuntime) ResponseUsage {
-        self.token_status_lock.lock(core_rt.io) catch {};
+        self.token_status_lock.lockUncancelable(core_rt.io);
         defer self.token_status_lock.unlock(core_rt.io);
         if (self.token_status.responses == 0) return .{};
         return .{
@@ -16344,7 +16554,7 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, rt.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
         try testing.expectEqualStrings("rm1", p.value.object.get("response").?.object.get("request_id").?.string);
@@ -16360,7 +16570,7 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, rt.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
         try testing.expectEqual(permission_decision_mod.Mode.plan, rt.permission_mode_override.?);
@@ -16453,7 +16663,7 @@ test "bench-r7 restricted: set_permission_mode bypassPermissions is refused over
         defer decoded.deinit();
         const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
         defer alloc.free(resp);
-        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings(
             "error",
@@ -18434,7 +18644,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     };
     defer alloc.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolBatch", parsed.value.object.get("hook_event_name").?.string);
     const calls = parsed.value.object.get("tool_calls").?.array;
@@ -18524,7 +18734,7 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
         return error.SubagentStartHookDidNotRun;
     };
     defer alloc.free(start_bytes);
-    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    var start_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
     defer start_parsed.deinit();
     try testing.expectEqualStrings("prompt_parent-1", start_parsed.value.object.get("prompt_id").?.string);
     const agent_id = start_parsed.value.object.get("agent_id").?.string;
@@ -18536,7 +18746,7 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
         return error.SubagentStopHookDidNotRun;
     };
     defer alloc.free(stop_bytes);
-    var stop_parsed = try std.json.parseFromSlice(std.json.Value, alloc, stop_bytes, .{});
+    var stop_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, stop_bytes, .{});
     defer stop_parsed.deinit();
     try testing.expectEqualStrings("prompt_parent-1", stop_parsed.value.object.get("prompt_id").?.string);
     // Same sub-agent spawn -> same agent_id on both hooks.
@@ -18646,7 +18856,7 @@ test "bench-r4 subagent-scope: a project-scope SubagentStart hook still fires fo
         return error.SubagentStartHookDidNotRun;
     };
     defer alloc.free(start_bytes);
-    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    var start_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
     defer start_parsed.deinit();
     try testing.expectEqualStrings("SubagentStart", start_parsed.value.object.get("hook_event_name").?.string);
     // And the payload reports the conversation's cwd, matching the
@@ -18796,7 +19006,7 @@ test "an Elicitation hook answers a headless MCP elicitation and the server gets
     const reply = try fx.resolve("bench", elicitation_form_request);
     defer alloc.free(reply);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, reply, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
     try testing.expectEqualStrings("ANSWER-A", parsed.value.object.get("content").?.object.get("field").?.string);
@@ -18805,7 +19015,7 @@ test "an Elicitation hook answers a headless MCP elicitation and the server gets
     // target) and the request's own schema, not a raw params blob.
     const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(payload);
-    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var seen = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer seen.deinit();
     try testing.expectEqualStrings("Elicitation", seen.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
@@ -18984,14 +19194,14 @@ test "an ElicitationResult hook replaces the action and content of a resolved el
 
     const reply = try fx.resolve("bench", elicitation_form_request);
     defer alloc.free(reply);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, reply, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
     try testing.expectEqualStrings("REWRITTEN", parsed.value.object.get("content").?.object.get("field").?.string);
 
     const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(payload);
-    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var seen = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer seen.deinit();
     try testing.expectEqualStrings("ElicitationResult", seen.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
@@ -19060,7 +19270,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
         return error.ElicitationHookDidNotRun;
     };
     defer alloc.free(elicit_bytes);
-    var elicit_parsed = try std.json.parseFromSlice(std.json.Value, alloc, elicit_bytes, .{});
+    var elicit_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, elicit_bytes, .{});
     defer elicit_parsed.deinit();
     try testing.expectEqualStrings("Elicitation", elicit_parsed.value.object.get("hook_event_name").?.string);
     try testing.expect(std.mem.indexOf(u8, elicit_parsed.value.object.get("message").?.string, "need info") != null);
@@ -19073,7 +19283,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
         return error.ElicitationResultHookDidNotRun;
     };
     defer alloc.free(result_bytes);
-    var result_parsed = try std.json.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
+    var result_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
     defer result_parsed.deinit();
     try testing.expectEqualStrings("ElicitationResult", result_parsed.value.object.get("hook_event_name").?.string);
     // ElicitationResult's documented input is `action` (plus `mcp_server_name`
@@ -20355,4 +20565,62 @@ test "TodoWrite accepts the documented todos shape and the older items shape" {
     defer missing.deinit(alloc);
     try testing.expect(!missing.executed);
     try testing.expect(std.mem.indexOf(u8, missing.output, "'todos'") != null);
+}
+
+test "POLICY-01/02: a settings defaultMode cannot widen a managed approval lock, a tighter one applies" {
+    const strict: managed_lock.Posture = .{ .approval_mode = "strict", .managed = true };
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .acceptEdits, strict) == null);
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .bypassPermissions, strict) == null);
+    try testing.expect(resolveInitialPermissionModeLocked("strict", .default, strict) == null);
+    try testing.expectEqual(permission_decision_mod.Mode.plan, resolveInitialPermissionModeLocked("strict", .plan, strict).?);
+    // A tightening flag `config_parse.load` already applied.
+    try testing.expectEqual(permission_decision_mod.Mode.dontAsk, resolveInitialPermissionModeLocked("dontAsk", .acceptEdits, strict).?);
+    // Unmanaged: unchanged.
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, resolveInitialPermissionModeLocked("tiered-auto", .acceptEdits, .{}).?);
+}
+
+test "POLICY-02: set_permission_mode under a managed strict lock refuses wider modes and names the key" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_locked_keys, "approval_mode,sandbox");
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_approval_mode, "strict");
+    try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, "strict");
+    try h.cfg.setOwnedString(alloc, &h.cfg.managed_sandbox, "workspace-write");
+    managed_lock.install(managed_lock.Posture.fromConfig(&h.cfg));
+    defer managed_lock.resetForTest();
+
+    for ([_][]const u8{ "acceptEdits", "bypassPermissions", "tiered-auto" }) |mode| {
+        try testing.expectError(error.ApprovalModeLockedByManagedConfig, runtime.setApprovalMode(mode));
+        try testing.expect(runtime.permission_mode_override == null);
+    }
+    // A tightening applies; an equivalent mode returns to the locked one.
+    try runtime.setApprovalMode("plan");
+    try testing.expectEqual(permission_decision_mod.Mode.plan, runtime.permission_mode_override.?);
+    try runtime.setApprovalMode("default");
+    try testing.expect(runtime.permission_mode_override == null);
+    try testing.expectEqualStrings("strict", h.cfg.approval_mode);
+    // A hook's setMode reports the refusal as "not applied".
+    try testing.expect(!runtime.applySessionPermissionMode("acceptEdits"));
+
+    // The SDK control channel gets an error that names the managed key.
+    var decoded = try sdk_control.decodeRequest(
+        alloc,
+        "{\"type\":\"control_request\",\"request_id\":\"rl1\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"acceptEdits\"}}",
+    );
+    defer decoded.deinit();
+    const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+    defer alloc.free(resp);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"subtype\":\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "`approval_mode`") != null);
+
+    // A hook's addDirectories cannot widen a managed sandbox lock either.
+    try testing.expect(!try runtime.addSessionWorkingDirectory(root));
 }

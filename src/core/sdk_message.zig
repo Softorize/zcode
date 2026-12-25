@@ -125,7 +125,7 @@ pub const ParsedMessage = struct {
 /// it. Returns error.InvalidFrame for a non-object or a missing/unknown type.
 pub fn parse(allocator: std.mem.Allocator, frame: []const u8) !ParsedMessage {
     const trimmed = std.mem.trim(u8, frame, " \t\r\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{});
     errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidFrame;
 

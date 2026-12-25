@@ -83,7 +83,7 @@ narrows it to `default` for the same reason.
 | `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The default. |
 | `tiered-auto` | zcode's own wider mode: low/medium-risk calls run unasked; high-risk calls prompt. Opt in by name. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
-| `strict` | Never prompt. A call that would need approval is blocked. |
+| `strict` | Read-only calls run; anything else prompts, and is blocked where there is nobody to prompt. |
 | `acceptEdits` | Accept file edits without prompting. |
 | `plan` | Plan only; no mutating tool calls, and no allow rule lifts that — until you approve the plan, after which the session returns to the ordinary posture. |
 | `bypassPermissions` | Skip permission checks. |
@@ -98,7 +98,9 @@ but opt-in; `--approve-high` approves high-risk calls for the run; `--strict`
 makes a denied or blocked action a non-zero exit, which is what CI wants.
 
 For a fleet, set `approval_mode = "strict"` in the managed layer and
-managed-lock it; see [enterprise readiness](../enterprise/READINESS.md).
+managed-lock it; see [enterprise readiness](../enterprise/READINESS.md). Under
+the lock `-y`, `--approve-high`, wider modes and allow rules from anywhere but
+the managed settings file are refused.
 
 ### What subagents and background work run under
 
@@ -134,12 +136,27 @@ see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 | --- | --- | --- |
 | `read-only` | Paths outside the workspace are blocked; mutating tools (`Write`, `Edit`, `Move`, `Delete`, `GitCommit`, task/team tools, ...) and mutating shell commands are refused | direct network shell calls blocked |
 | `workspace-write` | Paths outside the workspace are blocked; writes inside it are allowed | direct network shell calls blocked |
-| `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, `mcp_invoke` and every `mcp::*` tool |
+| `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, every `mcp__<server>__<tool>` call and every built-in MCP tool (`mcp_invoke`, the resource, prompt, completion, subscription, logging and listing tools, `McpAuth`) |
 | `danger-full-access` | unrestricted | unrestricted |
 
+Workspace containment follows symlinks the way the kernel will, so a link
+inside the workspace that points inside it works and one that points out is
+blocked. `Write`, `Edit`, `MultiEdit` and `NotebookEdit` also hold the write
+itself to the workspace at the moment it happens: the target's directory is
+opened once and checked by handle, so a directory that a running command
+swaps for a symlink while the tool works cannot carry the write outside (the
+tool reports that the path changed and writes nothing).
+
+`no-network` governs what the model can do, not zcode's own connections: the
+model API, and the remote MCP servers you configured, which zcode still
+contacts at startup to list their tools. To limit those hosts as well, set
+`egress_allowlist`, or start with `--strict-mcp-config` and no servers.
+
 An unknown profile name is refused outright (`unknown sandbox profile`), not
-treated as permissive. `-y` / `--yolo` bypasses the sandbox entirely, which is
-equivalent to `danger-full-access`.
+treated as permissive. `-y` / `--yolo` skips approval and the file tools'
+workspace containment, but not the OS sandbox around Bash or the Bash
+working-directory check. Under a managed `approval_mode` or `sandbox` lock it is
+refused at startup.
 
 `sandbox = "none"` is also accepted by config validation, but it is not one of
 the four profiles the authorizer implements, so it lands in that
@@ -504,7 +521,9 @@ zcode loads configuration and code from. A command that could edit one of them
 could grant itself permissions, or add a hook or MCP server zcode then runs
 *outside* the sandbox. This is a different list from the permission layer's
 protected paths (`core/path_safety.zig`), which decide what zcode
-auto-approves *before* a tool runs; this one applies to a command that is
+auto-approves *before* a tool runs (matched the way a case-insensitive macOS
+volume compares names, so `.GIT`, or `.zſhrc` with a long s, asks as `.git`
+and `.zshrc` do); this one applies to a command that is
 already running, and has no prompt behind it. Four groups:
 
 - **the working directory and every directory above it** — the `.claude`
@@ -514,8 +533,11 @@ already running, and has no prompt behind it. Four groups:
   `.mcp.json`, and zcode's own workspace config home `.zcode`;
 - **the working directory only** — the shell startup family (`.bashrc`,
   `.bash_profile`, `.bash_login`, `.zshrc`, `.zshenv`, `.zprofile`, `.profile`
-  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks` and `config`
-  inside `.git`;
+  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks`, `config` and
+  `commondir` inside `.git` (git takes its config from whatever directory a
+  `commondir` file names, in any repository). In a linked worktree, where
+  `.git` is a file naming the git directory, that file and the `commondir`
+  in the directory it names;
 - **the files that would turn the working directory into a bare repository** —
   `HEAD`, `objects` and `refs` at the top level, plus a top-level `config` or
   `hooks` when a `HEAD` sits beside them. A top-level `config` that is a plain
@@ -524,8 +546,24 @@ already running, and has no prompt behind it. Four groups:
 - **the config homes** — zcode's own (`~/.zcode` or `$XDG_CONFIG_HOME/zcode`),
   `~/.claude`, `~/.claude.json`, and `$CLAUDE_CONFIG_DIR` when it is set.
 
-Two properties make the list worth having:
+Three properties make the list worth having:
 
+- **The directories that hold it cannot be swapped out.** A deny by path is
+  beaten by renaming the directory above it away and back with new contents
+  (`mv .git _g`, edit `_g/config`, `mv _g .git`), so the sandbox also refuses
+  to create or replace `.git` and `.claude` themselves at each writable root
+  (`.claude` at every directory above it too) by any means -- `mkdir`, a
+  rename, a symlink or a hard link -- and to rename or remove `.git`, the git
+  directory a linked worktree names, a `.claude` that holds one of the
+  protected members, and the writable roots and every directory above them.
+  What is inside `.git` and `.claude` stays writable: `git commit`,
+  `checkout -b`, `stash` (with `-u` too), `gc` and `worktree add` work as
+  before, and a `.claude` holding only working files may still be removed.
+  The one cost is on a root where `.git` or `.claude` does not exist (or no
+  longer does): a sandboxed command cannot create it (`git init` at a root
+  already failed, since `.git/hooks` is protected), so
+  `git worktree add .claude/worktrees/<name>` needs an existing `.claude`;
+  zcode's own `EnterWorktree` creates it outside the sandbox.
 - **An `allowWrite` entry does not stand it down.** The denies are emitted
   after the whole `sandbox.filesystem` policy on both backends, so position
   rather than breadth decides — a protected path is usually *narrower* than the
@@ -543,7 +581,9 @@ mechanism rather than being chosen: Seatbelt denies by path pattern, so a
 protected path that does not exist yet cannot be created either, while bwrap
 expresses a write deny as `--ro-bind-try`, which is a silent no-op for a path
 that is not there. On Linux and WSL2 a sandboxed command can therefore still
-create a protected file that was absent.
+create a protected file that was absent, and the same holds for a `.git` or
+`.claude` that was absent. An existing one is held there by binding it onto
+itself, which makes it a mount point that `rename(2)` and `rmdir(2)` refuse.
 
 ### Repository settings under an admin-required sandbox
 
@@ -678,12 +718,55 @@ Beyond rules, modes and profiles, every tool call also passes:
 - the **destructive-shell guard**, which pattern-blocks `rm -rf /`, fork bombs,
   `mkfs` and pipe-to-shell installers before a child spawns;
 - the **SSRF guard**, which refuses RFC1918, link-local, loopback (where not
-  allowed) and cloud metadata endpoints;
+  allowed) and cloud metadata endpoints. An IP address is recognised in every
+  spelling curl connects to -- decimal, octal, hex and short IPv4 forms, an
+  IPv6 literal with a zone id, and the IPv6 forms that carry an IPv4 address
+  (NAT64, IPv4-compatible, 6to4) -- and the metadata services' names
+  (`metadata.google.internal`, `instance-data`, ...) are refused by name. For
+  a URL the model chose (`WebFetch`, `HttpRequest`) the host name is also
+  resolved, every address it resolves to must pass, and curl is pinned to
+  exactly those addresses (`--resolve`), so a second lookup cannot answer
+  differently. Behind `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` the proxy
+  resolves the name and zcode never sees the address: only the literal and
+  metadata-name checks apply there, and destination policy is the proxy's
+  job;
 - the **egress chokepoint**, which combines scheme checks, the SSRF guard, the
   managed `egress_allowlist` / `egress_denylist`, and the
-  `egress_allow_private_network_plaintext` opt-in;
-- **resource caps** (`setrlimit`) on memory, CPU seconds, file descriptors and
-  child process count.
+  `egress_allow_private_network_plaintext` opt-in. List entries match host
+  names case-insensitively with a trailing dot ignored, and an IP-address
+  entry matches every spelling of that address. The lists also decide the
+  `git fetch` of `origin` that `--worktree` makes, and the `/doctor` probe;
+- **redirects**: curl follows none. zcode checks every hop with the same
+  chokepoint, at most five hops, https only for a hop to another origin, and
+  never carries credentials, custom headers, the client certificate or a
+  request body to a different origin. Provider, hook, control-plane, JWKS,
+  telemetry and MCP requests follow a redirect only within the same origin and
+  fail with `RedirectRefused` otherwise; `WebFetch` follows one that stays on
+  the same site (a `www.` added or removed) and reports any other as
+  `REDIRECT DETECTED` without contacting the new host; `HttpRequest` reports a
+  redirect to another origin instead of following it; the updater, marketplace
+  and session import follow cross-origin https hops, each one re-checked;
+- **response size**: `WebFetch` and `HttpRequest` return at most 1 MiB whatever
+  `max_bytes` asks for, and refuse a declared body over 16 MiB;
+- **resource limits**: core dumps are off for zcode and everything it starts,
+  and a foreground command is bounded by its wall-clock timeout, after which
+  its whole process group is killed (a background command runs until it ends
+  or `TaskStop` stops it). Caps on CPU seconds, memory, process count
+  and open files are **off by default** and switched on per key in
+  `config.toml` (each lockable by managed config):
+
+  | Key | Limit, per process | Why it is not on by default |
+  |---|---|---|
+  | `tool_limit_cpu_seconds` | `RLIMIT_CPU` | CPU time is cumulative, so a Gradle or Bazel daemon started from a Bash call and kept all day reaches any cap a runaway loop would |
+  | `tool_limit_memory_mb` | `RLIMIT_DATA`, in MiB | Linux only. `RLIMIT_AS` would break Go, the JVM and Node, which reserve far more address space than they use, so this counts memory actually made writable. **macOS refuses both**, so on a Mac a configured memory cap stops every command with a message naming the key: set it only on Linux machines |
+  | `tool_limit_processes` | `RLIMIT_NPROC` | it counts every process the user owns, not the command's own tree, so a busy desktop fails a parallel build at any value a fork bomb would notice |
+  | `tool_limit_open_files` | `RLIMIT_NOFILE` | a low value breaks file watchers and package managers |
+
+  They apply to every `Bash` command (foreground and `run_in_background`),
+  `Monitor`, `TaskCreate` and `TaskRun`, inside the OS sandbox when it is on,
+  hard and soft limit together so the command cannot raise them back. A
+  configured cap the system cannot apply stops the command before it runs. A
+  repository's own config cannot set these keys while it is untrusted.
 
 `docs/security/SANDBOXING.md` documents these layers and the known gaps
 (no seccomp-bpf or Landlock filtering on Linux yet).
@@ -764,6 +847,12 @@ zcode trust hooks | hook-allow <path> | hook-revoke <path>
 zcode trust marketplace | marketplace-allow <prefix> | marketplace-block <prefix>
 ```
 
+A trust entry covers the root `zcode trust allow` resolves (the repository's
+top level, or the directory itself outside a repository) and every directory
+under it. A repository cloned into a subfolder of a trusted directory is
+therefore trusted too, so trust individual repositories, not a parent such as
+`~/src`.
+
 ### What a headless run trusts
 
 Two kinds of repository-supplied content are treated as approved in a
@@ -771,19 +860,24 @@ Two kinds of repository-supplied content are treated as approved in a
 the project's `.claude/settings.json`, and MCP servers declared in its
 `.mcp.json`. This matches the documented reference behaviour and is what makes
 a project hook or a project MCP server work in CI without a prompt that nobody
-could answer. An interactive session still needs `zcode trust allow`.
+could answer. An interactive session still needs `zcode trust allow`. On a
+managed machine (a managed config or an administrator-owned
+`managed-settings.json`) the default is `store` instead; pin it with
+`workspace_trust` in `managed.toml` or `workspaceTrust` in managed settings.
 
 Everything else stays on the trust store in every kind of run: the project's
-`permissions.allow` rules and `additionalDirectories`, frontmatter hooks in a
+`permissions.allow` rules, `permissions.defaultMode`, `additionalDirectories` and
+the granting `sandbox.*` keys, frontmatter hooks in a
 project subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
-`headersHelper` on a `.mcp.json` server.
+`headersHelper` on a `.mcp.json` server. `ZCODE_WORKSPACE_TRUST=always` grants
+those too; `never` and `--restricted` withdraw a store entry.
 
 Five ways to switch the headless grant off, from blunt to surgical:
 
 | Switch | Effect |
 | --- | --- |
 | `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
-| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
+| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings, or `workspace_trust` in `managed.toml` | Same, as policy; when both managed files pin it, the stricter holds. A managed value cannot be lifted by the env var |
 | `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json`. With no skills discovered the model gets no skills listing and no `Skill` tool either |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
 | `--restricted` | The full lockdown — see below |
@@ -834,7 +928,7 @@ cannot switch it off.
 | **Settings files** | No user, project or local `settings.json`. Managed/policy settings and the `--settings` a launcher passes are the only settings sources, so their `permissions`, `env`, `hooks` and helper keys all still apply. |
 | **Hooks** | Nothing from a scope that is not loaded — which is every scope except policy and `--settings`. The legacy `.zcode/hooks/*.sh` files are not discovered either, user or workspace. |
 | **MCP servers** | No project `.mcp.json`, no user/workspace scoped registry (neither `{zcode_home}/mcp/servers.json`, the file `zcode mcp add` writes, nor `~/.claude.json`), no plugin-contributed server. `--mcp-config` still connects, and the enterprise managed MCP file and its `allowedMcpServers` / `deniedMcpServers` policy still apply to what does — a restricted session is narrowed, not ungoverned. A server name that is not in the narrowed set is refused at connect time, never looked up in the registry instead. |
-| **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` / `--plugin-url` still load. |
+| **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` still loads. |
 | **Commands, subagents, skills** | No disk scan: not `.claude/commands`, not `.claude/agents`, not `.claude/skills`, nor their `~/.claude` and `~/.zcode` counterparts. The built-in agents and bundled skills (compiled into the binary) and `--agents` still load. |
 | **Repo-supplied zcode config** | `<cwd>/.zcode/config.toml` and `.zcode/settings.local.toml` merge with **restricted authority** even in a directory the trust store approves: project preferences apply, the privileged half (`provider_base_url`, credentials, `[env]`, policy and permission keys) is dropped with a warning. |
 | **`bypassPermissions`** | Refused, never downgraded. |
@@ -871,7 +965,7 @@ unusable rather than safe:
 - managed/policy settings, including policy-configured hooks and the
   enterprise MCP allow/deny policy — the lockdown removes the repository's
   tooling, it does not remove the administrator's say over the rest;
-- `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`/`--plugin-url`;
+- `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`;
 - `~/.zcode/config.toml`, which is how the machine is pointed at a provider
   and a credential;
 - `--tools <name>`, the documented escape hatch: naming a removed tool there

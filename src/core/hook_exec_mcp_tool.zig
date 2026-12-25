@@ -113,7 +113,7 @@ pub fn buildFields(
         // `${tool_input}` is the whole input as the hook's JSON input spells
         // it, not zcode's internal blob -- paths resolve against the former.
         try fields.append(allocator, .{ .path = "tool_input", .value = json });
-        if (std.json.parseFromSlice(std.json.Value, allocator, json, .{})) |parsed| {
+        if (@import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json, .{})) |parsed| {
             var p = parsed;
             defer p.deinit();
             if (p.value == .object) {
@@ -400,7 +400,7 @@ test "buildFields resolves dotted paths from zcode's flattened tool-arg blob" {
     try testing.expectEqualStrings("/w/note.txt", lookup(table.fields, "tool_input.file_path").?);
     try testing.expectEqualStrings("ok", lookup(table.fields, "tool_input.content").?);
     // `${tool_input}` is the input as the hook's JSON input spells it.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, lookup(table.fields, "tool_input").?, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, lookup(table.fields, "tool_input").?, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/w/note.txt", parsed.value.object.get("file_path").?.string);
 }
@@ -437,7 +437,7 @@ test "buildFields + interpolate render the documented input template" {
     try testing.expectEqualStrings("{\"path\":\"/w/mcp-hook.txt\",\"note\":\"/w/note.txt\"}", out);
 
     // The result must still be parseable JSON.
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/w/note.txt", parsed.value.object.get("note").?.string);
 }
@@ -452,7 +452,7 @@ test "interpolate escapes a substitution landing inside a JSON string literal" {
     // parses -- a raw paste would have ended the string early.
     const inside = try interpolate(testing.allocator, "{\"note\":\"${tool_input.file_path}\"}", &fields);
     defer testing.allocator.free(inside);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, inside, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, inside, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/w/a\"b\\c\nd.txt", parsed.value.object.get("note").?.string);
 

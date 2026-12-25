@@ -4,6 +4,12 @@ const std_io = @import("../core/std_io.zig");
 const security = @import("../core/security.zig");
 const git_url = @import("../core/git_url.zig");
 
+/// Every git these tools run on the worktree runs outside the shell sandbox,
+/// and `diff`, `add` and `commit` refresh the index -- in each submodule too,
+/// a planted one included -- through `core.fsmonitor`, which names a program.
+/// Turned off per call; git hands the override to the submodule's git as well.
+const no_fsmonitor = "core.fsmonitor=false";
+
 pub fn diff(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -14,7 +20,7 @@ pub fn diff(
 ) ![]u8 {
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer argv.deinit();
-    try argv.appendSlice(&.{ "git", "-C", cwd, "diff" });
+    try argv.appendSlice(&.{ "git", "-C", cwd, "-c", no_fsmonitor, "diff" });
     try argv.appendSlice(&.{ "--no-color", "--no-ext-diff", "--patch", "--minimal" });
     if (staged) try argv.append("--staged");
 
@@ -44,7 +50,7 @@ pub fn commit(allocator: std.mem.Allocator, cwd: []const u8, message: []const u8
     const w = out.writer();
 
     if (add_all) {
-        const add_argv = [_][]const u8{ "git", "-C", cwd, "add", "-A" };
+        const add_argv = [_][]const u8{ "git", "-C", cwd, "-c", no_fsmonitor, "add", "-A" };
         const add_out = try runCommand(allocator, &add_argv, 256 * 1024, "git add failed");
         defer allocator.free(add_out);
         if (add_out.len > 0) {
@@ -61,7 +67,7 @@ pub fn commit(allocator: std.mem.Allocator, cwd: []const u8, message: []const u8
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer argv.deinit();
-    try argv.appendSlice(&.{ "git", "-C", cwd, "commit", "-m", message });
+    try argv.appendSlice(&.{ "git", "-C", cwd, "-c", no_fsmonitor, "commit", "-m", message });
     if (allow_empty) try argv.append("--allow-empty");
     const commit_out = try runCommand(allocator, argv.items, 512 * 1024, "git commit failed");
     defer allocator.free(commit_out);
@@ -106,6 +112,13 @@ pub fn openPr(
         );
     }
 
+    if (@import("../core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(
+            allocator,
+            "gh was not run: {s} is refused by the managed egress lists. open this URL manually:\n{s}",
+            .{ host, compare_url },
+        );
+    }
     if (!hasGhCli(allocator)) {
         return std.fmt.allocPrint(
             allocator,

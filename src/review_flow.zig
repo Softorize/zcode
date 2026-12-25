@@ -47,13 +47,16 @@ pub fn buildPrompt(allocator: std.mem.Allocator, subject: ?[]const u8) ![]u8 {
     return error.InvalidReviewTarget;
 }
 
-/// Build the prompt formerly used by /security-review. Mirrors Claude Code's
-/// security-review command: drops the model into a senior security
-/// engineer role and asks it to look at the current branch's changes
-/// against origin/HEAD for HIGH-CONFIDENCE vulnerabilities. The
-/// reference builds this as a Markdown template with shell
-/// substitution (`!git diff`); zcode inlines the git commands so the
+/// Build the prompt formerly used by /security-review: a focused review of
+/// the current branch's changes against origin/HEAD for HIGH-CONFIDENCE
+/// vulnerabilities. The reference builds its version as a Markdown template
+/// with shell substitution (`!git diff`); zcode lists the git commands so the
 /// agent loop runs them as tool calls with its own sandbox policy.
+///
+/// Provenance: the text originally mirrored Claude Code's security-review
+/// command prompt (senior-security-engineer framing, objective, rules,
+/// categories, output format). Replaced on 2026-12-24 with original zcode text
+/// written from a functional description of the prompt; see PROVENANCE.md.
 ///
 /// bundled-skills-04: superseded as the live /security-review path -- that
 /// command now routes through the "security-review" bundled skill
@@ -63,30 +66,30 @@ pub fn buildPrompt(allocator: std.mem.Allocator, subject: ?[]const u8) ![]u8 {
 /// only by its own test below) as a smaller alternative for a caller that
 /// wants the simpler prompt without the Skill system.
 pub fn buildSecurityReviewPrompt(allocator: std.mem.Allocator) ![]u8 {
-    return allocator.dupe(u8, "You are a senior security engineer conducting a focused security review of the changes on this branch.\n\n" ++
-        "First, gather the git context yourself using read-only tools:\n" ++
-        "  - `git status` for current working tree state\n" ++
-        "  - `git diff --name-only origin/HEAD...` for the files touched on this branch\n" ++
+    return allocator.dupe(u8, "Review the changes on this branch for security problems, and only for security problems.\n\n" ++
+        "Start by collecting the git context with read-only commands:\n" ++
+        "  - `git status` for the state of the working tree\n" ++
+        "  - `git diff --name-only origin/HEAD...` for the files this branch touches\n" ++
         "  - `git log --no-decorate origin/HEAD...` for the commits on this branch\n" ++
-        "  - `git diff origin/HEAD...` for the full diff of this branch vs. origin/HEAD\n\n" ++
-        "OBJECTIVE: Perform a security-focused code review to identify HIGH-CONFIDENCE security vulnerabilities with real exploitation potential. This is NOT a general code review -- focus ONLY on security implications newly added by this PR. Do not comment on existing security concerns.\n\n" ++
-        "CRITICAL INSTRUCTIONS:\n" ++
-        "1. MINIMIZE FALSE POSITIVES: only flag issues where you are >80% confident of actual exploitability.\n" ++
-        "2. AVOID NOISE: skip theoretical issues, style concerns, low-impact findings.\n" ++
-        "3. FOCUS ON IMPACT: prioritize vulnerabilities that could lead to unauthorized access, data breaches, or system compromise.\n" ++
-        "4. EXCLUSIONS: do NOT report the following -- denial of service / resource exhaustion; secrets stored on disk; rate limiting.\n\n" ++
-        "SECURITY CATEGORIES:\n" ++
-        "  Input validation: SQL/NoSQL/command/XXE/template/path-traversal injection.\n" ++
-        "  Auth & authz: authentication bypass, privilege escalation, session flaws, JWT, authz bypass.\n" ++
-        "  Crypto & secrets: hardcoded keys, weak crypto, improper key storage, bad randomness, cert bypass.\n" ++
-        "  Injection & code exec: deserialization RCE, pickle/YAML, eval, XSS (reflected/stored/DOM).\n" ++
-        "  Data exposure: sensitive data logging, PII handling, API data leakage, debug info exposure.\n\n" ++
-        "OUTPUT FORMAT: Findings first, ordered by severity (critical > high > medium > low). For each finding, include:\n" ++
-        "  - file:line reference from the diff\n" ++
-        "  - one-sentence description of the vulnerability\n" ++
-        "  - one-sentence exploitation scenario\n" ++
-        "  - one-sentence recommended fix\n\n" ++
-        "If there are no findings, say so explicitly and mention any categories you could not fully verify (e.g. `could not verify X because the diff does not touch it`).\n");
+        "  - `git diff origin/HEAD...` for the full diff against origin/HEAD\n\n" ++
+        "SCOPE: report HIGH-CONFIDENCE vulnerabilities that someone could really exploit and that this branch introduces. Problems that were already there before the branch are out of scope, and so is general code quality.\n\n" ++
+        "RULES:\n" ++
+        "1. Report a finding only when you are more than 80% sure it can be exploited.\n" ++
+        "2. Drop theoretical issues, style points and anything with little impact.\n" ++
+        "3. Put first what could give an attacker access they should not have, expose data, or take over the system.\n" ++
+        "4. EXCLUSIONS: never report denial of service or resource exhaustion, secrets stored on disk, or missing rate limiting.\n\n" ++
+        "WHAT TO LOOK FOR:\n" ++
+        "  Injection through input: SQL/NoSQL/command, XXE, template and path-traversal injection.\n" ++
+        "  Authentication and authorization: bypasses, privilege escalation, session handling, JWT mistakes.\n" ++
+        "  Cryptography and secrets: hardcoded keys, weak algorithms, poor key storage, weak randomness, skipped certificate checks.\n" ++
+        "  Code execution: unsafe deserialization (pickle, YAML), eval, and reflected, stored or DOM XSS.\n" ++
+        "  Data exposure: sensitive values in logs, careless PII handling, APIs that leak data, debug output left on.\n\n" ++
+        "REPORT: findings first, most severe first (critical, then high, medium, low). For each one give:\n" ++
+        "  - the file:line in the diff\n" ++
+        "  - the vulnerability, in one sentence\n" ++
+        "  - how it could be exploited, in one sentence\n" ++
+        "  - the fix, in one sentence\n\n" ++
+        "With no findings, say so plainly and name any category you could not check fully (for example `could not verify X because the diff does not touch it`).\n");
 }
 
 const eqlIgnoreCase = @import("core/parse_helpers.zig").eqlIgnoreCase;
@@ -112,9 +115,11 @@ test "buildPrompt supports commit and branch targets" {
 test "buildSecurityReviewPrompt covers git context and categories" {
     const prompt = try buildSecurityReviewPrompt(testing.allocator);
     defer testing.allocator.free(prompt);
-    try testing.expect(std.mem.indexOf(u8, prompt, "senior security engineer") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "only for security problems") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "git diff origin/HEAD") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "HIGH-CONFIDENCE") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "more than 80% sure") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "SQL/NoSQL/command") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "EXCLUSIONS") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "file:line") != null);
 }

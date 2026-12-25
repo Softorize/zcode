@@ -6,7 +6,7 @@
   "notes": "'If Claude's attempted use of a tool is invalid (for example, missing required parameters) ... you can also continue the conversation with a tool_result that indicates the error.' The scripted Bash call has no `command` field at all, so the call cannot be run; the CLI must answer that tool_use id with is_error true rather than inventing a command or dropping the block.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(echo:*)"

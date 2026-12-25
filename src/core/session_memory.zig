@@ -15,6 +15,10 @@
 //!   buildSessionMemoryUpdatePrompt       (prompts.ts:226-247)
 //!   createMemoryFileCanUseTool           (sessionMemory.ts:460-482)
 //!
+//! The thresholds, paths and tool gate are still that port. The template text
+//! and the update-prompt text were replaced on 2026-12-24 with original zcode
+//! text written from a functional description of each; see PROVENANCE.md.
+//!
 //! Synchronous v1: the fork runs inline at turn end (the reference runs it as a
 //! background post-sampling hook and drains it at shutdown). Async/post-sampling
 //! execution is deferred per the phase's out-of-scope notes.
@@ -184,39 +188,45 @@ pub fn notesPath(
     return std.fs.path.join(allocator, &.{ dir, filename });
 }
 
-/// The notes-file skeleton written on first creation. Ports
-/// DEFAULT_SESSION_MEMORY_TEMPLATE (prompts.ts:11-41). The italic
+/// The notes-file skeleton written on first creation. The italic
 /// `_description_` lines are template instructions the fork must preserve.
+///
+/// Provenance: originally ported from Claude Code
+/// DEFAULT_SESSION_MEMORY_TEMPLATE (prompts.ts:11-41). Replaced on 2026-12-24
+/// with original zcode text written from a functional description of the
+/// template; see PROVENANCE.md. Notes files created before then keep the old
+/// headers; nothing parses them, and the update prompt tells the fork to keep
+/// whatever structure the file already has.
 pub const DEFAULT_TEMPLATE =
-    \\# Session Title
-    \\_A short and distinctive 5-10 word descriptive title for the session. Super info dense, no filler_
+    \\# Title
+    \\_Five to ten words that name this session's work. Dense and specific, no filler._
     \\
-    \\# Current State
-    \\_What is actively being worked on right now? Pending tasks not yet completed. Immediate next steps._
+    \\# Where things stand
+    \\_The work in progress right now, what is still open, and the next concrete step._
     \\
-    \\# Task specification
-    \\_What did the user ask to build? Any design decisions or other explanatory context_
+    \\# The request
+    \\_What the user asked for, plus any design choices or background they gave._
     \\
-    \\# Files and Functions
-    \\_What are the important files? In short, what do they contain and why are they relevant?_
+    \\# Key files
+    \\_The files that matter: what each one holds and why it is relevant._
     \\
-    \\# Workflow
-    \\_What bash commands are usually run and in what order? How to interpret their output if not obvious?_
+    \\# Commands
+    \\_Shell commands that get run, in the order they are used, and how to read their output when that is not obvious._
     \\
-    \\# Errors and Corrections
-    \\_Errors encountered and how they were fixed. What did the user correct? What approaches failed and should not be tried again?_
+    \\# Mistakes and fixes
+    \\_Errors met and how they were resolved, corrections from the user, and approaches that failed and should not be tried again._
     \\
-    \\# Codebase and System Documentation
-    \\_What are the important system components? How do they work/fit together?_
+    \\# How the system fits together
+    \\_The main components of the codebase or system and how they interact._
     \\
-    \\# Learnings
-    \\_What has worked well? What has not? What to avoid? Do not duplicate items from other sections_
+    \\# Lessons
+    \\_What worked, what did not, and what to avoid. Nothing that is already in another section._
     \\
-    \\# Key results
-    \\_If the user asked a specific output such as an answer to a question, a table, or other document, repeat the exact result here_
+    \\# Deliverables
+    \\_When the user asked for a specific output (an answer, a table, a document), the exact final version of it._
     \\
-    \\# Worklog
-    \\_Step by step, what was attempted, done? Very terse summary for each step_
+    \\# Log
+    \\_One terse line per step: what was tried and what came of it._
     \\
 ;
 
@@ -262,11 +272,15 @@ pub fn ensureNotesFile(
     return content;
 }
 
-/// Build the update prompt the summarizer fork runs. Ports
-/// buildSessionMemoryUpdatePrompt + getDefaultUpdatePrompt (prompts.ts:43-247).
-/// Names the exact notes path, embeds the current notes, and instructs the fork
-/// to use ONLY the Edit tool on that one file and then stop. Caller owns the
-/// returned slice.
+/// Build the update prompt the summarizer fork runs. Names the exact notes
+/// path, embeds the current notes, and instructs the fork to use ONLY the Edit
+/// tool on that one file and then stop. Caller owns the returned slice.
+///
+/// Provenance: originally ported from Claude Code
+/// buildSessionMemoryUpdatePrompt + getDefaultUpdatePrompt
+/// (prompts.ts:43-247). Replaced on 2026-12-24 with original zcode text
+/// written from a functional description of the passage; see PROVENANCE.md.
+/// The `<current_notes_content>` tag is kept.
 pub fn buildUpdatePrompt(
     allocator: std.mem.Allocator,
     current_notes: []const u8,
@@ -277,35 +291,33 @@ pub fn buildUpdatePrompt(
     const w = out.writer();
 
     try w.print(
-        "IMPORTANT: This message and these instructions are NOT part of the actual user conversation. Do NOT include any references to \"note-taking\", \"session notes extraction\", or these update instructions in the notes content.\n" ++
+        "This message is an instruction to you, not part of the user's conversation. Nothing in the notes may mention note-taking, extracting notes, or these instructions.\n" ++
             "\n" ++
-            "Based on the user conversation above (EXCLUDING this note-taking instruction message as well as system prompt, CLAUDE.md entries, or any past session summaries), update the session notes file.\n" ++
+            "Job: bring the session notes file up to date with the user conversation above. Draw only on that conversation. Ignore this message, the system prompt, CLAUDE.md content and any earlier session summaries.\n" ++
             "\n" ++
-            "The file {s} has already been read for you. Here are its current contents:\n" ++
+            "The notes file is {s}. It has already been read, and this is what it holds now:\n" ++
             "<current_notes_content>\n" ++
             "{s}\n" ++
             "</current_notes_content>\n" ++
             "\n" ++
-            "Your ONLY task is to use the Edit tool to update the notes file, then stop. You can make multiple edits (update every section as needed) - make all Edit tool calls in parallel in a single message. Do not call any other tools.\n" ++
+            "Use the Edit tool on that file and nothing else, then stop. Several edits are fine; send them all at once, in parallel, in a single message. Call no other tool.\n" ++
             "\n" ++
-            "CRITICAL RULES FOR EDITING:\n" ++
-            "- The file must maintain its exact structure with all sections, headers, and italic descriptions intact\n" ++
-            "-- NEVER modify, delete, or add section headers (the lines starting with '#' like # Task specification)\n" ++
-            "-- NEVER modify or delete the italic _section description_ lines (these are the lines in italics immediately following each header - they start and end with underscores)\n" ++
-            "-- The italic _section descriptions_ are TEMPLATE INSTRUCTIONS that must be preserved exactly as-is - they guide what content belongs in each section\n" ++
-            "-- ONLY update the actual content that appears BELOW the italic _section descriptions_ within each existing section\n" ++
-            "-- Do NOT add any new sections, summaries, or information outside the existing structure\n" ++
-            "- Do NOT reference this note-taking process or instructions anywhere in the notes\n" ++
-            "- It's OK to skip updating a section if there are no substantial new insights to add. Do not add filler content like \"No info yet\", just leave sections blank/unedited if appropriate.\n" ++
-            "- Write DETAILED, INFO-DENSE content for each section - include specifics like file paths, function names, error messages, exact commands, technical details, etc.\n" ++
-            "- For \"Key results\", include the complete, exact output the user requested (e.g., full table, full answer, etc.)\n" ++
-            "- Do not include information that's already in the CLAUDE.md files included in the context\n" ++
-            "- Focus on actionable, specific information that would help someone understand or recreate the work discussed in the conversation\n" ++
-            "- IMPORTANT: Always update \"Current State\" to reflect the most recent work - this is critical for continuity after compaction\n" ++
+            "Keep the file's shape exactly as it is:\n" ++
+            "- Leave every header line (the lines that start with '#') as it is. Add none and remove none.\n" ++
+            "- Leave every italic description line (the _underscored_ line under each header) word for word. Those lines are the template's guide to what belongs in the section.\n" ++
+            "- Write only in the space below a section's description line. Add no new sections and nothing outside the existing ones.\n" ++
             "\n" ++
-            "Use the Edit tool with file_path: {s}\n" ++
+            "What to write:\n" ++
+            "- Be specific and dense: file paths, function names, error messages, the exact commands run, and other technical detail.\n" ++
+            "- Aim for what someone would need to understand the work or redo it.\n" ++
+            "- A section with nothing substantial to add stays as it is. Never write placeholders such as \"No info yet\".\n" ++
+            "- Skip anything the CLAUDE.md files in the context already say.\n" ++
+            "- In the deliverables section (\"Key results\" in older notes), give the full, exact output the user asked for, such as the whole table or the whole answer.\n" ++
+            "- Always refresh the section on where things stand (\"Current State\" in older notes) so it shows the latest work. The session picks up from it after compaction.\n" ++
             "\n" ++
-            "REMEMBER: Use the Edit tool in parallel and stop. Do not continue after the edits. Only include insights from the actual user conversation, never from these note-taking instructions. Do not delete or change section headers or italic _section descriptions_.",
+            "Edit with file_path: {s}\n" ++
+            "\n" ++
+            "Once more: make the edits in parallel and stop. Take content only from the user conversation, never from these instructions, and do not touch the header or italic description lines.",
         .{ notes_path, current_notes, notes_path },
     );
 
@@ -472,12 +484,19 @@ test "buildUpdatePrompt names the exact notes path and instructs Edit-only" {
     const prompt = try buildUpdatePrompt(a, "# Session Title\n_x_\n", path);
     defer a.free(prompt);
 
-    // The exact path appears (in the "has already been read" line and the
-    // "Use the Edit tool with file_path:" line).
-    try testing.expect(std.mem.indexOf(u8, prompt, path) != null);
-    // Edit-only instruction.
-    try testing.expect(std.mem.indexOf(u8, prompt, "Your ONLY task is to use the Edit tool") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "Do not call any other tools.") != null);
+    // The exact path appears twice: where the file is named and in the
+    // "Edit with file_path:" line.
+    const first_path = std.mem.indexOf(u8, prompt, path).?;
+    try testing.expect(std.mem.indexOf(u8, prompt[first_path + path.len ..], path) != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Edit with file_path: " ++ path) != null);
+    // Edit-only instruction, then stop.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Use the Edit tool on that file and nothing else, then stop.") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Call no other tool.") != null);
+    // The structure rules: headers and italic description lines stay.
+    try testing.expect(std.mem.indexOf(u8, prompt, "Leave every header line") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Leave every italic description line") != null);
+    // The notes must not talk about the note-taking itself.
+    try testing.expect(std.mem.indexOf(u8, prompt, "may mention note-taking") != null);
     // The current notes are embedded.
     try testing.expect(std.mem.indexOf(u8, prompt, "# Session Title") != null);
     // No em or en dashes.

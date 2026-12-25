@@ -284,7 +284,7 @@ pub const IdeClient = struct {
             const message = try self.readTextMessage();
             errdefer self.allocator.free(message);
 
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, self.allocator, message, .{}) catch {
                 self.allocator.free(message);
                 continue;
             };
@@ -539,14 +539,14 @@ test "buildRequest defaults empty params to an empty object" {
 test "extractResultJson returns the result subtree and flags rpc errors" {
     const allocator = testing.allocator;
     {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"id\":1,\"result\":{\"ok\":true}}", .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, "{\"id\":1,\"result\":{\"ok\":true}}", .{});
         defer parsed.deinit();
         const out = try extractResultJson(allocator, parsed.value.object);
         defer allocator.free(out);
         try testing.expectEqualStrings("{\"ok\":true}", out);
     }
     {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"id\":1,\"error\":{\"code\":-32000}}", .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, "{\"id\":1,\"error\":{\"code\":-32000}}", .{});
         defer parsed.deinit();
         try testing.expectError(error.RpcError, extractResultJson(allocator, parsed.value.object));
     }
@@ -563,7 +563,7 @@ test "loopback IDE client connects, calls rpc, and surfaces a pushed notificatio
     // canned result for the next request id.
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "ide_ws.py", .data =
         \\import base64, hashlib, json, socket, struct
-        \\GUID = "258EAFA5-E914-47DA-95CA-5AB5DC525C76"
+        \\GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         \\def recv_exact(c, n):
         \\    d = b""
         \\    while len(d) < n:

@@ -28,6 +28,9 @@ const session_store = @import("session/store.zig");
 const session_search = @import("core/session_search.zig");
 const session_bundles = @import("session/bundles.zig");
 const session_transcript = @import("session/transcript.zig");
+const session_erase = @import("session/erase.zig");
+const at_rest = @import("session/at_rest.zig");
+const keychain_mod = @import("core/keychain.zig");
 const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const agent_runtime = @import("agent_runtime.zig");
@@ -356,8 +359,8 @@ pub fn warnIfCrossProjectResume(
     const o = origin orelse return;
     if (cwd.len == 0 or o.len == 0 or std.mem.eql(u8, o, cwd)) return;
     try writer.print(
-        "note: session {s} was started from a different project ({s}); resuming it from {s}.\n",
-        .{ session_id, o, cwd },
+        "note: session {f} was started from a different project ({f}); resuming it from {f}.\n",
+        .{ display_safe.text(session_id), display_safe.text(o), display_safe.text(cwd) },
     );
 }
 
@@ -639,6 +642,15 @@ pub fn cmdSessionExport(
 
     var loaded = try store.load(session_id);
     defer loaded.deinit(allocator);
+    protectExportFile();
+    // Records from 0.12.117 and earlier open, but were never bound to their
+    // session and position: say so, once, without touching stdout.
+    if (loaded.integrity.unbound > 0) {
+        std_io.stderrWriter().print(
+            "note: session {s}: {d} record(s) predate record binding (written by zcode 0.12.117 or earlier); they are exported, but moving or reordering them could not be detected.\n",
+            .{ session_id, loaded.integrity.unbound },
+        ) catch {};
+    }
 
     if (markdown) {
         const session_export_md = @import("core/session_export_md.zig");
@@ -775,6 +787,176 @@ pub fn cmdSessionShare(
     const safe_label = try display_safe.sanitize(allocator, saved.label);
     defer allocator.free(safe_label);
     try writer.print("share bundle saved\tid={s}\tlabel={s}\tpath={s}\n", .{ saved.id, safe_label, saved.path });
+    // A share bundle exists to be handed to someone, so it is deliberately
+    // NOT sealed with the session key. Say so where it cannot break a script
+    // parsing the line above.
+    std_io.stderrWriter().writeAll(
+        "note: the share bundle is a plaintext copy of the whole conversation (mode 0600, not encrypted).\n" ++
+            "  Delete it when it is no longer needed; `zcode session delete <id>` removes it with the session.\n",
+    ) catch {};
+}
+
+/// An export is a deliberate plaintext copy of the conversation. When it is
+/// being written to a file the shell just created (`> session.json`), make
+/// that file owner-only, and say so; a file being appended to is someone
+/// else's to protect, so it is only mentioned.
+fn protectExportFile() void {
+    if (@import("builtin").os.tag == .windows) return;
+    const out = std.Io.File.stdout();
+    const st = out.stat(rt.io) catch return;
+    if (st.kind != .file) return;
+    const stderr = std_io.stderrWriter();
+    if (st.size == 0) {
+        out.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+        stderr.writeAll("note: the export is a plaintext copy of the conversation; the file was made owner-only (0600).\n") catch {};
+    } else {
+        stderr.writeAll("note: the export is a plaintext copy of the conversation; protect or delete the file it is written to.\n") catch {};
+    }
+}
+
+/// `zcode session delete <id> | --all | --older-than <days>` -- erase a
+/// session and every trace of it (see `session/erase.zig` for the
+/// inventory). Nothing is deleted without `--yes`: without it, the command
+/// says what it would remove and fails with `error.ConfirmationRequired`.
+pub fn cmdSessionDelete(
+    allocator: std.mem.Allocator,
+    store: *session_store.Store,
+    subject: ?[]const u8,
+    all: bool,
+    older_than_days: ?u32,
+    assume_yes: bool,
+    writer: anytype,
+) !void {
+    const stderr = std_io.stderrWriter();
+    const modes = @as(u8, @intFromBool(subject != null)) + @intFromBool(all) + @intFromBool(older_than_days != null);
+    if (modes != 1) {
+        try stderr.writeAll(
+            "error: session delete: name exactly one of <session-id>, --all, or --older-than <days>.\n" ++
+                "  Usage: zcode session delete <session-id> --yes\n" ++
+                "         zcode session delete --all --yes\n" ++
+                "         zcode session delete --older-than <days> --yes\n",
+        );
+        return error.UsageErrorReported;
+    }
+
+    if (subject) |id| {
+        session_store.validateSessionId(id) catch {
+            const display = try formatDisplaySessionId(allocator, id);
+            defer allocator.free(display);
+            try stderr.print("error: session delete: invalid session id '{s}'.\n  - Run `zcode session list --all-projects` for valid IDs.\n", .{display});
+            return error.InvalidSessionId;
+        };
+        if (!session_erase.sessionExists(allocator, store, id)) {
+            const display = try formatDisplaySessionId(allocator, id);
+            defer allocator.free(display);
+            try stderr.print("error: session delete: no such session '{s}'.\n  - Run `zcode session list --all-projects` to see available IDs.\n", .{display});
+            return error.SessionNotFound;
+        }
+    }
+
+    if (!assume_yes) {
+        if (subject) |id| {
+            try stderr.print("session delete: this permanently removes session {s}: its transcript and sidecars, checkpoints, tool output, notes, cost record, share bundles made from it, and its prompt-history lines.\n", .{id});
+        } else if (all) {
+            try stderr.writeAll("session delete --all: this permanently removes EVERY session, checkpoint, share bundle, spilled tool output, the prompt history and the cost log under the zcode home.\n");
+        } else {
+            try stderr.print("session delete --older-than {d}: this permanently removes every session last written more than {d} day(s) ago, with all of its traces, and older prompt-history, cost-log and tool-output entries.\n", .{ older_than_days.?, older_than_days.? });
+        }
+        try stderr.writeAll("  Re-run with --yes to delete.\n");
+        return error.ConfirmationRequired;
+    }
+
+    var report: session_erase.Report = .{};
+    if (subject) |id| {
+        session_erase.eraseSession(allocator, store, id, &report) catch |err| switch (err) {
+            error.SessionNotFound => return err,
+            else => return err,
+        };
+        if (report.spared_live > 0) {
+            try stderr.print("error: session delete: session {s} is open in another zcode process (or liveness cannot be checked); close it and re-run.\n", .{id});
+            return error.SessionLive;
+        }
+        try writer.print("deleted session {s}\tfiles={d}\thistory_entries={d}\n", .{ id, report.files, report.history_entries });
+    } else if (all) {
+        session_erase.eraseAll(allocator, store, &report) catch |err| switch (err) {
+            error.SessionsLive => {
+                try stderr.print("error: session delete --all: {d} session(s) are open in other zcode processes; close them and re-run.\n", .{report.spared_live});
+                return error.SessionLive;
+            },
+            else => return err,
+        };
+        try writer.print("deleted {d} session(s)\tfiles={d}\n", .{ report.sessions, report.files });
+    } else {
+        try session_erase.eraseOlderThan(allocator, store, older_than_days.?, &report);
+        try writer.print("deleted {d} session(s) older than {d} day(s)\tfiles={d}\thistory_entries={d}\tspared_live={d}\n", .{ report.sessions, older_than_days.?, report.files, report.history_entries, report.spared_live });
+    }
+    if (report.unattributed_history > 0) {
+        try stderr.print(
+            "note: {d} transcript(s) could not be read (no key for them), so their prompt-history lines could not be told apart from others in the same project.\n  Remove those with `zcode project purge <path> --yes` or `zcode session delete --all --yes`.\n",
+            .{report.unattributed_history},
+        );
+    }
+    if (report.errors > 0) {
+        try stderr.print("warning: session delete: {d} file(s) could not be removed.\n", .{report.errors});
+    }
+    try stderr.writeAll(
+        "note: the audit log (~/.zcode/logs/audit-*.jsonl) is not edited by erasure: it is HMAC-chained and expires after audit_retention_days.\n",
+    );
+    if (report.errors > 0) return error.PartialErase;
+}
+
+/// `zcode session rotate-key --yes [--replace-lost-key]`.
+pub fn cmdSessionRotateKey(
+    allocator: std.mem.Allocator,
+    store: *session_store.Store,
+    assume_yes: bool,
+    replace_lost: bool,
+    writer: anytype,
+) !void {
+    const stderr = std_io.stderrWriter();
+    // ZCODE_SESSION_KEY wins over the keychain at load time, so rotating the
+    // keychain entry while the env var is set would be a silent no-op.
+    if (@import("core/env.zig").getenv(at_rest.session_key_env)) |raw| {
+        if (std.mem.trim(u8, raw, " \t\r\n").len > 0) {
+            try stderr.writeAll(
+                "Refusing to rotate: ZCODE_SESSION_KEY is set and wins over the keychain at load time.\n" ++
+                    "Rotation would not change the active key. Unset the env var first, or rotate the env value directly.\n",
+            );
+            return error.SessionKeyFromEnvironment;
+        }
+    }
+    if (store.keyring == null and !replace_lost) {
+        try stderr.writeAll(
+            "error: session rotate-key: no session key is loaded.\n" ++
+                "  - If the key was lost and the sessions sealed under it are to be abandoned, re-run with --replace-lost-key --yes.\n",
+        );
+        return error.SessionKeyMissing;
+    }
+    if (!assume_yes) {
+        if (store.keyring == null) {
+            try stderr.writeAll(
+                "session rotate-key --replace-lost-key: this creates a NEW session key in place of the lost one.\n" ++
+                    "  Everything sealed under the lost key stays on disk and stays unreadable unless that key is restored.\n",
+            );
+        } else {
+            try stderr.writeAll(
+                "session rotate-key: this creates a new session key for everything written from now on.\n" ++
+                    "  The current key is kept in the keyring, so existing sessions stay readable.\n",
+            );
+        }
+        try stderr.writeAll("  Re-run with --yes to rotate.\n");
+        return error.ConfirmationRequired;
+    }
+
+    keychain_mod.last_store = null;
+    const result = try session_store.Store.rotateSessionKey(allocator, store.zcode_home, store.keyring, replace_lost);
+    const where = keychain_mod.lastStoreName();
+    try writer.print("Session key rotated. New key id {s}, stored in {s}.\n", .{ &result.new_id, where });
+    if (result.old_id) |old| {
+        try writer.print("The previous key (id {s}) is kept, so sessions written under it stay readable.\n", .{&old});
+    } else {
+        try writer.writeAll("No previous key was available; items sealed under the lost key remain unreadable.\n");
+    }
 }
 
 pub fn cmdSessionImport(
@@ -957,6 +1139,8 @@ pub fn cmdSessionFork(
 
 // --- Review command ---
 
+/// Review as the JSON-RPC `review` method runs it: the reply carries
+/// whatever text the run produced, including a "Model error: ..." line.
 pub fn cmdReview(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -973,6 +1157,52 @@ pub fn cmdReview(
     yolo_mode: bool,
     initial_agent: ?[]const u8,
 ) !void {
+    _ = try runReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, subject, writer, auto_approve_high, strict, yolo_mode, initial_agent);
+}
+
+/// `zcode review`: as `cmdReview`, but a model call that failed hard is
+/// `error.ReviewModelFailed`, which main.zig maps to exit 1 as documented for
+/// runtime errors. It used to exit 0, so CI gating on `zcode review` passed on
+/// a review that never happened -- the project's own scheduled-review
+/// workflow filed the error text as issues for months.
+pub fn cmdReviewCli(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    policy: *policy_mod.Policy,
+    audit: *logger_mod.AuditLogger,
+    store: *session_store.Store,
+    mcp: *mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+    subject: ?[]const u8,
+    writer: anytype,
+    auto_approve_high: bool,
+    strict: bool,
+    yolo_mode: bool,
+    initial_agent: ?[]const u8,
+) !void {
+    if (try runReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, subject, writer, auto_approve_high, strict, yolo_mode, initial_agent)) return error.ReviewModelFailed;
+}
+
+/// Runs the review and writes its text. Returns true when the provider call
+/// failed hard (missing or rejected credentials, unreachable endpoint), in
+/// which case the text written is the "Model error: ..." line, not a review.
+fn runReview(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    policy: *policy_mod.Policy,
+    audit: *logger_mod.AuditLogger,
+    store: *session_store.Store,
+    mcp: *mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+    subject: ?[]const u8,
+    writer: anytype,
+    auto_approve_high: bool,
+    strict: bool,
+    yolo_mode: bool,
+    initial_agent: ?[]const u8,
+) !bool {
     const prompt = review_flow.buildPrompt(allocator, subject) catch |err| switch (err) {
         error.InvalidReviewTarget => {
             // Usage error goes to stderr so `zcode review > out.md`
@@ -1008,6 +1238,7 @@ pub fn cmdReview(
 
     try writer.writeAll(result.final_text);
     if (!std.mem.endsWith(u8, result.final_text, "\n")) try writer.writeByte('\n');
+    return result.terminal_reason == .api_error;
 }
 
 // --- Daemon commands ---
@@ -2019,7 +2250,7 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
         policy_id_buf[1] = l;
         policy_id_count = 2;
     }
-    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch false) {
+    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch true) {
         try std_io.stderrWriter().print(
             "error: plugins enable: '{s}' is force-disabled by org policy and cannot be enabled.\n",
             .{id},
@@ -2396,34 +2627,40 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     errdefer allocator.free(path);
 
     // egress.checkUrl above already validated the initial scheme +
-    // SSRF policy. Pin redirect targets to https so a 3xx into
-    // file:// / gopher:// / dict:// or a plaintext exfiltration
-    // host is refused at the curl layer too. Cap at 16 MiB.
-    // Bound the bundle fetch. 60s total + 10s connect-timeout is
-    // plenty for the typical share-bundle JSON; without these flags
-    // a hung share-server pinned the import flow forever (the user's
-    // only recourse was Ctrl+C).
-    const args = [_][]const u8{
-        "curl",              "-fsSL",
-        "--proto-redir",     "=https",
-        "--connect-timeout", "10",
-        "--max-time",        "60",
-        "--max-filesize",    "16777216",
-        "-o",                path,
-        url,
-    };
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.SessionBundleFetchFailed,
-        else => return error.SessionBundleFetchFailed,
-    }
+    // SSRF policy. curl follows no redirect itself: `redirects.curlGet`
+    // follows a hop only to https (or within the same origin) and runs the
+    // egress check on each one, so a 3xx into file:// / gopher:// / dict://,
+    // a plaintext exfiltration host or cloud metadata is refused. Cap at
+    // 16 MiB. Bound the bundle fetch: 60s total + 10s connect-timeout is
+    // plenty for the typical share-bundle JSON; without these flags a hung
+    // share-server pinned the import flow forever (the user's only recourse
+    // was Ctrl+C).
+    //
+    // A share link of this user's own running daemon is fetched with its
+    // credential in an `Authorization` header -- the link's own handoff
+    // token, or one minted from the 0600 daemon state when the link has none
+    // -- and the URL without the token. Both go to a 0600 curl config in the
+    // 0700 directory above (`-K`), so the token never reaches argv or `ps`.
+    var local = remote_daemon.localShareFetch(allocator, url) catch null;
+    defer if (local) |*l| l.deinit(allocator);
+    var auth_header: ?[]u8 = null;
+    defer if (auth_header) |h| allocator.free(h);
+    if (local) |l| auth_header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{l.bearer});
+    const fetch_url = if (local) |l| l.url else url;
+    var header_list: [1][]const u8 = undefined;
+    const secret_headers: []const []const u8 = if (auth_header) |h| blk: {
+        header_list[0] = h;
+        break :blk header_list[0..1];
+    } else &.{};
+    const got = @import("providers/redirects.zig").curlGet(allocator, fetch_url, .{
+        .max_time = "60",
+        .max_filesize = "16777216",
+        .output_path = path,
+        .https_only = false,
+        .secret_headers = secret_headers,
+        .config_dir = tmp_dir,
+    }, null) catch return error.SessionBundleFetchFailed;
+    allocator.free(got.body);
 
     const file = try std.Io.Dir.cwd().openFile(rt.io, path, .{ .mode = .read_write });
     defer file.close(rt.io);

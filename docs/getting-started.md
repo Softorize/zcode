@@ -25,7 +25,11 @@ download from GitHub release assets, which do not exist yet.
 
 ## 2. Provision a provider key
 
-Keys live in the OS keychain, not in a config file:
+Keys live in the OS keychain (macOS Keychain, or the Secret Service on Linux),
+not in a config file. Where no keychain is usable, zcode falls back to its own
+file store under `~/.zcode` and warns; `keychain_require_os_backend = true`
+refuses that.
+
 
 ```bash
 zcode keychain set anthropic <your-key>

@@ -6,6 +6,8 @@ const clock = @import("../core/clock.zig");
 const types = @import("../core/types.zig");
 const extractors = @import("extractors.zig");
 const egress = @import("../core/egress.zig");
+const redirects = @import("redirects.zig");
+const display_safe = @import("../core/display_safe.zig");
 const reactive_compaction = @import("../core/reactive_compaction.zig");
 const max_tokens_overflow = @import("../core/max_tokens_overflow.zig");
 const cancel_reason_mod = @import("../core/cancel_reason.zig");
@@ -159,11 +161,18 @@ pub fn clearLastResponseHeaders() void {
 var last_error_body: []const u8 = "";
 var last_error_body_alloc: ?std.mem.Allocator = null;
 
+/// The choke point for a provider's error text: everything that shows the
+/// user what the API said (`agent_runtime`'s "API said: ..." line, the
+/// headless result) reads this stash, so the server's terminal escape
+/// sequences and control characters are removed HERE, before anyone can
+/// print them. A JSON body keeps its structure (the escapes it carries as
+/// `\u001b` only become control bytes when decoded) and a clean one is kept
+/// byte for byte; see `display_safe.scrubMaybeJson`.
 fn setLastErrorBody(allocator: std.mem.Allocator, body: []const u8) void {
     if (last_error_body_alloc) |a| {
         if (last_error_body.len > 0) a.free(last_error_body);
     }
-    last_error_body = allocator.dupe(u8, body) catch "";
+    last_error_body = display_safe.scrubMaybeJson(allocator, body) catch "";
     last_error_body_alloc = if (last_error_body.len > 0) allocator else null;
 }
 
@@ -688,7 +697,7 @@ pub const CurlRequestFiles = struct {
 /// drop them into a directive, this fails the request closed: no legitimate
 /// header, URL or path carries one, and a config file curl obeys is the wrong
 /// place to be lenient.
-fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+pub fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     try out.ensureTotalCapacity(raw.len);
@@ -915,15 +924,23 @@ pub fn writeCurlRequestFiles(
         defer allocator.free(escaped_url);
         try writer.print("url = \"{s}\"\n", .{escaped_url});
     }
-    if (transport.address_pin) |pin| {
-        const escaped_pin = try escapeCurlConfigQuoted(allocator, pin);
-        defer allocator.free(escaped_pin);
-        try writer.print("resolve = \"{s}\"\n", .{escaped_pin});
+    if (transport.address_pin) |pins| {
+        // One `resolve` line per entry: `egress.checkModelUrl` hands back two
+        // (newline-separated) for a root-anchored host.
+        var it = std.mem.splitScalar(u8, pins, '\n');
+        while (it.next()) |pin| {
+            if (pin.len == 0) continue;
+            const escaped_pin = try escapeCurlConfigQuoted(allocator, pin);
+            defer allocator.free(escaped_pin);
+            try writer.print("resolve = \"{s}\"\n", .{escaped_pin});
+        }
     }
     if (transport.refuse_redirects) {
-        // The argv carries `-L`; this takes the follow count back to
-        // zero for this request alone. A redirect is the one way a
-        // destination can leave the address the egress check approved.
+        // No transport passes `-L` any more (`providers/redirects.zig`), and
+        // the hop loops refuse every redirect for this grant themselves; this
+        // line is the belt to that brace, for a curl that follows anyway. A
+        // redirect is the one way a destination can leave the address the
+        // egress check approved.
         try writer.writeAll("max-redirs = 0\n");
     }
     if (transport.bypass_proxy) {
@@ -1271,7 +1288,6 @@ pub fn callHttpWithHeadersAndOptions(
     options: TransportOptions,
 ) !HttpResult {
     const policy = options.policy;
-    const client_cert = options.client_cert;
     // Route through the central egress chokepoint before we write
     // any temp files or spawn curl. Refuses plaintext http:// to
     // non-loopback hosts (which would leak Authorization headers
@@ -1280,7 +1296,7 @@ pub fn callHttpWithHeadersAndOptions(
     // Provider-side enforcement -- a hostile config or
     // OPENAI_BASE_URL=http://evil.example.com cannot exfiltrate
     // the API key over plaintext.
-    const verdict = egress.checkUrlVerdict(allocator, url, policy);
+    var verdict = egress.checkUrlVerdict(allocator, url, policy);
     switch (verdict.decision) {
         .allow => {},
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
@@ -1295,10 +1311,95 @@ pub fn callHttpWithHeadersAndOptions(
     var api_scope = ApiDurationScope.start(options.profile == .generation);
     defer api_scope.finish();
 
-    const method_name = switch (method) {
+    // curl follows no redirect on this path (`--no-location`); this loop does,
+    // and only within the same origin. Every caller of this chokepoint talks
+    // to a peer the operator named -- the provider base URL, the control
+    // plane, a JWKS or hook endpoint, telemetry, an MCP server or its OAuth
+    // endpoints -- and carries the API key, hook secrets or the prompt, so a
+    // 3xx to anywhere else is refused outright rather than followed with the
+    // credentials stripped. See `providers/redirects.zig`.
+    //
+    // No cost on the normal path: a non-redirect response leaves the loop on
+    // its first pass, exactly as before.
+    var hops = redirects.Hops.init(allocator, url, httpMethodName(method), body != null or method == .POST, .same_origin, .plain, policy);
+    defer hops.deinit();
+    while (true) {
+        const hop_method: HttpMethod = if (std.ascii.eqlIgnoreCase(hops.method(), "GET")) .GET else .POST;
+        const hop_body: ?[]const u8 = if (hops.sendBody()) body else null;
+        var attempt = try curlNonStreamingAttempt(allocator, hop_method, hops.url(), headers, hop_body, timeout_ms, options, &verdict);
+        const location = attempt.location orelse return attempt.takeResult();
+
+        // The private-LAN plaintext grant is for one classified address and
+        // follows nothing, same origin or not (`egress.Verdict.refuseRedirects`).
+        if (verdict.refuseRedirects()) {
+            std.log.warn("HTTP {d} redirect from {s} not followed: a private-network plaintext endpoint may not redirect", .{ attempt.result.status_code, hops.url() });
+            attempt.deinit(allocator);
+            return error.RedirectRefused;
+        }
+        switch (hops.next(attempt.result.status_code, location)) {
+            .done => return attempt.takeResult(),
+            .follow => {
+                attempt.deinit(allocator);
+                verdict = egress.checkUrlVerdict(allocator, hops.url(), policy);
+                if (verdict.decision != .allow) return error.RedirectRefused;
+            },
+            .refused => |refusal| {
+                std.log.warn("HTTP {d} redirect from {s} to {s} not followed: {s}", .{ refusal.status, hops.url(), refusal.target, refusal.describe() });
+                attempt.deinit(allocator);
+                return error.RedirectRefused;
+            },
+        }
+    }
+}
+
+/// The stderr line for a provider error, with the server's bytes escaped
+/// (`\xHH`) so a hostile body cannot drive the terminal through the log.
+fn logErrorPreview(status: u16, url: []const u8, preview: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const shown = display_safe.sanitize(fba.allocator(), preview) catch "(error body not shown: too many control bytes)";
+    std.log.warn("HTTP {d} from {s}: {s}", .{ status, url, shown });
+}
+
+fn httpMethodName(method: HttpMethod) []const u8 {
+    return switch (method) {
         .GET => "GET",
         .POST => "POST",
     };
+}
+
+/// One curl run of the non-streaming transport: the response, plus the
+/// redirect target when the response was a redirect.
+const NonStreamingAttempt = struct {
+    result: HttpResult,
+    /// Owned. Set only for a 3xx that named a target.
+    location: ?[]u8 = null,
+
+    fn deinit(self: *NonStreamingAttempt, allocator: std.mem.Allocator) void {
+        self.result.deinit(allocator);
+        if (self.location) |l| allocator.free(l);
+    }
+
+    /// Hand the response to the caller. Only valid with no `location` left
+    /// to free, which is every path that returns a final response.
+    fn takeResult(self: *NonStreamingAttempt) HttpResult {
+        std.debug.assert(self.location == null);
+        return self.result;
+    }
+};
+
+fn curlNonStreamingAttempt(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    options: TransportOptions,
+    verdict: *const egress.Verdict,
+) !NonStreamingAttempt {
+    const client_cert = options.client_cert;
+    const method_name = httpMethodName(method);
 
     // A unique marker appended by curl's --write-out so we can parse status code.
     const status_marker = http_status_marker;
@@ -1322,7 +1423,7 @@ pub fn callHttpWithHeadersAndOptions(
     // tool output, user PII) out of argv, where they would otherwise be visible
     // to any same-UID process via `ps auxww` / /proc/<pid>/cmdline. The
     // tempfiles are created 0600 and deleted as soon as the request finishes.
-    const secrets = try writeCurlRequestFiles(allocator, method_name, url, headers, body, method, client_cert, EgressTransport.fromVerdict(&verdict));
+    const secrets = try writeCurlRequestFiles(allocator, method_name, url, headers, body, method, client_cert, EgressTransport.fromVerdict(verdict));
     defer secrets.cleanup(allocator);
 
     // Dump inbound response headers to a private 0600 tempfile via curl `-D`.
@@ -1392,7 +1493,17 @@ pub fn callHttpWithHeadersAndOptions(
     }
 
     const parsed = parseCurlResponseWithStatus(stdout_result, status_marker) orelse return error.HttpTransport;
-    const payload = try allocator.dupe(u8, parsed.body);
+    const trailer = redirects.splitRedirectTrailer(parsed.body);
+    if (redirects.isRedirectStatus(parsed.status_code) and trailer.location.len > 0) {
+        // A redirect is not a response anyone above wants the body of.
+        const location = try allocator.dupe(u8, trailer.location);
+        errdefer allocator.free(location);
+        return .{
+            .result = .{ .body = try allocator.dupe(u8, ""), .status_code = parsed.status_code, .headers = &.{} },
+            .location = location,
+        };
+    }
+    const payload = try allocator.dupe(u8, trailer.body);
     if (parsed.status_code >= 400) {
         // CDNs and reverse proxies (CloudFlare, nginx, Varnish) frequently
         // return HTML error pages. Reduce those to a single-line title before
@@ -1402,7 +1513,7 @@ pub fn callHttpWithHeadersAndOptions(
         const sanitized = sanitizeHtmlPayload(payload);
         if (sanitized.len > 0) {
             const preview_len = @min(sanitized.len, 512);
-            std.log.warn("HTTP {d} from {s}: {s}", .{ parsed.status_code, url, sanitized[0..preview_len] });
+            logErrorPreview(parsed.status_code, url, sanitized[0..preview_len]);
         } else if (payload.len > 0) {
             std.log.warn("HTTP {d} from {s}: (HTML error page with no usable title)", .{ parsed.status_code, url });
         }
@@ -1429,11 +1540,11 @@ pub fn callHttpWithHeadersAndOptions(
     // headers as empty rather than failing the whole request.
     const response_headers = readAndParseHeaderDump(allocator, header_dump_path);
 
-    return .{
+    return .{ .result = .{
         .body = payload,
         .status_code = parsed.status_code,
         .headers = response_headers,
-    };
+    } };
 }
 
 /// Read the curl `-D` header dump from `path` and parse it. Missing/unreadable
@@ -1475,7 +1586,7 @@ pub fn callHttpStreamingWithPolicy(
     // want a misconfigured base_url to leak streamed prompt content
     // over plaintext HTTP just because the streaming code path is
     // separate.
-    const verdict = egress.checkUrlVerdict(allocator, url, policy);
+    var verdict = egress.checkUrlVerdict(allocator, url, policy);
     switch (verdict.decision) {
         .allow => {},
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
@@ -1495,6 +1606,58 @@ pub fn callHttpStreamingWithPolicy(
     var api_scope = ApiDurationScope.start(true);
     defer api_scope.finish();
 
+    // Same redirect rule as the non-streaming chokepoint: curl follows
+    // nothing, a same-origin 307/308 is repeated here with the body, and
+    // anything else -- another origin, or a redirect that would turn the
+    // completion into a GET -- is refused. See `providers/redirects.zig`.
+    var hops = redirects.Hops.init(allocator, url, "POST", true, .same_origin, .plain, policy);
+    defer hops.deinit();
+    while (true) {
+        switch (try streamingAttempt(allocator, hops.url(), headers, body, timeout_ms, chunk_cb, &verdict)) {
+            .done => |stream_body| return stream_body,
+            .redirect => |redirect| {
+                defer allocator.free(redirect.location);
+                if (verdict.refuseRedirects()) {
+                    std.log.warn("streaming HTTP {d} redirect from {s} not followed: a private-network plaintext endpoint may not redirect", .{ redirect.status_code, hops.url() });
+                    return error.RedirectRefused;
+                }
+                switch (hops.next(redirect.status_code, redirect.location)) {
+                    .done => return allocator.dupe(u8, ""),
+                    .follow => {
+                        if (!hops.sendBody()) {
+                            std.log.warn("streaming HTTP {d} redirect to {s} not followed: it would drop the request body", .{ redirect.status_code, hops.url() });
+                            return error.RedirectRefused;
+                        }
+                        verdict = egress.checkUrlVerdict(allocator, hops.url(), policy);
+                        if (verdict.decision != .allow) return error.RedirectRefused;
+                    },
+                    .refused => |refusal| {
+                        std.log.warn("streaming HTTP {d} redirect from {s} to {s} not followed: {s}", .{ refusal.status, hops.url(), refusal.target, refusal.describe() });
+                        return error.RedirectRefused;
+                    },
+                }
+            },
+        }
+    }
+}
+
+const StreamingAttempt = union(enum) {
+    /// The response body (owned), exactly what this function returned before
+    /// redirects were handled here.
+    done: []u8,
+    /// A redirect; `location` is owned.
+    redirect: struct { status_code: u16, location: []u8 },
+};
+
+fn streamingAttempt(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    chunk_cb: ?StreamChunkCallback,
+    verdict: *const egress.Verdict,
+) !StreamingAttempt {
     // Write the request body, the URL and every header (Authorization / api-key
     // among them) to private 0600 tempfiles and hand curl a `-K` config, exactly
     // like the non-streaming callHttpWithHeadersAndPolicy path. Previously the
@@ -1507,7 +1670,7 @@ pub fn callHttpStreamingWithPolicy(
     // `.present`: the only callers of the streaming transport are provider
     // adapters posting to the configured base URL, which is a peer the
     // operator named (see `ClientCert`).
-    const secrets = try writeCurlRequestFiles(allocator, "POST", url, headers, body, .POST, .present, EgressTransport.fromVerdict(&verdict));
+    const secrets = try writeCurlRequestFiles(allocator, "POST", url, headers, body, .POST, .present, EgressTransport.fromVerdict(verdict));
     defer secrets.cleanup(allocator);
 
     // Dump inbound response headers to a private 0600 tempfile (same rationale
@@ -1547,11 +1710,9 @@ pub fn callHttpStreamingWithPolicy(
     // appended to history, and none of mapHttpStatusError / retry-after /
     // fallback_model / the circuit breaker could ever fire on this path.
     //
-    // `--max-redirs` / `--proto-redir` bound redirect handling. This path does
-    // not pass `-L`, but curl still reads ~/.curlrc, so an operator (or a
-    // hostile one) who enabled `location` there must not be able to bounce a
-    // request carrying the API key through an unbounded chain or downgrade it
-    // to plaintext http:// on the way.
+    // `--no-location` keeps curl from following anything, even when
+    // `~/.curlrc` enables `location`: a redirect comes back as a 3xx with
+    // `%{redirect_url}`, and the caller's hop loop decides.
     const argv = streamingCurlArgv(
         secrets.config_path,
         header_dump_path,
@@ -1708,7 +1869,7 @@ pub fn callHttpStreamingWithPolicy(
             const sanitized = sanitizeHtmlPayload(e.body);
             if (sanitized.len > 0) {
                 const preview_len = @min(sanitized.len, 512);
-                std.log.warn("HTTP {d} from {s}: {s}", .{ e.status_code, url, sanitized[0..preview_len] });
+                logErrorPreview(e.status_code, url, sanitized[0..preview_len]);
             } else if (e.body.len > 0) {
                 std.log.warn("HTTP {d} from {s}: (HTML error page with no usable title)", .{ e.status_code, url });
             }
@@ -1737,14 +1898,18 @@ pub fn callHttpStreamingWithPolicy(
             // the salvaged half-answer reaches the caller as an ordinary
             // success with `truncated = false` and is presented as complete.
             noteStreamStalled();
-            return allocator.dupe(u8, partial_body);
+            return .{ .done = try allocator.dupe(u8, partial_body) };
         },
         .ok => |stream_body| {
             // Stash the verbatim frames so the interactive path can recover
             // native tool calls from the same bytes the text came from.
             setLastStreamRaw(stream_body);
-            return allocator.dupe(u8, stream_body);
+            return .{ .done = try allocator.dupe(u8, stream_body) };
         },
+        .redirect => |r| return .{ .redirect = .{
+            .status_code = r.status_code,
+            .location = try allocator.dupe(u8, r.location),
+        } },
     }
 }
 
@@ -1766,7 +1931,10 @@ pub fn nonStreamingCurlArgv(
     return .{
         "curl",
         "-sS",
-        "-L",
+        // curl follows no redirect; `callHttpWithHeadersAndOptions` decides
+        // each hop itself (`providers/redirects.zig`). `--no-location` also
+        // overrides a `location` line in `~/.curlrc`.
+        redirects.no_follow_args[0],
         // The idle half of the budget: abort only once the peer has produced
         // less than a byte per second for the whole window. On this path that
         // is a first-byte timeout, because a non-streaming provider sends
@@ -1782,7 +1950,7 @@ pub fn nonStreamingCurlArgv(
         "--connect-timeout",
         connect_timeout_str,
         "--write-out",
-        http_status_marker ++ "%{http_code}",
+        redirects.redirect_marker ++ "%{redirect_url}" ++ http_status_marker ++ "%{http_code}",
         "-K",
         config_path,
         "-D",
@@ -1802,7 +1970,7 @@ pub fn streamingCurlArgv(
     connect_timeout_str: []const u8,
     stall_str: []const u8,
     ceiling_str: []const u8,
-) [21][]const u8 {
+) [18][]const u8 {
     return .{
         "curl",
         "--no-buffer",
@@ -1812,7 +1980,7 @@ pub fn streamingCurlArgv(
         "-D",
         header_dump_path,
         "--write-out",
-        stream_status_marker ++ "%{http_code}",
+        redirects.redirect_marker ++ "%{redirect_url}" ++ stream_status_marker ++ "%{http_code}",
         "--connect-timeout",
         connect_timeout_str,
         "--speed-limit",
@@ -1821,10 +1989,9 @@ pub fn streamingCurlArgv(
         stall_str,
         "--max-time",
         ceiling_str,
-        "--max-redirs",
-        "3",
-        "--proto-redir",
-        "=https",
+        // curl follows nothing, not even when `~/.curlrc` says `location`;
+        // `callHttpStreamingWithPolicy` decides each hop itself.
+        redirects.no_follow_args[0],
     };
 }
 
@@ -1854,6 +2021,9 @@ pub const StreamResult = union(enum) {
     http_error: struct { status_code: u16, body: []const u8 },
     /// curl failed independently of any HTTP status (DNS, refused, TLS, ...).
     transport: anyerror,
+    /// A 3xx naming a target, which curl did not follow (`--no-location`).
+    /// Borrows from `stdout_bytes`.
+    redirect: struct { status_code: u16, location: []const u8 },
 };
 
 pub fn classifyStreamResult(exit_code: u8, stdout_bytes: []const u8) StreamResult {
@@ -1877,8 +2047,16 @@ pub fn classifyStreamResult(exit_code: u8, stdout_bytes: []const u8) StreamResul
     // capture and the credential-helper invalidation in `noteAuthFailure`. Fail
     // closed: an error status outranks any salvageable bytes, so the partial
     // salvage below only ever applies to a 2xx/3xx (or marker-less) transfer.
+    // curl writes `%{redirect_url}` ahead of the status; take it off the body
+    // whatever the status, so no caller ever sees the trailer as content.
+    const trailer = redirects.splitRedirectTrailer(body);
+    body = trailer.body;
+
     if (status) |code| {
         if (code >= 400) return .{ .http_error = .{ .status_code = code, .body = body } };
+        if (exit_code == 0 and redirects.isRedirectStatus(code) and trailer.location.len > 0) {
+            return .{ .redirect = .{ .status_code = code, .location = trailer.location } };
+        }
     }
 
     if (exit_code != 0) {
@@ -2662,6 +2840,10 @@ pub fn describeProviderError(err: anyerror) []const u8 {
             "      export OPENAI_COMPAT_BASE_URL=http://vllm.your-lan.local:8080/v1   # with or without /v1\n" ++
             "    A public address, or a name that resolves to one, is still refused -- put TLS in front of it. See docs/reference/providers.md.\n" ++
             "  - Local/Ollama endpoints may use http://127.0.0.1, http://localhost, http://[::1], or a private-LAN local_base_url such as http://192.168.x.x:11434.",
+        error.RedirectRefused => "The endpoint answered with a redirect zcode does not follow.\n" ++
+            "  - Provider, hook, control-plane and JWKS requests follow a redirect only to the same scheme, host and port; the credentials and the prompt are never re-sent anywhere else.\n" ++
+            "  - Point the base URL at the final address the redirect named (the warning above says which).\n" ++
+            "  - Each redirect hop also passes the egress allowlist, deny list and SSRF checks.",
         error.HttpStatusCode => "The model server returned an unexpected error.\n" ++
             "  - Check server logs for details\n" ++
             "  - The model may be overloaded; try again shortly",
@@ -2695,7 +2877,7 @@ pub const ErrorBodyKind = enum {
 /// or for a body that doesn't parse / has no `error` field. Pure
 /// function -- caller still owns the input slice.
 pub fn classifyErrorBody(allocator: std.mem.Allocator, response_json: []const u8) ErrorBodyKind {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return .none;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return .none;
     defer parsed.deinit();
 
     if (parsed.value != .object) return .none;
@@ -2987,7 +3169,7 @@ pub fn appendModelInfoOwnedWithWindowAuthority(
 /// Check if the API response was truncated due to hitting max_output_tokens.
 /// Returns true if any choice has finish_reason "length".
 pub fn isResponseTruncated(allocator: std.mem.Allocator, response_json: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return false;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, response_json, .{}) catch return false;
     defer parsed.deinit();
 
     if (parsed.value != .object) return false;
@@ -3855,6 +4037,28 @@ fn extractCurrentUserTurn(prompt: []const u8) []const u8 {
 
 const testing = std.testing;
 
+test {
+    _ = redirects;
+    _ = @import("redirect_transport_tests.zig");
+}
+
+test "NET-18: a provider error body is stashed without terminal escape sequences" {
+    const alloc = testing.allocator;
+    defer clearLastErrorBody();
+    setLastErrorBody(alloc, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad \\u001b]0;PWNED-TITLE\\u0007 \\u001b[2J\\u001b[31mRED\\u001b[0m \\u001b]52;c;ZXZpbA==\\u0007 end\"}}");
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, lastErrorBody(), .{});
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("error").?.object.get("message").?.string;
+    try testing.expectEqualStrings("bad  RED  end", msg);
+    // A clean body is kept byte for byte (the overflow parsers read it).
+    const clean = "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000";
+    setLastErrorBody(alloc, clean);
+    try testing.expectEqualStrings(clean, lastErrorBody());
+    const clean_json = "{ \"error\": {\"message\": \"prompt is too long: 210000 > 200000\"} }";
+    setLastErrorBody(alloc, clean_json);
+    try testing.expectEqualStrings(clean_json, lastErrorBody());
+}
+
 test "the curl config carrying the API key lands in the temp dir startup checked" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const allocator = testing.allocator;
@@ -4044,7 +4248,7 @@ test "bench-r16: a tool result with a stray byte still makes a valid request bod
     try testing.expect(std.mem.indexOf(u8, body, "[65,230,66") == null);
 
     // And the whole body is valid JSON and valid UTF-8, which is the contract.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(std.unicode.utf8ValidateSlice(body));
 }
@@ -4084,7 +4288,7 @@ test "bench-r16: every tricky byte class leaves both provider shapes with a vali
                 std.log.err("body is not valid UTF-8 (openai_shape={}): {any}", .{ openai_shape, tool_output });
                 return error.TestUnexpectedResult;
             }
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
                 std.log.err("body does not parse (openai_shape={}): {any} -> {t}", .{ openai_shape, tool_output, e });
                 return error.TestUnexpectedResult;
             };
@@ -4121,7 +4325,7 @@ test "bench-r16: a tool call whose arguments carry a stray byte stays a valid bo
         try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = shape });
         const body = buf.items();
         try testing.expect(std.unicode.utf8ValidateSlice(body));
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
         defer parsed.deinit();
     }
 }
@@ -4573,8 +4777,8 @@ test "the curl config carries the egress decision's pin and redirect clamp" {
         try testing.expect(std.mem.indexOf(u8, conf, "max-redirs = 0") != null);
     }
 
-    // Nothing to enforce: no `resolve`, and the argv's `-L` keeps its
-    // default follow count.
+    // Nothing to enforce: no `resolve` and no `max-redirs` line (curl
+    // follows nothing on any path; the hop loops decide).
     {
         const secrets = try writeCurlRequestFiles(allocator, "POST", "https://api.openai.com/v1/chat/completions", &.{}, "{}", .POST, .present, .{});
         defer secrets.cleanup(allocator);
@@ -5504,7 +5708,7 @@ test "appendResponseSchemaToBody emits OpenAI response_format" {
     try testing.expect(std.mem.indexOf(u8, body3.items(), "\"response_format\"") == null);
 
     // Verify the emitted body is valid JSON round-trip.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }
@@ -5556,7 +5760,7 @@ test "appendToolsToBody escapes tool names" {
     }};
     appendToolsToBody(&body, schemas[0..]);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
 
     const tools = parsed.value.object.get("tools") orelse return error.TestUnexpectedResult;
@@ -5803,7 +6007,7 @@ test "bench-r12 (r2): the OpenAI-shaped tools array carries no usage_hint" {
     }};
     appendToolsAndChoiceToBody(&body, &schemas, null);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body.items(), .{});
     defer parsed.deinit();
     const fn_obj = parsed.value.object.get("tools").?.array.items[0].object.get("function").?.object;
     try testing.expect(fn_obj.get("description") != null);

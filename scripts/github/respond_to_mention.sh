@@ -1,19 +1,38 @@
 #!/usr/bin/env bash
+# respond_to_mention.sh - answer an @zcode / /zcode mention in two halves.
+#
+# Usage:
+#   respond_to_mention.sh run <outdir>    MODEL job: build the prompt from the
+#                                         event, run zcode with read-only tools
+#                                         and no GitHub token, write
+#                                         <outdir>/reply.md. No mention -> no
+#                                         file. A failed model call fails.
+#   respond_to_mention.sh post <outdir>   POST job: needs GH_TOKEN, runs no
+#                                         model, posts <outdir>/reply.md where
+#                                         the event says. The target comes from
+#                                         the event, never from the model job.
+#
+# ZCODE_GITHUB_DRY_RUN=1 makes `post` print the body instead of posting.
+# See bot_common.sh for why the halves are separate jobs.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT_DIR}"
+# shellcheck source=scripts/github/bot_common.sh
+source "${ROOT_DIR}/scripts/github/bot_common.sh"
+
+MODE="${1:-}"
+OUTDIR="${2:-}"
+if [[ "${MODE}" != "run" && "${MODE}" != "post" ]] || [[ -z "${OUTDIR}" ]]; then
+  echo "usage: $0 run|post <outdir>" >&2
+  exit 2
+fi
 
 BIN="${ZCODE_BIN:-./zig-out/bin/zcode}"
 EVENT_PATH="${GITHUB_EVENT_PATH:-}"
 EVENT_NAME="${GITHUB_EVENT_NAME:-}"
 REPO_FULL="${GITHUB_REPOSITORY:-}"
-GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 DRY_RUN="${ZCODE_GITHUB_DRY_RUN:-}"
-
-if [[ ! -x "${BIN}" ]]; then
-  zig build -Doptimize=ReleaseSafe
-fi
 
 if [[ -z "${EVENT_PATH}" || ! -f "${EVENT_PATH}" ]]; then
   echo "GITHUB_EVENT_PATH is required" >&2
@@ -30,7 +49,10 @@ if [[ -z "${REPO_FULL}" ]]; then
   exit 1
 fi
 
-eval "$(python3 - "${EVENT_PATH}" "${EVENT_NAME}" "${REPO_FULL}" <<'PY'
+# A function, not a heredoc inside "$( )": bash 3.2 (macOS) cannot parse that
+# when the heredoc holds quotes.
+parse_event() {
+  python3 - "${EVENT_PATH}" "${EVENT_NAME}" "${REPO_FULL}" <<'PY'
 import json, re, shlex, sys
 
 path, event_name, repo_full = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -52,6 +74,11 @@ head_ref = pull_request.get("head", {}).get("ref", "") or ""
 
 triggered = bool(re.search(r"(^|\s)(@zcode|/zcode)\b", comment_body, flags=re.IGNORECASE))
 if comment_author in {"github-actions[bot]", "dependabot[bot]"}:
+    triggered = False
+# Only maintainers can summon the model (the workflow's job `if:` checks the
+# same thing; this keeps the script safe to call from anywhere else). Anyone
+# else could spend the provider key and have steered text posted as the repo.
+if (comment.get("author_association") or "") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
     triggered = False
 
 clean = re.sub(r"(^|\s)(@zcode|/zcode)\b[: ]*", " ", comment_body, flags=re.IGNORECASE)
@@ -120,7 +147,8 @@ emit("ZCODE_ISSUE_NUMBER", issue_number)
 emit("ZCODE_PR_NUMBER", pr_number)
 emit("ZCODE_COMMENT_ID", comment_id)
 PY
-)"
+}
+eval "$(parse_event)"
 
 if [[ "${ZCODE_TRIGGERED}" != "1" ]]; then
   echo "No @zcode or /zcode trigger found; nothing to do."
@@ -132,29 +160,39 @@ if [[ -z "${ZCODE_COMMENT_AUTHOR}" ]]; then
   exit 1
 fi
 
-cmd=("${BIN}")
-if [[ -n "${ZCODE_PROVIDER:-}" ]]; then
-  cmd+=(--provider "${ZCODE_PROVIDER}")
-fi
-if [[ -n "${ZCODE_MODEL:-}" ]]; then
-  cmd+=(--model "${ZCODE_MODEL}")
-fi
-if [[ -n "${ZCODE_AGENT:-}" ]]; then
-  cmd+=(--agent "${ZCODE_AGENT}")
+if [[ "${MODE}" == "run" ]]; then
+  if [[ ! -x "${BIN}" ]]; then
+    zig build -Doptimize=ReleaseSafe
+  fi
+  mkdir -p "${OUTDIR}"
+  zcode_bot_cmd "${BIN}"
+  response="$(zcode_model "${BOT_CMD[@]}" run "${ZCODE_PROMPT}" </dev/null)"
+  require_model_output "${response}"
+  printf '%s\n' "${response}" >"${OUTDIR}/reply.md"
+  echo "Wrote ${OUTDIR}/reply.md for ${ZCODE_REPLY_MODE} by @${ZCODE_COMMENT_AUTHOR}"
+  exit 0
 fi
 
-response="$("${cmd[@]}" run "${ZCODE_PROMPT}")"
-reply_body="<!-- zcode-mention -->"$'\n'"@${ZCODE_COMMENT_AUTHOR}"$'\n\n'"${response}"
+# --- post -------------------------------------------------------------------
+reply_file="${OUTDIR}/reply.md"
+if [[ ! -s "${reply_file}" ]]; then
+  echo "No reply in ${reply_file}; nothing to post."
+  exit 0
+fi
+truncate_for_github "${reply_file}"
+reply_body="<!-- zcode-mention -->"$'\n'"@${ZCODE_COMMENT_AUTHOR}"$'\n\n'"$(cat "${reply_file}")"
 
 if [[ -n "${DRY_RUN}" ]]; then
   printf '%s\n' "${reply_body}"
   exit 0
 fi
 
+GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 if [[ -z "${GH_TOKEN}" ]]; then
   echo "GH_TOKEN or GITHUB_TOKEN is required" >&2
   exit 1
 fi
+export GH_TOKEN
 
 owner="${REPO_FULL%%/*}"
 repo="${REPO_FULL#*/}"

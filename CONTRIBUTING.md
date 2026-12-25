@@ -17,7 +17,7 @@ zig build
 zig build test
 
 cd extensions/vscode
-npm ci
+npm ci --ignore-scripts
 npm run compile
 ```
 
@@ -30,7 +30,8 @@ how branches go red on checks they never saw locally.
 # --- security scan job ---------------------------------------------------
 bash scripts/ci/zig_sast.sh src
 bash scripts/ci/check_dependency_pin.sh build.zig.zon scripts/ci/allowed_dependencies.txt
-bash scripts/ci/check_workflow_pins.sh
+GITHUB_TOKEN=$(gh auth token) bash scripts/ci/check_workflow_pins.sh --online
+bash scripts/ci/check_install_sh.sh
 bash scripts/ci/check_ci_gates.sh
 gitleaks detect --source .                # if installed locally
 
@@ -43,11 +44,12 @@ bash scripts/ci/cli_smoke.sh              # asserts exit codes against the
 bash scripts/ci/gen_man.sh --check        # regenerate: drop --check
 bash scripts/ci/check_docs_commands.sh    # regenerate:
                                           # scripts/generate_docs_reference.sh
+bash scripts/ci/check_fleet_docs.sh       # docs/fleet examples must load
 zig build test
 zig build test-integration
 
 cd extensions/vscode
-npm ci
+npm ci --ignore-scripts
 npm run compile
 npm run package
 ```

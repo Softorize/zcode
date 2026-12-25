@@ -42,6 +42,9 @@ case "$BIN" in
   */*) BIN="$PWD/$BIN" ;;
 esac
 
+# Ubuntu's default umask makes files group-writable, and zcode refuses to trust
+# a checksum file in that state.
+umask 022
 tmp="$(mktemp -d)"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -91,6 +94,11 @@ smoke_timeout="${ZCODE_SMOKE_TIMEOUT:-60}"
 # stdout AND stderr into a fixture file, which would otherwise swallow the one
 # line that says which invocation hung.
 exec 9>&2
+
+# `--print` reads a stdin that is not a terminal. Whatever started this script
+# may hold its stdin open and never write to it (a background job), so start
+# from an empty one; the tests that need input pipe it in themselves.
+exec </dev/null
 
 # A stock macOS runner has neither `timeout` nor `gtimeout`, so this is the
 # portable stand-in. `set -m` puts the command in its own process group so the
@@ -229,53 +237,159 @@ check "prompt inspect summary omits prompt packets" \
 check "prompt inspect tolerates closed stdout pipe" \
   bash -o pipefail -c '"$1" prompt inspect --json "fix tests" | head -c 80 >/dev/null' bash "$BIN"
 
-release_dist="$tmp/release-dist"
-release_out="$tmp/release-out"
-mkdir -p "$release_dist" "$release_out"
-for asset in zcode-linux-x86_64 zcode-linux-aarch64 zcode-macos-x86_64 zcode-macos-aarch64; do
-  printf 'fake binary %s\n' "$asset" > "$release_dist/$asset"
-  printf 'fake signature %s\n' "$asset" > "$release_dist/$asset.sig"
-  printf 'fake cert %s\n' "$asset" > "$release_dist/$asset.pem"
-  printf 'fake sigstore bundle %s\n' "$asset" > "$release_dist/$asset.bundle"
+# --- 3a. release assembly ---------------------------------------------
+# The publish phases (scripts/release/assemble_release.sh) run here exactly as
+# the release workflow runs them, with placeholder signatures and attestations
+# (ZCODE_RELEASE_SIGNER=dummy, the dry-run mode): sign, attest, air-gap
+# bundles, then the manifest, the formula, SHA256SUMS over every file, the
+# signed SHA256SUMS, the full release-set audit and the notes. The binaries
+# are tiny ELF/Mach-O fixtures with the right headers for the audit's
+# platform check.
+repo_root="$(pwd)"
+release_root="$tmp/release"
+release_dist="$release_root/dist"
+mkdir -p "$release_dist"
+python3 -I - "$release_dist" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+def elf(machine):
+    ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+    return ident + struct.pack("<HHIQQQIHHHHHH", 2, machine, 1, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0)
+def macho(cputype):
+    return struct.pack("<IiiIIII", 0xFEEDFACF, cputype, 0, 2, 0, 0, 0) + bytes(4)
+for name, data in (("zcode-linux-x86_64", elf(62)), ("zcode-linux-aarch64", elf(183)),
+                   ("zcode-macos-x86_64", macho(0x01000007)), ("zcode-macos-aarch64", macho(0x0100000C))):
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+PY
+for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+  asset="zcode-${t#*-}-${t%%-*}"
+  # The SBOM generator needs the toolchain that built the binary; the smoke
+  # suite runs where zig may be absent (a release runner has it).
+  if command -v zig >/dev/null 2>&1; then
+    bash scripts/release/generate_sbom.sh 1.2.3 "$t" "$release_dist/$asset" "$release_dist/$asset.cdx.json" >/dev/null
+  else
+    python3 -I scripts/release/sbom.py generate 1.2.3 "$t" "$release_dist/$asset" 0.17.1 1.2.5 "$release_dist/$asset.cdx.json"
+  fi
 done
-printf 'fake slsa provenance\n' > "$release_dist/zcode.intoto.jsonl"
-printf '{"bomFormat":"CycloneDX"}\n' > "$release_out/sbom.cdx.json"
-printf 'fake sbom signature\n' > "$release_out/sbom.cdx.json.sig"
-printf 'fake sbom cert\n' > "$release_out/sbom.cdx.json.pem"
-printf 'fake sbom bundle\n' > "$release_out/sbom.cdx.json.bundle"
-printf '.TH ZCODE 1\n' > "$release_out/zcode.1"
-bash scripts/release/generate_release_metadata.sh 1.2.3 example/zcode "$release_dist" "$release_out" >/dev/null 2>/dev/null
-check "release update manifest excludes signature sidecars" \
-  bash -c "! grep -qE '\\.(sig|pem|bundle)' '$release_out/update.json'"
-check "release checksums include signature sidecars" \
-  bash -c "grep -q 'zcode-linux-x86_64.sig' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.pem' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.bundle' '$release_out/SHA256SUMS'"
-check "release checksums include provenance and SBOM" \
-  bash -c "grep -q 'zcode.intoto.jsonl' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.sig' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.bundle' '$release_out/SHA256SUMS'"
-# install.sh refuses to install an unhashed man page, so the page must carry a
-# SHA256SUMS entry of its own. It is not an installable asset, so it must stay
-# out of update.json.
-check "release checksums include the man page" \
-  bash -c "grep -qE '[0-9a-f]{64}  zcode\\.1\$' '$release_out/SHA256SUMS'"
-check "release update manifest excludes the man page" \
-  bash -c "! grep -q 'zcode\\.1' '$release_out/update.json'"
+check "release SBOM names the binary's hash, Zig and musl" \
+  bash -c "python3 -I scripts/release/sbom.py check '$release_dist/zcode-linux-x86_64.cdx.json' '$release_dist/zcode-linux-x86_64' >/dev/null && grep -q '\"name\": \"musl\"' '$release_dist/zcode-linux-x86_64.cdx.json'"
+check "release SBOM check rejects an SBOM for another binary" \
+  bash -c "! python3 -I scripts/release/sbom.py check '$release_dist/zcode-linux-x86_64.cdx.json' '$release_dist/zcode-linux-aarch64' >/dev/null 2>&1"
+release_phases() { # release_phases <log>: every publish phase, dry-run signer
+  (
+    cd "$release_root" &&
+      export ZCODE_RELEASE_SIGNER=dummy ZCODE_RELEASE_DRY_RUN=1 ZCODE_RELEASE_PRERELEASE=false GITHUB_REF=refs/heads/smoke &&
+      a="$repo_root/scripts/release/assemble_release.sh" &&
+      bash "$a" sign 1.2.3 dist &&
+      bash "$a" dummy-attest 1.2.3 dist build &&
+      bash "$a" trusted-root 1.2.3 dist &&
+      bash "$a" airgap 1.2.3 dist &&
+      bash "$a" dummy-attest 1.2.3 dist airgap &&
+      ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash "$a" finalize 1.2.3 dist
+  ) >"$1" 2>&1
+}
+# A real (tiny) zip with the entries the audit's VSIX check needs.
+( cd "$release_root" && mkdir -p vsix/extension && printf '<Types/>' > 'vsix/[Content_Types].xml' && printf 'x' > vsix/extension/package.json \
+  && (cd vsix && python3 -I -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); [z.write(p) for p in sys.argv[2:]]' ../dist/zcode-vscode-v1.2.3.vsix '[Content_Types].xml' extension/package.json) )
+check "release assembly runs every publish phase and passes its audit" release_phases "$tmp/release-phases.log"
+check "release update manifest lists no signature or SBOM sidecars" \
+  bash -c "! grep -qE '\\.(sigstore\\.json|cdx\\.json)\"' '$release_dist/update.json'"
+check "release SHA256SUMS covers the air-gap tarballs and the attestation bundle" \
+  bash -c "grep -qE '  zcode-1\\.2\\.3-linux-x86_64-airgap\\.tar\\.gz\$' '$release_dist/SHA256SUMS' && grep -q '  zcode-attestations.jsonl\$' '$release_dist/SHA256SUMS'"
+check "release SHA256SUMS covers install.sh, the man page, the manifest and the formula" \
+  bash -c "for f in install.sh zcode.1 update.json zcode.rb; do grep -q \"  \$f\\\$\" '$release_dist/SHA256SUMS' || exit 1; done"
+check "release SHA256SUMS is itself signed" test -s "$release_dist/SHA256SUMS.sigstore.json"
+check "release keeps build-only files out of the published set" \
+  bash -c "[ ! -e '$release_dist/trusted_root.jsonl' ] && [ -s '$release_root/release-meta/trusted_root.jsonl' ]"
+check "release audit refuses dry-run signatures outside the dry run" \
+  bash -c "! bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+cp "$release_dist/SHA256SUMS" "$tmp/sums.bak"
+grep -v 'airgap.tar.gz$' "$tmp/sums.bak" > "$release_dist/SHA256SUMS"
+check "release audit fails a tarball missing from SHA256SUMS" \
+  bash -c "! ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+cp "$tmp/sums.bak" "$release_dist/SHA256SUMS"
+mv "$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz.sigstore.json" "$tmp/tarball-bundle.bak"
+check "release audit fails an unsigned air-gap tarball" \
+  bash -c "! ZCODE_AUDIT_ALLOW_DUMMY_SIGNATURES=1 bash scripts/release/audit_release_artifacts.sh '$release_dist' >/dev/null 2>&1"
+mv "$tmp/tarball-bundle.bak" "$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz.sigstore.json"
+check "release notes say the macOS binaries are unsigned on a pre-release" \
+  bash -c "mkdir -p '$tmp/notes' && printf x > '$tmp/notes/zcode-macos-aarch64.unsigned-macos' && bash scripts/release/release_notes.sh 1.2.3-rc.1 true '$tmp/notes' '$tmp/notes.md' >/dev/null && grep -q 'NOT Developer ID signed' '$tmp/notes.md' && grep -q 'pre-release' '$tmp/notes.md'"
+check "release notes refuse unsigned macOS binaries on a release" \
+  bash -c "! ZCODE_RELEASE_DRY_RUN=0 bash scripts/release/release_notes.sh 1.2.3 false '$tmp/notes' '$tmp/notes2.md' >/dev/null 2>&1"
+check "dummy signatures are refused on a tag ref" \
+  bash -c "! GITHUB_REF=refs/tags/v1.2.3 ZCODE_RELEASE_SIGNER=dummy bash scripts/release/sign_artifact.sh '$release_dist/zcode.1' >/dev/null 2>&1"
 
+# The air-gap installer, run offline the way an operator runs it: refuses
+# without a verifier, refuses a failed verification even under break-glass,
+# and refuses a swapped binary. Its own SHA256SUMS covers install.sh.
+check "air-gap installer fails closed offline" \
+  bash -c "bash scripts/release/check_airgap_bundle.sh '$release_dist/zcode-1.2.3-linux-x86_64-airgap.tar.gz' >'$tmp/airgap-check.log' 2>&1"
 airgap_src="$tmp/airgap-src"
-airgap_out="$tmp/airgap-out"
-mkdir -p "$airgap_src/release" "$airgap_out"
-printf 'fake binary\n' > "$airgap_src/zcode-linux-x86_64"
-printf 'fake signature\n' > "$airgap_src/zcode-linux-x86_64.sig"
-printf 'fake cert\n' > "$airgap_src/zcode-linux-x86_64.pem"
-printf 'fake sigstore bundle\n' > "$airgap_src/zcode-linux-x86_64.bundle"
-check "airgap bundle requires SBOM/provenance artifacts" \
-  bash -c "! bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 '$airgap_src' '$airgap_out' >/dev/null 2>'$tmp/airgap_missing.err' && grep -q 'missing required supply-chain artifact' '$tmp/airgap_missing.err'"
-printf '{"bomFormat":"CycloneDX"}\n' > "$airgap_src/release/sbom.cdx.json"
-printf 'fake sbom signature\n' > "$airgap_src/release/sbom.cdx.json.sig"
-printf 'fake sbom cert\n' > "$airgap_src/release/sbom.cdx.json.pem"
-printf 'fake sbom bundle\n' > "$airgap_src/release/sbom.cdx.json.bundle"
-printf 'fake slsa provenance\n' > "$airgap_src/zcode.intoto.jsonl"
-bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 "$airgap_src" "$airgap_out" >/dev/null 2>/dev/null
-check "airgap bundle creates strict installer archive" \
-  bash -c "tar -xzf '$airgap_out/zcode-1.2.3-linux-x86_64-airgap.tar.gz' -C '$tmp' && grep -q 'refusing air-gap install' '$tmp/zcode-1.2.3-linux-x86_64-airgap/install.sh'"
+mkdir -p "$airgap_src"
+cp "$release_dist/zcode-linux-x86_64" "$release_dist/zcode-linux-x86_64.sigstore.json" "$airgap_src/"
+check "airgap bundle requires SBOM, attestation and trust-root artifacts" \
+  bash -c "! bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 '$airgap_src' '$tmp/airgap-out' >/dev/null 2>'$tmp/airgap_missing.err' && grep -q 'missing required' '$tmp/airgap_missing.err'"
+
+# The release gate. Each regression it exists for is a tag that used to
+# publish: a short version, a tag that disagrees with build.zig.zon, an rc
+# that became "latest", and a commit that was never merged to main.
+gate_repo="$tmp/gate-repo"
+mkdir -p "$gate_repo"
+(
+  cd "$gate_repo" && git init -q -b main && printf '.{\n    .version = "1.2.3",\n}\n' > build.zig.zon && git add build.zig.zon &&
+    git -c user.name=smoke -c user.email=smoke@example.invalid commit -qm one && git update-ref refs/remotes/origin/main HEAD &&
+    git checkout -q -b side && printf '// side\n' >> build.zig.zon && git -c user.name=smoke -c user.email=smoke@example.invalid commit -qam side &&
+    git checkout -q main
+)
+gate_sh="$repo_root/scripts/release/release_gate.sh"
+gate_main_sha="$(git -C "$gate_repo" rev-parse main)"
+gate_side_sha="$(git -C "$gate_repo" rev-parse side)"
+release_gate_ok() { ( cd "$gate_repo" && git checkout -q "$2" && bash "$gate_sh" "$1" "$2" >"$tmp/gate.out" 2>&1 ); }
+release_gate_refuses() { ! release_gate_ok "$@"; }
+check "release gate passes a merged commit tagged with the manifest version" release_gate_ok v1.2.3 "$gate_main_sha"
+check "release gate marks a final release as latest" bash -c "grep -q '^prerelease=false' '$tmp/gate.out' && grep -q '^make_latest=true' '$tmp/gate.out'"
+check "release gate refuses v1.2" release_gate_refuses v1.2 "$gate_main_sha"
+check "release gate refuses vfoo" release_gate_refuses vfoo "$gate_main_sha"
+check "release gate refuses a tag that disagrees with build.zig.zon" release_gate_refuses v9.9.9 "$gate_main_sha"
+check "release gate refuses a commit that is not on main" \
+  bash -c "cd '$gate_repo' && git checkout -q side && printf '.{\n    .version = \"1.2.3\",\n}\n' > build.zig.zon && ! bash '$gate_sh' v1.2.3 '$gate_side_sha' >/dev/null 2>&1; rc=\$?; git checkout -q -- build.zig.zon; git checkout -q main; exit \$rc"
+check "release gate makes an rc a pre-release that is never latest" \
+  bash -c "cd '$gate_repo' && sed 's/1.2.3/1.3.0-rc.1/' build.zig.zon > z && ZCODE_RELEASE_MANIFEST=z bash '$gate_sh' v1.3.0-rc.1 x --dry-run 2>/dev/null | grep -q '^make_latest=false' && rm z"
+
+# require_ci_green.sh against a stub gh: a red, missing or still-running
+# required check blocks the release; all green passes.
+ci_root="$tmp/ci-green"
+mkdir -p "$ci_root/bin"
+cat > "$ci_root/bin/gh" <<'GHSTUB'
+#!/usr/bin/env bash
+# Prints check runs as require_ci_green.sh's --jq would: id, name, status, conclusion.
+cat "$CI_STUB_RUNS"
+GHSTUB
+chmod +x "$ci_root/bin/gh"
+printf 'build\ntest\n' > "$ci_root/required.txt"
+ci_green() { PATH="$ci_root/bin:$PATH" CI_STUB_RUNS="$1" ZCODE_RELEASE_REQUIRED_CHECKS_FILE="$ci_root/required.txt" \
+  bash scripts/release/require_ci_green.sh o/r deadbeef >/dev/null 2>&1; }
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tsuccess\n' > "$ci_root/green"
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tfailure\n' > "$ci_root/red"
+printf '1\tbuild\tcompleted\tsuccess\n' > "$ci_root/missing"
+printf '1\tbuild\tcompleted\tsuccess\n2\ttest\tcompleted\tfailure\n3\ttest\tcompleted\tsuccess\n' > "$ci_root/rerun"
+check "release CI gate passes when every required check is green" ci_green "$ci_root/green"
+check "release CI gate refuses a failed required check" bash -c "! PATH='$ci_root/bin:$PATH' CI_STUB_RUNS='$ci_root/red' ZCODE_RELEASE_REQUIRED_CHECKS_FILE='$ci_root/required.txt' bash scripts/release/require_ci_green.sh o/r x >/dev/null 2>&1"
+check "release CI gate refuses a required check that never ran" bash -c "! PATH='$ci_root/bin:$PATH' CI_STUB_RUNS='$ci_root/missing' ZCODE_RELEASE_REQUIRED_CHECKS_FILE='$ci_root/required.txt' bash scripts/release/require_ci_green.sh o/r x >/dev/null 2>&1"
+check "release CI gate judges a re-run by its latest attempt" ci_green "$ci_root/rerun"
+
+# macOS signing fails closed on a release without the Apple secrets, and may
+# only skip on a pre-release, saying so. (Darwin only: the script refuses to
+# run anywhere else.)
+if [ "$(uname -s)" = "Darwin" ]; then
+  mac_asset="$tmp/mac-sign/zcode-macos-aarch64"
+  mkdir -p "$(dirname "$mac_asset")" && printf 'x' > "$mac_asset"
+  check "macOS signing without secrets fails a release tag" \
+    bash -c "! env -u APPLE_SIGNING_CERT_B64 ZCODE_RELEASE_PRERELEASE=false bash scripts/release/macos_sign_and_notarize.sh '$mac_asset' >/dev/null 2>&1 && [ ! -e '$mac_asset.unsigned-macos' ]"
+  check "macOS signing without secrets marks a pre-release unsigned" \
+    bash -c "env -u APPLE_SIGNING_CERT_B64 ZCODE_RELEASE_PRERELEASE=true bash scripts/release/macos_sign_and_notarize.sh '$mac_asset' >/dev/null 2>&1 && grep -q 'NOT Developer ID signed' '$mac_asset.unsigned-macos'"
+fi
 
 # --- 3b. install.sh verify-before-install ----------------------------
 # install.sh's contract is that nothing lands on disk unverified. The man
@@ -346,13 +460,14 @@ make_install_fixture() {
 # verification is REQUIRED by default, so without the opt-out every fixture
 # below aborts at the signature gate ("no Sigstore bundle published ...
 # refusing to install") before the man-page block is ever reached -- the
-# fixtures serve no .bundle, because what they exercise is the man page's
+# fixtures serve no .sigstore.json bundle, because what they exercise is the man page's
 # SHA256SUMS gate, not the signature gate. The signature gate keeps its own
 # coverage in scripts/ci/check_install_sh.sh ("missing bundle refuses with the
 # documented message" / "ZCODE_ALLOW_UNSIGNED_INSTALL=1 installs with a
 # warning"). The man-page checksum gate is independent of this flag: a
 # mismatching page still aborts the install, which is what the tampered
-# fixture asserts.
+# fixture asserts. ZCODE_VERSION pins the release, so the stub never has to
+# answer install.sh's "which tag is latest" redirect lookup.
 run_install_fixture() {
   local dir="$1" rc=0
   (
@@ -361,6 +476,7 @@ run_install_fixture() {
     ZCODE_INSTALL_DIR="$dir/dest/bin" \
     ZCODE_MAN_DIR="$dir/man" \
     ZCODE_ALLOW_UNSIGNED_INSTALL=1 \
+    ZCODE_VERSION=1.2.3 \
       bash "$repo_root/install.sh" >"$dir/out" 2>"$dir/err"
   ) || rc=$?
   printf '%s\n' "$rc" > "$dir/rc"
@@ -560,6 +676,217 @@ cat >> "$gate_macos_only/.github/workflows/ci.yml" <<'YML'
         run: zig build test
 YML
 check "ci gate meta-check leaves a macOS-only test job alone" gate_passes "$gate_macos_only"
+
+# (7) A job that runs a model must not be able to reach a write token: the
+# bot workflows persisted the checkout token into .git/config, which the
+# model's Read tool could quote into a public comment.
+gate_model_ok="$(make_gate_fixture model-job-ok)"
+cat > "$gate_model_ok/.github/workflows/bot.yml" <<'YML'
+name: bot
+permissions: {}
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/github/triage_issue.sh run out
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  post:
+    needs: ask
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - run: bash scripts/github/triage_issue.sh post out
+        env:
+          GH_TOKEN: ${{ github.token }}
+YML
+check "ci gate meta-check passes a model job split from its post job" gate_passes "$gate_model_ok"
+gate_model_write="$(make_gate_fixture model-job-write)"
+sed 's/      contents: read/      issues: write/' "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_write/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job with a write token" gate_fails "$gate_model_write"
+gate_model_persist="$(make_gate_fixture model-job-persist)"
+grep -v 'persist-credentials: false' "$gate_model_ok/.github/workflows/bot.yml" | sed '/^        with:$/d' > "$gate_model_persist/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job whose checkout persists the token" gate_fails "$gate_model_persist"
+gate_model_token="$(make_gate_fixture model-job-token)"
+awk '{print} /OPENAI_API_KEY: \$\{\{ secrets.OPENAI_API_KEY \}\}/ {print "          GH_TOKEN: ${{ github.token }}"}' \
+  "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_token/.github/workflows/bot.yml"
+check "ci gate meta-check catches a GitHub token in a model job" gate_fails "$gate_model_token"
+gate_model_inherit="$(make_gate_fixture model-job-inherit)"
+sed -e 's/^permissions: {}$/permissions:\n  contents: read\n  issues: write/' -e '/^    permissions:$/,/^      contents: read$/d' \
+  "$gate_model_ok/.github/workflows/bot.yml" > "$gate_model_inherit/.github/workflows/bot.yml"
+check "ci gate meta-check catches a model job inheriting workflow write permissions" gate_fails "$gate_model_inherit"
+
+# (8) No package manager in a job that can sign or write.
+gate_npm="$(make_gate_fixture npm-with-id-token)"
+cat > "$gate_npm/.github/workflows/rel.yml" <<'YML'
+name: rel
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm ci && npx @vscode/vsce package
+YML
+check "ci gate meta-check catches npm in a job holding id-token/contents write" gate_fails "$gate_npm"
+gate_npm_ok="$(make_gate_fixture npm-read-only)"
+sed 's/^  contents: write$/  contents: read/; /^  id-token: write$/d' "$gate_npm/.github/workflows/rel.yml" > "$gate_npm_ok/.github/workflows/rel.yml"
+check "ci gate meta-check allows npm in a read-only job" gate_passes "$gate_npm_ok"
+
+# The bot scripts' model half: only the provider key reaches the model
+# process, a non-maintainer cannot summon it, and a model error is never
+# written out as a reply.
+bot_root="$tmp/bot"
+mkdir -p "$bot_root/bin" "$bot_root/home"
+printf '#!/bin/sh\nenv > %s/env.txt\necho "reply from stub"\n' "$bot_root" > "$bot_root/bin/envdump"
+printf '#!/bin/sh\necho "Model error: AuthenticationFailed (provider=openai)"\n' > "$bot_root/bin/modelerror"
+chmod +x "$bot_root/bin/envdump" "$bot_root/bin/modelerror"
+python3 -I - "$bot_root" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+def ev(name, assoc):
+    json.dump({"comment": {"body": "@zcode hello", "user": {"login": "u"}, "id": 1, "author_association": assoc},
+               "issue": {"number": 3, "title": "t", "body": "b"}}, open(os.path.join(root, name), "w"))
+ev("collab.json", "COLLABORATOR")
+ev("stranger.json", "NONE")
+PY
+bot_run() { # bot_run <event> <bin> <outdir>
+  env HOME="$bot_root/home" GITHUB_EVENT_PATH="$bot_root/$1" GITHUB_EVENT_NAME=issue_comment GITHUB_REPOSITORY=o/r \
+    ZCODE_BIN="$bot_root/bin/$2" OPENAI_API_KEY=sk-smoke ZCODE_PROVIDER=openai \
+    GH_TOKEN=ghs_smoke GITHUB_TOKEN=ghs_smoke ACTIONS_RUNTIME_TOKEN=smoke ACTIONS_ID_TOKEN_REQUEST_TOKEN=smoke \
+    bash scripts/github/respond_to_mention.sh run "$bot_root/$3" >/dev/null 2>&1
+}
+check "bot model process gets the provider key and no GitHub or Actions token" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; bot_run collab.json envdump out1 && grep -q '^OPENAI_API_KEY=' '$bot_root/env.txt' && ! grep -qE '^(GH_TOKEN|GITHUB_TOKEN|ACTIONS_[A-Z_]*TOKEN)=' '$bot_root/env.txt' && [ -s '$bot_root/out1/reply.md' ]"
+check "bot ignores a mention from a non-maintainer" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; bot_run stranger.json envdump out2 && [ ! -e '$bot_root/out2/reply.md' ]"
+check "bot never writes a model error out as a reply" \
+  bash -c "$(declare -f bot_run); bot_root='$bot_root'; ! bot_run collab.json modelerror out3 && [ ! -e '$bot_root/out3/reply.md' ]"
+
+# --- 3d. workflow pin gate ------------------------------------------
+# check_workflow_pins.sh used to reject only `@vN`, `@main` and `@master`, and
+# never looked a SHA up, so release.yml pinned softprops/action-gh-release to
+# a commit that does not exist and the gate passed it. Offline it must refuse
+# every non-SHA ref and a pin with no exact release comment; online (driven by
+# a stub curl here) a SHA the API does not know is a failure, while a lookup
+# that cannot complete is only a warning.
+pin_root="$tmp/pin-gate"
+pin_script="$repo_root/scripts/ci/check_workflow_pins.sh"
+good_sha=34e114876b0b11c390a56381ad16ebd13914f8d5
+make_pin_fixture() { # make_pin_fixture <name> <uses line>
+  local dir="$pin_root/$1"
+  mkdir -p "$dir/wf"
+  printf 'jobs:\n  a:\n    steps:\n      - uses: ./.github/actions/zcode\n      - %s\n' "$2" > "$dir/wf/ci.yml"
+  echo "$dir"
+}
+pins_pass() { ( cd "$1" && bash "$pin_script" "${@:2}" wf >/dev/null 2>&1 ); }
+pins_fail() { ( cd "$1" && ! bash "$pin_script" "${@:2}" wf >/dev/null 2>&1 ); }
+pin_ok="$(make_pin_fixture ok "uses: actions/checkout@$good_sha # v4.3.1")"
+check "pin gate passes a SHA pin with an exact release comment" pins_pass "$pin_ok"
+check "pin gate rejects a dotted tag" pins_fail "$(make_pin_fixture tag 'uses: actions/checkout@v4.2.0')"
+check "pin gate rejects a branch" pins_fail "$(make_pin_fixture branch 'uses: evil/action@develop')"
+check "pin gate rejects a short SHA" pins_fail "$(make_pin_fixture short 'uses: actions/checkout@34e1148 # v4.3.1')"
+check "pin gate rejects a SHA with only a major-version comment" pins_fail "$(make_pin_fixture major "uses: actions/checkout@$good_sha # v4")"
+check "pin gate rejects an undigested container image" pins_fail "$(make_pin_fixture docker 'uses: docker://alpine:3.20')"
+
+# Online pass against a stub curl. PIN_STUB_MODE picks the API's answer:
+#   ok       every SHA exists and every tag resolves to the pinned SHA
+#   missing  the SHA lookup answers 422 "No commit found"
+#   moved    the SHA exists but the tag resolves somewhere else
+#   offline  curl cannot connect (http_code 000)
+mkdir -p "$pin_root/bin"
+cat > "$pin_root/bin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w|-H|--max-time|--retry|--retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+ref="${url##*/commits/}"
+case "$PIN_STUB_MODE" in
+  offline) exit 7 ;;
+  missing) case "$ref" in v*) printf '%s' "$PIN_STUB_SHA" > "$out"; printf 200 ;; *) printf '{}' > "$out"; printf 422 ;; esac ;;
+  moved) case "$ref" in v*) printf '%s' 0000000000000000000000000000000000000000 > "$out" ;; *) printf '%s' "$ref" > "$out" ;; esac; printf 200 ;;
+  *) case "$ref" in v*) printf '%s' "$PIN_STUB_SHA" > "$out" ;; *) printf '%s' "$ref" > "$out" ;; esac; printf 200 ;;
+esac
+CURLSH
+chmod +x "$pin_root/bin/curl"
+pins_online() { # pins_online <mode> <expect pass|fail>
+  local rc=0
+  ( cd "$pin_ok" && PATH="$pin_root/bin:$PATH" PIN_STUB_MODE="$1" PIN_STUB_SHA="$good_sha" \
+      bash "$pin_script" --online wf >"$pin_root/online-$1.out" 2>&1 ) || rc=$?
+  if [ "$2" = pass ]; then [ "$rc" -eq 0 ]; else [ "$rc" -ne 0 ]; fi
+}
+check "pin gate online confirms a SHA that exists and matches its tag" pins_online ok pass
+check "pin gate online fails a SHA that does not exist upstream" pins_online missing fail
+check "pin gate online names the missing commit" has_text "$pin_root/online-missing.out" "does not exist upstream"
+check "pin gate online fails a comment whose tag is another commit" pins_online moved fail
+check "pin gate online only warns when the API is unreachable" pins_online offline pass
+check "pin gate online says the unreachable lookup was skipped" has_text "$pin_root/online-offline.out" "skipped"
+
+# --- 3e. release artifact audit --------------------------------------
+# The audit fails a release three ways it used to get wrong: it rejected every
+# real zcode binary because the help text contains "sk-ant-..."; it could not
+# detect a PEM private key at all (grep parsed the "-----BEGIN" pattern as an
+# option); and it judged debug info from `strings` rather than the section
+# table. Fixtures are generated here so no secret-shaped literal is committed.
+audit_root="$tmp/audit"
+audit_script="$repo_root/scripts/release/audit_release_artifacts.sh"
+mkdir -p "$audit_root/debug" "$audit_root/clean" "$audit_root/help" "$audit_root/key" "$audit_root/pem"
+write_elf() { # write_elf <path> <section name>
+  python3 -I - "$1" "$2" <<'PY'
+import struct, sys
+path, extra = sys.argv[1], sys.argv[2].encode()
+strtab = b"\0" + extra + b"\0.shstrtab\0"
+shoff, n = 64, 3
+data_off = shoff + n * 64
+ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+hdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, n, 2)
+def sh(name, typ, off, size):
+    return struct.pack("<IIQQQQIIQQ", name, typ, 0, 0, off, size, 0, 0, 1, 0)
+shdrs = sh(0, 0, 0, 0) + sh(1, 1, data_off, 0) + sh(2 + len(extra), 3, data_off, len(strtab))
+with open(path, "wb") as f:
+    f.write(hdr + shdrs + strtab)
+PY
+}
+write_elf "$audit_root/debug/zcode-linux-x86_64" .debug_info
+write_elf "$audit_root/clean/zcode-linux-x86_64" .text
+audit_pass() { bash "$audit_script" "$1" >/dev/null 2>&1; }
+audit_fail() { ! bash "$audit_script" "$1" >/dev/null 2>&1; }
+check "release audit fails a binary with a .debug_info section" audit_fail "$audit_root/debug/zcode-linux-x86_64"
+check "release audit passes the same binary without debug sections" audit_pass "$audit_root/clean/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/help/zcode-linux-x86_64"
+printf '\nAPI key, e.g. sk-ant-... or sk-...\n' >> "$audit_root/help/zcode-linux-x86_64"
+check "release audit does not mistake help text for an API key" audit_pass "$audit_root/help/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/key/zcode-linux-x86_64"
+printf '\n%s%s\n' "sk-ant-api03-" "$(printf 'Q%.0s' $(seq 1 40))" >> "$audit_root/key/zcode-linux-x86_64"
+check "release audit fails a binary carrying an Anthropic key shape" audit_fail "$audit_root/key/zcode-linux-x86_64"
+cp "$audit_root/clean/zcode-linux-x86_64" "$audit_root/pem/zcode-linux-x86_64"
+printf '\n-----BEGIN %s-----\n' "PRIVATE KEY" >> "$audit_root/pem/zcode-linux-x86_64"
+check "release audit fails a binary carrying a PEM private key" audit_fail "$audit_root/pem/zcode-linux-x86_64"
+
+# --- 3f. documented install commands --------------------------------
+# docs/RELEASES.md documented the version pin as `ZCODE_VERSION=X curl ... |
+# sh`, which sets the variable for curl and installs latest.
+docs_lint="$repo_root/scripts/ci/check_docs_commands.sh"
+mkdir -p "$tmp/docs-bad" "$tmp/docs-good"
+printf '```bash\nZCODE_VERSION=1.2.3 curl -fsSL https://example.invalid/install.sh | sh\n```\n' > "$tmp/docs-bad/x.md"
+printf '```bash\ncurl -fsSL https://example.invalid/install.sh | ZCODE_VERSION=1.2.3 sh\n```\n' > "$tmp/docs-good/x.md"
+check "docs lint rejects an env var set for curl instead of sh" \
+  bash -c "! bash '$docs_lint' --lint-only '$tmp/docs-bad' >/dev/null 2>&1"
+check "docs lint accepts the variable set for sh" \
+  bash -c "bash '$docs_lint' --lint-only '$tmp/docs-good' >/dev/null"
 
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist
@@ -1212,7 +1539,7 @@ check "config.toml value with ESC byte falls back to default" \
 check "--list-env escapes newline in OLLAMA_BASE_URL" \
   bash -c "out=\$(env OLLAMA_BASE_URL=\$'http://x\\nevil' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'OLLAMA_BASE_URL.*http://x\\\\x0aevil'"
 check "--list-env escapes ESC in env value" \
-  bash -c "out=\$(env XDG_DATA_HOME=\$'dir\\x1b[31m' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'XDG_DATA_HOME.*dir\\\\x1b\\[31m'"
+  bash -c "out=\$(env XDG_DATA_HOME=\$'/dir\\x1b[31m' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'XDG_DATA_HOME.*/dir\\\\x1b\\[31m'"
 check "--list-env preserves clean values unchanged" \
   bash -c "out=\$(env OLLAMA_BASE_URL='http://127.0.0.1:11434' '$BIN' --list-env 2>/dev/null); echo \"\$out\" | grep -q 'http://127.0.0.1:11434'"
 
@@ -1340,6 +1667,131 @@ check "headless --continue --print on an existing session emits only JSON" \
 check "legacy --print refuses --permission-prompt-tool instead of ignoring it" \
   usage_err_has "error: --permission-prompt-tool requires an SDK transport" \
   env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" "$BIN" --provider mock --model mock-agent --print --permission-prompt-tool mcp__authz__check "hi"
+
+# --- 8b. zcode update: every refusal exits non-zero --------------------
+# Every abort path in the updater used to `return` and exit 0 -- a checksum
+# mismatch and a failed signature included -- so fleet automation could not
+# tell a tampered update from a successful one. Driven through stub `curl` and
+# `cosign` on PATH: curl serves $UPD_SERVE/<basename of url> and logs each URL;
+# cosign answers `version --json` as v3.1.7, logs its verify argv and exits
+# $UPD_COSIGN_RC. The binary under test is a COPY, because a successful update
+# renames the download over the running executable.
+upd_root="$tmp/update"
+mkdir -p "$upd_root/bin" "$upd_root/nocosign" "$upd_root/serve"
+cat > "$upd_root/bin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+out=""; url=""; trailer=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --write-out) trailer="$2"; shift 2 ;;
+    -H|--proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$UPD_LOG"
+src="$UPD_SERVE/${url##*/}"
+[ -f "$src" ] || exit 22
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
+trailer="${trailer//'%{redirect_url}'/}"
+printf '%s' "${trailer//'%{http_code}'/200}"
+CURLSH
+cp "$upd_root/bin/curl" "$upd_root/nocosign/curl"
+cat > "$upd_root/bin/cosign" <<'COSIGN'
+#!/usr/bin/env bash
+if [ "$1" = version ]; then printf '{\n  "gitVersion": "v3.1.7"\n}\n'; exit 0; fi
+printf '%s\n' "$*" >> "$UPD_COSIGN_LOG"
+if [ "${UPD_COSIGN_RC:-1}" != 0 ]; then
+  echo 'Error: failed to verify certificate identity: no matching CertificateIdentity found' >&2
+fi
+exit "${UPD_COSIGN_RC:-1}"
+COSIGN
+chmod +x "$upd_root/bin/curl" "$upd_root/nocosign/curl" "$upd_root/bin/cosign"
+upd_mirror="https://mirror.corp.example.com/zcode"
+printf '#!/bin/sh\necho "zcode 99.0.0-stub"\n' > "$upd_root/serve/$smoke_asset"
+printf '{}\n' > "$upd_root/serve/$smoke_asset.sigstore.json"
+upd_manifest() { # upd_manifest <version> <sha256>
+  printf '{"version":"%s","checksums_url":"%s/SHA256SUMS","assets":[{"name":"%s","url":"%s/%s","sha256":"%s"}]}\n' \
+    "$1" "$upd_mirror" "$smoke_asset" "$upd_mirror" "$smoke_asset" "$2" > "$upd_root/serve/update.json"
+}
+upd_good_sha="$(sha256_smoke "$upd_root/serve/$smoke_asset")"
+# run_update <name> <bin dir> [VAR=value ...]: exit status -> $upd_root/<name>.rc
+run_update() {
+  local name="$1" bindir="$2" rc=0
+  shift 2
+  rm -f "$upd_root/zcode" "$upd_root/zcode.update"
+  cp "$BIN" "$upd_root/zcode"
+  : > "$upd_root/$name.urls"; : > "$upd_root/$name.cosign"
+  run_timeout "$smoke_timeout" env PATH="$bindir:/usr/bin:/bin" \
+    UPD_SERVE="$upd_root/serve" UPD_LOG="$upd_root/$name.urls" UPD_COSIGN_LOG="$upd_root/$name.cosign" \
+    ZCODE_UPDATE_MANIFEST_URL="$upd_mirror/update.json" "$@" \
+    "$upd_root/zcode" update >"$upd_root/$name.out" 2>&1 || rc=$?
+  printf '%s\n' "$rc" > "$upd_root/$name.rc"
+}
+upd_rc_is() { [ "$(cat "$upd_root/$1.rc")" = "$2" ]; }
+upd_untouched() { cmp -s "$BIN" "$upd_root/zcode"; }
+
+run_update mirror-down "$upd_root/bin"
+check "update: an unreachable mirror exits 3" upd_rc_is mirror-down 3
+check "update: an unreachable mirror is not replaced by public GitHub" \
+  bash -c "grep -q 'mirror.corp.example.com' '$upd_root/mirror-down.urls' && ! grep -q 'github.com' '$upd_root/mirror-down.urls'"
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update plaintext "$upd_root/bin" ZCODE_UPDATE_MANIFEST_URL=http://mirror.corp.example.com/zcode/update.json
+check "update: a plaintext mirror is refused with exit 5" upd_rc_is plaintext 5
+check "update: a plaintext mirror is never fetched" bash -c "[ ! -s '$upd_root/plaintext.urls' ]"
+
+upd_manifest 1.0 "$upd_good_sha"
+run_update badversion "$upd_root/bin"
+check "update: a remote version that is not X.Y.Z exits 5" upd_rc_is badversion 5
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update pinned "$upd_root/bin" ZCODE_UPDATE_PINNED_VERSION=1.0.0
+check "update: a release above the pin exits 4" upd_rc_is pinned 4
+
+upd_manifest 99.0.0 0000000000000000000000000000000000000000000000000000000000000000
+run_update mismatch "$upd_root/bin"
+check "update: a checksum mismatch exits 7" upd_rc_is mismatch 7
+check "update: a checksum mismatch leaves the binary alone" upd_untouched
+
+upd_manifest 99.0.0 "$upd_good_sha"
+run_update nocosign "$upd_root/nocosign"
+check "update: no cosign exits 8 while signatures are required" upd_rc_is nocosign 8
+check "update: no cosign says so" has_text "$upd_root/nocosign.out" "cosign is not installed"
+
+run_update badsig "$upd_root/bin" UPD_COSIGN_RC=1
+check "update: a signature that does not verify exits 7" upd_rc_is badsig 7
+check "update: a failed signature leaves the binary alone" upd_untouched
+check "update: cosign is asked for the exact identity of the announced tag" \
+  has_text "$upd_root/badsig.cosign" "--certificate-identity https://github.com/Softorize/zcode/.github/workflows/release.yml@refs/tags/v99.0.0"
+check "update: cosign is not given an identity pattern" \
+  bash -c "! grep -q 'certificate-identity-regexp' '$upd_root/badsig.cosign'"
+
+run_update verified "$upd_root/bin" UPD_COSIGN_RC=0
+check "update: a verified update exits 0" upd_rc_is verified 0
+check "update: a verified update replaces the binary" \
+  bash -c "'$upd_root/zcode' | grep -q 'zcode 99.0.0-stub'"
+
+# 0.0.0-0 is the lowest version semver can express, so it is older than any
+# binary under test (release builds of the dry run report e.g. 0.0.0-test).
+upd_manifest 0.0.0-0 "$upd_good_sha"
+run_update older "$upd_root/bin" UPD_COSIGN_RC=0
+check "update: an older release is not installed without an explicit downgrade" \
+  bash -c "[ \"\$(cat '$upd_root/older.rc')\" = 0 ] && grep -q 'Not downgrading' '$upd_root/older.out' && ! grep -q '$smoke_asset\$' '$upd_root/older.urls' && cmp -s '$BIN' '$upd_root/zcode'"
+
+# --- 8c. zcode review exits 1 when the model call fails ----------------
+# `review` printed "Model error: MissingApiKey ..." and exited 0, so CI that
+# gated on it passed on a review that never ran.
+rev_repo="$tmp/review-repo"
+mkdir -p "$rev_repo"
+( cd "$rev_repo" && git init -q && printf 'a\n' > f.txt && git add f.txt \
+  && git -c user.name=smoke -c user.email=smoke@example.invalid commit -qm init && printf 'b\n' >> f.txt )
+rev_rc=0
+( cd "$rev_repo" && run_timeout "$smoke_timeout" env -u OPENAI_API_KEY -u ZCODE_OPENAI_API_KEY \
+    "$BIN" --provider openai review working >"$tmp/review.out" 2>"$tmp/review.err" ) || rev_rc=$?
+check "review: a failed model call exits 1" bash -c "[ '$rev_rc' = 1 ]"
+check "review: the failure still says why" has_text "$tmp/review.out" "Model error"
 
 # --- 9. --restricted is a lockdown, not just a tool filter -----------
 #
@@ -1687,6 +2139,34 @@ check "bench-r22: the backgrounded command stopped ticking once the run exited" 
 # is the difference the model and the operator both need.
 check "bench-r22: the run reports stopping it at the background time limit" \
   has_text "$orph_stderr" "reached the background time limit"
+
+# The same promise INSIDE the sandbox. The run above has none: skipping
+# permissions selects danger-full-access. On Linux bwrap gives the command a
+# session of its own, so the group signal that stops zcode's side of it never
+# reached the command, and it ticked on for ever under pid 1.
+sbx_probe() { # sbx_probe <background|foreground>: 0 = it ran, and it stopped
+  local kind="$1" ws="$tmp/sbx_$1" cmd resp bg=false pid before
+  mkdir -p "$ws/home"
+  cmd="sh -c 'while :; do date +%s > $ws/tick; sleep 1; done'; echo end"
+  [ "$kind" = background ] && bg=true
+  resp="[\"{\\\"assistant\\\":\\\"go\\\",\\\"tool_calls\\\":[{\\\"name\\\":\\\"Bash\\\",\\\"args\\\":{\\\"command\\\":\\\"$cmd\\\",\\\"run_in_background\\\":$bg,\\\"description\\\":\\\"watch\\\"}}]}\",\"{\\\"assistant\\\":\\\"done\\\",\\\"tool_calls\\\":[]}\"]"
+  ( cd "$ws" && exec env HOME="$ws/home" XDG_CONFIG_HOME="$ws/home/.config" \
+      ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=2000 ZCODE_MOCK_RESPONSES="$resp" \
+      "$BIN" --provider mock --model mock-agent --yolo --sandbox workspace-write \
+      --print --verbose --output-format stream-json "watch" >"$ws/out" 2>&1 ) &
+  pid=$!
+  for _ in $(seq 1 40); do [ -s "$ws/tick" ] && break; sleep 0.25; done
+  [ -s "$ws/tick" ] || { echo "the $kind command never started: $(grep -o '"tool_result".*' "$ws/out" | cut -c1-900)"; kill -9 "$pid" 2>/dev/null; return 1; }
+  [ "$kind" = foreground ] && kill -TERM "$pid"
+  for _ in $(seq 1 80); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+  kill -9 "$pid" 2>/dev/null && { echo "zcode did not exit"; return 1; }
+  wait "$pid" 2>/dev/null
+  before="$(cat "$ws/tick")"
+  sleep 3
+  [ "$(cat "$ws/tick")" = "$before" ] || { echo "still ticking after zcode exited"; return 1; }
+}
+check "a sandboxed background command does not outlive the run" sbx_probe background
+check "a sandboxed command stops when zcode is terminated" sbx_probe foreground
 
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"

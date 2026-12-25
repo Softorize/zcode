@@ -40,6 +40,7 @@ const std = @import("std");
 const std_io = @import("../core/std_io.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const rng = @import("../core/rng.zig");
+const managed_lock = @import("../core/managed_lock.zig");
 
 /// The `control_request` subtypes we support. `unsupported` is the
 /// fall-through for a well-formed control_request whose `subtype` is none of
@@ -207,7 +208,7 @@ pub const DecodedRequest = struct {
 /// The caller must `deinit` the returned `DecodedRequest`.
 pub fn decodeRequest(allocator: std.mem.Allocator, line: []const u8) !DecodedRequest {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
         return error.InvalidEnvelope;
     };
     errdefer parsed.deinit();
@@ -420,7 +421,7 @@ pub const PendingMap = struct {
     /// never a crash). Returns true when an entry transitioned to `.resolved`.
     pub fn handleControlResponse(self: *PendingMap, line: []const u8) !bool {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
             return false;
         };
         defer parsed.deinit();
@@ -697,6 +698,17 @@ pub fn dispatchLiveControl(
             const fnptr = mutator.setPermissionModeFn orelse
                 return encodeErrorResponse(allocator, req.request_id, "set_permission_mode not supported in this session", &.{});
             fnptr(mutator.ctx, mode) catch |err| {
+                // A managed `approval_mode` lock refused the mode. Name the
+                // key and its locked value, the same refusal every other route
+                // gives, rather than a bare error name the host cannot act on.
+                if (err == error.ApprovalModeLockedByManagedConfig) {
+                    const posture = managed_lock.current();
+                    const what = try std.fmt.allocPrint(allocator, "set_permission_mode {s}", .{mode});
+                    defer allocator.free(what);
+                    const text = try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+                    defer allocator.free(text);
+                    return encodeErrorResponse(allocator, req.request_id, text, &.{});
+                }
                 return errorResponseFromErr(allocator, req.request_id, err);
             };
             return encodeSuccessResponse(allocator, req.request_id, "");
@@ -1275,7 +1287,7 @@ test "buildMcpStatusResponse: wraps the servers array under mcpServers" {
     const allocator = testing.allocator;
     const body = try buildMcpStatusResponse(allocator, "[{\"name\":\"fs\",\"status\":\"connected\"}]");
     defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     const servers = parsed.value.object.get("mcpServers").?.array.items;
     try testing.expectEqual(@as(usize, 1), servers.len);
@@ -1286,7 +1298,7 @@ test "buildMcpStatusResponse: empty input defaults to an empty array" {
     const allocator = testing.allocator;
     const body = try buildMcpStatusResponse(allocator, "");
     defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 0), parsed.value.object.get("mcpServers").?.array.items.len);
 }
@@ -1312,7 +1324,7 @@ test "buildRewindFilesResponse: carries the message and dry_run flag" {
     const allocator = testing.allocator;
     const body = try buildRewindFilesResponse(allocator, "Files rewound to state at message u-1.", false);
     defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Files rewound to state at message u-1.", parsed.value.object.get("message").?.string);
     try testing.expect(!parsed.value.object.get("dry_run").?.bool);
@@ -1322,7 +1334,7 @@ test "dispatchMcpStatus: encodes a success control_response carrying mcpServers"
     const allocator = testing.allocator;
     const line = try dispatchMcpStatus(allocator, "req-1", "[{\"name\":\"fs\",\"status\":\"connected\"}]");
     defer allocator.free(line);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
     defer parsed.deinit();
     const resp = parsed.value.object.get("response").?.object;
     try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -1380,7 +1392,7 @@ test "encodeRequest / encodeSuccessResponse / encodeCancelRequest produce parsea
     defer allocator.free(req);
     try testing.expect(std.mem.endsWith(u8, req, "\n"));
     {
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, req, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, req, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("control_request", p.value.object.get("type").?.string);
         try testing.expectEqualStrings("cli-1", p.value.object.get("request_id").?.string);
@@ -1390,7 +1402,7 @@ test "encodeRequest / encodeSuccessResponse / encodeCancelRequest produce parsea
     const ok = try encodeSuccessResponse(allocator, "r1", "{\"behavior\":\"allow\"}");
     defer allocator.free(ok);
     {
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, ok, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, ok, "\n"), .{});
         defer p.deinit();
         const resp = p.value.object.get("response").?.object;
         try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -1401,7 +1413,7 @@ test "encodeRequest / encodeSuccessResponse / encodeCancelRequest produce parsea
     const cancel = try encodeCancelRequest(allocator, "r1");
     defer allocator.free(cancel);
     {
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, cancel, "\n"), .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, cancel, "\n"), .{});
         defer p.deinit();
         try testing.expectEqualStrings("control_cancel_request", p.value.object.get("type").?.string);
         try testing.expectEqualStrings("r1", p.value.object.get("request_id").?.string);
@@ -1416,7 +1428,7 @@ test "encodeErrorResponse: error shape carries a pending_permission_requests arr
     const err_line = try encodeErrorResponse(allocator, "r1", "Already initialized", &pending);
     defer allocator.free(err_line);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, err_line, "\n"), .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, err_line, "\n"), .{});
     defer p.deinit();
     const resp = p.value.object.get("response").?.object;
     try testing.expectEqualStrings("error", resp.get("subtype").?.string);
@@ -1429,7 +1441,7 @@ test "encodeErrorResponse: error shape carries a pending_permission_requests arr
     // Empty pending list still emits an array (stable shape).
     const empty = try encodeErrorResponse(allocator, "r2", "boom", &.{});
     defer allocator.free(empty);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, empty, "\n"), .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, empty, "\n"), .{});
     defer p2.deinit();
     try testing.expectEqual(@as(usize, 0), p2.value.object.get("response").?.object.get("pending_permission_requests").?.array.items.len);
 }
@@ -1613,7 +1625,7 @@ fn dispatchLine(
     defer decoded.deinit();
     const resp = try dispatchLiveControl(allocator, decoded.request, mutator);
     defer allocator.free(resp);
-    return std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, resp, "\n"), .{});
+    return @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, resp, "\n"), .{});
 }
 
 test "dispatchLiveControl: set_model mutates the model and returns success with the matching request_id" {
@@ -1921,7 +1933,7 @@ test "dispatchInitialize: applies appendSystemPrompt and returns success with co
     try testing.expect(rec.prompt_suggestions_set);
     try testing.expect(rec.prompt_suggestions);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
     defer p.deinit();
     const resp = p.value.object.get("response").?.object;
     try testing.expectEqualStrings("success", resp.get("subtype").?.string);
@@ -1957,7 +1969,7 @@ test "dispatchInitialize: a second initialize returns an 'Already initialized' e
     const line = try dispatchInitialize(allocator, decoded.request, true, rec.applier(), sampleResponseData());
     defer allocator.free(line);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
     defer p.deinit();
     const resp = p.value.object.get("response").?.object;
     try testing.expectEqualStrings("error", resp.get("subtype").?.string);
@@ -1975,7 +1987,7 @@ test "buildInitResponse: emits a stable shape and omits pid when zero" {
     const body = try buildInitResponse(allocator, .{});
     defer allocator.free(body);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqual(@as(usize, 0), obj.get("commands").?.array.items.len);
@@ -2002,7 +2014,7 @@ test "dispatchInitialize: an unwired applier still succeeds (every field optiona
     const line = try dispatchInitialize(allocator, decoded.request, false, empty, .{});
     defer allocator.free(line);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, line, "\n"), .{});
     defer p.deinit();
     try testing.expectEqualStrings("success", p.value.object.get("response").?.object.get("subtype").?.string);
 }
@@ -2046,7 +2058,7 @@ test "buildHookCallbackRequest carries callback_id, input, tool_use_id as parsea
     );
     defer allocator.free(req);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, req, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, req, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqualStrings("hook_callback", obj.get("subtype").?.string);
@@ -2061,7 +2073,7 @@ test "buildHookCallbackRequest defaults empty input to {} and omits an empty too
     const req = try buildHookCallbackRequest(allocator, "cb-1", "", "");
     defer allocator.free(req);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, req, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, req, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqual(@as(usize, 0), obj.get("input").?.object.count());
@@ -2091,7 +2103,7 @@ test "relayHookCallback: a registered SDK hook emits a hook_callback request and
     try testing.expect(std.mem.indexOf(u8, stub.last_request, "\"callback_id\":\"cb-9\"") != null);
 
     // The host's response body is returned verbatim for the hook machinery.
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, decision, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, decision, .{});
     defer p.deinit();
     try testing.expectEqualStrings("block", p.value.object.get("decision").?.string);
     try testing.expectEqualStrings("policy", p.value.object.get("reason").?.string);
@@ -2126,7 +2138,7 @@ test "buildElicitationRequest carries the reference fields and omits url when em
     );
     defer allocator.free(req);
 
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, req, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, req, .{});
     defer p.deinit();
     const obj = p.value.object;
     try testing.expectEqualStrings("elicitation", obj.get("subtype").?.string);
@@ -2165,7 +2177,7 @@ test "relayElicitation: a host-driven elicitation emits a request and maps an ac
 
     // The mapped result matches what the in-process path produces:
     // {"action":"accept","content":{...}}.
-    var p = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, result, .{});
     defer p.deinit();
     try testing.expectEqualStrings("accept", p.value.object.get("action").?.string);
     try testing.expectEqualStrings("Paris", p.value.object.get("content").?.object.get("city").?.string);
@@ -2182,7 +2194,7 @@ test "relayElicitation: a decline response drops content; an unknown action maps
         defer stub.deinit();
         const result = try relayElicitation(allocator, stub.channel(), "s", "m", "form", "", "e1", "{}");
         defer allocator.free(result);
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, result, .{});
         defer p.deinit();
         try testing.expectEqualStrings("decline", p.value.object.get("action").?.string);
         try testing.expect(p.value.object.get("content") == null);
@@ -2193,7 +2205,7 @@ test "relayElicitation: a decline response drops content; an unknown action maps
         defer stub.deinit();
         const result = try relayElicitation(allocator, stub.channel(), "s", "m", "form", "", "e2", "{}");
         defer allocator.free(result);
-        var p = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+        var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, result, .{});
         defer p.deinit();
         try testing.expectEqualStrings("cancel", p.value.object.get("action").?.string);
     }

@@ -516,8 +516,8 @@ fn warnUnusableSettingsFile(path: []const u8, err: anyerror) void {
     warned_paths[warned_next % warned_paths.len] = key;
     warned_next += 1;
     std_io.stderrWriter().print(
-        "zcode: warning: ignoring {s}: {s}. Settings from this file are NOT in effect.\n",
-        .{ path, readErrorReason(err) },
+        "zcode: warning: ignoring {f}: {s}. Settings from this file are NOT in effect.\n",
+        .{ @import("display_safe.zig").text(path), readErrorReason(err) },
     ) catch {};
 }
 
@@ -580,6 +580,23 @@ fn readPolicySource(allocator: std.mem.Allocator) !?std.json.Parsed(std.json.Val
     const zcode_path = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "policy", "settings.json" });
     defer allocator.free(zcode_path);
     return readSettingsFile(allocator, zcode_path);
+}
+
+/// Is the policy settings tier an ADMINISTRATOR-OWNED file on this machine,
+/// i.e. is `readPolicySource` reading the OS managed-settings.json rather
+/// than the user's own `{zcode_home}/policy/settings.json`?
+///
+/// The distinction is what "the managed tier" means for anything that grants
+/// authority by being managed: an `allow` rule that survives a managed
+/// `strict` lock, a sandbox grant that survives a managed `sandbox` lock, the
+/// "this machine is managed" fact the workspace-trust default keys on. The
+/// fallback file sits in the governed user's home and must never count.
+pub fn policySourceIsAdminOwned() bool {
+    const os_path = paths.managedSettingsJsonPath(rt.gpa) catch return false;
+    const p = os_path orelse return false;
+    defer rt.gpa.free(p);
+    std.Io.Dir.cwd().access(rt.io, p, .{}) catch return false;
+    return true;
 }
 
 /// Fail-closed startup gate for the authoritative settings source: when an

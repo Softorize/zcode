@@ -1,7 +1,7 @@
 # Threat Model -- zcode
 
-**Last updated:** 2026-04-01
-**Version:** 0.6.37
+**Last updated:** 2026-12-24
+**Version:** 0.12.118
 
 ---
 
@@ -20,7 +20,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 | **CLI -> MCP Server** | Network/stdio call to external tools. Responses are untrusted input. |
 | **CLI -> Local Filesystem** | File reads/writes within workspace. Sandbox-enforced boundary. |
 | **CLI -> Shell** | Subprocess execution. Highest-risk boundary. |
-| **CLI -> Remote Daemon** | HTTP server for session handoff. Network-exposed boundary. |
+| **CLI -> Remote Daemon** | HTTP server for session handoff, on loopback only. Other local users and web pages can reach it. |
 | **CLI -> Control Plane** | Policy sync and audit event upload. Network-exposed boundary. |
 | **Plugin/Hook -> CLI** | Third-party code executes in the CLI lifecycle. Partially trusted. |
 
@@ -54,10 +54,11 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 
 **Mitigations:**
 - All parsers use bounded input sizes (16KB headers, 4MB files, 16MB HTTP responses)
-- Fuzz testing covers all 48 parser functions
+- Every JSON parse goes through one depth-limited entry point (`rt.json_safe`): a document nested deeper than 256 levels is refused before it is parsed, so the recursive code that walks parsed values (tool calls, tool arguments, MCP schemas, session records) cannot overflow the stack
+- Fuzz harnesses (`zig build fuzz-core`, `fuzz-mcp`, `fuzz-tools`) cover the model-output parsers, JSON normalisation, the wire protocol and MCP websocket framing; the core and MCP sets include a nesting-depth case
 - Zig's safety checks (bounds checking, integer overflow detection in debug/ReleaseSafe)
 
-**Residual risk:** ReleaseFast builds disable safety checks for performance. CI tests run in ReleaseSafe mode.
+**Residual risk:** ReleaseFast builds disable safety checks for performance; published binaries are ReleaseSafe. CI unit, integration and fuzz tests run in Debug, `cli_smoke` runs on ReleaseSafe, and every release binary is executed on its own OS and architecture before signing.
 
 ### 3. Secret Leakage
 
@@ -71,25 +72,29 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - Secret scanning before file write, edit, and git commit operations
 - Secret redaction in audit logs (known prefixes + high-entropy detection)
 - Gitleaks configuration for repository-level scanning
-- Session encryption (AES-256-GCM) for at-rest protection
+- Transcripts, prompt history, titles and checkpoints are encrypted at rest by default (AES-256-GCM), each record bound to its session and position. The key is in the OS keychain, or in a file under `~/.zcode` where there is none
+- Audit records leave out prompt, response, argument and output text by default
+- Stored MCP credentials are tied to the server's scope and address, so a repository's server of the same name does not receive them
 
 **Residual risk:** Secret detection is pattern-based. Novel token formats or low-entropy secrets may not be detected. Base64-encoded secrets without mixed case may bypass the high-entropy heuristic.
 
 ### 4. Remote Daemon Exposure
 
 **Threat:** The remote session daemon is an HTTP server that could be:
-- Accessed by unauthorized users on the same network
+- Reached by other users of the same machine, or by a web page through the browser (DNS rebinding)
 - Subject to denial-of-service attacks
 - Used for session hijacking if tokens are compromised
 
 **Mitigations:**
-- Binds to 127.0.0.1 only (localhost) by default
+- Binds to loopback only; there is no option to listen on another address
+- Checks `Host` and `Origin`, so a web page cannot drive it
+- Roles limit what a principal may do; creating a session that skips permission prompts needs the owner role
 - Bearer token authentication required for all requests
 - Rate limiting per IP and globally
 - 128-bit cryptographically random tokens
 - Security headers (CSP, X-Content-Type-Options, Referrer-Policy)
 
-**Residual risk:** No TLS - traffic is plaintext on localhost. For non-localhost deployment, a reverse proxy with TLS termination is required (documented in daemon help).
+**Residual risk:** No TLS: traffic is plaintext on loopback. Reaching the daemon from another machine means running your own TLS-terminating proxy in front of it.
 
 ### 5. Plugin and Hook Supply Chain
 
@@ -97,9 +102,10 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 
 **Mitigations:**
 - Hook fingerprinting with SHA-256 and interactive trust prompts
-- Marketplace allow/block policy for plugin sources
+- Marketplace allow/block policy for plugin sources, which managed config can lock (`plugin_marketplace_allowlist`, `_blocklist`, `_managed_only`)
+- A repository's own plugin catalog is used only once that repository is trusted
 - SHA-256 integrity verification for marketplace downloads
-- User-scope hooks are auto-trusted; workspace hooks require explicit trust
+- User-scope hooks are auto-trusted. Project hooks need `zcode trust allow` in an interactive session and, by default, on a managed machine. On an unmanaged machine a headless run (`--print`, `exec`, SDK) runs a never-trusted project's settings.json hooks and `.mcp.json` servers unless `ZCODE_WORKSPACE_TRUST=never`, `workspaceTrust`, `--bare`, `--setting-sources user` or `--restricted` says otherwise. `zcode hooks list` shows them and whether a headless run would execute them
 
 **Residual risk:** Once a hook is trusted, it runs with full CLI privileges. A compromised marketplace source could serve malicious updates between trust checks.
 
@@ -115,7 +121,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - OAuth authentication with PKCE flow for authenticated MCP servers
 - Bounded message parsing with size limits
 
-**Residual risk:** MCP servers with broad tool permissions could still perform authorized but unintended actions.
+**Residual risk:** MCP servers with broad tool permissions could still perform authorized but unintended actions. zcode passes request headers to `curl` through a private (0600) temporary file that it deletes when the request ends; if zcode itself is killed with SIGKILL at that moment, the file stays in the temporary directory until the system clears it.
 
 ### 7. Control Plane Trust
 
@@ -124,12 +130,14 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - False audit events that mask real activity
 
 **Mitigations:**
-- SHA-256 hash verification for policy bundles
+- Policy and managed-settings bundles are ed25519-signed and checked against a public key pinned in managed config; a version number and an expiry stop replay
+- With no pinned key, a bundle can only add restrictions. Its `sha256` field detects a damaged transfer, not a forged bundle
+- If the control plane is unreachable, the last verified bundle stays in force; `control_plane_policy_sync_required` stops zcode instead
 - Policy file permissions restricted to 0o600
 - Policy validation rejects unknown keys and invalid values
 - Audit sync failures are logged but do not block operations
 
-**Residual risk:** If both the control plane and the hash are compromised, a malicious policy could be accepted.
+**Residual risk:** Whoever holds the bundle signing key can push any policy. Keep it offline and separate from the control-plane server.
 
 ---
 
@@ -158,8 +166,8 @@ User Input --> CLI Parser --> Config/Policy Loading --> Provider Selection
 ## Recommendations for Enterprise Deployment
 
 1. **Turn the OS shell sandbox on and name a profile** for untrusted or experimental models -- it is opt-in, so set `sandbox.enabled` to `true` in settings.json (optionally with `allowUnsandboxedCommands: false`) or pass `--sandbox workspace-write` / `--sandbox no-network`. A profile on its own selects the in-process boundary; one of those two switches is what also wraps Bash children in the kernel sandbox
-2. **Enable session encryption** via `ZCODE_SESSION_KEY` for sensitive workspaces
-3. **Configure control plane policy sync** for centralized security policy management
+2. **Keep session encryption on and lock it** (`session_encryption_enabled = true`), and set `keychain_require_os_backend = true` so the key is never kept in a file next to the data
+3. **Pin a bundle key when using control plane sync** (`control_plane_bundle_pubkey`), so only bundles you signed can loosen anything
 4. **Deploy remote daemon behind a TLS-terminating reverse proxy** if exposing beyond localhost
 5. **Require bearer/OIDC auth only for API, IDE bridge, or daemon deployments that cross the local user boundary**
 6. **Review and trust hooks explicitly** before allowing workspace-level hooks

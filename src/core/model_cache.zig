@@ -27,7 +27,7 @@ fn loadCachedInner(allocator: std.mem.Allocator, provider_name: []const u8) ![]t
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(data);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidCache;

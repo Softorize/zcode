@@ -5,6 +5,7 @@ const clock = @import("../core/clock.zig");
 const xdg = @import("../core/xdg.zig");
 const paths = @import("../core/paths.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const at_rest = @import("../session/at_rest.zig");
 
 pub const SearchItem = struct {
     prompt: []u8,
@@ -122,7 +123,7 @@ fn migrateLegacyHistoryIfNeededInner(allocator: std.mem.Allocator, home_dir: []c
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
@@ -154,10 +155,7 @@ fn migrateLegacyHistoryIfNeededInner(allocator: std.mem.Allocator, home_dir: []c
     // legacy file can still migrate.
     if (translated.items().len == 0) return;
 
-    std.Io.Dir.cwd().createDirPath(rt.io, home_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
+    try paths.ensureDir(home_dir);
 
     const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
     const fd = try std_io.openFlagsAlloc(rt.gpa, new_path, flags, 0o600);
@@ -167,37 +165,305 @@ fn migrateLegacyHistoryIfNeededInner(allocator: std.mem.Allocator, home_dir: []c
 }
 
 fn appendPromptInHomeDir(allocator: std.mem.Allocator, home_dir: []const u8, workspace: []const u8, prompt: []const u8) !void {
+    return appendPromptWith(allocator, home_dir, workspace, prompt, at_rest.active(), clock.nowSeconds());
+}
+
+/// One prompt-history line: the reference-shaped entry, sealed with the
+/// session key when there is one (a prompt is as sensitive as the transcript
+/// it starts), else the plaintext entry. Caller owns the result; no newline.
+fn encodeEntry(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, entry: PromptLogEntry) ![]u8 {
+    var raw = std_io.StringBuilder.init(allocator);
+    defer raw.deinit();
+    try raw.writer().print("{f}", .{std.json.fmt(entry, .{})});
+    var safe = std_io.StringBuilder.init(allocator);
+    defer safe.deinit();
+    try parse_helpers.appendNdjsonSafe(&safe, raw.items());
+    if (kr) |k| return at_rest.sealText(allocator, k, safe.items(), .history, &.{});
+    return safe.toOwnedSlice();
+}
+
+fn appendPromptWith(allocator: std.mem.Allocator, home_dir: []const u8, workspace: []const u8, prompt: []const u8, kr: ?*at_rest.Keyring, ts: i64) !void {
     if (prompt.len == 0) return;
 
-    std.Io.Dir.cwd().createDirPath(rt.io, home_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
+    try paths.ensureDir(home_dir);
 
     const log_path = try historyLogPathInHomeDir(allocator, home_dir);
     defer allocator.free(log_path);
 
-    const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
-    const fd = try std_io.openFlagsAlloc(rt.gpa, log_path, flags, 0o600);
-    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const line = try encodeEntry(allocator, kr, .{ .display = prompt, .timestamp = ts, .project = workspace });
+    defer allocator.free(line);
+    const with_nl = try std.mem.concat(allocator, u8, &.{ line, "\n" });
+    defer allocator.free(with_nl);
+
+    // Appends and the occasional rewrite (re-sealing, retention, erasure)
+    // serialise on a lock file, so a rewrite never renames away a line
+    // another REPL appended a moment earlier.
+    var lock = try HistoryLock.acquire(allocator, home_dir);
+    defer lock.release();
+
+    {
+        const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
+        const fd = try std_io.openFlagsAlloc(rt.gpa, log_path, flags, 0o600);
+        const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, with_nl);
+    }
+    trimIfOversized(allocator, log_path);
+}
+
+/// The prompt history is a recall aid, not an archive: it is bounded. When an
+/// append takes the log past `history_trim_at` bytes it is cut back to its
+/// newest `history_keep` bytes, whole lines only, and readers only ever look
+/// at the newest `history_read_cap` bytes -- so recall keeps working however
+/// large a log an older release left behind.
+pub const history_trim_at: u64 = 32 * 1024 * 1024;
+pub const history_keep: usize = 16 * 1024 * 1024;
+pub const history_read_cap: usize = 16 * 1024 * 1024;
+
+/// The newest `cap` bytes of `path`, starting at a line boundary. Caller
+/// owns the result.
+fn readTail(allocator: std.mem.Allocator, path: []const u8, cap: usize) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(rt.io, path, .{});
     defer file.close(rt.io);
+    const len = try file.length(rt.io);
+    const want: usize = @intCast(@min(len, @as(u64, cap)));
+    const start: u64 = len - want;
+    const buf = try allocator.alloc(u8, want);
+    errdefer allocator.free(buf);
+    const n = try file.readPositionalAll(rt.io, buf, start);
+    if (start == 0) return allocator.realloc(buf, n);
+    // Mid-line start: drop the partial first line.
+    const nl = std.mem.indexOfScalar(u8, buf[0..n], '\n') orelse {
+        allocator.free(buf);
+        return allocator.alloc(u8, 0);
+    };
+    const kept = n - (nl + 1);
+    std.mem.copyForwards(u8, buf[0..kept], buf[nl + 1 .. n]);
+    return allocator.realloc(buf, kept);
+}
 
-    var raw = std_io.StringBuilder.init(allocator);
-    defer raw.deinit();
-    try raw.writer().print("{f}", .{std.json.fmt(
-        PromptLogEntry{
-            .display = prompt,
-            .timestamp = clock.nowSeconds(),
-            .project = workspace,
-        },
-        .{},
-    )});
+/// Cut the log back to its newest `history_keep` bytes. Caller holds the
+/// history lock.
+fn trimIfOversized(allocator: std.mem.Allocator, log_path: []const u8) void {
+    const stat = std.Io.Dir.cwd().statFile(rt.io, log_path, .{}) catch return;
+    if (stat.size <= history_trim_at) return;
+    const tail = readTail(allocator, log_path, history_keep) catch return;
+    defer allocator.free(tail);
+    writeHistoryLogAtomic(allocator, log_path, tail) catch {};
+}
 
-    var safe = std_io.StringBuilder.init(allocator);
-    defer safe.deinit();
-    try parse_helpers.appendNdjsonSafe(&safe, raw.items());
-    try safe.append('\n');
-    try file.writeStreamingAll(rt.io, safe.items());
+/// Exclusive advisory lock on `<home>/history.lock`, held across an append or
+/// a whole read-modify-rename of the history log.
+const HistoryLock = struct {
+    file: ?std.Io.File,
+
+    fn acquire(allocator: std.mem.Allocator, home_dir: []const u8) !HistoryLock {
+        const lock_path = try std.fs.path.join(allocator, &.{ home_dir, "history.lock" });
+        defer allocator.free(lock_path);
+        const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true };
+        const fd = std_io.openFlagsAlloc(rt.gpa, lock_path, flags, 0o600) catch return .{ .file = null };
+        const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+        lockBounded(file, lock_path) catch |err| {
+            file.close(rt.io);
+            return err;
+        };
+        return .{ .file = file };
+    }
+
+    fn release(self: *HistoryLock) void {
+        if (self.file) |f| {
+            f.unlock(rt.io);
+            f.close(rt.io);
+        }
+        self.file = null;
+    }
+};
+
+/// Wait a bounded time for the lock. Only "another process holds it" is a
+/// failure: a filesystem without locks leaves the write unserialised.
+fn lockBounded(file: std.Io.File, what: []const u8) error{StateFileLocked}!void {
+    const state_file = @import("../core/state_file.zig");
+    state_file.lockFile(file, what, state_file.default_lock_wait_ns) catch |err| switch (err) {
+        error.StateFileLocked => return error.StateFileLocked,
+        else => {},
+    };
+}
+
+/// A history line, opened. `entry_json` is the reference-shaped JSON whether
+/// the line was sealed or not; `sealed` says which. Null for a line that is
+/// neither (torn, or sealed under a key this install does not have).
+const OpenedLine = struct { entry_json: []u8, sealed: bool };
+
+fn openLine(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, line: []const u8) ?OpenedLine {
+    if (at_rest.looksSealedLine(line)) {
+        const pt = at_rest.openText(allocator, kr, line, .history, &.{}) catch return null;
+        return .{ .entry_json = pt, .sealed = true };
+    }
+    const copy = allocator.dupe(u8, line) catch return null;
+    return .{ .entry_json = copy, .sealed = false };
+}
+
+/// What `rewriteEntries` should do with one parsed entry.
+pub const EntryAction = enum { keep, drop };
+
+/// Rewrite the history log under the lock: every line goes through `decide`
+/// (lines that cannot be opened are kept as they are), and kept plaintext
+/// lines are sealed when `kr` is set. Returns how many entries were dropped.
+/// Nothing is written when nothing would change.
+pub fn rewriteEntries(
+    allocator: std.mem.Allocator,
+    home_dir: []const u8,
+    kr: ?*at_rest.Keyring,
+    ctx: anytype,
+    comptime decide: fn (@TypeOf(ctx), std.json.ObjectMap) EntryAction,
+) !usize {
+    const log_path = try historyLogPathInHomeDir(allocator, home_dir);
+    defer allocator.free(log_path);
+
+    var lock = try HistoryLock.acquire(allocator, home_dir);
+    defer lock.release();
+
+    // A log past the cap is cut to it by this rewrite as well.
+    const bytes = readTail(allocator, log_path, history_keep) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    const whole = blk: {
+        const st = std.Io.Dir.cwd().statFile(rt.io, log_path, .{}) catch break :blk true;
+        break :blk st.size == bytes.len;
+    };
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    var dropped: usize = 0;
+    var changed = false;
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const opened = openLine(allocator, kr, line) orelse {
+            try out.appendSlice(line);
+            try out.append('\n');
+            continue;
+        };
+        defer allocator.free(opened.entry_json);
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
+            try out.appendSlice(line);
+            try out.append('\n');
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object and decide(ctx, parsed.value.object) == .drop) {
+            dropped += 1;
+            changed = true;
+            continue;
+        }
+        if (!opened.sealed and kr != null) {
+            const sealed = try at_rest.sealText(allocator, kr.?, opened.entry_json, .history, &.{});
+            defer allocator.free(sealed);
+            try out.appendSlice(sealed);
+            changed = true;
+        } else {
+            try out.appendSlice(line);
+        }
+        try out.append('\n');
+    }
+    if (!changed and whole) return 0;
+    try writeHistoryLogAtomic(allocator, log_path, out.items());
+    return dropped;
+}
+
+/// Does any non-empty line of `bytes` not start as a sealed envelope? Looks
+/// only at line starts, so it costs one pass over the buffer.
+fn hasPlaintextLine(bytes: []const u8) bool {
+    const sealed_prefix = "{\"type\":\"" ++ at_rest.record_type ++ "\"";
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimStart(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (!std.mem.startsWith(u8, line, sealed_prefix)) return true;
+    }
+    return false;
+}
+
+fn keepAll(_: void, _: std.json.ObjectMap) EntryAction {
+    return .keep;
+}
+
+/// Seal every plaintext line of the history log (written by 0.12.117 or
+/// earlier, or while encryption was off) in one atomic rewrite. Cheap when
+/// there is nothing to do: only the LAST line is looked at first, and the
+/// rewrite runs only when some line is plaintext.
+pub fn sealLegacyLines(allocator: std.mem.Allocator, home_dir: []const u8, kr: *at_rest.Keyring) void {
+    const log_path = historyLogPathInHomeDir(allocator, home_dir) catch return;
+    defer allocator.free(log_path);
+    const bytes = readTail(allocator, log_path, history_keep) catch return;
+    defer allocator.free(bytes);
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    var any_plain = false;
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (!at_rest.looksSealedLine(line)) {
+            any_plain = true;
+            break;
+        }
+    }
+    if (!any_plain) return;
+    _ = rewriteEntries(allocator, home_dir, kr, {}, keepAll) catch {};
+}
+
+/// Drop every entry older than `cutoff_secs` (retention). Cheap when nothing
+/// is that old: the first line is the oldest, and only it is opened unless a
+/// rewrite is due.
+pub fn pruneOlderThan(allocator: std.mem.Allocator, home_dir: []const u8, kr: ?*at_rest.Keyring, cutoff_secs: i64) !usize {
+    const log_path = try historyLogPathInHomeDir(allocator, home_dir);
+    defer allocator.free(log_path);
+    {
+        const file = std.Io.Dir.cwd().openFile(rt.io, log_path, .{}) catch return 0;
+        defer file.close(rt.io);
+        var buf: [16 * 1024]u8 = undefined;
+        const n = file.readPositionalAll(rt.io, &buf, 0) catch return 0;
+        const first = std.mem.trim(u8, buf[0..(std.mem.indexOfScalar(u8, buf[0..n], '\n') orelse n)], " \t\r");
+        if (first.len > 0) {
+            if (openLine(allocator, kr, first)) |opened| {
+                defer allocator.free(opened.entry_json);
+                if (entryTimestamp(allocator, opened.entry_json)) |ts| {
+                    if (ts >= cutoff_secs) return 0;
+                }
+            }
+        }
+    }
+    const Ctx = struct { cutoff: i64 };
+    return rewriteEntries(allocator, home_dir, kr, Ctx{ .cutoff = cutoff_secs }, struct {
+        fn f(c: Ctx, obj: std.json.ObjectMap) EntryAction {
+            const ts = if (obj.get("timestamp")) |v| switch (v) {
+                .integer => |n| n,
+                else => return .keep,
+            } else return .keep;
+            return if (ts < c.cutoff) .drop else .keep;
+        }
+    }.f);
+}
+
+fn entryTimestamp(allocator: std.mem.Allocator, entry_json: []const u8) ?i64 {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, entry_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const v = parsed.value.object.get("timestamp") orelse return null;
+    return switch (v) {
+        .integer => |n| n,
+        else => null,
+    };
+}
+
+/// The history log's location under the resolved zcode home, for callers
+/// outside this module (erasure, retention). Caller owns the result.
+pub fn historyHomeDir(allocator: std.mem.Allocator) ![]u8 {
+    var resolved = try paths.resolve(allocator);
+    defer resolved.deinit(allocator);
+    return allocator.dupe(u8, resolved.zcode_home);
 }
 
 /// Remove the most recent persisted prompt belonging to `workspace` from the
@@ -229,7 +495,11 @@ fn removeLastForWorkspaceInHomeDir(
     const log_path = try historyLogPathInHomeDir(allocator, home_dir);
     defer allocator.free(log_path);
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, allocator, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+    var lock = try HistoryLock.acquire(allocator, home_dir);
+    defer lock.release();
+    const kr = at_rest.active();
+
+    const bytes = readTail(allocator, log_path, history_keep) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -254,7 +524,12 @@ fn removeLastForWorkspaceInHomeDir(
         const next_end = if (nl) |idx| idx else 0;
 
         if (line.len != 0) {
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            const opened = openLine(allocator, kr, line) orelse {
+                end = next_end;
+                continue;
+            };
+            defer allocator.free(opened.entry_json);
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch {
                 end = next_end;
                 continue;
             };
@@ -306,16 +581,7 @@ fn removeLastForWorkspaceInHomeDir(
 /// interrupt between truncate and write can't leave a torn file for the next
 /// reader. Mirrors store.zig writeSidecarAtomic (0o600, sync, errdefer cleanup).
 fn writeHistoryLogAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
+    return at_rest.writeFileAtomicPrivate(allocator, target, bytes);
 }
 
 /// The workspace's persisted prompts, most recent first, deduplicated.
@@ -399,11 +665,21 @@ fn loadWorkspaceHistoryFromHomeDir(
     const log_path = try historyLogPathInHomeDir(allocator, home_dir);
     defer allocator.free(log_path);
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, allocator, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+    // Only the newest part of the log is read: recall needs the most recent
+    // prompts, and an oversized log from an older release must not make
+    // recall fail outright.
+    const bytes = readTail(allocator, log_path, history_read_cap) catch |err| switch (err) {
         error.FileNotFound => return items.toOwnedSlice(),
         else => return err,
     };
     defer allocator.free(bytes);
+    const kr = at_rest.active();
+    // A log from 0.12.117 or earlier (or written while there was no key) has
+    // plaintext lines, oldest first, which a newest-first read may never
+    // reach. One pass over line starts finds them; the log is then re-sealed
+    // once this read is done.
+    const saw_plain = kr != null and hasPlaintextLine(bytes);
+    defer if (saw_plain) sealLegacyLines(allocator, home_dir, kr.?);
 
     var end = bytes.len;
     while (end > 0 and items.items.len < max_items) {
@@ -416,7 +692,13 @@ fn loadWorkspaceHistoryFromHomeDir(
 
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        // Sealed lines are opened with the session key; a plaintext line
+        // (0.12.117 and earlier, or written with encryption off) is read as
+        // it is, and the log is re-sealed once this read is done.
+        const opened = openLine(allocator, kr, line) orelse continue;
+        defer allocator.free(opened.entry_json);
+
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, opened.entry_json, .{}) catch continue;
         defer parsed.deinit();
 
         const obj = switch (parsed.value) {
@@ -597,7 +879,7 @@ test "appendPromptInHomeDir writes the reference-shaped record (display/pastedCo
     defer testing.allocator.free(bytes);
 
     const line = std.mem.trim(u8, bytes, " \t\r\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -660,4 +942,54 @@ test "sessions-storage-06: legacy prompt-history.jsonl migrates into history.jso
     const legacy_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, legacy_path, allocator, .limited(64 * 1024));
     defer allocator.free(legacy_bytes);
     try testing.expect(std.mem.indexOf(u8, legacy_bytes, "\"workspace\":\"/repo\"") != null);
+}
+
+test "a prompt history over the old 8 MiB read limit still yields its newest prompts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(home_dir);
+    const log_path = try historyLogPathInHomeDir(testing.allocator, home_dir);
+    defer testing.allocator.free(log_path);
+
+    // 9 MiB of history as an older release left it, then 100 recent prompts.
+    {
+        const f = try std.Io.Dir.cwd().createFile(rt.io, log_path, .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer f.close(rt.io);
+        const filler = "{\"display\":\"" ++ @import("../core/comptime_str.zig").repeat("o", 900) ++ "\",\"pastedContents\":{},\"timestamp\":1,\"project\":\"/repo\",\"sessionId\":\"\"}\n";
+        var written: usize = 0;
+        while (written < 9 * 1024 * 1024) : (written += filler.len) try f.writeStreamingAll(rt.io, filler);
+    }
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        try appendPromptWith(testing.allocator, home_dir, "/repo", try std.fmt.bufPrint(&buf, "recent {d}", .{i}), null, 2);
+    }
+    const items = try loadWorkspaceHistoryFromHomeDir(testing.allocator, home_dir, "/repo", 101);
+    defer freeSearchItems(testing.allocator, items);
+    try testing.expectEqual(@as(usize, 101), items.len);
+    try testing.expectEqualStrings("recent 99", items[0].prompt);
+    try testing.expectEqualStrings("recent 0", items[99].prompt);
+}
+
+test "an append past the size cap trims the prompt history to its newest lines" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(home_dir);
+    const log_path = try historyLogPathInHomeDir(testing.allocator, home_dir);
+    defer testing.allocator.free(log_path);
+    {
+        const f = try std.Io.Dir.cwd().createFile(rt.io, log_path, .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer f.close(rt.io);
+        const filler = "{\"display\":\"" ++ @import("../core/comptime_str.zig").repeat("o", 4000) ++ "\",\"pastedContents\":{},\"timestamp\":1,\"project\":\"/repo\",\"sessionId\":\"\"}\n";
+        var written: usize = 0;
+        while (written <= history_trim_at) : (written += filler.len) try f.writeStreamingAll(rt.io, filler);
+    }
+    try appendPromptWith(testing.allocator, home_dir, "/repo", "newest", null, 2);
+    const st = try std.Io.Dir.cwd().statFile(rt.io, log_path, .{});
+    try testing.expect(st.size <= history_keep);
+    const items = try loadWorkspaceHistoryFromHomeDir(testing.allocator, home_dir, "/repo", 1);
+    defer freeSearchItems(testing.allocator, items);
+    try testing.expectEqualStrings("newest", items[0].prompt);
 }

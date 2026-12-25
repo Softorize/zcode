@@ -1,4 +1,4 @@
-.TH ZCODE 1 "2026-12-03" "zcode 0.12.91" "User Commands"
+.TH ZCODE 1 "2026-12-25" "zcode 0.12.118" "User Commands"
 .SH NAME
 zcode \- Enterprise coding agent CLI
 .SH SYNOPSIS
@@ -86,49 +86,49 @@ Flags:
                                   acceptEdits | plan | bypassPermissions | dontAsk |
                                   auto (approximated: no cloud classifier)
       --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
-      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
+      --allow-dangerously-skip-permissions  Make bypassing permission checks available without turning it on
       --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
       --cwd <path>
   -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
                                   (a WorktreeCreate hook replaces the default git logic)
       --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
-      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
+      --add-dir <dir>             Give tools access to one more directory (repeatable)
       --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
       --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
-      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
+      --tools <tools...>          Limit tools to the ones listed; "" means none, "default" means all
       --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
                                   Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
-      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
-      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
-      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
-      --plugin-url <url>          Fetch a plugin .zip for this session only (repeatable)
+      --mcp-config <json-or-path> MCP servers to start, as a JSON file path or inline JSON (repeatable)
+      --strict-mcp-config         Use only the --mcp-config servers; managed MCP config and policy still apply
+      --plugin-dir <path>         Add a plugin directory for this session only (repeatable)
+      --plugin-url <url>          Not supported: zcode refuses to start (use --plugin-dir)
       --session-id <uuid>         Pin the session identifier for this run
       --system-prompt <text>      Full replacement for the default system prompt
       --system-prompt-file <path> Read --system-prompt from a file
       --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
       --exclude-dynamic-system-prompt-sections
-                                  Move per-user context (auto-memory location, cwd, platform, date) out of the system prompt into the first user message, for prompt-cache reuse across users and machines
-      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
-      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
-      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
-  -d, --debug[=filter]            Enable debug-level logging, optionally with a category filter
-      --debug-file <path>         Write debug logs to a file instead of stderr (implies --debug)
-      --disable-slash-commands    Disable skills and custom slash commands for this run
-      --no-session-persistence    Do not persist this session to disk (--print only)
-      --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
+                                  Send per-user context (auto-memory location, cwd, platform, date) in the first user message instead of the system prompt, so one prompt cache can serve many users and machines
+      --init-only                 Run the Setup and SessionStart hooks, then exit; no conversation starts
+      --init                      Before the session, run Setup hooks whose matcher is "init" (--print only)
+      --maintenance               Before the session, run Setup hooks whose matcher is "maintenance" (--print only)
+  -d, --debug[=filter]            Turn on debug logging; a filter limits it to some categories
+      --debug-file <path>         Send debug logs to this file, not stderr (turns on --debug)
+      --disable-slash-commands    Turn off skills and custom slash commands for this run
+      --no-session-persistence    Keep this session off disk (--print only)
+      --betas <betas...>          Anthropic beta header values to send with each request (repeatable)
       --chrome | --no-chrome      Override the Chrome bridge for this process only
-      --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
+      --fallback-model <model[,model...]>  Model(s) to switch to when the main one is overloaded (--print only)
       --effort <level>            low | medium | high | xhigh | max | ultracode
       --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
       --ax-screen-reader          Alias for --accessible
       --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)
       --permission-prompts <host|none>  Who answers permission prompts under --print (default host)
-      --brief                     Enable the SendUserMessage agent-to-user-communication tool
-      --settings <file-or-json>   Path to a settings JSON file, or inline JSON, loaded as the flag settings source
-      --setting-sources <list>    Comma-separated: user,project,local -- restrict which config layers load
+      --brief                     Turn on the SendUserMessage tool, so the agent can message you directly
+      --settings <file-or-json>   Extra settings, as a JSON file path or inline JSON (the flag settings source)
+      --setting-sources <list>    Which config layers to load, comma-separated from user, project and local
       --scope <user|project|local>     Target scope for a settings-writing subcommand
       --output-style <name>       Output style/persona to render responses with
-      --permission-prompt-tool <name>  MCP tool name that answers permission prompts non-interactively
+      --permission-prompt-tool <name>  MCP tool that decides permission prompts when nobody is there to ask
   -j, --json                      Emit a single JSON object on stdout (machine-readable mode)
       --print                     Run one prompt non-interactively and exit (headless).
                                   No short alias: -p stays bound to --provider in zcode,
@@ -143,8 +143,8 @@ Flags:
       --include-partial-messages  Emit per-chunk stream_event messages (stream-json; headless)
       --include-hook-events       Emit hook-lifecycle system events (stream-json; headless)
       --replay-user-messages      Re-emit accepted user messages on stdout (stream-json; headless)
-      --forward-subagent-text     Forward subagent text and thinking blocks as assistant/user messages with parent_tool_use_id set (only works with --print and --output-format=stream-json)
-      --prompt-suggestions [value]  Enable prompt suggestions. In print/SDK mode, emits a prompt_suggestion message after each turn with a predicted next user prompt
+      --forward-subagent-text     Also stream subagent text and thinking, as assistant/user messages carrying parent_tool_use_id (needs --print and --output-format=stream-json)
+      --prompt-suggestions [value]  Predict the user's next prompt; in print/SDK mode a prompt_suggestion message follows each turn
   -V, --version                   Print version and exit
       --no-color                  Disable ANSI colors (also honors the NO_COLOR env var)
       --no-fullscreen
@@ -204,10 +204,14 @@ Interrupted by user (SIGINT / Ctrl+C).
 User configuration file.
 .TP
 .B /etc/zcode/managed.toml
-System-level managed config (strict, highest precedence).
+System-level managed config on Linux (strict, highest precedence). On macOS it is
+/Library/Application Support/zcode/managed.toml.
 .TP
 .B /etc/zcode/managed.d/*.toml
-Sorted managed config drop-ins; later files win.
+Sorted managed config drop-ins beside the managed config; later files win.
+.TP
+.B /etc/zcode/policy.toml
+Administrator tool policy, beside the managed config. A floor users cannot loosen.
 .TP
 .B ~/.zcode/logs/audit-*.jsonl
 HMAC-chained audit log.

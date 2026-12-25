@@ -4,23 +4,26 @@
   "title": "A Bash tool call runs and its stdout returns as a tool_result",
   "doc_url": "https://code.claude.com/docs/en/settings",
   "notes": "Proves the Bash tool executes in the working directory and that the command's own stdout reaches the next request as tool_result content. The allow rule is the documented Bash(<prefix>:*) form.",
-
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
-        "allow": ["Bash(echo:*)"]
+        "allow": [
+          "Bash(echo:*)"
+        ]
       }
     }
   },
-
   "cli": {
     "mode": "print-json",
     "prompt": "Echo the marker."
   },
-
   "mock": {
-    "main_loop": {"require_tools": ["Bash"]},
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
     "turns": [
       {
         "type": "assistant",
@@ -43,15 +46,47 @@
       }
     ]
   },
-
   "assertions": [
-    {"type": "exit_code", "equals": 0},
-    {"type": "json_path", "path": "$.subtype", "equals": "success"},
-    {"type": "json_path", "path": "$.is_error", "equals": false},
-    {"type": "request_count", "equals": 2},
-    {"type": "request_tools_include", "names": ["Bash"], "request_index": 0},
-    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_bash_1", "is_error": false, "content_contains": "bench-stdout-9C21"},
-    {"type": "json_path", "path": "$.result", "contains": "bench-stdout-9C21"},
-    {"type": "wall_time", "max_sec": 45}
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_bash_1",
+      "is_error": false,
+      "content_contains": "bench-stdout-9C21"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "bench-stdout-9C21"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
   ]
 }

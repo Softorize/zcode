@@ -92,7 +92,7 @@ pub fn parse(allocator: std.mem.Allocator, message: []const u8) !SwarmMessage {
         return SwarmMessage{ .plain = message };
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
         // Not valid JSON: treat as opaque plain text.
         return SwarmMessage{ .plain = message };
     };

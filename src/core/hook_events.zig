@@ -83,14 +83,14 @@ pub const Emitter = struct {
     /// reference `registerHookEventHandler` minus the pending-event flush (we do
     /// not buffer; see header).
     pub fn setListener(self: *Emitter, listener: ?Listener) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.listener = listener;
     }
 
     /// Install (or clear) the spinner status callback (hooks-18).
     pub fn setStatusListener(self: *Emitter, listener: ?StatusListener) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.status_listener = listener;
     }
@@ -99,7 +99,7 @@ pub const Emitter = struct {
     /// `setAllHookEventsEnabled`, driven by the SDK `includeHookEvents` option /
     /// remote mode). SessionStart / Setup emit regardless of this.
     pub fn setAllEnabled(self: *Emitter, enabled: bool) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.all_enabled = enabled;
     }
@@ -118,7 +118,7 @@ pub const Emitter = struct {
     /// event used purely for the always-emit gate; `ev.hook_event` is its string
     /// form for the listener.
     fn dispatch(self: *Emitter, event: hook_event.Event, ev: Event) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         const listener = self.listener;
         const enabled = self.shouldEmit(event);
         self.mutex.unlock(rt.io);
@@ -176,7 +176,7 @@ pub const Emitter = struct {
     /// always-emit gate: a status line is a UI affordance, not a broadcast event.
     pub fn emitStatus(self: *Emitter, status_message: []const u8) void {
         if (status_message.len == 0) return;
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         const cb = self.status_listener;
         self.mutex.unlock(rt.io);
         if (cb) |c| c(status_message);

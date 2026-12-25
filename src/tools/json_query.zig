@@ -20,7 +20,7 @@ pub fn query(allocator: std.mem.Allocator, cwd: []const u8, inline_json: ?[]cons
         break :blk inline_value;
     };
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch |err| {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch |err| {
         return std.fmt.allocPrint(allocator, "json_query parse error: {s}", .{@errorName(err)});
     };
     defer parsed.deinit();

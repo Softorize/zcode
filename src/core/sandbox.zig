@@ -219,7 +219,7 @@ pub fn authorizeToolBounds(
             "http_request",
             "OpenPR",
             "open_pr",
-        }) or mcp_name.isMcpToolName(tool_name)) {
+        }) or mcp_name.isMcpToolName(tool_name) or talksToMcpServer(tool_name)) {
             return .{ .allowed = false, .reason = "no-network sandbox blocks MCP network calls" };
         }
         if (matchesToolName(tool_name, &.{ "shell", "Bash", "bash" }) and shellSandboxUnavailable(profile)) {
@@ -1048,6 +1048,22 @@ fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     return false;
 }
 
+/// Every built-in tool that sends a request to an MCP server: the resource,
+/// prompt, completion, subscription, logging and listing families, and
+/// `McpAuth`. A remote MCP server is a network peer, so under `no-network`
+/// these are refused exactly like `mcp__<server>__<tool>` calls -- before,
+/// only tool CALLS were, and `ReadMcpResourceTool`, `mcp_prompt_get` and
+/// `mcp_complete` (auto-run, LOW) carried model-chosen data to a remote
+/// server under the profile that promises no network.
+///
+/// Matched on the name rather than listed, so a tool added to the MCP
+/// family later is refused by default: every one of them is named `mcp_*`,
+/// `Mcp*` or `*Mcp*` (`ListMcpResourcesTool`, `ReadMcpResourceTool`,
+/// `McpAuth`), and no tool outside the family carries "mcp" in its name.
+fn talksToMcpServer(tool_name: []const u8) bool {
+    return std.ascii.findIgnoreCase(tool_name, "mcp") != null;
+}
+
 fn matchesToolName(name: []const u8, set: []const []const u8) bool {
     for (set) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -1139,6 +1155,32 @@ test "bench-r9: no-network blocks a canonical mcp__<server>__<tool> call, not ju
     try testing.expect(!canonical.allowed);
     const legacy = authorizeTool("no-network", "/repo", "mcp::bench::echo", "text=hi");
     try testing.expect(!legacy.allowed);
+}
+
+test "EXEC-09: no-network refuses every tool that talks to an MCP server, not just tool calls" {
+    const names = [_][]const u8{
+        "ReadMcpResourceTool",         "mcp_resource_read",
+        "ListMcpResourcesTool",        "mcp_resources_list",
+        "mcp_resource_templates_list", "ReadMcpResourceDirTool",
+        "mcp_resource_read_dir",       "mcp_prompts_list",
+        "mcp_prompt_get",              "mcp_complete",
+        "mcp_subscribe",               "mcp_unsubscribe",
+        "mcp_notifications",           "mcp_logging_set_level",
+        "mcp_servers_list",            "McpServersList",
+        "mcp_tools_list",              "McpToolsList",
+        "McpAuth",                     "mcp_auth",
+    };
+    for (names) |name| {
+        const d = authorizeTool("no-network", "/repo", name, "server=stub;uri=memo://x");
+        if (d.allowed) {
+            std.debug.print("allowed under no-network: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The other profiles are unchanged, and ordinary tools still run.
+    try testing.expect(authorizeTool("workspace-write", "/repo", "ReadMcpResourceTool", "server=stub").allowed);
+    try testing.expect(authorizeTool("no-network", "/repo", "Read", "file_path=/repo/a").allowed);
+    try testing.expect(authorizeTool("no-network", "/repo", "TodoWrite", "").allowed);
 }
 
 test "no-network allows file_read" {

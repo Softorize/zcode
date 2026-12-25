@@ -71,7 +71,7 @@ pub const Invoker = struct {
 /// An allocation failure while serializing the rewrite denies rather than
 /// approving the ORIGINAL input: the authorizer said yes to something else.
 pub fn parseDecision(allocator: std.mem.Allocator, result_text: []const u8) RelayDecision {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, result_text, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, result_text, .{}) catch {
         return .deny;
     };
     defer parsed.deinit();

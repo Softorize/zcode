@@ -6,17 +6,17 @@
   "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented: 'Results are sorted by modification time.' The direction is not documented, so the assertion accepts either newest-first or oldest-first and only rules out alphabetical order: the first three turns stamp bravo.log, alpha.log and charlie.log with mtimes in that order, so the two admissible mtime orders are b,a,c and c,a,b while alphabetical is a,b,c. A CLI that returns its directory-walk order fails. The mtimes have to be stamped by tool calls because runner.py writes setup.files in sorted path order, which would make mtime order and alphabetical order the same thing. One touch per turn on purpose: zcode refuses an '&&'-chained command against a Bash(touch:*) allow rule, and a denied setup turn would confound the ordering result it is there to set up.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "files": {
+      "alpha.log": "a\n",
+      "bravo.log": "b\n",
+      "charlie.log": "c\n"
+    },
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(touch:*)"
         ]
       }
-    },
-    "files": {
-      "alpha.log": "a\n",
-      "bravo.log": "b\n",
-      "charlie.log": "c\n"
     }
   },
   "cli": {

@@ -289,7 +289,7 @@ test "buildResult serialized: type=result, subtype=success, all required keys pr
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -320,7 +320,7 @@ test "buildResult serialized: error subtype produces an error result" {
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_max_turns", obj.get("subtype").?.string);
@@ -341,7 +341,7 @@ test "buildInit serialized: type=system, subtype=init, contains tools/model/cwd/
     const line = try serializeInit(allocator, info);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -362,7 +362,7 @@ test "sdk-headless-12: serializeHookEvent maps a HookEvent to its canonical name
     const line = try serializeHookEvent(allocator, .pre_tool_use, "Bash", "tu-1", "sess-h");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);

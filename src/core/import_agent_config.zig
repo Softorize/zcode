@@ -489,7 +489,7 @@ test "extractCodexMcpServersJson reads mcp_servers tables from toml" {
     const out = (try extractCodexMcpServersJson(alloc, toml)).?;
     defer alloc.free(out);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, out, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     const fs = parsed.value.object.get("fs").?;
@@ -568,7 +568,7 @@ test "mergeMcpServers preserves existing unrelated servers and top-level fields"
     const text = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(1024 * 1024));
     defer alloc.free(text);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, text, .{});
     defer parsed.deinit();
     const servers = parsed.value.object.get("mcpServers").?.object;
     try testing.expect(servers.get("existing") != null);

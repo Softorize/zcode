@@ -13,6 +13,8 @@ const hook_output_cap = @import("hook_output_cap.zig");
 const hook_notice = @import("hook_notice.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
+const managed_lock = @import("managed_lock.zig");
+const child_stop = @import("child_stop.zig");
 const session_env = @import("session_env.zig");
 const env_mod = @import("env.zig");
 const trace_context = @import("trace_context.zig");
@@ -1184,6 +1186,9 @@ pub const HookRunResult = struct {
     /// able to inject a user turn.
     initial_user_message: ?[]u8 = null,
     permission: HookPermission = .none,
+    /// Did the answer come from the administrator-owned managed settings file?
+    /// Set only by the settings dispatch; see `settleEarly`.
+    managed: bool = false,
     permission_reason: ?[]u8 = null,
     /// The `decision.updatedPermissions` array a `PermissionRequest` hook
     /// attached to an `allow`, verbatim JSON. Parsed and dispatched by
@@ -1304,6 +1309,64 @@ fn isElicitationEvent(event: HookEvent) bool {
 /// dispatch, so an answer an EARLIER hook gave is neither lost nor leaked
 /// when a later hook ends dispatch for some unrelated reason (an injected
 /// context, a permission decision, a failure).
+/// Finish a hook answer that ends the dispatch before the managed hooks, which
+/// are last in `sourceOrder`, have run.
+///
+/// Two rules an administrator relies on:
+///
+///   * a managed hook always gets its say. Any answer used to end the dispatch,
+///     so a user's hook that merely added context kept a managed `deny` hook
+///     from running at all. Deny wins over ask, and ask over allow, whichever
+///     hook said it.
+///   * under a managed `strict` or `manual` approval lock only the managed tier
+///     may approve a call, exactly as for `allow` rules. Another hook's `allow`
+///     is dropped with the updates it carries; its deny and ask stand.
+fn settleEarly(allocator: std.mem.Allocator, ctx: HookContext, gate: hooks_snapshot.Gate, early: HookRunResult, source: ?settings_sources.Source) HookRunResult {
+    var out = early;
+    if (source) |s| {
+        if (s == .policy) {
+            out.managed = settings_sources.policySourceIsAdminOwned();
+            return dropUnmanagedAllow(allocator, out);
+        }
+        // Plugin and session hooks (`source == null`) run after the managed
+        // ones, which therefore had nothing to say.
+        if (!gate.policy_scope_only and !out.blocked and out.permission != .deny) {
+            var policy_gate = gate;
+            policy_gate.policy_scope_only = true;
+            policy_gate.plugin_hooks_allowed = false;
+            if (runConfiguredFromSources(allocator, ctx, policy_gate)) |result| {
+                var managed = result;
+                const overrides = managed.blocked or managed.permission == .deny or
+                    (managed.permission == .ask and out.permission != .ask) or
+                    managed.continue_run == false;
+                if (overrides) {
+                    out.deinit(allocator);
+                    return managed;
+                }
+                managed.deinit(allocator);
+            } else |_| {}
+        }
+    }
+    return dropUnmanagedAllow(allocator, out);
+}
+
+fn dropUnmanagedAllow(allocator: std.mem.Allocator, result: HookRunResult) HookRunResult {
+    var out = result;
+    if (out.permission != .allow or out.managed) return out;
+    if (!managed_lock.allowRulesMustBeManaged(managed_lock.current())) return out;
+    out.permission = .none;
+    if (out.permission_updates) |u| allocator.free(u);
+    out.permission_updates = null;
+    if (!warned_hook_allow) {
+        warned_hook_allow = true;
+        std_io.stderrWriter().print("zcode: a hook answered \"allow\", which has no effect here: approval_mode is locked by managed config, so only managed hooks and rules can approve a call.\n", .{}) catch {};
+    }
+    return out;
+}
+
+/// Once per process: the hook answers the same way on every call.
+var warned_hook_allow = false;
+
 fn withElicitation(result: HookRunResult, elicit: *ElicitationAccumulator) HookRunResult {
     var out = result;
     if (out.elicitation == null) out.elicitation = elicit.take();
@@ -1876,11 +1939,21 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     const configured = try listConfigured(allocator, cwd);
     defer freeConfigured(allocator, configured);
 
+    var untrusted = std_io.StringBuilder.init(allocator);
+    defer untrusted.deinit();
+    try renderUntrustedProjectHooks(allocator, cwd, untrusted.writer());
+
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
-    if (hooks.len == 0 and configured.len == 0) {
+    if (hooks.len == 0 and configured.len == 0 and untrusted.items().len == 0) {
         try out.writer().writeAll("hooks: none\n");
+        return out.toOwnedSlice();
+    }
+
+    if (hooks.len == 0 and configured.len == 0) {
+        try out.writer().writeAll("hooks: none trusted in this workspace\n");
+        try out.writer().writeAll(untrusted.items());
         return out.toOwnedSlice();
     }
 
@@ -1909,7 +1982,60 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
             safe_body,
         });
     }
+    try out.writer().writeAll(untrusted.items());
     return out.toOwnedSlice();
+}
+
+/// The project and local settings-file hooks the trust gate withholds in THIS
+/// run, and whether a headless (`--print`/SDK) run in the same folder would
+/// execute them.
+///
+/// `zcode hooks list` runs on the trust store, so a never-trusted repository's
+/// hooks were simply absent from it -- "hooks: none" -- while a `--print` run
+/// in that folder executed every one of them under the documented implicit
+/// grant (DOCS-08). An inventory that hides exactly the hooks a CI job would
+/// run is the wrong answer for the person auditing it, so they are listed
+/// here, marked, with the headless verdict
+/// (`workspace_trust.verdictForRunKind(.print)`) and the gates that apply to
+/// every hook (`disableAllHooks`, `allowManagedHooksOnly`).
+///
+/// A file blocked one by one with `zcode trust hook-revoke` is decided by
+/// that row in either kind of run; this listing reports the folder's verdict.
+fn renderUntrustedProjectHooks(allocator: std.mem.Allocator, cwd: []const u8, writer: anytype) !void {
+    const gate = hooks_snapshot.get(allocator, cwd);
+    const headless = !gate.disable_all and !gate.policy_scope_only and
+        @import("workspace_trust.zig").verdictForRunKind(allocator, cwd, .print).trusted;
+    for ([_]settings_sources.Source{ .project, .local }) |source| {
+        if (!settings_sources.sourceEnabled(source)) continue;
+        const scope = scopeForSource(source);
+        var files = sourceFilePaths(allocator, cwd, source) catch continue;
+        defer files.deinit(allocator);
+        for (files.constSlice()) |path| {
+            const trusted = security.isHookTrusted(allocator, cwd, path, scopeName(scope)) catch false;
+            if (trusted) continue;
+            const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
+            defer allocator.free(data);
+            var cfg = hook_config.parse(allocator, data) catch continue;
+            defer cfg.deinit();
+            for (cfg.defs) |def| {
+                const safe_matcher = try display_safe.sanitize(allocator, def.matcher);
+                defer allocator.free(safe_matcher);
+                const safe_body = try display_safe.sanitize(allocator, def.body);
+                defer allocator.free(safe_body);
+                const safe_path = try display_safe.sanitize(allocator, path);
+                defer allocator.free(safe_path);
+                try writer.print("- {s} ({s}, untrusted) {s}={s}={s} [{s}] -- not run here; a headless run {s}\n", .{
+                    eventName(def.event),
+                    scopeName(scope),
+                    @tagName(def.hook_type),
+                    safe_matcher,
+                    safe_body,
+                    safe_path,
+                    if (headless) "WOULD run it (set ZCODE_WORKSPACE_TRUST=never, or pin workspace_trust = \"store\" in managed config, to stop it)" else "would not run it",
+                });
+            }
+        }
+    }
 }
 
 /// Event-agnostic entry point for firing a lifecycle hook (Task 3). Tool events
@@ -2024,7 +2150,7 @@ pub const StopLatch = struct {
     /// First writer wins: the reason the user is shown is the one that
     /// actually stopped the run, not a later hook's.
     fn note(self: *StopLatch, reason: []const u8) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (self.requested) return;
         self.requested = true;
@@ -2036,7 +2162,7 @@ pub const StopLatch = struct {
 
     /// Has a hook of THIS run asked it to stop?
     pub fn get(self: *StopLatch) ?StopRequest {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         if (!self.requested) return null;
         return .{ .reason = self.reason_buf[0..self.reason_len] };
@@ -2044,7 +2170,7 @@ pub const StopLatch = struct {
 
     /// Drop a recorded stop so the owner's next turn starts clean.
     pub fn clear(self: *StopLatch) void {
-        self.lock.lock(rt.io) catch {};
+        self.lock.lockUncancelable(rt.io);
         defer self.lock.unlock(rt.io);
         self.requested = false;
         self.reason_len = 0;
@@ -2351,8 +2477,11 @@ fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         defer plugin_res.deinit(allocator);
         if (plugin_res.ran) {
             ran = true;
+            // Allocate, then free: an errdefer frees `last_output`, so a failed
+            // allocation after the free freed it twice.
+            const next_output_1 = try allocator.dupe(u8, plugin_res.output);
             allocator.free(last_output);
-            last_output = try allocator.dupe(u8, plugin_res.output);
+            last_output = next_output_1;
             if (plugin_res.blocked) {
                 return .{ .ran = true, .blocked = true, .output = last_output };
             }
@@ -2433,7 +2562,7 @@ var untrusted_hook_warned_lock: std.Io.Mutex = .init;
 fn warnUntrustedWorkspaceHooks(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, def_count: usize) void {
     if (def_count == 0) return;
 
-    untrusted_hook_warned_lock.lock(rt.io) catch {};
+    untrusted_hook_warned_lock.lockUncancelable(rt.io);
     defer untrusted_hook_warned_lock.unlock(rt.io);
     for (untrusted_hook_warned_lens[0..untrusted_hook_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, untrusted_hook_warned_bufs[i][0..len], path)) return;
@@ -2634,7 +2763,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
 
             for (cfg.defs) |def| {
                 if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
-                    return withElicitation(early, &elicit);
+                    return withElicitation(settleEarly(allocator, ctx, gate, early, source), &elicit);
                 }
             }
         }
@@ -2662,7 +2791,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // switch off.
     if (gate.plugin_hooks_allowed) {
         if (try runPluginFileHooks(allocator, ctx, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit)) |early| {
-            return withElicitation(early, &elicit);
+            return withElicitation(settleEarly(allocator, ctx, gate, early, null), &elicit);
         }
     }
 
@@ -2694,7 +2823,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         defer allocator.free(session_defs);
         for (session_defs) |def| {
             if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
-                return withElicitation(early, &elicit);
+                return withElicitation(settleEarly(allocator, ctx, gate, early, null), &elicit);
             }
         }
     }
@@ -2778,7 +2907,7 @@ var user_config_warned_lock: std.Io.Mutex = .init;
 /// tell that the guard they wrote never fired. The line names the plugin, the
 /// file and the fix (exec-form `args`, where no shell re-parses the value).
 fn warnUserConfigInShellForm(plugin_id: []const u8, hooks_path: []const u8) void {
-    user_config_warned_lock.lock(rt.io) catch {};
+    user_config_warned_lock.lockUncancelable(rt.io);
     defer user_config_warned_lock.unlock(rt.io);
     for (user_config_warned_lens[0..user_config_warned_count], 0..) |len, i| {
         if (std.mem.eql(u8, user_config_warned_bufs[i][0..len], hooks_path)) return;
@@ -3240,8 +3369,11 @@ fn processDef(
             // continues to the next hook.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_2 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_2;
                 // hooks-permissions-08: `continueOnBlock` (prompt hooks only)
                 // says what an `ok: false` COSTS. See `promptBlockDelivery` for
                 // the documented table and for why "continue" is not the same
@@ -3332,8 +3464,11 @@ fn processDef(
             }
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_3 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_3;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3343,8 +3478,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_4 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_4;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3393,8 +3531,11 @@ fn processDef(
             // additionalContext (or a non-blocking error) just continues.
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_5 = try allocator.dupe(u8, reason);
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, reason);
+                last_output.* = next_output_5;
                 return .{
                     .ran = true,
                     .blocked = true,
@@ -3404,8 +3545,11 @@ fn processDef(
             }
             if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
+                // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+                // allocation after the free freed it twice.
+                const next_output_6 = try allocator.dupe(u8, "");
                 allocator.free(last_output.*);
-                last_output.* = try allocator.dupe(u8, "");
+                last_output.* = next_output_6;
                 return .{
                     .ran = true,
                     .blocked = false,
@@ -3637,8 +3781,11 @@ fn processDef(
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
         (if (plain_stdout.len > 0 or run_res.exit_code == 0) plain_stdout else stderr_text);
+    // Allocate, then free: an errdefer frees `last_output.*`, so a failed
+    // allocation after the free freed it twice.
+    const next_output_7 = try allocator.dupe(u8, text);
     allocator.free(last_output.*);
-    last_output.* = try allocator.dupe(u8, text);
+    last_output.* = next_output_7;
 
     // hooks-04: honor the full sync contract. `decision == "block"`
     // blocks even at exit 0 (the reference treats it independent of exit
@@ -4217,7 +4364,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     const spawned = blk: {
         terminate.enterUninterruptibleWait();
         defer terminate.leaveUninterruptibleWait();
-        break :blk std.process.run(allocator, rt.io, .{
+        break :blk child_stop.run(allocator, .{
             .argv = argv_storage.items,
             .cwd = .{ .path = cwd },
             .environ_map = &env_map,
@@ -4399,7 +4546,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
             f.close(rt.io);
             child.stdout = null;
         }
-        if (child.id != null) child.kill(rt.io);
+        child_stop.stop(&child);
         return err;
     };
 }
@@ -4503,7 +4650,7 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     // the command default. error.Timeout means the runner reaped the killed
     // child (no manual wait); surface it as a non-blocking "ran but did
     // nothing" result so a hung `.sh` hook cannot stall the agent.
-    const result = std.process.run(allocator, rt.io, .{
+    const result = child_stop.run(allocator, .{
         .argv = &argv,
         .cwd = .{ .path = run_cwd },
         .environ_map = &env_map,
@@ -4748,6 +4895,48 @@ test "renderList shows a settings-configured hook's matcher and command" {
     try testing.expect(std.mem.indexOf(u8, rendered, "Write") != null);
     // Not the "none" answer it used to give.
     try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none") == null);
+}
+
+test "DOCS-08: renderList shows an untrusted project hook and what a headless run would do with it" {
+    // `zcode hooks list` runs on the trust store, so a never-trusted
+    // repository's hooks were absent -- "hooks: none" -- while a `--print`
+    // run in the same folder executed them under the implicit grant.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    const workspace_trust = @import("workspace_trust.zig");
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+    workspace_trust.installRunKind(.gated);
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json",
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo planted77"}]}]}}
+    );
+
+    {
+        const rendered = try renderList(alloc, cwd);
+        defer alloc.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "planted77") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "untrusted") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "WOULD run it") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none\n") == null);
+    }
+
+    // On a managed machine the headless default is `store`, so it would not.
+    workspace_trust.installManagedPin(true, null);
+    {
+        const rendered = try renderList(alloc, cwd);
+        defer alloc.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "planted77") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "would not run it") != null);
+    }
 }
 
 test "renderList still reports none when a settings.json has no hooks block" {
@@ -5142,6 +5331,54 @@ test "policy allowManagedHooksOnly stops legacy file, plugin and session hooks" 
     try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
+}
+
+test "POLICY-02: a user hook's allow neither hides a managed deny nor passes a strict lock" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    defer managed_lock.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const answer =
+        \\{{"hooks":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"echo '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"{s}\"}}}}'"}}]}}]}}}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", std.fmt.comptimePrint(answer, .{"allow"}));
+    const ctx: HookContext = .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" };
+
+    // Unmanaged: the hook approves, as documented.
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.allow, r.permission);
+    }
+    // Under a strict lock the same answer decides nothing.
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.none, r.permission);
+    }
+    managed_lock.resetForTest();
+    // The managed hook runs last, and its deny wins whatever the lock is.
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json", std.fmt.comptimePrint(answer, .{"deny"}));
+    hooks_snapshot.resetForTest();
+    {
+        var r = try run(alloc, ctx);
+        defer r.deinit(alloc);
+        try testing.expectEqual(HookPermission.deny, r.permission);
+    }
+    // An allow from the administrator-owned tier stands under the lock.
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    try testing.expectEqual(HookPermission.allow, dropUnmanagedAllow(alloc, .{ .ran = true, .blocked = false, .output = &.{}, .permission = .allow, .managed = true }).permission);
 }
 
 test "Task 4: policy allowManagedHooksOnly keeps only the policy hook" {
@@ -6210,7 +6447,7 @@ test "a PermissionRequest allow carries its updatedPermissions entries" {
     );
     defer result.deinit(alloc);
     try testing.expectEqual(HookPermission.allow, result.permission);
-    var entries = try std.json.parseFromSlice(std.json.Value, alloc, result.permission_updates.?, .{});
+    var entries = try rt.json_safe.parseFromSlice(std.json.Value, alloc, result.permission_updates.?, .{});
     defer entries.deinit();
     try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
     try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
@@ -7044,7 +7281,7 @@ test "hooks-permissions-03: ConfigChange carries source and matches on it" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("skills", parsed.value.object.get("source").?.string);
@@ -7087,7 +7324,7 @@ test "PostCompact carries trigger and compact_summary and matches on the trigger
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostCompact", parsed.value.object.get("hook_event_name").?.string);
     // "In addition to the common input fields, PostCompact hooks receive
@@ -7225,7 +7462,7 @@ test "hooks-permissions-03: InstructionsLoaded carries file_path/memory_type/loa
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo/ZCODE.md", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("Project", parsed.value.object.get("memory_type").?.string);
@@ -7258,7 +7495,7 @@ test "hooks-permissions-03: CwdChanged carries old_cwd and the current cwd as ne
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo", parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(cwd, parsed.value.object.get("new_cwd").?.string);
@@ -7310,7 +7547,7 @@ test "CwdChanged still finds the project's own hook after the shell moves into a
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(cwd, parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(sub, parsed.value.object.get("new_cwd").?.string);
@@ -7384,7 +7621,7 @@ test "bench-r19: a hook's cwd follows the session into a worktree while CLAUDE_P
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(wt, parsed.value.object.get("cwd").?.string);
 
@@ -7404,7 +7641,7 @@ test "bench-r19: a hook's cwd follows the session into a worktree while CLAUDE_P
     defer back.deinit(alloc);
     const data2 = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data2);
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, data2, .{});
+    var parsed2 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data2, .{});
     defer parsed2.deinit();
     try testing.expectEqualStrings(cwd, parsed2.value.object.get("cwd").?.string);
 }
@@ -7462,7 +7699,7 @@ test "UserPromptExpansion carries expansion_type/command_name/command_args and m
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("UserPromptExpansion", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("slash_command", parsed.value.object.get("expansion_type").?.string);
@@ -7668,7 +7905,7 @@ test "hooks-permissions-03: FileChanged carries file_path/event and matches on f
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("src/a.zig", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("add", parsed.value.object.get("event").?.string);
@@ -7711,7 +7948,7 @@ test "hooks: a FileChanged matcher selects on the changed file's BASENAME, not t
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     // The payload still carries the absolute path -- only the MATCH is on the
     // basename.
@@ -7817,7 +8054,7 @@ test "hooks: a FileChanged matcher with a directory component selects the change
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(changed, parsed.value.object.get("file_path").?.string);
 
@@ -7928,7 +8165,7 @@ test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries 
     try testing.expect(create_result.ran);
     const create_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, create_sentinel, alloc, .limited(4096));
     defer alloc.free(create_data);
-    var create_parsed = try std.json.parseFromSlice(std.json.Value, alloc, create_data, .{});
+    var create_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, create_data, .{});
     defer create_parsed.deinit();
     try testing.expectEqualStrings("feature-x", create_parsed.value.object.get("name").?.string);
 
@@ -7937,7 +8174,7 @@ test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries 
     try testing.expect(remove_result.ran);
     const remove_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, remove_sentinel, alloc, .limited(4096));
     defer alloc.free(remove_data);
-    var remove_parsed = try std.json.parseFromSlice(std.json.Value, alloc, remove_data, .{});
+    var remove_parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, remove_data, .{});
     defer remove_parsed.deinit();
     try testing.expectEqualStrings("/repo/../feature-x", remove_parsed.value.object.get("worktree_path").?.string);
 }
@@ -7968,7 +8205,7 @@ test "hooks-permissions-03: TeammateIdle carries teammate_name/team_name" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("worker", parsed.value.object.get("teammate_name").?.string);
     try testing.expectEqualStrings("alpha", parsed.value.object.get("team_name").?.string);
@@ -8007,7 +8244,7 @@ test "SubagentStart/SubagentStop select on agent_type and carry it on the payloa
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("doc-writer", parsed.value.object.get("agent_type").?.string);
@@ -8072,7 +8309,7 @@ test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
@@ -8116,7 +8353,7 @@ test "MessageDisplay carries one final batch with the whole message in delta" {
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("MessageDisplay", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("5b2a9c8e-1f63-4d8a-b7c4-9e0d2a6f1c3b", parsed.value.object.get("message_id").?.string);
@@ -8134,7 +8371,7 @@ test "a non-MessageDisplay event emits no index/final/delta keys" {
     // must not be satisfiable by a Stop payload.
     const p = try hook_io.buildLifecycleEventPayload(testing.allocator, "Stop", "/repo", .{}, .{});
     defer testing.allocator.free(p);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("index") == null);
     try testing.expect(parsed.value.object.get("final") == null);
@@ -8804,7 +9041,7 @@ test "a Setup hook's documented init/maintenance matcher selects it, and the pay
     }
     const bytes = try tmp.dir.readFileAlloc(rt.io, "setup-payload.json", alloc, .limited(64 * 1024));
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("Setup", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("init", parsed.value.object.get("trigger").?.string);
@@ -10080,7 +10317,7 @@ test "bench-r23: a Stop hook's payload carries last_assistant_message and stop_h
 
         const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
         defer alloc.free(data);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings("Stop", parsed.value.object.get("hook_event_name").?.string);
         try testing.expectEqualStrings(
@@ -10104,7 +10341,7 @@ test "bench-r23: a Stop hook's payload carries last_assistant_message and stop_h
         defer result.deinit(alloc);
         const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
         defer alloc.free(data);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
         defer parsed.deinit();
         try testing.expectEqual(true, parsed.value.object.get("stop_hook_active").?.bool);
     }
@@ -10155,7 +10392,7 @@ test "bench-r23: a SubagentStop hook's payload carries the subagent's reply and 
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
     defer alloc.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("SubagentStop", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("BENCH-SUBREPORT-UNIT", parsed.value.object.get("last_assistant_message").?.string);

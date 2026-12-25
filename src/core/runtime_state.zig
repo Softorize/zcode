@@ -28,6 +28,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
+const state_file = @import("state_file.zig");
 const std_io = @import("std_io.zig");
 const rng = @import("rng.zig");
 const kairos_lock = @import("kairos_lock.zig");
@@ -168,59 +169,122 @@ pub fn loadAtPath(backing: std.mem.Allocator, path: []const u8) State {
     return state;
 }
 
-/// Persist `state` to an explicit `path` via temp-file + rename.
+/// Persist `state` to an explicit `path`: locked, temp-file + fsync + rename
+/// (`state_file.write`). This replaces the whole document with `state`, so it
+/// is for a caller that owns every field it holds; a change to ONE field
+/// belongs in `updateAtPath`, which re-reads under the lock.
 pub fn saveAtPath(state: *State, path: []const u8) !void {
     const backing = state.arena.child_allocator;
-
-    if (std.fs.path.dirname(path)) |dir| {
-        paths.ensureDir(dir) catch {};
-    }
-
     var buf = std_io.StringBuilder.init(backing);
     defer buf.deinit();
     try serialize(state, buf.writer());
+    try state_file.write(backing, path, buf.items(), .{ .create_mode = 0o600, .max_bytes = MAX_STATE_BYTES });
+}
 
-    const nonce = rng.int(u64);
-    const tmp_path = try std.fmt.allocPrint(backing, "{s}.tmp.{x}", .{ path, nonce });
-    defer backing.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-    {
-        const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-        const fd = try std_io.openFlagsAlloc(backing, tmp_path, flags, 0o600);
-        const tmp = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
-        defer tmp.close(rt.io);
-        try tmp.writeStreamingAll(rt.io, buf.items());
-        tmp.sync(rt.io) catch {};
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
+/// OPS-05: apply `edit` to the CURRENT document under the state.json lock.
+/// The old load / change / save sequence let two zcode processes starting
+/// together each write their own copy, and one startup count, tip stamp or
+/// onboarding flag was lost.
+pub fn updateAtPath(
+    backing: std.mem.Allocator,
+    path: []const u8,
+    context: anytype,
+    comptime edit: fn (@TypeOf(context), *State) anyerror!void,
+) !void {
+    const Edit = struct {
+        backing: std.mem.Allocator,
+        context: @TypeOf(context),
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            var state = State.empty(e.backing);
+            defer state.deinit();
+            if (current) |data| parseInto(&state, data) catch {
+                // Same rule as `loadAtPath`: a corrupt document is regenerable.
+                state.deinit();
+                state = State.empty(e.backing);
+            };
+            try edit(e.context, &state);
+            var buf = std_io.StringBuilder.init(a);
+            defer buf.deinit();
+            try serialize(&state, buf.writer());
+            return try buf.toOwnedSlice();
+        }
+    };
+    try state_file.update(backing, path, .{ .create_mode = 0o600, .max_bytes = MAX_STATE_BYTES }, Edit{
+        .backing = backing,
+        .context = context,
+    }, Edit.modify);
 }
 
 /// `incrementStartups` against an explicit path. Returns the new count, or 1 on
 /// any failure (treat as a fresh start).
 pub fn incrementStartupsAtPath(backing: std.mem.Allocator, path: []const u8) u64 {
-    var state = loadAtPath(backing, path);
-    defer state.deinit();
-    state.num_startups += 1;
-    saveAtPath(&state, path) catch {};
-    return state.num_startups;
+    var count: u64 = 1;
+    const Ctx = struct {
+        out: *u64,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            state.num_startups += 1;
+            c.out.* = state.num_startups;
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .out = &count }, Ctx.edit) catch return 1;
+    return count;
 }
 
 /// `recordTipShown` against an explicit path. Best-effort.
 pub fn recordTipShownAtPath(backing: std.mem.Allocator, path: []const u8, tip_id: []const u8) void {
-    var state = loadAtPath(backing, path);
-    defer state.deinit();
-    const owned_id = state.alloc().dupe(u8, tip_id) catch return;
-    state.tips_history.put(state.alloc(), owned_id, state.num_startups) catch return;
-    saveAtPath(&state, path) catch {};
+    const Ctx = struct {
+        tip_id: []const u8,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            const owned_id = try state.alloc().dupe(u8, c.tip_id);
+            try state.tips_history.put(state.alloc(), owned_id, state.num_startups);
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .tip_id = tip_id }, Ctx.edit) catch {};
 }
 
 /// `setProjectOnboarding` against an explicit path with a pre-encoded key.
 pub fn setProjectOnboardingAtPath(backing: std.mem.Allocator, path: []const u8, project_key: []const u8, onboarding: ProjectOnboarding) void {
-    var state = loadAtPath(backing, path);
-    defer state.deinit();
-    const owned_key = state.alloc().dupe(u8, project_key) catch return;
-    state.projects.put(state.alloc(), owned_key, onboarding) catch return;
-    saveAtPath(&state, path) catch {};
+    const Ctx = struct {
+        key: []const u8,
+        onboarding: ProjectOnboarding,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            const owned_key = try state.alloc().dupe(u8, c.key);
+            try state.projects.put(state.alloc(), owned_key, c.onboarding);
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .key = project_key, .onboarding = onboarding }, Ctx.edit) catch {};
+}
+
+/// Change one project's onboarding state from what the file holds at that
+/// moment, not from an earlier read. Best-effort.
+pub fn editProjectOnboardingAtPath(
+    backing: std.mem.Allocator,
+    path: []const u8,
+    project_key: []const u8,
+    comptime change: fn (*ProjectOnboarding) void,
+) void {
+    const Ctx = struct {
+        key: []const u8,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            var ob = getProjectOnboarding(state, c.key);
+            change(&ob);
+            try state.projects.put(state.alloc(), try state.alloc().dupe(u8, c.key), ob);
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .key = project_key }, Ctx.edit) catch {};
+}
+
+/// Stamp `version` as the last release notes seen, under the lock. Best-effort.
+pub fn recordReleaseNotesSeen(backing: std.mem.Allocator, version: []const u8) void {
+    const path = resolveStatePath(backing) catch return;
+    defer backing.free(path);
+    const Ctx = struct {
+        version: []const u8,
+        fn edit(c: @This(), state: *State) anyerror!void {
+            setLastReleaseNotesSeen(state, c.version);
+        }
+    };
+    updateAtPath(backing, path, Ctx{ .version = version }, Ctx.edit) catch {};
 }
 
 // ===========================================================================
@@ -249,7 +313,7 @@ fn parseInto(state: *State, data: []const u8) !void {
     const trimmed = std.mem.trim(u8, data, " \t\r\n");
     if (trimmed.len == 0) return; // empty file => zero-value default
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, state.arena.child_allocator, trimmed, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, state.arena.child_allocator, trimmed, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.NotAnObject;

@@ -166,8 +166,8 @@ fn appendBlock(
 // to inject only `git status --short --branch`, which left the model
 // guessing about the main branch and recent commits. We now capture
 // the same six fields (header, current branch, main branch, git user,
-// status, recent commits) and format them to match context.ts line
-// 96-103 so prompts read identically between the two tools.
+// status, recent commits). The wording was originally ported from
+// context.ts and was replaced on 2026-12-24; see PROVENANCE.md.
 //
 // The 2_000-char cap on the short-status output matches
 // MAX_STATUS_CHARS in context.ts:21. Recent commits are capped at
@@ -198,10 +198,10 @@ fn captureGitStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
     errdefer out.deinit();
     const w = out.writer();
 
-    try w.writeAll("This is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\n");
+    try w.writeAll("Git state when this session started. It is not refreshed, so run git yourself when you need the current state.\n\n");
     try w.print("Current branch: {s}\n", .{branch.?});
     if (main_branch) |m| {
-        try w.print("Main branch (you will usually use this for PRs): {s}\n", .{m});
+        try w.print("Main branch (the usual pull request target): {s}\n", .{m});
     }
     if (user_name) |n| {
         try w.print("Git user: {s}\n", .{n});
@@ -212,7 +212,7 @@ fn captureGitStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
             try w.writeAll("(clean)\n");
         } else if (s.len > MAX_GIT_STATUS_CHARS) {
             try w.writeAll(s[0..MAX_GIT_STATUS_CHARS]);
-            try w.writeAll("\n... (truncated because it exceeds 2k characters. If you need more information, run \"git status\" using the shell tool)\n");
+            try w.writeAll("\n... (cut at 2,000 characters; run \"git status\" in the shell for the rest)\n");
         } else {
             try w.writeAll(s);
             if (!std.mem.endsWith(u8, s, "\n")) try w.writeByte('\n');
@@ -279,7 +279,7 @@ fn captureGitUserName(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
 }
 
 fn captureGitShortStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    return runGitCapture(allocator, &.{ "git", "-C", cwd, "--no-optional-locks", "status", "--short" }, 32 * 1024);
+    return runGitCapture(allocator, &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "--no-optional-locks", "status", "--short" }, 32 * 1024);
 }
 
 fn captureGitRecentCommits(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
@@ -544,7 +544,7 @@ fn matchIgnoreGlob(path: []const u8, pattern: []const u8) bool {
 }
 
 fn captureGitDiffSummary(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    const staged_args = [_][]const u8{ "git", "-C", cwd, "diff", "--cached", "--stat", "--summary" };
+    const staged_args = [_][]const u8{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "diff", "--cached", "--stat", "--summary" };
     const staged_result = std.process.run(allocator, rt.io, .{
         .argv = &staged_args,
         .stdout_limit = .limited(64 * 1024),
@@ -574,7 +574,7 @@ fn captureGitDiffSummary(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
         },
     }
 
-    const unstaged_args = [_][]const u8{ "git", "-C", cwd, "diff", "--stat", "--summary" };
+    const unstaged_args = [_][]const u8{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "diff", "--stat", "--summary" };
     const unstaged_result = std.process.run(allocator, rt.io, .{
         .argv = &unstaged_args,
         .stdout_limit = .limited(64 * 1024),
@@ -1166,7 +1166,7 @@ test "matches ignore patterns" {
     try testing.expect(!matchesIgnorePatterns("src/main.zig", patterns));
 }
 
-test "captureGitStatus emits Claude Code's rich format for a repo" {
+test "captureGitStatus describes branch, user, status and commits" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -1222,7 +1222,7 @@ test "captureGitStatus emits Claude Code's rich format for a repo" {
         return error.MissingGitStatus;
     defer testing.allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "This is the git status at the start of the conversation") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Git state when this session started") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Current branch: main") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Git user: Zcode CI") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Status:") != null);

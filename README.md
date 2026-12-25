@@ -135,7 +135,7 @@ curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | s
 command and the asset URLs in
 [docs/RELEASES.md](docs/RELEASES.md), [docs/fleet/](docs/fleet/) and
 [docs/security/VERIFY_RELEASE.md](docs/security/VERIFY_RELEASE.md) do not
-resolve today. The packaging, checksum, cosign, SLSA and air-gap paths they
+resolve today. The packaging, checksum, Sigstore signature, provenance attestation and air-gap paths they
 describe are implemented and will work from the first tag onwards. Until then,
 build from source.
 
@@ -166,10 +166,14 @@ build from source.
 
 `zcode` is now licensed under Apache-2.0.
 
-> **Open-source release status:** publication remains gated on the source
-> provenance review documented in [PROVENANCE.md](PROVENANCE.md). The presence
-> of an Apache-2.0 license is not a substitute for clearing third-party source
+> **Source provenance: not cleared.** The review described in
+> [PROVENANCE.md](PROVENANCE.md) has not been completed. The presence of an
+> Apache-2.0 license is not a substitute for clearing third-party source
 > provenance.
+
+zcode is an independent project. It is not affiliated with, endorsed by or
+sponsored by Anthropic. Claude and Claude Code are trademarks of Anthropic, and
+are named here only to describe compatibility.
 
 ## Run
 
@@ -304,7 +308,7 @@ zcode-native (`config.toml` layer):
 - Marketplace source registry: `~/.zcode/marketplace/sources.json`
 - Marketplace source cache: `~/.zcode/marketplace/cache/*.json`
 - Policy: `~/.zcode/policy/policy.toml`
-- Sessions: `~/.zcode/sessions/*.jsonl`
+- Sessions: `~/.zcode/projects/<project>/<session_id>.jsonl`
 - Checkpoints: `~/.zcode/checkpoints/<session_id>/*.json`
 - Share bundles: `~/.zcode/shares/*.json`
 - Remote daemon state: `~/.zcode/daemon/state.json`
@@ -425,15 +429,17 @@ preprocessor_api_key = ""
 
 ### Session encryption
 
-- Set `session_encryption_enabled = true` in config to encrypt session records at rest.
-- Provide a 32-byte key via `ZCODE_SESSION_KEY`.
+- Session records, prompt history, title and first-prompt sidecars and checkpoints are encrypted at rest by default (AES-256-GCM). The key is created on first use and kept in the OS keychain as `zcode`/`__session_key__`; there is nothing to set up.
+- `ZCODE_SESSION_KEY` supplies your own 32-byte key instead. An invalid value stops zcode.
+- A missing or locked key while encrypted data exists is an error with instructions. zcode never replaces it with a new key on its own.
+- `zcode session rotate-key --yes` makes a new key current and keeps the old ones, so existing sessions stay readable.
 - Supported key formats:
   - raw hex (64 hex chars)
   - `hex:<64-hex-chars>`
   - base64 (44 chars for 32 bytes)
   - `base64:<value>`
 
-If encryption is enabled and no valid key is provided, zcode fails fast instead of writing plaintext session data.
+If encryption is on and no usable key can be loaded or stored, zcode stops instead of writing plaintext session data.
 
 ### Update integrity checks
 
@@ -441,7 +447,7 @@ If encryption is enabled and no valid key is provided, zcode fails fast instead 
 - Release binaries are also checked against the release checksum manifest; if checksum verification cannot be completed, update is blocked.
 - The checksum alone is integrity, not authenticity: it is published from the same release as the binary, so only the signature attests where the binary came from.
 - Override only for emergency/manual testing with `ZCODE_ALLOW_UNSIGNED_UPDATE=1`.
-- Release automation can sign and notarize macOS assets when `APPLE_*` signing and notary secrets are configured.
+- A release fails unless its macOS binaries are Developer ID signed and notarized (the `APPLE_*` secrets). Pre-releases may ship unsigned, and their notes say so.
 
 ### Shell isolation
 
@@ -504,7 +510,7 @@ Run it with `zcode commands run review-focus src/main.zig regression-risk`.
 - GitHub App bootstrap docs: `docs/GITHUB_APP.md`
 - Release packaging docs: `docs/RELEASES.md`
 
-These workflows expect the provider API key in repository secrets, for example `OPENAI_API_KEY`.
+These workflows expect the provider API key in repository secrets, for example `OPENAI_API_KEY`, and take the model from the `ZCODE_BOT_MODEL` repository variable. Each runs as two jobs: one runs the model without any token that can write, the other posts the result.
 
 Policy (`~/.zcode/policy/policy.toml`):
 

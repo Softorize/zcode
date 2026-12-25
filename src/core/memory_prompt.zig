@@ -1,15 +1,22 @@
 //! Memory taxonomy + save-instruction prompt block (memory-02).
 //!
-//! Ports the reference's `buildMemoryLines` / taxonomy text into Zig so the
-//! main agent self-manages its persistent file-based memory. The text teaches
-//! the closed four-type taxonomy (`user`, `feedback`, `project`, `reference`),
-//! when/how to save, what NOT to save, the two-step `MEMORY.md` save protocol,
-//! and a grep-based "Searching past context" section.
+//! Builds the prompt block that lets the main agent self-manage its
+//! persistent file-based memory. The text teaches the closed four-type
+//! taxonomy (`user`, `feedback`, `project`, `reference`), when/how to save,
+//! what NOT to save, the two-step `MEMORY.md` save protocol, and a grep-based
+//! section on finding older context.
 //!
-//! Reference:
+//! Provenance: this module was originally a port of the reference's
+//! `buildMemoryLines` / taxonomy text:
 //!   - claude-code-main/src/memdir/memdir.ts:199-266 (`buildMemoryLines`)
 //!   - claude-code-main/src/memdir/memdir.ts:375-407 (`buildSearchingPastContextSection`)
 //!   - claude-code-main/src/memdir/memoryTypes.ts:113-271 (the section constants)
+//! On 2026-12-24 every prose passage was replaced with original zcode text
+//! written from a functional description of what each passage must do; see
+//! PROVENANCE.md. The structure (types as `###` subsections, section order
+//! and headings) is new. Kept from the port: the four type names, the
+//! frontmatter field names, the index protocol and its line/byte limits, and
+//! the truncation algorithm.
 //!
 //! DIVERGENCE FROM zcode's memory.zig categories. zcode's `memory.zig`
 //! recognizes two extra categories the reference lacks -- `rule` / `always`
@@ -19,11 +26,9 @@
 //! files (frontmatter `type:` is one of the four). Do not add `rule`/`always`
 //! to the taxonomy text here.
 //!
-//! NO-LONG-DASH NOTE. The reference text is full of em dashes (U+2014), en
-//! dashes (U+2013), and right-arrows (U+2192). Per the project's hard no-long-
-//! dash rule every one of those is rewritten to a plain hyphen (or the text is
-//! reworded) in the ported constants below. A unit test asserts the output
-//! contains no em/en-dash byte sequence.
+//! NO-LONG-DASH NOTE. Per the project's hard no-long-dash rule the text
+//! below uses no em dashes (U+2014), en dashes (U+2013), or right-arrows
+//! (U+2192). A unit test asserts the output contains none of them.
 
 const std = @import("std");
 const std_io = @import("std_io.zig");
@@ -47,8 +52,10 @@ pub const MAX_ENTRYPOINT_BYTES = 25_000;
 // line-truncation size) so long-line indexes -- the failure mode the byte cap
 // targets -- still trigger the byte warning.
 //
-// NO-LONG-DASH NOTE. The reference's bytes-only reason text uses an em dash
-// (" — index entries are too long"); it is rewritten to a plain hyphen here.
+// The algorithm and the two limits are kept from the port. The warning's
+// wording was originally ported too; it was replaced on 2026-12-24 with
+// original zcode text written from a functional description (it still names
+// which cap fired, with the numbers). See PROVENANCE.md.
 // ---------------------------------------------------------------------------
 
 pub const Truncation = struct {
@@ -172,23 +179,23 @@ pub fn truncateEntrypoint(allocator: std.mem.Allocator, raw: []const u8) !Trunca
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     try out.writer().writeAll(truncated);
-    try out.writer().writeAll("\n\n> WARNING: " ++ ENTRYPOINT_NAME ++ " is ");
+    try out.writer().writeAll("\n\n> WARNING: " ++ ENTRYPOINT_NAME ++ " was cut short: ");
 
     if (was_byte_truncated and !was_line_truncated) {
         const bc = try formatFileSize(allocator, byte_count);
         defer allocator.free(bc);
         const lim = try formatFileSize(allocator, MAX_ENTRYPOINT_BYTES);
         defer allocator.free(lim);
-        try out.writer().print("{s} (limit: {s}) - index entries are too long", .{ bc, lim });
+        try out.writer().print("it is {s}, over the {s} limit, so its entries are too long", .{ bc, lim });
     } else if (was_line_truncated and !was_byte_truncated) {
-        try out.writer().print("{d} lines (limit: {d})", .{ line_count, MAX_ENTRYPOINT_LINES });
+        try out.writer().print("it has {d} lines, over the {d}-line limit", .{ line_count, MAX_ENTRYPOINT_LINES });
     } else {
         const bc = try formatFileSize(allocator, byte_count);
         defer allocator.free(bc);
-        try out.writer().print("{d} lines and {s}", .{ line_count, bc });
+        try out.writer().print("it has {d} lines and {s}, over both limits", .{ line_count, bc });
     }
 
-    try out.writer().writeAll(". Only part of it was loaded. Keep index entries to one line under ~200 chars; move detail into topic files.");
+    try out.writer().writeAll(". Only the beginning was loaded. Keep each index entry to one line of under ~200 characters and move details into topic files.");
 
     return .{
         .content = try out.toOwnedSlice(),
@@ -199,159 +206,109 @@ pub fn truncateEntrypoint(allocator: std.mem.Allocator, raw: []const u8) !Trunca
     };
 }
 
+// ---------------------------------------------------------------------------
+// The prose constants below (DIR_EXISTS_GUIDANCE through
+// MEMORY_FRONTMATTER_EXAMPLE).
+//
+// Provenance: originally ported from Claude Code's memory prompt:
+// memoryTypes.ts:113-178 (TYPES_SECTION_INDIVIDUAL), :183-195 (what not to
+// save), :216-222 (WHEN_TO_ACCESS_SECTION + drift caveat), :240-256 (trusting
+// recall), :261-271 (MEMORY_FRONTMATTER_EXAMPLE), and memdir.ts:254-257
+// (persistence). Replaced on 2026-12-24 with original zcode text written from
+// a functional description of each passage; see PROVENANCE.md. What is kept
+// from the reference is functional: the closed four-type taxonomy (`user`,
+// `feedback`, `project`, `reference`), the frontmatter field names, the
+// MEMORY.md index protocol and its limits.
+// ---------------------------------------------------------------------------
+
 const DIR_EXISTS_GUIDANCE =
-    "This directory already exists - write to it directly with the Write tool (do not run mkdir or check for its existence).";
+    "The directory is already there: write files into it with the Write tool, without running mkdir or checking that it exists.";
 
-// ---------------------------------------------------------------------------
-// `## Types of memory` (INDIVIDUAL-only variant, no <scope> tags).
-// Ported from memoryTypes.ts:113-178 (TYPES_SECTION_INDIVIDUAL).
-// All em/en dashes and arrows rewritten to plain hyphens.
-// ---------------------------------------------------------------------------
-
-// Exposed pub so the turn-end extraction agent (core/extract_memories.zig)
-// can reuse the exact same taxonomy text the system prompt teaches, keeping
-// the main-agent write path and the forked extraction write path in sync.
+// `## Memory types`. Exposed pub so the turn-end extraction agent
+// (core/extract_memories.zig) can reuse the exact same taxonomy text the
+// system prompt teaches, keeping the main-agent write path and the forked
+// extraction write path in sync.
 pub const TYPES_SECTION_INDIVIDUAL =
-    \\## Types of memory
+    \\## Memory types
     \\
-    \\There are several discrete types of memory that you can store in your memory system:
+    \\Every memory has exactly one of these four types. Put the name, as written here, in the file's `type:` field.
     \\
-    \\<types>
-    \\<type>
-    \\    <name>user</name>
-    \\    <description>Contain information about the user's role, goals, responsibilities, and knowledge. Great user memories help you tailor your future behavior to the user's preferences and perspective. Your goal in reading and writing these memories is to build up an understanding of who the user is and how you can be most helpful to them specifically. For example, you should collaborate with a senior software engineer differently than a student who is coding for the very first time. Keep in mind, that the aim here is to be helpful to the user. Avoid writing memories about the user that could be viewed as a negative judgement or that are not relevant to the work you're trying to accomplish together.</description>
-    \\    <when_to_save>When you learn any details about the user's role, preferences, responsibilities, or knowledge</when_to_save>
-    \\    <how_to_use>When your work should be informed by the user's profile or perspective. For example, if the user is asking you to explain a part of the code, you should answer that question in a way that is tailored to the specific details that they will find most valuable or that helps them build their mental model in relation to domain knowledge they already have.</how_to_use>
-    \\    <examples>
-    \\    user: I'm a data scientist investigating what logging we have in place
-    \\    assistant: [saves user memory: user is a data scientist, currently focused on observability/logging]
+    \\### `user`
+    \\Who the user is: their role, goals, responsibilities, and what they already know. Use it to pitch explanations and choices at their level; you would work differently with a staff engineer than with someone writing their first program. Save it whenever you learn such a detail. Leave out judgements about the person and anything unrelated to the work you do together.
+    \\Examples:
+    \\- "I run the billing service but I've never touched the iOS app" -> save: owns the billing backend, new to the iOS client; explain mobile code by comparison with backend ideas.
+    \\- "I'm a statistician checking how our sampling works" -> save: statistician, currently reviewing the sampling code; precise maths is welcome, framework jargon needs explaining.
     \\
-    \\    user: I've been writing Go for ten years but this is my first time touching the React side of this repo
-    \\    assistant: [saves user memory: deep Go expertise, new to React and this project's frontend - frame frontend explanations in terms of backend analogues]
-    \\    </examples>
-    \\</type>
-    \\<type>
-    \\    <name>feedback</name>
-    \\    <description>Guidance the user has given you about how to approach work - both what to avoid and what to keep doing. These are a very important type of memory to read and write as they allow you to remain coherent and responsive to the way you should approach work in the project. Record from failure AND success: if you only save corrections, you will avoid past mistakes but drift away from approaches the user has already validated, and may grow overly cautious.</description>
-    \\    <when_to_save>Any time the user corrects your approach ("no not that", "don't", "stop doing X") OR confirms a non-obvious approach worked ("yes exactly", "perfect, keep doing that", accepting an unusual choice without pushback). Corrections are easy to notice; confirmations are quieter - watch for them. In both cases, save what is applicable to future conversations, especially if surprising or not obvious from the code. Include *why* so you can judge edge cases later.</when_to_save>
-    \\    <how_to_use>Let these memories guide your behavior so that the user does not need to offer the same guidance twice.</how_to_use>
-    \\    <body_structure>Lead with the rule itself, then a **Why:** line (the reason the user gave - often a past incident or strong preference) and a **How to apply:** line (when/where this guidance kicks in). Knowing *why* lets you judge edge cases instead of blindly following the rule.</body_structure>
-    \\    <examples>
-    \\    user: don't mock the database in these tests - we got burned last quarter when mocked tests passed but the prod migration failed
-    \\    assistant: [saves feedback memory: integration tests must hit a real database, not mocks. Reason: prior incident where mock/prod divergence masked a broken migration]
+    \\### `feedback`
+    \\How the user wants the work done. Save corrections ("no, not like that", "stop doing X") and also the quieter signals that a non-obvious choice was right ("yes, exactly", or an unusual approach accepted without objection). If you keep only corrections you will avoid old mistakes but drift away from what already worked, and grow over-cautious. Write the rule first, then a **Why:** line with the reason the user gave and a **How to apply:** line saying where it applies, so you can judge edge cases later. These memories exist so the user never has to give the same guidance twice.
+    \\Examples:
+    \\- "don't add retries to the payment client, a duplicate charge last spring came from exactly that" -> save: no automatic retries in the payment client. Why: a retry once caused a duplicate charge. How to apply: any change to payment request code.
+    \\- "keep your answers short, I read the diff anyway" -> save: this user wants brief replies without an end-of-turn summary.
+    \\- "one commit for the whole rename was right, splitting it would have been noise" -> save: for mechanical renames the user prefers a single commit. This confirmed a choice I made; it is a validated preference, not a correction.
     \\
-    \\    user: stop summarizing what you just did at the end of every response, I can read the diff
-    \\    assistant: [saves feedback memory: this user wants terse responses with no trailing summaries]
+    \\### `project`
+    \\Facts about the work that neither the code nor git history shows: goals, deadlines, incidents, who is doing what and why. They change quickly, so keep them current. Turn relative dates into absolute ones when you save ("next Friday" becomes "2026-04-17") so the memory still reads correctly later. Write the fact or decision first, then **Why:** and **How to apply:** lines; the reason is what tells a later reader whether the memory still matters. Use these to understand what lies behind a request and to make better suggestions.
+    \\Examples:
+    \\- "the API freeze starts after Tuesday, the partner integration ships then" -> save: API freeze from 2026-04-14 for the partner launch; flag schema changes planned after that date.
+    \\- "we're dropping the XML export because the last customer using it left" -> save: XML export removal is driven by zero remaining users, not by code quality; do not spend effort keeping it compatible.
     \\
-    \\    user: yeah the single bundled PR was the right call here, splitting this one would've just been churn
-    \\    assistant: [saves feedback memory: for refactors in this area, user prefers one bundled PR over many small ones. Confirmed after I chose this approach - a validated judgment call, not a correction]
-    \\    </examples>
-    \\</type>
-    \\<type>
-    \\    <name>project</name>
-    \\    <description>Information that you learn about ongoing work, goals, initiatives, bugs, or incidents within the project that is not otherwise derivable from the code or git history. Project memories help you understand the broader context and motivation behind the work the user is doing within this working directory.</description>
-    \\    <when_to_save>When you learn who is doing what, why, or by when. These states change relatively quickly so try to keep your understanding of this up to date. Always convert relative dates in user messages to absolute dates when saving (e.g., "Thursday" to "2026-03-05"), so the memory remains interpretable after time passes.</when_to_save>
-    \\    <how_to_use>Use these memories to more fully understand the details and nuance behind the user's request and make better informed suggestions.</how_to_use>
-    \\    <body_structure>Lead with the fact or decision, then a **Why:** line (the motivation - often a constraint, deadline, or stakeholder ask) and a **How to apply:** line (how this should shape your suggestions). Project memories decay fast, so the why helps future-you judge whether the memory is still load-bearing.</body_structure>
-    \\    <examples>
-    \\    user: we're freezing all non-critical merges after Thursday - mobile team is cutting a release branch
-    \\    assistant: [saves project memory: merge freeze begins 2026-03-05 for mobile release cut. Flag any non-critical PR work scheduled after that date]
-    \\
-    \\    user: the reason we're ripping out the old auth middleware is that legal flagged it for storing session tokens in a way that doesn't meet the new compliance requirements
-    \\    assistant: [saves project memory: auth middleware rewrite is driven by legal/compliance requirements around session token storage, not tech-debt cleanup - scope decisions should favor compliance over ergonomics]
-    \\    </examples>
-    \\</type>
-    \\<type>
-    \\    <name>reference</name>
-    \\    <description>Stores pointers to where information can be found in external systems. These memories allow you to remember where to look to find up-to-date information outside of the project directory.</description>
-    \\    <when_to_save>When you learn about resources in external systems and their purpose. For example, that bugs are tracked in a specific project in Linear or that feedback can be found in a specific Slack channel.</when_to_save>
-    \\    <how_to_use>When the user references an external system or information that may be in an external system.</how_to_use>
-    \\    <examples>
-    \\    user: check the Linear project "INGEST" if you want context on these tickets, that's where we track all pipeline bugs
-    \\    assistant: [saves reference memory: pipeline bugs are tracked in Linear project "INGEST"]
-    \\
-    \\    user: the Grafana board at grafana.internal/d/api-latency is what oncall watches - if you're touching request handling, that's the thing that'll page someone
-    \\    assistant: [saves reference memory: grafana.internal/d/api-latency is the oncall latency dashboard - check it when editing request-path code]
-    \\    </examples>
-    \\</type>
-    \\</types>
+    \\### `reference`
+    \\Where to find information that lives outside the project: which tracker holds a team's bugs, which channel collects feedback, which dashboard on-call watches. Save it when you learn such a place and what it is for. Use it when the user mentions an external system, or asks for something that probably lives in one.
+    \\Examples:
+    \\- "release blockers are tracked on the Jira board RELEASE" -> save: release blockers live on Jira board RELEASE.
+    \\- "metrics.internal/d/queue-depth is the graph that pages on-call" -> save: on-call queue-depth dashboard at metrics.internal/d/queue-depth; check it when changing the job queue.
     \\
 ;
 
-// ---------------------------------------------------------------------------
-// `## What NOT to save in memory`. Ported from memoryTypes.ts:183-195.
-// ---------------------------------------------------------------------------
-
+// `## Never save these`.
 pub const WHAT_NOT_TO_SAVE_SECTION =
-    \\## What NOT to save in memory
+    \\## Never save these
     \\
-    \\- Code patterns, conventions, architecture, file paths, or project structure - these can be derived by reading the current project state.
-    \\- Git history, recent changes, or who-changed-what - `git log` / `git blame` are authoritative.
-    \\- Debugging solutions or fix recipes - the fix is in the code; the commit message has the context.
-    \\- Anything already documented in CLAUDE.md files.
-    \\- Ephemeral task details: in-progress work, temporary state, current conversation context.
+    \\- How the code is built: patterns, conventions, architecture, file paths, project layout. Reading the project answers these.
+    \\- Change history: recent commits, who changed what. `git log` and `git blame` are the source of truth.
+    \\- Fix recipes and debugging steps. The fix lives in the code and its reasoning in the commit message.
+    \\- Anything a CLAUDE.md file already says.
+    \\- Short-lived task details: work in progress, temporary state, what this conversation is currently about.
     \\
-    \\These exclusions apply even when the user explicitly asks you to save. If they ask you to save a PR list or activity summary, ask what was *surprising* or *non-obvious* about it - that is the part worth keeping.
-    \\
-;
-
-// ---------------------------------------------------------------------------
-// `## When to access memories` (includes the ignore-bullet + drift caveat).
-// Ported from memoryTypes.ts:216-222 (WHEN_TO_ACCESS_SECTION + drift caveat).
-// ---------------------------------------------------------------------------
-
-const WHEN_TO_ACCESS_SECTION =
-    \\## When to access memories
-    \\- When memories seem relevant, or the user references prior-conversation work.
-    \\- You MUST access memory when the user explicitly asks you to check, recall, or remember.
-    \\- If the user says to *ignore* or *not use* memory: proceed as if MEMORY.md were empty. Do not apply remembered facts, cite, compare against, or mention memory content.
-    \\- Memory records can become stale over time. Use memory as context for what was true at a given point in time. Before answering the user or building assumptions based solely on information in memory records, verify that the memory is still correct and up-to-date by reading the current state of the files or resources. If a recalled memory conflicts with current information, trust what you observe now - and update or remove the stale memory rather than acting on it.
+    \\This list holds even when the user explicitly asks you to save one of these. Then ask what was surprising or non-obvious about it, and save only that part.
     \\
 ;
 
-// ---------------------------------------------------------------------------
-// `## Before recommending from memory`. Ported from memoryTypes.ts:240-256.
-// ---------------------------------------------------------------------------
-
-const TRUSTING_RECALL_SECTION =
-    \\## Before recommending from memory
+// `## Using what you remember`: when to read memory, the ignore rule, the
+// staleness caveat, and checking a memory before recommending from it.
+const USING_MEMORY_SECTION =
+    \\## Using what you remember
     \\
-    \\A memory that names a specific function, file, or flag is a claim that it existed *when the memory was written*. It may have been renamed, removed, or never merged. Before recommending it:
+    \\Read your memories when they look relevant or when the user refers to earlier work. You must read them when the user asks you to check, recall, or remember something. If the user tells you to ignore memory or not to use it, behave as if MEMORY.md were empty: do not apply, cite, compare against, or mention anything stored there.
     \\
-    \\- If the memory names a file path: check the file exists.
-    \\- If the memory names a function or flag: grep for it.
-    \\- If the user is about to act on your recommendation (not just asking about history), verify first.
+    \\A memory describes the moment it was written. Before you answer from it or build on it, check it against the current files or resources. When it disagrees with what you see now, trust what you see, and fix or delete the stale memory instead of acting on it.
     \\
-    \\"The memory says X exists" is not the same as "X exists now."
+    \\This matters most before you recommend something. A memory that names a file, function, or flag shows only that it existed when the memory was written; it may since have been renamed, removed, or never merged. Check that a named file exists, grep for a named function or flag, and verify before the user acts on your advice rather than only asking about history. Saying "my memory mentions X" is not the same as knowing X exists today.
     \\
-    \\A memory that summarizes repo state (activity logs, architecture snapshots) is frozen in time. If the user asks about *recent* or *current* state, prefer `git log` or reading the code over recalling the snapshot.
+    \\A memory that sums up repository state, such as an activity log or an architecture snapshot, is frozen at its date. For questions about recent or current state, read the code or `git log` instead.
     \\
 ;
 
-// ---------------------------------------------------------------------------
-// `## Memory and other forms of persistence`. Ported from memdir.ts:254-257.
-// ---------------------------------------------------------------------------
-
+// `## Memory, plans, and tasks`.
 const PERSISTENCE_SECTION =
-    \\## Memory and other forms of persistence
-    \\Memory is one of several persistence mechanisms available to you as you assist the user in a given conversation. The distinction is often that memory can be recalled in future conversations and should not be used for persisting information that is only useful within the scope of the current conversation.
-    \\- When to use or update a plan instead of memory: If you are about to start a non-trivial implementation task and would like to reach alignment with the user on your approach you should use a Plan rather than saving this information to memory. Similarly, if you already have a plan within the conversation and you have changed your approach persist that change by updating the plan rather than saving a memory.
-    \\- When to use or update tasks instead of memory: When you need to break your work in current conversation into discrete steps or keep track of your progress use tasks instead of saving to memory. Tasks are great for persisting information about the work that needs to be done in the current conversation, but memory should be reserved for information that will be useful in future conversations.
+    \\## Memory, plans, and tasks
+    \\
+    \\Memory is for what a future conversation will need, not for what matters only in this one. To agree an approach with the user before non-trivial implementation work, use a plan; when your approach changes, update the plan instead of saving a memory. To split the current work into steps and track progress, use tasks.
     \\
 ;
 
-// MEMORY_FRONTMATTER_EXAMPLE. Ported from memoryTypes.ts:261-271. The
-// `{{...}}` placeholders are kept verbatim (the reference shows them to the
-// model as a fill-in template).
+// MEMORY_FRONTMATTER_EXAMPLE: the file template. `name`, `description` and
+// `type` are the field names memory.zig parses; the `{{...}}` placeholders are
+// shown to the model as a fill-in template.
 pub const MEMORY_FRONTMATTER_EXAMPLE =
     \\```markdown
     \\---
-    \\name: {{memory name}}
-    \\description: {{one-line description - used to decide relevance in future conversations, so be specific}}
-    \\type: {{user, feedback, project, reference}}
+    \\name: {{short name for the memory}}
+    \\description: {{one line on what it holds; later conversations use it to judge relevance, so be specific}}
+    \\type: {{one of: user, feedback, project, reference}}
     \\---
     \\
-    \\{{memory content - for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}
+    \\{{the memory itself; for feedback and project, the rule or fact first, then **Why:** and **How to apply:** lines}}
     \\```
 ;
 
@@ -371,48 +328,45 @@ pub fn buildMemoryLines(allocator: std.mem.Allocator, memory_dir: []const u8) ![
 
     const w = out.writer();
 
-    // Header + intro. Ported from memdir.ts:236-243.
+    // Header + intro, then the save protocol, the four types, the exclusions,
+    // how to use what is stored, and how memory relates to plans and tasks.
+    //
+    // Provenance: the intro (memdir.ts:236-243) and the two-step save text
+    // (memdir.ts:218-234) were originally ported from Claude Code. Replaced
+    // on 2026-12-24 with original zcode text written from a functional
+    // description; see PROVENANCE.md. The section order is zcode's own.
     try w.print(
         "# auto memory\n" ++
             "\n" ++
-            "You have a persistent, file-based memory system at `{s}`. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
+            "You keep a file-based memory at `{s}` that lasts from one conversation to the next. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
             "\n" ++
-            "You should build up this memory system over time so that future conversations can have a complete picture of who the user is, how they'd like to collaborate with you, what behaviors to avoid or repeat, and the context behind the work the user gives you.\n" ++
+            "Add to it as you go, so that a later conversation knows who the user is, how they like to work with you, which behaviours to repeat or avoid, and the background of the work they bring.\n" ++
             "\n" ++
-            "If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry.\n" ++
+            "When the user asks you to remember something, save it right away under the type that fits best. When they ask you to forget something, find that entry and delete it.\n" ++
             "\n",
         .{memory_dir},
+    );
+
+    try w.print(
+        "## Saving a memory\n" ++
+            "\n" ++
+            "It takes two steps.\n" ++
+            "\n" ++
+            "1. Write the memory to a file of its own, such as `user_role.md` or `feedback_testing.md`, starting with this frontmatter:\n" ++
+            "\n" ++
+            MEMORY_FRONTMATTER_EXAMPLE ++ "\n" ++
+            "\n" ++
+            "2. Add a pointer line for it to `" ++ ENTRYPOINT_NAME ++ "`. That file is an index, not a memory: no frontmatter, one line per entry, each under about 150 characters, in the form `- [Title](file.md) - one-line hook`. Never put the content of a memory into `" ++ ENTRYPOINT_NAME ++ "` itself.\n" ++
+            "\n" ++
+            "`" ++ ENTRYPOINT_NAME ++ "` is loaded into every conversation and cut off after {d} lines, so keep it short. Keep each file's name, description, and type in step with its content. Group memories by topic, not by date. Correct or delete memories that turn out to be wrong or outdated. Before writing a new memory, look for an existing one to update, so there are no duplicates.\n" ++
+            "\n",
+        .{MAX_ENTRYPOINT_LINES},
     );
 
     try w.writeAll(TYPES_SECTION_INDIVIDUAL);
     try w.writeAll(WHAT_NOT_TO_SAVE_SECTION);
     try w.writeAll("\n");
-
-    // `## How to save memories` (two-step variant). Ported from
-    // memdir.ts:218-234 -- references MEMORY.md as the index.
-    try w.print(
-        "## How to save memories\n" ++
-            "\n" ++
-            "Saving a memory is a two-step process:\n" ++
-            "\n" ++
-            "**Step 1** - write the memory to its own file (e.g., `user_role.md`, `feedback_testing.md`) using this frontmatter format:\n" ++
-            "\n" ++
-            MEMORY_FRONTMATTER_EXAMPLE ++ "\n" ++
-            "\n" ++
-            "**Step 2** - add a pointer to that file in `" ++ ENTRYPOINT_NAME ++ "`. `" ++ ENTRYPOINT_NAME ++ "` is an index, not a memory - each entry should be one line, under ~150 characters: `- [Title](file.md) - one-line hook`. It has no frontmatter. Never write memory content directly into `" ++ ENTRYPOINT_NAME ++ "`.\n" ++
-            "\n" ++
-            "- `" ++ ENTRYPOINT_NAME ++ "` is always loaded into your conversation context - lines after {d} will be truncated, so keep the index concise\n" ++
-            "- Keep the name, description, and type fields in memory files up-to-date with the content\n" ++
-            "- Organize memory semantically by topic, not chronologically\n" ++
-            "- Update or remove memories that turn out to be wrong or outdated\n" ++
-            "- Do not write duplicate memories. First check if there is an existing memory you can update before writing a new one.\n" ++
-            "\n",
-        .{MAX_ENTRYPOINT_LINES},
-    );
-
-    try w.writeAll(WHEN_TO_ACCESS_SECTION);
-    try w.writeAll("\n");
-    try w.writeAll(TRUSTING_RECALL_SECTION);
+    try w.writeAll(USING_MEMORY_SECTION);
     try w.writeAll("\n");
     try w.writeAll(PERSISTENCE_SECTION);
     try w.writeAll("\n");
@@ -449,6 +403,11 @@ pub fn buildMemoryLines(allocator: std.mem.Allocator, memory_dir: []const u8) ![
 /// headless turn unchanged, so recall is untouched.
 ///
 /// Caller owns the returned slice.
+///
+/// Provenance: this block's first two sentences repeated the ported intro of
+/// `buildMemoryLines` word for word; on 2026-12-24 they were replaced with the
+/// same original wording that function now uses. The rest is zcode's own
+/// bench-r10 condensation.
 pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -457,9 +416,9 @@ pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const
     try w.print(
         "# auto memory\n" ++
             "\n" ++
-            "You have a persistent, file-based memory system at `{s}`. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
+            "You keep a file-based memory at `{s}` that lasts from one conversation to the next. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
             "\n" ++
-            "If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry. Otherwise save only what a future conversation could not work out for itself.\n" ++
+            "When the user asks you to remember something, save it right away under the type that fits best. When they ask you to forget something, find that entry and delete it. Otherwise save only what a future conversation could not work out for itself.\n" ++
             "\n",
         .{memory_dir},
     );
@@ -486,7 +445,8 @@ pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const
     return out.toOwnedSlice();
 }
 
-/// Build the `## Searching past context` section.
+/// Build the `## Finding older context` section (formerly `## Searching past
+/// context`).
 ///
 /// bench-r14: this used to emit `Grep with pattern=... path=<dir>
 /// glob="*.md"`. `Grep` is out of the documented default tool set on macOS,
@@ -502,21 +462,25 @@ pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const
 /// has no GrowthBook, so it is always included (the flag becomes always-on, per
 /// the phase's out-of-scope notes).
 ///
+/// Provenance: originally ported from memdir.ts:375-407
+/// (`buildSearchingPastContextSection`). Replaced on 2026-12-24 with original
+/// zcode text written from a functional description; the grep command line is
+/// kept because it is the instruction itself. See PROVENANCE.md.
+///
 /// Caller owns the returned slice.
 pub fn buildSearchingPastContextSection(allocator: std.mem.Allocator, memory_dir: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
 
     try out.writer().print(
-        "## Searching past context\n" ++
+        "## Finding older context\n" ++
             "\n" ++
-            "When looking for past context:\n" ++
-            "1. Search topic files in your memory directory:\n" ++
+            "To look for something from earlier sessions, search the topic files in your memory directory:\n" ++
             "```\n" ++
             "grep -rn \"<search term>\" \"{s}\" --include='*.md'\n" ++
             "```\n" ++
-            "Run that through Bash, or pass the same term, path and `*.md` filter to a dedicated content-search tool if this session loaded one.\n" ++
-            "Use narrow search terms (error messages, file paths, function names) rather than broad keywords.\n",
+            "Run it through Bash, or give the same term, path and `*.md` filter to a dedicated content-search tool if this session has loaded one.\n" ++
+            "Search for specific strings such as error messages, file paths, or function names, not broad keywords.\n",
         .{memory_dir},
     );
 
@@ -534,26 +498,42 @@ test "buildMemoryLines contains the four type names and key section markers" {
     const out = try buildMemoryLines(a, "/tmp/zcode-test/memory");
     defer a.free(out);
 
-    // Four reference type names.
-    try testing.expect(std.mem.indexOf(u8, out, "<name>user</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "<name>feedback</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "<name>project</name>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "<name>reference</name>") != null);
+    // The closed four-type taxonomy, one subsection per type.
+    try testing.expect(std.mem.indexOf(u8, out, "## Memory types") != null);
+    for ([_][]const u8{ "### `user`", "### `feedback`", "### `project`", "### `reference`" }) |heading| {
+        try testing.expect(std.mem.indexOf(u8, out, heading) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, out, "`type:` field") != null);
+    // feedback/project bodies carry the Why / How to apply structure, and
+    // project memories convert relative dates.
+    try testing.expect(std.mem.indexOf(u8, out, "**Why:**") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "**How to apply:**") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "absolute") != null);
 
-    // The literal taxonomy tag.
-    try testing.expect(std.mem.indexOf(u8, out, "<when_to_save>") != null);
+    // The save protocol: own file + frontmatter, then a one-line pointer in
+    // the index, which is never itself a memory.
+    try testing.expect(std.mem.indexOf(u8, out, "## Saving a memory") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "two steps") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "`- [Title](file.md) - one-line hook`") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "index, not a memory") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "cut off after 200 lines") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "no duplicates") != null);
 
-    // Section headers / protocol strings.
-    try testing.expect(std.mem.indexOf(u8, out, "## Types of memory") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "## What NOT to save in memory") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Saving a memory is a two-step process") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "MEMORY.md") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "## Searching past context") != null);
+    // Exclusions, which hold even against an explicit request.
+    try testing.expect(std.mem.indexOf(u8, out, "## Never save these") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "even when the user explicitly asks") != null);
+
+    // Reading memory: the must-read trigger, the ignore rule, staleness.
+    try testing.expect(std.mem.indexOf(u8, out, "You must read them") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "as if MEMORY.md were empty") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "trust what you see") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "## Memory, plans, and tasks") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "## Finding older context") != null);
 
     // The zcode-only `rule`/`always` categories must NOT leak into the
     // taxonomy text (parity-shaped four-type teaching only).
-    try testing.expect(std.mem.indexOf(u8, out, "<name>rule</name>") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "<name>always</name>") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "### `rule`") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "### `always`") == null);
 }
 
 test "buildMemoryLines output contains no em dash or en dash bytes" {
@@ -595,7 +575,7 @@ test "buildSearchingPastContextSection names a route every session has" {
     const a = testing.allocator;
     const out = try buildSearchingPastContextSection(a, "/m/dir");
     defer a.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "## Searching past context") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "## Finding older context") != null);
     try testing.expect(std.mem.indexOf(u8, out, "grep -rn \"<search term>\" \"/m/dir\" --include='*.md'") != null);
     try testing.expect(std.mem.indexOf(u8, out, "dedicated content-search tool") != null);
     // And it names neither withdrawn tool as an identifier.
@@ -628,7 +608,10 @@ test "truncateEntrypoint line-truncates a 201-line input and names the line cap"
     // final segment is "line200" -> 201 segments).
     try testing.expectEqual(@as(usize, 201), t.line_count);
     // Warning names the line cap.
-    try testing.expect(std.mem.indexOf(u8, t.content, "lines (limit: 200)") != null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "201 lines, over the 200-line limit") != null);
+    // ...says the index was only partly loaded and how to fix it.
+    try testing.expect(std.mem.indexOf(u8, t.content, "Only the beginning was loaded") != null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "topic files") != null);
     // The kept body holds line0 but not line200 (line-truncated to 200).
     try testing.expect(std.mem.indexOf(u8, t.content, "line0\n") != null);
     try testing.expect(std.mem.indexOf(u8, t.content, "line200") == null);
@@ -648,8 +631,8 @@ test "truncateEntrypoint byte-truncates a single 30000-byte line and names the b
     try testing.expectEqual(@as(usize, 1), t.line_count);
     try testing.expectEqual(@as(usize, 30_000), t.byte_count);
     // Byte-only warning names the byte cap and the "too long" phrasing.
-    try testing.expect(std.mem.indexOf(u8, t.content, "index entries are too long") != null);
-    try testing.expect(std.mem.indexOf(u8, t.content, "(limit: ") != null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "entries are too long") != null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "over the 24.4KB limit") != null);
     // No em dash in the warning (plain hyphen only).
     try testing.expect(std.mem.indexOf(u8, t.content, "\xE2\x80\x94") == null);
 }
@@ -672,11 +655,12 @@ test "truncateEntrypoint over both caps gets the combined warning" {
 
     try testing.expect(t.was_line_truncated);
     try testing.expect(t.was_byte_truncated);
-    // Combined reason: "<n> lines and <size>".
+    // Combined reason: "<n> lines and <size>, over both limits".
     try testing.expect(std.mem.indexOf(u8, t.content, "lines and ") != null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "over both limits") != null);
     // Combined form must NOT use either single-cap phrasing.
-    try testing.expect(std.mem.indexOf(u8, t.content, "lines (limit: 200)") == null);
-    try testing.expect(std.mem.indexOf(u8, t.content, "index entries are too long") == null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "-line limit") == null);
+    try testing.expect(std.mem.indexOf(u8, t.content, "entries are too long") == null);
 }
 
 test "truncateEntrypoint under both caps returns trimmed content with no warning" {

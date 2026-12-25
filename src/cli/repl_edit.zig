@@ -667,7 +667,7 @@ fn jsonArgsInline(out: []u8, text: []const u8) []const u8 {
     }
     var arena_buf: [16 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
-    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), trimmed, .{}) catch return text;
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, fba.allocator(), trimmed, .{}) catch return text;
     if (parsed.value != .object) return text;
     var fbs = std.Io.Writer.fixed(out);
     var it = parsed.value.object.iterator();
@@ -1071,7 +1071,7 @@ fn writeAskAnswersBlock(w: *std.Io.Writer, output: []const u8, cols: usize) !boo
 fn writeChecklistFromJson(r: *Results, items_json: []const u8) !bool {
     var arena_buf: [32 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
-    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), items_json, .{}) catch return false;
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, fba.allocator(), items_json, .{}) catch return false;
     if (parsed.value != .array or parsed.value.array.items.len == 0) return false;
     const start_rows = r.rows;
     for (parsed.value.array.items) |item| {

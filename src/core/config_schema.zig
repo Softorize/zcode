@@ -161,7 +161,13 @@ pub const keys = [_]KeySpec{
     .{ .name = "control_plane_policy_verify_hash", .kind = .boolean },
     .{ .name = "control_plane_managed_settings_sync", .kind = .boolean },
     .{ .name = "control_plane_managed_settings_verify_hash", .kind = .boolean },
+    .{ .name = "control_plane_bundle_pubkey", .kind = .string },
+    .{ .name = "control_plane_policy_sync_required", .kind = .boolean },
     .{ .name = "cloud_telemetry_opt_in", .kind = .boolean },
+    // Plugin and marketplace sources
+    .{ .name = "plugin_marketplace_allowlist", .kind = .string },
+    .{ .name = "plugin_marketplace_blocklist", .kind = .string },
+    .{ .name = "plugin_marketplace_managed_only", .kind = .boolean },
     // Egress
     .{ .name = "egress_allowlist", .kind = .string },
     .{ .name = "egress_denylist", .kind = .string },
@@ -210,9 +216,16 @@ pub const keys = [_]KeySpec{
     .{ .name = "update_pinned_version", .kind = .string },
     // Session / privacy
     .{ .name = "session_encryption_enabled", .kind = .boolean },
+    .{ .name = "keychain_require_os_backend", .kind = .boolean },
     .{ .name = "privacy_redact_prompt_bodies", .kind = .boolean },
+    .{ .name = "audit_fail_closed", .kind = .boolean },
     .{ .name = "session_retention_days", .kind = .integer },
     .{ .name = "audit_retention_days", .kind = .integer },
+    // Opt-in caps on model-run commands (core/resource_limits.zig)
+    .{ .name = "tool_limit_cpu_seconds", .kind = .integer },
+    .{ .name = "tool_limit_memory_mb", .kind = .integer },
+    .{ .name = "tool_limit_processes", .kind = .integer },
+    .{ .name = "tool_limit_open_files", .kind = .integer },
     // Preprocessor
     .{ .name = "preprocessor_enabled", .kind = .boolean },
     .{ .name = "preprocessor_provider", .kind = .string },
@@ -459,7 +472,7 @@ pub fn writeSchema(writer: anytype) !void {
     try writer.writeAll("{\n");
     try writer.writeAll("  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n");
     try writer.writeAll("  \"title\": \"zcode config.toml\",\n");
-    try writer.writeAll("  \"description\": \"Keys accepted by zcode config.toml and `config set`. Types follow the parser family for each key.\",\n");
+    try writer.writeAll("  \"description\": \"Keys accepted by zcode config.toml and the in-session `/config set`. Types follow the parser family for each key.\",\n");
     try writer.writeAll("  \"type\": \"object\",\n");
     try writer.writeAll("  \"additionalProperties\": false,\n");
     try writer.writeAll("  \"properties\": {\n");
@@ -525,7 +538,14 @@ test "config schema: every listed key is accepted by applyKeyValue" {
         // takes anything. "1" satisfies both bool ("1" -> true) and integer
         // parsers. A closed-set string key (enum_values) may validate its value
         // (e.g. reasoning_effort rejects "1"), so feed the first accepted value.
-        const value: []const u8 = if (spec.enum_values) |vals| vals[0] else "1";
+        // A free-form key whose VALUE is validated (a pinned public key) gets a
+        // well-formed sample instead.
+        const value: []const u8 = if (spec.enum_values) |vals|
+            vals[0]
+        else if (std.mem.eql(u8, spec.name, "control_plane_bundle_pubkey"))
+            "rtyO5ugWxRe4mT6CFxpetwAa8chsYFwxgsSsSW1yt98="
+        else
+            "1";
         config_parse.applyKeyValue(allocator, &cfg, spec.name, value) catch |err| {
             std.debug.print("key '{s}' rejected by applyKeyValue: {s}\n", .{ spec.name, @errorName(err) });
             return err;
@@ -618,7 +638,7 @@ test "config schema: emitted document is valid JSON" {
     const json = buf.items();
 
     // Round-trip through the JSON parser: a syntax error would throw here.
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    const parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 
@@ -639,7 +659,7 @@ test "config schema: emitted document is valid JSON" {
 
 test "settings.json value validation names the offending key and both types" {
     const allocator = testing.allocator;
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "{\"cleanupPeriodDays\":\"thirty\",\"model\":\"sonnet\",\"env\":{\"A\":\"b\"}}",
@@ -662,7 +682,7 @@ test "settings.json value validation names the offending key and both types" {
 
 test "settings.json value validation accepts every documented shape it should" {
     const allocator = testing.allocator;
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         \\{"cleanupPeriodDays":30,"autoCompactWindow":"500k","includeCoAuthoredBy":false,
@@ -680,7 +700,7 @@ test "settings.json value validation accepts every documented shape it should" {
     );
 
     // The numeric spelling of autoCompactWindow is equally valid.
-    var numeric = try std.json.parseFromSlice(std.json.Value, allocator, "{\"autoCompactWindow\":200000}", .{});
+    var numeric = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, "{\"autoCompactWindow\":200000}", .{});
     defer numeric.deinit();
     try testing.expectEqual(
         @as(usize, 0),
@@ -690,7 +710,7 @@ test "settings.json value validation accepts every documented shape it should" {
 
 test "settings.json value validation reports a wrong-typed block, not just a scalar" {
     const allocator = testing.allocator;
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "{\"permissions\":[\"Bash\"],\"hooks\":\"nope\"}",
@@ -722,7 +742,7 @@ test "bench-r20: skillListingBudgetFraction accepts a fraction and an integral 1
         // SHAPE report has nothing to say about it.
         "{\"skillListingBudgetFraction\":1.5}",
     }) |src| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, src, .{});
         defer parsed.deinit();
         var buf = std_io.StringBuilder.init(allocator);
         defer buf.deinit();
@@ -735,7 +755,7 @@ test "bench-r20: skillListingBudgetFraction accepts a fraction and an integral 1
     // A quoted number is the fail-open this entry exists for: `getFloat`
     // returns null for it exactly as for an absent key, so the listing would
     // keep the stock 1% share with nothing naming the key.
-    var quoted = try std.json.parseFromSlice(
+    var quoted = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "{\"skillListingBudgetFraction\":\"0.02\"}",
@@ -763,7 +783,7 @@ test "settings.json value validation reports a non-boolean autoMemoryEnabled" {
         "{\"autoMemoryEnabled\":\"false\"}",
         "{\"autoMemoryEnabled\":0}",
     }) |src| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, src, .{});
         defer parsed.deinit();
 
         var buf = std_io.StringBuilder.init(allocator);
@@ -781,7 +801,7 @@ test "settings.json value validation reports a non-boolean autoMemoryEnabled" {
         "{\"autoMemoryEnabled\":false}",
         "{\"autoMemoryEnabled\":true}",
     }) |src| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, src, .{});
         defer parsed.deinit();
 
         var buf = std_io.StringBuilder.init(allocator);
@@ -867,7 +887,7 @@ test "config schema: enum keys carry their value set" {
     defer buf.deinit();
     try writeSchema(buf.writer());
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buf.items(), .{});
+    const parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, buf.items(), .{});
     defer parsed.deinit();
     const props = parsed.value.object.get("properties").?.object;
 

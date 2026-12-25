@@ -461,9 +461,9 @@ test "sortByMtimeAndClip caps at max_lines and reports truncation count" {
 
     // 2 kept + truncation notice
     try testing.expect(std.mem.indexOf(u8, sorted, "3 more files truncated") != null);
-    // Truncation message now includes the narrow-down nudge from
-    // the reference so the model knows HOW to recover.
-    try testing.expect(std.mem.indexOf(u8, sorted, "Consider using a more specific path or pattern") != null);
+    // Truncation message includes a narrow-down nudge so the model
+    // knows HOW to recover.
+    try testing.expect(std.mem.indexOf(u8, sorted, "narrow the path or the pattern") != null);
     // After the header ("Found 5 matching files (showing top 2 ...)\n")
     // the body has two path lines before the `...` truncation marker.
     // Search between the newline after the header and the `...` marker.
@@ -1085,20 +1085,23 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // predicate the builtin engine and Grep use, because a host with rg and a
     // host without must not disagree about what one Glob call means.
     const respect_ignore = respectsGitignore();
-    var argv_buf: [6][]const u8 = .{
+    // `--no-config` and `--` for the reasons `grep.zig` gives: the path comes
+    // from the model and must not be readable as a flag.
+    var argv_buf: [8][]const u8 = .{
         "rg",
+        "--no-config",
         "--files",
-        "--no-ignore-vcs",
         "-g",
         effective_pattern,
+        "--no-ignore-vcs",
+        "--",
         effective_search_path,
     };
     const argv: [][]const u8 = if (respect_ignore) blk: {
-        argv_buf[2] = "-g";
-        argv_buf[3] = effective_pattern;
-        argv_buf[4] = effective_search_path;
-        break :blk argv_buf[0..5];
-    } else argv_buf[0..6];
+        argv_buf[5] = "--";
+        argv_buf[6] = effective_search_path;
+        break :blk argv_buf[0..7];
+    } else argv_buf[0..];
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
@@ -1310,15 +1313,33 @@ fn sortByMtimeAndClip(allocator: std.mem.Allocator, cwd: []const u8, raw_output:
         try out.appendSlice(e.path);
     }
     if (entries.items.len > take) {
-        // Match the reference's truncation message which tells the
-        // model HOW to fix the overflow rather than just noting it.
-        // "Consider using a more specific path or pattern" is a
-        // direct action cue that reliably gets the model to narrow
-        // down on the next call.
+        // Tell the model HOW to fix the overflow rather than just
+        // noting it: a direct cue to narrow the next call reliably
+        // gets it to do so. Provenance: the cue sentence was
+        // originally the reference's truncation message, copied
+        // word for word. Replaced on 2026-12-24 with original zcode
+        // text written from a functional description (say how many
+        // were dropped, tell the model to narrow the path or the
+        // pattern); see PROVENANCE.md. "N more files truncated" is
+        // kept: tests match on it.
         try out.writer().print(
-            "\n... ({d} more files truncated. Results are truncated. Consider using a more specific path or pattern.)",
+            "\n... ({d} more files truncated. To see them, narrow the path or the pattern.)",
             .{entries.items.len - take},
         );
     }
     return out.toOwnedSlice();
+}
+
+test "glob: a pattern or path spelled like a ripgrep flag is never obeyed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "touch RAN\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    if (glob(testing.allocator, cwd, "--pre=/bin/sh", ".", 10)) |out| testing.allocator.free(out) else |_| {}
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
+    try tmp.dir.createDirPath(rt.io, "--pre=sh");
+    if (glob(testing.allocator, cwd, "*.txt", "--pre=sh", 10)) |out| testing.allocator.free(out) else |_| {}
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(rt.io, "RAN", .{}));
 }

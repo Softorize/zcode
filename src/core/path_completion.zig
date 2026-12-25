@@ -133,7 +133,7 @@ fn freeCacheEntry(allocator: std.mem.Allocator, ce: *CacheEntry) void {
 
 /// Clear the directory cache. Exposed for tests and any explicit invalidation.
 pub fn clearCache(allocator: std.mem.Allocator) void {
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
     for (cache.items) |*ce| freeCacheEntry(allocator, ce);
     cache.clearRetainingCapacity();
@@ -142,7 +142,7 @@ pub fn clearCache(allocator: std.mem.Allocator) void {
 /// Look up a fresh cache entry; returns a deep copy (caller owns) so the cache can
 /// be mutated/evicted independently of the returned slice. Null on miss/expired.
 fn cacheGet(allocator: std.mem.Allocator, dir: []const u8, now_ms: i64) !?[]Entry {
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
     var i: usize = 0;
     while (i < cache.items.len) {
@@ -164,7 +164,7 @@ fn cacheGet(allocator: std.mem.Allocator, dir: []const u8, now_ms: i64) !?[]Entr
 /// Store a deep copy of `entries` under `dir`. Bounds the cache to CACHE_MAX by
 /// clearing it wholesale on overflow (simplest correct bound).
 fn cachePut(allocator: std.mem.Allocator, dir: []const u8, entries: []const Entry, now_ms: i64) !void {
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
 
     if (cache.items.len >= CACHE_MAX) {

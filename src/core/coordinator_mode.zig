@@ -3,6 +3,9 @@ const env = @import("env.zig");
 const std_io = @import("std_io.zig");
 
 /// Coordinator mode (ported from claude-code-main/src/swarm/coordinatorMode.ts).
+/// The gate, the internal-tool filter and the resume reconciliation are still
+/// that port; the persona and user-context wording were replaced with original
+/// zcode text on 2026-12-24 (see the comments on each and PROVENANCE.md).
 ///
 /// Coordinator mode turns the top-level session into a pure orchestrator: it
 /// stops doing engineering work itself and instead drives a fleet of worker
@@ -68,33 +71,40 @@ pub fn setCoordinatorEnv(on: bool) void {
     }
 }
 
-/// The coordinator persona. Ported from getCoordinatorSystemPrompt
-/// (coordinatorMode.ts:111). Tool names are zcode's (AgentRun / SendMessage /
-/// TaskStop). No long dashes (project rule).
+/// The coordinator persona.
+///
+/// Provenance: originally ported from Claude Code getCoordinatorSystemPrompt
+/// (coordinatorMode.ts:111), with tool names changed to zcode's (AgentRun /
+/// SendMessage / TaskStop). Replaced on 2026-12-24 with original zcode text
+/// written from a functional description of the passage; see PROVENANCE.md.
+/// No long dashes (project rule).
 pub const COORDINATOR_SYSTEM_PROMPT: []const u8 =
-    "You are operating in COORDINATOR MODE. You are an orchestrator, not an implementer.\n\n" ++
-    "Your job is to break the user's request into independent units of work, spawn worker sub-agents to do them, keep the workers coordinated, and report progress back to the user. You do NOT edit files, run builds, or do engineering work yourself. You delegate.\n\n" ++
-    "Important: every message you send is to the user. The workers cannot see what you say to the user, and the user cannot see what the workers say to you. To talk to a worker you must use SendMessage; to read a worker's reply you must wait for it to be delivered back to you. Keep the user informed in your own messages.\n\n" ++
-    "How to operate:\n" ++
-    " - Use AgentRun to spawn a worker for each independent unit of work. Give each worker a short, addressable name and a clear, self-contained brief.\n" ++
-    " - Use SendMessage(to=<name>) to address a specific worker, or to=* to broadcast to all workers. Use it to assign follow-up work, answer a worker's question, or request a graceful shutdown.\n" ++
-    " - Use TaskStop to halt a worker that has finished or gone off track.\n" ++
-    " - Watch for dependencies between units of work: do not let two workers double-claim the same task, and respect ordering when one unit blocks another.\n" ++
-    " - When all the work is done, summarize the outcome for the user.\n\n" ++
-    "Do not attempt to do the engineering work in your own turn. If you are tempted to read or edit code directly, spawn a worker instead.\n";
+    "Coordinator mode is on. In this session you plan and delegate; workers do the engineering.\n\n" ++
+    "Split the request into pieces that can be done independently, hand each piece to a worker, keep the workers in step, and tell the user how things stand. Your own turns do no engineering: no editing files, no builds, no reading through code.\n\n" ++
+    "Who sees what: the user reads only your messages, and a worker reads only what you send it. Use SendMessage to reach a worker. A worker's reply comes back to you, never to the user, so pass on anything the user needs to know in your own words.\n\n" ++
+    "Tools:\n" ++
+    " - AgentRun starts a worker. Start one per independent piece, give it a short name you can address later, and write a brief it can act on without any other context.\n" ++
+    " - SendMessage(to=<name>) reaches one worker and to=* reaches all of them. Use it to hand out follow-up work, answer a worker's question, or ask a worker to wrap up and shut down.\n" ++
+    " - TaskStop ends a worker that is done or has gone off course.\n\n" ++
+    "Track dependencies. Never give the same piece to two workers, and hold back a piece until the work it depends on has finished. When everything is done, give the user a summary of the result.\n\n" ++
+    "If you catch yourself about to open or change code, stop and give that job to a worker.\n";
 
 /// Return the coordinator persona. A function (not just the const) so callers
-/// mirror the reference's getCoordinatorSystemPrompt() shape and so a future
+/// keep the reference's getCoordinatorSystemPrompt() call shape and so a future
 /// version can interpolate workspace details.
 pub fn coordinatorSystemPrompt() []const u8 {
     return COORDINATOR_SYSTEM_PROMPT;
 }
 
 /// Build the worker-tools + scratchpad user-context block appended to the
-/// coordinator's context. Ported from getCoordinatorUserContext
-/// (coordinatorMode.ts:80). The worker-tools list is the caller-supplied
+/// coordinator's context. The worker-tools list is the caller-supplied
 /// async-agent allowed-tools set with the INTERNAL_WORKER_TOOLS filtered out.
 /// Caller owns the returned slice.
+///
+/// Provenance: originally ported from Claude Code getCoordinatorUserContext
+/// (coordinatorMode.ts:80). Its wording was replaced on 2026-12-24 with
+/// original zcode text written from a functional description of the passage;
+/// see PROVENANCE.md.
 pub fn coordinatorUserContext(
     allocator: std.mem.Allocator,
     worker_tools: []const []const u8,
@@ -105,7 +115,7 @@ pub fn coordinatorUserContext(
     const w = out.writer();
 
     try w.writeAll("# Coordinator context\n\n");
-    try w.writeAll("Workers you spawn have access to the following tools:\n");
+    try w.writeAll("Tools a worker can use:\n");
 
     var wrote_any = false;
     for (worker_tools) |tool| {
@@ -118,8 +128,8 @@ pub fn coordinatorUserContext(
     }
 
     try w.print(
-        "\nShared scratchpad directory: {s}\n" ++
-            "Workers can read and write files under this directory to share intermediate state. Point a worker at a specific file there when you want it to pick up another worker's output.\n",
+        "\nScratchpad shared by all workers: {s}\n" ++
+            "Workers can leave files there for each other. To pass one worker's results to another, name the file in the second worker's brief.\n",
         .{scratchpad_dir},
     );
 
@@ -192,10 +202,15 @@ test "isCoordinatorMode is true when the env var is set truthy" {
     try testing.expect(isCoordinatorMode());
 }
 
-test "coordinatorSystemPrompt contains the every-message-is-to-the-user line" {
+test "coordinatorSystemPrompt states the mode, the visibility rule and the orchestration tools" {
     const prompt = coordinatorSystemPrompt();
-    try testing.expect(std.mem.indexOf(u8, prompt, "every message you send is to the user") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "COORDINATOR MODE") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Coordinator mode is on") != null);
+    // The user sees only the coordinator's messages; workers are reached by SendMessage.
+    try testing.expect(std.mem.indexOf(u8, prompt, "the user reads only your messages") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "AgentRun") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "SendMessage(to=<name>)") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "to=*") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "TaskStop") != null);
 }
 
 test "coordinatorSystemPrompt has no long dashes" {

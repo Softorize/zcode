@@ -22,7 +22,7 @@ pub const Metrics = struct {
     }
 
     pub fn deinit(self: *Metrics) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         {
             var it = self.counters.keyIterator();
@@ -41,7 +41,7 @@ pub const Metrics = struct {
     }
 
     pub fn incrementBy(self: *Metrics, name: []const u8, n: u64) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.counters.getPtr(name)) |val| {
             val.* += n;
@@ -54,7 +54,7 @@ pub const Metrics = struct {
     }
 
     pub fn setGauge(self: *Metrics, name: []const u8, value: f64) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         if (self.gauges.getPtr(name)) |val| {
             val.* = value;
@@ -67,13 +67,13 @@ pub const Metrics = struct {
     }
 
     pub fn getCounter(self: *Metrics, name: []const u8) u64 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.counters.get(name) orelse 0;
     }
 
     pub fn getGauge(self: *Metrics, name: []const u8) f64 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         return self.gauges.get(name) orelse 0.0;
     }
@@ -121,7 +121,7 @@ pub const Metrics = struct {
         }
 
         {
-            self.mutex.lock(rt.io) catch {};
+            self.mutex.lockUncancelable(rt.io);
             defer self.mutex.unlock(rt.io);
 
             try counters.ensureTotalCapacity(allocator, self.counters.count());
@@ -152,7 +152,7 @@ pub const Metrics = struct {
 
     /// Render all metrics in Prometheus text exposition format.
     pub fn renderPrometheus(self: *Metrics, allocator: std.mem.Allocator) ![]u8 {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
 
         var out = std_io.StringBuilder.init(allocator);

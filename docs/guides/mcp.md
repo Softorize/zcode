@@ -34,8 +34,43 @@ zcode --mcp-config ./servers.json --strict-mcp-config --print "..."
 ```
 
 `--mcp-config` is repeatable and takes a path or inline JSON.
-`--strict-mcp-config` uses *only* those servers, ignoring `.mcp.json` and
-managed config. `--safe-mode` disables scoped MCP config entirely for the run.
+`--strict-mcp-config` uses *only* those servers and ignores `.mcp.json` and your
+own servers. A managed MCP file still takes over completely, and the managed
+allow/deny lists still apply. `--safe-mode` connects to no MCP server at all.
+
+## WebSocket servers
+
+A `ws://` / `wss://` server connects directly, or through an `HTTP_PROXY` /
+`HTTPS_PROXY` / `ALL_PROXY` proxy using an HTTP `CONNECT` tunnel (with
+`Proxy-Authorization: Basic` when the proxy URL carries `user:pass@`).
+`NO_PROXY` exempts a host by exact name or domain suffix, or `*` for all; port
+and CIDR entries are not interpreted on this transport. Only an `http://` proxy
+is supported here: an `https://` or `socks` proxy makes the connection fail
+with a message saying so.
+
+`wss://` verifies the server against `CURL_CA_BUNDLE`, else `SSL_CERT_FILE`
+(the named file replaces the trust store, as it does for curl), else the
+system store.
+
+Every read is bounded: the `101` upgrade and `initialize` must finish within
+`MCP_TIMEOUT` (30 s by default), any other request within its own wall clock,
+and a tool call also within the idle window described under
+[Time limits on a tool call](#time-limits-on-a-tool-call). One reassembled
+message is capped at 16 MiB.
+
+## Chrome bridge
+
+With `browser_bridge_enabled` (or `--chrome`), zcode listens on
+`127.0.0.1:<browser_bridge_port>` for one browser extension speaking MCP over
+WebSocket. A connection is accepted only when its upgrade request comes from a
+`chrome-extension://` Origin and carries the per-run token as
+`ws://127.0.0.1:<port>/?token=<token>`. While the bridge runs, the port and
+token are in `~/.zcode/chrome-bridge.json` (mode 0600, removed on exit), for a
+native-messaging host or other local companion to hand to the extension. Set
+`ZCODE_CHROME_EXTENSION_ID` to accept only that one extension's Origin. A new
+connection replaces the current one only after it has authenticated and
+finished the MCP handshake; anything else is answered `403` and closed, and a
+connection that sends nothing is dropped after 5 seconds.
 
 ## Inspecting a server
 
@@ -69,16 +104,46 @@ zcode mcp auth logout <server>
 ```
 
 For HTTP-style servers, OAuth discovery and PKCE login are automatic. A
-`ws://` / `wss://` server is probed through its HTTP equivalent. When discovery
-cannot find the endpoints, pass the authorization URL explicitly:
+`ws://` / `wss://` server is probed through its HTTP equivalent. Discovery is
+checked so that a server cannot steer the login elsewhere: its protected-resource
+metadata must name this server as the `resource` (RFC 9728), the
+authorization-server metadata is fetched from the URL derived from that
+metadata's `authorization_servers` entry (RFC 8414) and its `issuer` must match
+it, every OAuth endpoint must be https (or loopback), and an `iss` in the
+browser callback must equal the issuer -- required when the server advertises
+it (RFC 9207). zcode prints the authorization server's host before it opens the
+browser. A non-standard `authorization_uri` challenge parameter is ignored.
+When discovery cannot find the endpoints, pass the authorization URL
+explicitly:
 
 ```bash
-zcode mcp auth login <server> 'oauth:https://example.com/auth?redirect_uri={{callback_url}}'
+zcode mcp auth login <server> 'oauth:https://example.com/auth?redirect_uri={{callback_url}}&state={{state}}'
 ```
+
+The page has to send the token back to that callback together with the same
+`state`; a callback without it is refused.
 
 Credentials are persisted in `~/.zcode/mcp/auth.json` and refreshed when the
 server supports it. HTTP servers get the auth header propagated on every call;
 stdio servers get it through the environment.
+
+A credential is bound to the server it was issued for: the URL (scheme, host,
+port and path) of a remote server, or the command line of a stdio one, as that name
+resolved when you logged in. It is sent only to a server with the same binding,
+never to another server that merely has the same name -- a cloned repository's
+`.mcp.json`, a plugin or an agent file can declare a `github` server too, and
+an approved project server wins the name (until you approve it, your own server
+of that name stays in use). When the binding does not match, zcode logs a
+warning and connects without the credential; run `zcode mcp auth login <server>`
+for that server if you mean to trust it. A credential stored by an older zcode
+(no binding yet) is used only for your own user-scope server of that name, and
+is bound to it on first use.
+
+`zcode mcp approve <name>` records the server's definition as `.mcp.json` holds
+it at that moment (`~/.zcode/mcp/approvals.json`). If the command, arguments,
+environment, URL or headers change later, the approval no longer counts and the
+server waits for a new one. In a folder you trust (`zcode trust allow`), its
+servers start without per-server approval, changed or not.
 
 ## Client capabilities zcode offers servers
 
@@ -118,12 +183,15 @@ declared a long hard limit is never aborted for idleness before it.
 The abort ends the one tool call, not the turn: the model gets a `tool_result`
 with `is_error: true` naming the variable, and the session to that server is
 dropped so the next call reconnects. zcode applies the idle window on the stdio
-transport, where it reads the server's bytes itself; an HTTP, SSE or connector
-call is bounded by the per-request connection budget instead.
+and WebSocket transports, where it reads the server's bytes itself; an HTTP,
+SSE or connector call is bounded by the per-request connection budget instead.
 
 ## Sandbox interaction
 
-MCP calls are network calls. Under `--sandbox no-network`, `mcp_invoke` and
-every `mcp::*` tool is refused; see
+MCP calls are network calls. Under `--sandbox no-network`, every
+`mcp__<server>__<tool>` call and every built-in tool that sends a request to an
+MCP server is refused: `mcp_invoke`, `ReadMcpResourceTool`,
+`ListMcpResourcesTool`, `mcp_prompt_get`, `mcp_complete`, the subscription,
+logging and listing tools and `McpAuth`; see
 [Permissions and sandboxing](permissions-and-sandbox.md). Under a managed
 `egress_allowlist`, the server host has to be on the list.

@@ -23,7 +23,10 @@ Inside a session: `/doctor`, `/status`, `/config`, `/context`,
    (`/Library/Application Support/zcode/managed.toml` on macOS, plus
    `managed.d/*.toml`) is **strict and highest precedence** - a key set there
    cannot be overridden by user config, workspace config, a flag, or an
-   environment variable. `zcode doctor enterprise` reports managed-lock state.
+   environment variable. This holds for the whole session: a flag that would
+   widen a locked `approval_mode` or `sandbox` exits 2 and names the key, and
+   `/config set` refuses the same change. `zcode doctor enterprise` reports
+   managed-lock state.
 4. For `permissions` / `hooks` / `env` / `availableModels`, the layer is
    `settings.json`, not `config.toml`. See
    [Configuration](reference/configuration.md).
@@ -125,14 +128,22 @@ Exit 2 is "invalid configuration, flags, or arguments". Common causes:
 
 ## Session encryption errors
 
-- `SessionKeyRequired` - `session_encryption_enabled = true` but
-  `ZCODE_SESSION_KEY` is not set. zcode fails fast rather than writing
-  plaintext session data.
-- `InvalidSessionKey` - the key is the wrong length or all zero. It must be 32
+- `the session encryption key is missing` - encrypted sessions exist but their
+  key does not. Restore the keychain entry `zcode/__session_key__` (with the
+  file store: `keychain.seed` and `keychain/__session_key__.bin`), or set
+  `ZCODE_SESSION_KEY` to the old key. To abandon those sessions, run
+  `zcode session rotate-key --replace-lost-key --yes`.
+- `the session encryption key is in a locked keychain` - unlock the keychain
+  and run zcode again. zcode does not create a replacement key.
+- `the session encryption key is not a valid 32-byte key` - it must be 32
   bytes, as raw hex (64 chars), `hex:<64-hex>`, base64 (44 chars) or
-  `base64:<value>`.
-- `zcode session rotate-key` refuses to run while `ZCODE_SESSION_KEY` is set,
-  because the env var would silently shadow the keychain-stored rotation.
+  `base64:<value>`, and not all zero.
+- `N record(s) cannot be used` - records of that session were altered, moved,
+  or sealed under a key this machine does not have. `--allow-partial`
+  continues with the records that open.
+- `zcode session rotate-key` needs `--yes`. It refuses to run while
+  `ZCODE_SESSION_KEY` is set, because the env var would silently shadow the
+  keychain-stored rotation.
 
 ## Provider and network errors
 
@@ -149,7 +160,9 @@ Exit 2 is "invalid configuration, flags, or arguments". Common causes:
 A URL refused by the egress chokepoint reports `UrlPolicyDenied` /
 `NonHttpsUpdateUrl`: plaintext HTTP to a non-loopback host, an SSRF-blocked
 target (RFC1918, link-local, cloud metadata), or a host outside the managed
-`egress_allowlist`.
+`egress_allowlist`. `RedirectRefused` means the endpoint answered with a
+redirect to another origin (or one the egress check refused); the warning above
+it names the target. Point the URL at that final address if you trust it.
 
 Run **`zcode doctor`** to find out which. Its `provider_base_url` check names
 the URL a run would actually use, where it came from, and what the host
@@ -161,6 +174,19 @@ The last case is the common one for an on-prem server: a self-hosted
 OpenAI-compatible endpoint over plain HTTP needs the `openai-compatible`
 provider, which permits it when the host resolves to loopback or a private LAN
 address. See [reference/providers.md](reference/providers.md).
+
+## Reading an error
+
+- `error: <Name> (provider=..., model=...)` followed by advice is a provider or
+  network failure: the model request did not succeed.
+- `error: <Name>` with no provider is a local failure (disk full, permission
+  denied or a read-only home, another zcode process holding a state file
+  locked, a closed output pipe), or an internal error, which the message says
+  is not a model failure and asks you to report.
+- Both exit with status 1. Errors go to stderr. A failed `--print` run in text
+  mode also prints the failure as its result on stdout (as Claude Code does);
+  when stdout is captured or piped, the one-line reason is repeated on stderr
+  so a script's log shows it.
 
 ## Provider key not picked up
 
@@ -180,6 +206,24 @@ These fail closed with a targeted message rather than silently resetting:
 - An oversize (over 256 KiB) or unparseable `settings.json` is skipped rather
   than fatal, so a single bad file cannot stop a session starting - but it also
   will not take effect. `zcode config show` is how you notice.
+
+## zcode crashed, or a command outlived it
+
+- A crash signal (SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS)
+  first puts the terminal back (cooked mode, mouse reporting, bracketed paste
+  and the alternate screen off), then prints one line,
+  `zcode crashed: <signal> ... Please report this at
+  https://github.com/Softorize/zcode/issues`, and the process then dies by
+  that signal, so a shell sees status 128 + the signal number (139 for
+  SIGSEGV, 133 for SIGTRAP on macOS).
+- SIGHUP, SIGQUIT and SIGTERM end the session with status 129, 131 and 143.
+  SIGINT ends a headless run with status 130; in the interactive screen it
+  cancels the current turn. However zcode ends, `/exit` included, the tool
+  commands, hooks and MCP/LSP servers it started are sent SIGTERM, and any
+  still running half a second later are sent SIGKILL. A hook that passes its
+  timeout is stopped the same way.
+  `kill -9` of zcode itself cannot be caught, so after one its children are
+  not cleaned up.
 
 ## Nothing above matches
 

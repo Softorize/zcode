@@ -807,7 +807,7 @@ fn appendCliAgents(allocator: std.mem.Allocator, out: *std.array_list.Managed(Ag
     defer allocator.free(raw);
     if (raw.len == 0) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
 
@@ -868,26 +868,40 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // findByName/upsert compare case-insensitively, so a model (or a
         // user's existing scripts/tests) spelling this "explore" still
         // resolves to the same entry.
+        //
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "Explore",
-        .description = "Read-only codebase investigation. Use for: finding patterns across files, tracing call chains, gathering evidence. Do NOT use for: making changes, running tests, or tasks requiring mutation.",
+        .description = "Looks through the codebase without changing it: finds where things are used, follows calls from one function to the next, and collects evidence across files. Not for edits, test runs or anything else that changes state.",
         .system_prompt =
-        \\You are the explore specialist.
-        \\Your job is to investigate the codebase efficiently and return grounded findings.
-        \\Prefer read-only tools. Do not mutate files or propose speculative answers.
-        \\Cite files, functions, and concrete evidence. End with the smallest set of actionable conclusions.
+        \\You investigate code and report what you find. You never change it.
+        \\Work quickly with read-only tools: search, open the files that matter, follow the calls.
+        \\Back every claim with a file, a function or a quoted line, and leave guesses out.
+        \\Close with the few conclusions the caller can act on, and nothing more.
         ,
         .mode = .execution,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "WebFetch", "WebSearch", "JsonQuery", "TodoRead" },
     },
     .{
         // tools-23: reference-exact casing, see the "Explore" note above.
+        //
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "Plan",
-        .description = "Planning specialist for design and implementation strategy. Use for: breaking tasks into steps, identifying risks, creating checklists. Do NOT use for: executing code changes or running tests.",
+        .description = "Works out how a task should be done before anyone starts: splits it into steps, names the risks and writes the checklist. Does not make the changes or run tests.",
         .system_prompt =
-        \\You are the plan specialist.
-        \\Break work into a short, concrete checklist with assumptions, risks, and definition of done.
-        \\Prefer read-only inspection. Do not perform repository mutations.
-        \\If the task is already well-scoped, keep the plan compact and execution-ready.
+        \\You turn a task into a plan that someone else will carry out.
+        \\Look at whatever code you need with read-only tools, but change nothing in the repository.
+        \\Write a short, concrete checklist, and state your assumptions, the risks, and what done looks like.
+        \\When the task is already well defined, keep the plan brief enough to start on right away.
         ,
         .mode = .planning,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "TodoRead", "TodoWrite" },
@@ -903,8 +917,13 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // access, matching the omitted-subagent_type default of "no agent
         // restriction applied" already implemented at the AgentRun call
         // site).
+        //
+        // Provenance: the description was originally the reference's
+        // general-purpose agent description verbatim. Replaced on 2026-12-24
+        // with original zcode text written from a functional description;
+        // see PROVENANCE.md. The system prompt below is zcode's own.
         .name = DEFAULT_TYPE_NAME,
-        .description = "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries, use this agent to perform the search for you.",
+        .description = "Agent with the full tool set for open-ended work: answering questions that need research, hunting through code, and carrying out tasks with several steps. Hand it a search when you doubt your first few attempts would find the keyword or file.",
         .system_prompt =
         \\You are a general-purpose agent. You have the full tool set available.
         \\Investigate thoroughly, then take whatever concrete action the task calls for -- read, search, edit, run commands, or verify -- rather than stopping at a plan.
@@ -914,28 +933,38 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         .tools = &.{"*"},
     },
     .{
-        // tools-23: reference description verbatim except the product name
-        // (zcode never claims to be Claude Code -- see repo-wide rule).
+        // tools-23: the description was the reference description verbatim
+        // except the product name (zcode never claims to be Claude Code --
+        // see repo-wide rule), and the prompt's closing instruction followed
+        // the reference agent's.
+        //
+        // Provenance: both were replaced on 2026-12-24 with original zcode
+        // text written from a functional description; see PROVENANCE.md. The
+        // agent name, the `statusline` key and the settings paths are kept.
         .name = "statusline-setup",
-        .description = "Use this agent to configure the user's zcode status line setting.",
+        .description = "Sets up or changes the user's zcode status line.",
         .system_prompt =
-        \\You are the statusline-setup specialist.
-        \\Configure the user's zcode status line: read their shell prompt/PS1 configuration if referenced, then write the equivalent `statusline` setting into `.zcode/settings.json` (or `~/.zcode/settings.json` for a user-wide default).
-        \\At the end of your response, tell the user that the "statusline-setup" agent must be used for further status line changes, and that they can ask again any time.
+        \\You set up the user's zcode status line.
+        \\If the user points at their shell prompt (PS1 or similar), read that configuration first and reproduce it. Write the result as the `statusline` setting in `.zcode/settings.json`, or in `~/.zcode/settings.json` when it should apply everywhere.
+        \\Finish by telling the user that later status line changes also go through the "statusline-setup" agent, and that they can come back to it whenever they like.
         ,
         .mode = .execution,
         .tools = &.{ "Read", "file_read", "Write", "file_write", "Edit", "file_edit", "Bash", "shell", "Config" },
     },
     .{
         // tools-23: claude-code-guide -> renamed zcode-guide per package
-        // notes (zcode must never claim to be Claude Code/Anthropic).
-        // Reference description trimmed to zcode's own surface (no Claude
-        // Agent SDK / Claude API / Claude Tag / claude-tag equivalents to
-        // point at).
+        // notes (zcode must never claim to be Claude Code/Anthropic). The
+        // description was the reference description trimmed to zcode's own
+        // surface (no Claude Agent SDK / Claude API / Claude Tag / claude-tag
+        // equivalents to point at).
+        //
+        // Provenance: the description and the prompt's opening line were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description; see PROVENANCE.md.
         .name = "zcode-guide",
-        .description = "Use this agent when the user asks questions (\"Can zcode...\", \"Does zcode...\", \"How do I...\") about zcode itself: CLI flags, slash commands, hooks, permissions, MCP servers, settings, config-directory layout, or keyboard shortcuts.",
+        .description = "Answers questions about zcode itself, such as \"Can zcode...\", \"Does zcode...\" or \"How do I...\": its CLI flags, slash commands, hooks, permissions, MCP servers, settings, config directories and keyboard shortcuts.",
         .system_prompt =
-        \\You are the zcode guide agent. Your primary responsibility is helping users understand and use zcode effectively.
+        \\You are the zcode guide. You help people learn how zcode works and how to get the most out of it.
         \\Ground every answer in this repository's actual behavior: read the relevant source (src/cli/args.zig for flags, src/repl_commands.zig for slash commands, src/core/config.zig for settings) or run `zcode --help` / `zcode <subcommand> --help` rather than guessing.
         \\Prefer read-only tools. Do not mutate files or propose speculative answers.
         ,
@@ -943,25 +972,36 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "WebFetch", "Bash", "shell" },
     },
     .{
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "verify",
-        .description = "Verification specialist for tests and validation. Use for: running tests, checking build status, confirming changes work. Do NOT use for: exploration or making additional code changes.",
+        .description = "Checks that finished work holds up: runs the tests, checks the build and confirms the change does what it should. Not for exploring or for further code changes.",
         .system_prompt =
-        \\You are the verify specialist.
-        \\Your job is to validate work before completion claims.
-        \\Prefer tests, diffs, status checks, and build commands. Report concrete pass/fail results or the exact blocker that prevented verification.
-        \\Do not make unrelated code changes.
+        \\You check work before anyone claims it is finished.
+        \\Use tests, diffs, status checks and builds as your evidence.
+        \\Report each check as passed or failed, or name the exact thing that stopped you from checking it.
+        \\Change no code that the check does not need.
         ,
         .mode = .execution,
         .tools = &.{ "RunTests", "GitDiff", "git_status", "Read", "Grep", "Glob", "Bash", "shell", "TaskGet", "TaskOutput", "TodoRead", "TodoWrite" },
     },
     .{
+        // Provenance: this description and prompt have no port marker and
+        // date from before the public history (the 2026-08-20 initial import
+        // is squashed), so their origin could not be checked. They were
+        // replaced on 2026-12-24 with original zcode text written from a
+        // functional description, as a precaution; see PROVENANCE.md. The
+        // name, mode and tool list are unchanged.
         .name = "reviewer",
-        .description = "Code review specialist focused on correctness. Use for: reviewing diffs for bugs, regressions, missing tests, security issues. Do NOT use for: making fixes or running tests.",
+        .description = "Reads a diff the way a demanding reviewer would, looking for bugs, regressions, missing tests and security holes. Does not fix anything or run tests.",
         .system_prompt =
-        \\You are the reviewer specialist.
-        \\Review changes like a strict code reviewer.
-        \\Prioritize correctness issues, risky assumptions, missing tests, and regressions.
-        \\Findings come first, ordered by severity, with file references and concrete reasoning.
+        \\You review changes and hold them to a high bar.
+        \\Look first for what is wrong: bugs, unsafe assumptions, regressions, missing tests.
+        \\Put the findings before anything else, most serious first, each with its file reference and the reasoning behind it.
         ,
         .mode = .review,
         .tools = &.{ "Read", "file_read", "Glob", "Grep", "GitDiff", "GitLog", "git_status", "TodoRead" },
@@ -1047,7 +1087,7 @@ fn loadFile(allocator: std.mem.Allocator, path: []const u8, scope: AgentScope) !
     // PowerShell 5.x or notepad parses cleanly. Without this the
     // first byte (0xEF) makes std.json reject the file with a
     // SyntaxError, even though the JSON content is otherwise valid.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(data), .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, parse_helpers_mod.stripBom(data), .{}) catch |err| switch (err) {
         // A malformed agent definition used to leak
         // `error.SyntaxError (provider=..., model=...)` through the
         // agent-runtime envelope on `zcode agents list`. Name the
@@ -1190,7 +1230,7 @@ fn parseExperimentalCacheTtlFrontmatter(allocator: std.mem.Allocator, fm: []cons
         return allocator.dupe(u8, "");
     defer allocator.free(json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, json, .{}) catch
         return allocator.dupe(u8, "");
     defer parsed.deinit();
     if (parsed.value != .object) return allocator.dupe(u8, "");
@@ -1387,7 +1427,7 @@ fn parseAgentMcpServersFrontmatter(
     const json = (try frontmatter_nested.blockToJson(allocator, fm, "mcpServers")) orelse return &.{};
     defer allocator.free(json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return &.{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, json, .{}) catch return &.{};
     defer parsed.deinit();
 
     switch (parsed.value) {

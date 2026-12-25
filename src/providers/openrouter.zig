@@ -274,7 +274,7 @@ fn staticModels(allocator: std.mem.Allocator) ![]types.ModelInfo {
 }
 
 fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]types.ModelInfo {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidResponse;

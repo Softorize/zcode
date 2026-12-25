@@ -20,14 +20,32 @@ pub const HeaderPair = extractors.HeaderPair;
 /// `retry-after: <seconds>`. The reference only handles the integer-seconds
 /// form (not the HTTP-date form); match that exactly. Returns the delay in
 /// milliseconds, or null when the header is absent or not an integer.
+///
+/// Clamped to `PERSISTENT_RESET_CAP_MS` (6 hr), the same ceiling the reset
+/// header gets. The normal retry path clamps further (60 s), but the
+/// unattended one took the server's word as given, so `retry-after: 31536000`
+/// parked a CI job for a year -- the documented "up to 6 hr" did not hold.
 pub fn parseRetryAfterMs(headers: []const HeaderPair) ?u64 {
     const raw = extractors.findHeader(headers, "retry-after") orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (trimmed.len == 0) return null;
     const seconds = std.fmt.parseInt(u64, trimmed, 10) catch return null;
-    // Guard the multiply: cap absurd values rather than overflowing.
-    if (seconds > std.math.maxInt(u64) / 1000) return null;
-    return seconds * 1000;
+    const cap_seconds: u64 = backoff.PERSISTENT_RESET_CAP_MS / 1000;
+    // Typed: `@min` against a comptime-known bound narrows to a tiny type.
+    const capped: u64 = @min(seconds, cap_seconds);
+    return capped * 1000;
+}
+
+test "NET-19: retry-after is capped at the six-hour ceiling" {
+    const year = [_]HeaderPair{hp("retry-after", "31536000")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), parseRetryAfterMs(&year));
+    const huge = [_]HeaderPair{hp("retry-after", "1000000000")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), serverRequestedDelayMs(&huge, 0));
+    // Overflow-sized values are capped too, not dropped to "no header".
+    const max = [_]HeaderPair{hp("retry-after", "18446744073709551615")};
+    try testing.expectEqual(@as(?u64, backoff.PERSISTENT_RESET_CAP_MS), parseRetryAfterMs(&max));
+    const ok = [_]HeaderPair{hp("retry-after", "75")};
+    try testing.expectEqual(@as(?u64, 75_000), parseRetryAfterMs(&ok));
 }
 
 /// `anthropic-ratelimit-unified-reset: <unix-seconds>`. The reference parses it
@@ -51,9 +69,13 @@ pub fn parseRateLimitResetMs(headers: []const HeaderPair, now_unix_ms: i64) ?u64
 
     // reset is unix *seconds*; convert to ms before subtracting now (which is
     // already ms). Guard the multiply against overflow.
+    // A negative reset (a past or hostile header) is "no reset hint", and
+    // checking it before the multiply also keeps `reset_ms - now` from
+    // overflowing for values near minInt (a panic in ReleaseSafe).
+    if (reset_seconds <= 0) return null;
     if (reset_seconds > std.math.maxInt(i64) / 1000) return null;
     const reset_ms = reset_seconds * 1000;
-    const delta = reset_ms - now_unix_ms;
+    const delta = reset_ms -| now_unix_ms;
     if (delta <= 0) return null;
 
     const delta_u: u64 = @intCast(delta);
@@ -166,4 +188,12 @@ test "effectiveDelayMs falls back when reset is in the past but retry-after abse
     const now: i64 = 1_717_000_000_000;
     const headers = [_]HeaderPair{hp("anthropic-ratelimit-unified-reset", "1716999990")};
     try testing.expectEqual(@as(u64, 450), effectiveDelayMs(&headers, now, 450));
+}
+
+test "a negative or huge rate-limit reset header is ignored, not an overflow" {
+    const now: i64 = 1_700_000_000_000;
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "-9223372036854776")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "-9223372036854775808")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "9223372036854775807")}, now) == null);
+    try testing.expect(parseRateLimitResetMs(&.{hp("anthropic-ratelimit-unified-reset", "1700000060")}, std.math.minInt(i64)) != null);
 }

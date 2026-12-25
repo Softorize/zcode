@@ -204,8 +204,13 @@ fn collectGitItems(
         if (seen.contains(line)) continue;
 
         const owned = try allocator.dupe(u8, line);
-        errdefer allocator.free(owned);
-        try out.append(.{ .path = owned });
+        {
+            // Only until `out` owns it: after the append, `out`'s errdefer
+            // frees it, and this one freed it a second time when `seen.put`
+            // failed.
+            errdefer allocator.free(owned);
+            try out.append(.{ .path = owned });
+        }
         try seen.put(owned, {});
         if (out.items.len >= max_items) break;
     }

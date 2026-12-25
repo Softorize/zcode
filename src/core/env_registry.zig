@@ -86,7 +86,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "ZCODE_OVERRIDE_DATE", .category = .zcode_config, .description = "For tests: override `today's date` in prompts", .sensitive = false },
     .{ .name = "ZCODE_UPDATE_MANIFEST_URL", .category = .zcode_config, .description = "Override the self-update manifest URL", .sensitive = false },
     .{ .name = "ZCODE_UPDATE_PINNED_VERSION", .category = .zcode_config, .description = "Enterprise hold: pin the updater to a specific X.Y.Z release; newer releases are refused", .sensitive = false },
-    .{ .name = "ZCODE_ALLOW_UNSIGNED_UPDATE", .category = .zcode_config, .description = "Truthy: let the auto-updater proceed when the checksum manifest entry is missing", .sensitive = false },
+    .{ .name = "ZCODE_ALLOW_UNSIGNED_UPDATE", .category = .zcode_config, .description = "Truthy: let zcode update install without a verified signature or checksum entry; ignored when update_require_signature = true", .sensitive = false },
+    .{ .name = "ZCODE_UPDATE_ALLOW_DOWNGRADE", .category = .zcode_config, .description = "Truthy: let zcode update install a release older than the running build", .sensitive = false },
     .{ .name = "ZCODE_UPDATE_REQUIRE_SIGNATURE", .category = .zcode_config, .description = "Truthy: updater fails closed when cosign signature verification cannot complete", .sensitive = false },
     .{ .name = "ZCODE_REDUCE_MOTION", .category = .zcode_config, .description = "Any non-empty value disables the thinking spinner animation", .sensitive = false },
     .{ .name = "ZCODE_API_PROFILE", .category = .zcode_config, .description = "Restrict zcode api serve methods: read-only, editor, or full", .sensitive = false },
@@ -103,8 +104,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "ZCODE_DAEMON_ROLE", .category = .zcode_config, .description = "Role assigned to valid daemon bearer-token requests: none, viewer, auditor, editor, owner", .sensitive = false },
     .{ .name = "ZCODE_TELEMETRY", .category = .zcode_config, .description = "Override the telemetry toggle on unmanaged workstations: off (default) or on; managed config wins when present", .sensitive = false },
     .{ .name = "ZCODE_MANAGED_CONFIG", .category = .zcode_config, .description = "Path to an administrator-managed config (locks fleet policy keys above the user's ~/.zcode/config.toml); ignored once a managed config is deployed at the OS path", .sensitive = false },
-    .{ .name = "ZCODE_MANAGED_SETTINGS_JSON", .category = .zcode_config, .description = "Path to the enterprise managed-settings.json (policy settings tier); ignored once the OS-standard managed-settings.json is deployed", .sensitive = false },
-    .{ .name = "ZCODE_KEYCHAIN_BACKEND", .category = .zcode_config, .description = "Force a specific keychain backend (macos|secret_tool|windows_dpapi|file) instead of OS detection", .sensitive = false },
+    .{ .name = "ZCODE_MANAGED_SETTINGS_JSON", .category = .zcode_config, .description = "Test builds only; a release binary ignores it and always reads the OS-standard managed-settings.json", .sensitive = false },
+    .{ .name = "ZCODE_KEYCHAIN_BACKEND", .category = .zcode_config, .description = "Force a specific keychain backend (file|macos|linux|windows) instead of OS detection", .sensitive = false },
     .{ .name = "ZCODE_SMALL_FAST_MODEL", .category = .zcode_config, .description = "Cheap small-fast model for background work like compaction summaries; bare id or provider/model; falls back to the preprocessor model then the active model", .sensitive = false },
     .{ .name = "ZCODE_DEBUG_INPUT", .category = .zcode_config, .description = "Path to a file that receives raw terminal input bytes for debugging; unset to disable", .sensitive = false },
     .{ .name = "ZCODE_TRANSCRIPT_CLASSIFIER", .category = .zcode_config, .description = "Truthy: run the handoff safety classifier on a sub-agent's output in auto mode and prepend a SECURITY WARNING when flagged", .sensitive = false },
@@ -335,6 +336,7 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "ZCODE_UPDATE_MANIFEST_URL",
         "ZCODE_UPDATE_PINNED_VERSION",
         "ZCODE_ALLOW_UNSIGNED_UPDATE",
+        "ZCODE_UPDATE_ALLOW_DOWNGRADE",
         "ZCODE_UPDATE_REQUIRE_SIGNATURE",
         "ZCODE_REDUCE_MOTION",
         "ZCODE_API_PROFILE",
@@ -443,4 +445,31 @@ test "renderTable covers every category and redacts sensitive values" {
             try testing.expect(std.mem.indexOf(u8, out, "[REDACTED]") != null);
         }
     }
+}
+
+test "DOCS-32: the ZCODE_KEYCHAIN_BACKEND description lists exactly the values the parser accepts" {
+    const keychain = @import("keychain.zig");
+    for (entries) |e| {
+        if (!std.mem.eql(u8, e.name, "ZCODE_KEYCHAIN_BACKEND")) continue;
+        const open = std.mem.indexOfScalar(u8, e.description, '(').?;
+        const close = std.mem.indexOfScalar(u8, e.description, ')').?;
+        var it = std.mem.splitScalar(u8, e.description[open + 1 .. close], '|');
+        var n: usize = 0;
+        while (it.next()) |value| : (n += 1) {
+            const want: keychain.Backend = if (std.mem.eql(u8, value, "file"))
+                .file_fallback
+            else if (std.mem.eql(u8, value, "macos"))
+                .macos_security
+            else if (std.mem.eql(u8, value, "linux"))
+                .linux_secret_tool
+            else if (std.mem.eql(u8, value, "windows"))
+                .windows_dpapi
+            else
+                return error.TestUnexpectedBackendName;
+            try std.testing.expectEqual(@as(?keychain.Backend, want), keychain.Backend.fromName(value));
+        }
+        try std.testing.expectEqual(@as(usize, 4), n);
+        return;
+    }
+    return error.TestEntryMissing;
 }

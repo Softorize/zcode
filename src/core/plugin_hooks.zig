@@ -162,11 +162,14 @@ pub fn runForEvent(allocator: std.mem.Allocator, ctx: RunContext) !RunResult {
         var single = try runSingle(allocator, m, ctx);
         defer single.deinit(allocator);
 
-        allocator.free(last_output);
-        last_output = if (single.output.len > 0)
+        // Allocate, then free: the errdefer above frees `last_output`, so a
+        // failed allocation after the free freed it twice.
+        const next_output = if (single.output.len > 0)
             try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ m.plugin_name, single.output })
         else
             try allocator.dupe(u8, "");
+        allocator.free(last_output);
+        last_output = next_output;
 
         if (single.blocked) {
             return .{ .ran = true, .blocked = true, .output = last_output };
@@ -232,9 +235,11 @@ fn runSingle(allocator: std.mem.Allocator, m: PluginMatcher, ctx: RunContext) !R
     try env_map.put("CLAUDE_PLUGIN_DATA", plugin_data);
 
     const argv = [_][]const u8{ m.command, event_name };
-    const result = try std.process.run(allocator, rt.io, .{
+    const result = try @import("child_stop.zig").run(allocator, .{
         .argv = &argv,
         .cwd = .{ .path = ctx.cwd },
+        // The same ceiling as any other command hook.
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @import("hooks.zig").COMMAND_HOOK_TIMEOUT_MS * std.time.ns_per_ms }, .clock = .awake } },
         .environ_map = &env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),

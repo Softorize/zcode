@@ -454,7 +454,11 @@ fn freshStartPoint(allocator: std.mem.Allocator, root: []const u8) ?[]u8 {
     var branch: ?[]u8 = originDefaultBranch(allocator, root);
     defer if (branch) |b| allocator.free(b);
 
-    if (freshNeedsRemote(lastFetchAgeSeconds(allocator, root), branch != null)) {
+    // The managed egress allow/deny lists decide this connection like every
+    // other one zcode makes itself. A remote they do not permit is treated as
+    // one that "can't be fetched": the locally cached ref if there is one,
+    // else the caller's local `HEAD` -- the documented fallback.
+    if (freshNeedsRemote(lastFetchAgeSeconds(allocator, root), branch != null) and originRemotePermitted(allocator, root)) {
         const deadline_ns = clock.monotonicNanos() +| fresh_fetch_budget_ms * std.time.ns_per_ms;
         // Nothing has cached which branch the remote's `HEAD` is. This is the
         // one git command that caches it, and it is what "Claude Code keeps
@@ -490,6 +494,71 @@ fn freshStartPoint(allocator: std.mem.Allocator, root: []const u8) ?[]u8 {
     if (!gitQuietOk(allocator, &.{ "git", "-C", root, "rev-parse", "--verify", "--quiet", peeled })) return null;
 
     return std.fmt.allocPrint(allocator, "refs/remotes/origin/{s}", .{b}) catch null;
+}
+
+/// Whether the managed egress lists let zcode reach `origin` itself. A
+/// remote with no network host (a local path, `file://`) is always permitted;
+/// one whose URL cannot be read is refused when an allowlist is configured,
+/// through `egress.checkHostLists`'s own rule for an unparseable host.
+fn originRemotePermitted(allocator: std.mem.Allocator, root: []const u8) bool {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", root, "remote", "get-url", "origin" },
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (!(result.term == .exited and result.term.exited == 0)) return false;
+    const remote = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const host = switch (remoteUrlHost(remote)) {
+        .local => return true,
+        .host => |h| h,
+        .unknown => "",
+    };
+    // An empty host matches no list entry: refused under an allowlist,
+    // permitted otherwise.
+    const decision = @import("../core/egress.zig").checkHostLists(host, .{});
+    if (decision != .allow) {
+        std.log.info("worktree: not fetching origin ({s}): the managed egress policy does not permit that host; using the cached ref or local HEAD", .{if (host.len > 0) host else remote});
+        return false;
+    }
+    return true;
+}
+
+const RemoteHost = union(enum) {
+    /// No network involved: a filesystem path or a `file://` URL.
+    local,
+    host: []const u8,
+    /// Not a form this parser knows; treated as a host it cannot name.
+    unknown,
+};
+
+/// The host a git remote URL connects to. Handles the URL form
+/// (`https://`, `ssh://`, `git://`, with optional `user@` and `:port`) and the
+/// scp-like `[user@]host:path` form.
+fn remoteUrlHost(remote: []const u8) RemoteHost {
+    if (remote.len == 0) return .unknown;
+    if (std.mem.indexOf(u8, remote, "://")) |sep| {
+        const scheme = remote[0..sep];
+        if (std.ascii.eqlIgnoreCase(scheme, "file")) return .local;
+        var authority = remote[sep + 3 ..];
+        authority = authority[0 .. std.mem.indexOfAny(u8, authority, "/?#") orelse authority.len];
+        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority = authority[at + 1 ..];
+        if (authority.len > 0 and authority[0] == '[') {
+            const close = std.mem.indexOfScalar(u8, authority, ']') orelse return .unknown;
+            return if (close > 1) .{ .host = authority[1..close] } else .unknown;
+        }
+        if (std.mem.indexOfScalar(u8, authority, ':')) |colon| authority = authority[0..colon];
+        return if (authority.len > 0) .{ .host = authority } else .unknown;
+    }
+    // scp-like: a ':' before any '/', and not a Windows drive letter.
+    const colon = std.mem.indexOfScalar(u8, remote, ':') orelse return .local;
+    if (std.mem.indexOfScalar(u8, remote[0..colon], '/') != null) return .local;
+    if (colon == 1) return .local;
+    var host = remote[0..colon];
+    if (std.mem.lastIndexOfScalar(u8, host, '@')) |at| host = host[at + 1 ..];
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+    return if (host.len > 0) .{ .host = host } else .unknown;
 }
 
 /// `refs/remotes/origin/HEAD`'s branch name (`main` for `origin/main`), or
@@ -2729,4 +2798,46 @@ test "createWorktree refuses a traversing name before it reaches a hook or git" 
     initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
 
     try testing.expectError(error.InvalidWorktreeName, createWorktree(alloc, root, "../escape"));
+}
+
+test "EXEC-12: remoteUrlHost names the host a git remote connects to" {
+    const H = struct {
+        fn host(remote: []const u8) ?[]const u8 {
+            return switch (remoteUrlHost(remote)) {
+                .host => |h| h,
+                else => null,
+            };
+        }
+    };
+    try testing.expectEqualStrings("github.com", H.host("https://github.com/o/r.git").?);
+    try testing.expectEqualStrings("github.com", H.host("git@github.com:o/r.git").?);
+    try testing.expectEqualStrings("git.corp.example", H.host("ssh://git@git.corp.example:2222/o/r.git").?);
+    try testing.expectEqualStrings("10.0.0.5", H.host("https://user:pw@10.0.0.5:8443/o/r").?);
+    try testing.expectEqualStrings("fd00::5", H.host("ssh://git@[fd00::5]/o/r").?);
+    try testing.expect(remoteUrlHost("/srv/git/r.git") == .local);
+    try testing.expect(remoteUrlHost("../r.git") == .local);
+    try testing.expect(remoteUrlHost("file:///srv/git/r.git") == .local);
+    try testing.expect(remoteUrlHost("C:/repos/r") == .local);
+    try testing.expect(remoteUrlHost("") == .unknown);
+}
+
+test "EXEC-12: the worktree fetch is skipped when the egress allowlist does not permit origin" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    try testing.expect(gitQuietOk(alloc, &.{ "git", "-C", root, "init", "-q" }));
+    try testing.expect(gitQuietOk(alloc, &.{ "git", "-C", root, "remote", "add", "origin", "https://gitlab.example/o/r.git" }));
+
+    const egress = @import("../core/egress.zig");
+    egress.configureRuntimePolicy("github.com", "", false);
+    defer egress.resetRuntimePolicyForTesting();
+    try testing.expect(!originRemotePermitted(alloc, root));
+    egress.configureRuntimePolicy("gitlab.example", "", false);
+    try testing.expect(originRemotePermitted(alloc, root));
+    egress.configureRuntimePolicy("", "GitLab.Example.", false);
+    try testing.expect(!originRemotePermitted(alloc, root));
+    egress.resetRuntimePolicyForTesting();
+    try testing.expect(originRemotePermitted(alloc, root));
 }

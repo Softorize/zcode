@@ -1834,7 +1834,7 @@ test "writeJsonString keeps a line emittable whatever a tool returned" {
     // Valid UTF-8, so the stdout guard has no reason to divert it...
     try testing.expect(std.unicode.utf8ValidateSlice(line));
     // ...and it parses, with the substitution visible rather than silent.
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
     defer parsed.deinit();
     const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0];
     try testing.expectEqualStrings("A\u{FFFD}B\n", block.object.get("content").?.string);
@@ -1843,7 +1843,7 @@ test "writeJsonString keeps a line emittable whatever a tool returned" {
     // so a NUL-delimited or ANSI-coloured tool output survives intact.
     const ctrl = try serializeUserToolResult(alloc, "sess", "call_2", "a\x00b\x1b[0m", false, "u2");
     defer alloc.free(ctrl);
-    var parsed_ctrl = try std.json.parseFromSlice(std.json.Value, alloc, ctrl, .{});
+    var parsed_ctrl = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, ctrl, .{});
     defer parsed_ctrl.deinit();
     const ctrl_block = parsed_ctrl.value.object.get("message").?.object.get("content").?.array.items[0];
     try testing.expectEqualStrings("a\x00b\x1b[0m", ctrl_block.object.get("content").?.string);
@@ -1881,7 +1881,7 @@ test "writeToolInput's splice path cannot emit a line that is not valid UTF-8" {
     defer alloc.free(line);
 
     try testing.expect(std.unicode.utf8ValidateSlice(line));
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
     defer parsed.deinit();
     const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
     try testing.expectEqualStrings("tool_use", block.get("type").?.string);
@@ -1897,7 +1897,7 @@ test "writeToolInput's splice path cannot emit a line that is not valid UTF-8" {
     });
     defer alloc.free(denied);
     try testing.expect(std.unicode.utf8ValidateSlice(denied));
-    var parsed_denied = try std.json.parseFromSlice(std.json.Value, alloc, denied, .{});
+    var parsed_denied = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, denied, .{});
     defer parsed_denied.deinit();
     try testing.expectEqualStrings(
         "a\u{FFFD}b",
@@ -1912,7 +1912,7 @@ test "writeToolInput's splice path cannot emit a line that is not valid UTF-8" {
         .uuid = "u2",
     });
     defer alloc.free(good);
-    var parsed_good = try std.json.parseFromSlice(std.json.Value, alloc, good, .{});
+    var parsed_good = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, good, .{});
     defer parsed_good.deinit();
     const good_block = parsed_good.value.object.get("message").?.object.get("content").?.array.items[0].object;
     try testing.expectEqualStrings("日本/ok", good_block.get("input").?.object.get("path").?.string);
@@ -1961,7 +1961,7 @@ test "serializeResult: json result has type, subtype=success, num_turns" {
     // NDJSON line is newline-terminated.
     try testing.expect(line.len > 0 and line[line.len - 1] == '\n');
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -1989,7 +1989,7 @@ test "serializeResult: error subtype sets is_error and carries error text" {
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_max_turns", obj.get("subtype").?.string);
@@ -2018,7 +2018,7 @@ test "bench-r1 headless-contract: api_error_status rides on the result envelope"
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqual(true, obj.get("is_error").?.bool);
@@ -2037,7 +2037,7 @@ test "serializeResult: permission_denials array carries entries" {
     const line = try serializeResult(allocator, .{ .subtype = .success }, &denials);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const arr = parsed.value.object.get("permission_denials").?.array;
     try testing.expectEqual(@as(usize, 1), arr.items.len);
@@ -2058,7 +2058,7 @@ test "bench-r21: serializeResult carries deferred_tool_use beside stop_reason" {
     }, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     // A clean end, not a failure -- that is what makes the call resumable.
@@ -2078,7 +2078,7 @@ test "bench-r21: serializeResult omits deferred_tool_use when no call is pending
     const allocator = testing.allocator;
     const line = try serializeResult(allocator, .{ .subtype = .success, .stop_reason = "end_turn" }, &.{});
     defer allocator.free(line);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     // Absent, not null: a host that reads the key at all reads it to decide
     // whether something needs resuming.
@@ -2092,7 +2092,7 @@ test "bench-r21: serializeResult omits deferred_tool_use when no call is pending
         .deferred_tool_use = .{ .id = "toolu_x", .name = "Bash" },
     }, &.{});
     defer allocator.free(no_input);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, no_input, .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, no_input, .{});
     defer p2.deinit();
     const d2 = p2.value.object.get("deferred_tool_use").?.object;
     try testing.expectEqualStrings("toolu_x", d2.get("id").?.string);
@@ -2113,7 +2113,7 @@ test "serializeInit: system init carries tools, model, cwd, version" {
     const line = try serializeInit(allocator, info);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -2140,7 +2140,7 @@ test "serializeInit: apiKeySource, output_style, agents, betas, uuid are present
     const line = try serializeInit(allocator, info);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("user", obj.get("apiKeySource").?.string);
@@ -2160,7 +2160,7 @@ test "serializeInit: capabilities names the protocol behaviours, and only implem
     const line = try serializeInit(allocator, .{ .model = "mock-agent", .cwd = "/tmp", .claude_code_version = "v" });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const caps = parsed.value.object.get("capabilities").?;
     try testing.expect(caps == .array);
@@ -2210,7 +2210,7 @@ test "serializeInit: mcp_servers and plugins are object arrays, not bare strings
     const line = try serializeInit(allocator, info);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -2248,13 +2248,13 @@ test "streamInitAndResult: system:init line first, result line last, each parsea
     try testing.expectEqual(@as(usize, 2), lines.items.len);
 
     // First line is system:init.
-    var first = try std.json.parseFromSlice(std.json.Value, allocator, lines.items[0], .{});
+    var first = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, lines.items[0], .{});
     defer first.deinit();
     try testing.expectEqualStrings("system", first.value.object.get("type").?.string);
     try testing.expectEqualStrings("init", first.value.object.get("subtype").?.string);
 
     // Last line is the result.
-    var last = try std.json.parseFromSlice(std.json.Value, allocator, lines.items[1], .{});
+    var last = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, lines.items[1], .{});
     defer last.deinit();
     try testing.expectEqualStrings("result", last.value.object.get("type").?.string);
     try testing.expectEqualStrings("success", last.value.object.get("subtype").?.string);
@@ -2273,7 +2273,7 @@ test "serializeResult: U+2028 in text is escaped so the line stays NDJSON-safe" 
     try testing.expect(std.mem.indexOf(u8, line, "\\u2028") != null);
 
     // And the line still parses as JSON.
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
 }
@@ -2311,7 +2311,7 @@ test "serializeAssistant: a tool_use whose argument is a scalar-looking string s
     // Exactly one line: the trailing newline, and nothing before it.
     try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
     const got = block.get("input").?.object.get("timeout").?;
@@ -2347,7 +2347,7 @@ test "serializeAssistant: a newline-bearing tool_use input cannot break the line
         defer allocator.free(line);
 
         try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
         defer parsed.deinit();
         const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
         try testing.expectEqualStrings("toolu_1", block.get("id").?.string);
@@ -2363,7 +2363,7 @@ test "serializeStreamEvent: emits a stream_event with a text_delta" {
 
     try testing.expect(line.len > 0 and line[line.len - 1] == '\n');
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("stream_event", obj.get("type").?.string);
@@ -2383,7 +2383,7 @@ test "serializeStreamEvent: nested chunk carries parent_tool_use_id" {
     const line = try serializeStreamEvent(allocator, "x", "tu-9", "", "");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("tu-9", obj.get("parent_tool_use_id").?.string);
@@ -2397,7 +2397,7 @@ test "serializeHookEventSystem: emits a hook_event system message" {
     const line = try serializeHookEventSystem(allocator, "PreToolUse", "Bash", "tu-2", "sess-2");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -2419,7 +2419,7 @@ test "serializeHookLifecycle: started carries no output fields, response carries
         .session_id = "sess-1",
     });
     defer allocator.free(started);
-    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, started, .{});
+    var p1 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, started, .{});
     defer p1.deinit();
     const o1 = p1.value.object;
     try testing.expectEqualStrings("system", o1.get("type").?.string);
@@ -2447,7 +2447,7 @@ test "serializeHookLifecycle: started carries no output fields, response carries
         .session_id = "sess-1",
     });
     defer allocator.free(response);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, response, .{});
     defer p2.deinit();
     const o2 = p2.value.object;
     try testing.expectEqualStrings("hook_response", o2.get("subtype").?.string);
@@ -2475,7 +2475,7 @@ test "serializePermissionDenied: the documented system/permission_denied shape" 
     // Exactly one line: a stream-json consumer reads it with a line reader.
     try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -2502,7 +2502,7 @@ test "serializePermissionDenied: a newline-bearing input cannot break the line" 
     defer allocator.free(line);
 
     try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
@@ -2511,7 +2511,7 @@ test "serializePermissionDenied: a newline-bearing input cannot break the line" 
     // an empty object.
     const bare = try serializePermissionDenied(allocator, .{ .tool_name = "Write", .reason = "denied" });
     defer allocator.free(bare);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, bare, .{});
     defer p2.deinit();
     try testing.expect(p2.value.object.get("tool_input") == null);
     try testing.expect(p2.value.object.get("permission_mode") == null);
@@ -2532,7 +2532,7 @@ test "bench-r17: serializeHookNotice carries a hook's systemMessage" {
     // One line: a stream-json consumer reads it with a line reader.
     try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -2547,7 +2547,7 @@ test "bench-r17: serializeHookNotice carries a hook's systemMessage" {
     const bare = try serializeHookNotice(allocator, .{ .message = "two\nlines" });
     defer allocator.free(bare);
     try testing.expectEqual(@as(usize, bare.len - 1), std.mem.indexOfScalar(u8, bare, '\n').?);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, bare, .{});
     defer p2.deinit();
     try testing.expectEqualStrings("two\nlines", p2.value.object.get("message").?.string);
     try testing.expect(p2.value.object.get("hook_event_name") == null);
@@ -2559,7 +2559,7 @@ test "serializeHookEventSystem: omits optional context when empty" {
     const line = try serializeHookEventSystem(allocator, "Stop", "", "", "");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("Stop", obj.get("hook_event_name").?.string);
@@ -2575,7 +2575,7 @@ test "serializeUserReplay: re-emits a user message in the canonical shape" {
 
     try testing.expect(line.len > 0 and line[line.len - 1] == '\n');
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("user", obj.get("type").?.string);
@@ -2590,7 +2590,7 @@ test "headless-sdk-14: serializeForwardedUserText carries parent_tool_use_id and
     const line = try serializeForwardedUserText(allocator, "investigate the bug", "toolu_sess_0", "sess-4", "u-5");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("user", obj.get("type").?.string);
@@ -2655,7 +2655,7 @@ test "serializeResult: carries a required uuid and an optional user_message_uuid
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("22222222-2222-4222-8222-222222222222", obj.get("uuid").?.string);
@@ -2667,7 +2667,7 @@ test "serializeResult: omits user_message_uuid when empty" {
     const line = try serializeResult(allocator, .{ .subtype = .success }, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("user_message_uuid") == null);
     // uuid is still present (possibly empty) since it is non-optional.
@@ -2684,7 +2684,7 @@ test "serializeResult: permission_denials entry key is tool_input" {
     const line = try serializeResult(allocator, .{ .subtype = .success }, &denials);
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const entry = parsed.value.object.get("permission_denials").?.array.items[0].object;
     try testing.expectEqualStrings("rm -rf /", entry.get("tool_input").?.object.get("command").?.string);
@@ -2708,7 +2708,7 @@ test "serializeResult: usage and modelUsage carry cache token fields and shape-s
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const usage = parsed.value.object.get("usage").?.object;
     try testing.expectEqual(@as(i64, 3), usage.get("cache_creation_input_tokens").?.integer);
@@ -2744,7 +2744,7 @@ test "serializeResult: the modelUsage entry carries the documented ModelUsage sh
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const entry = parsed.value.object.get("modelUsage").?.object
         .get("claude-sonnet-4-5-20250929").?.object;
@@ -2788,7 +2788,7 @@ test "serializeResult: the error arm carries errors[] alongside the accounting f
     const line = try serializeResult(allocator, result, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -2827,7 +2827,7 @@ test "serializeResult: a caller-supplied errors list is serialized verbatim" {
     }, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const errors = parsed.value.object.get("errors").?.array.items;
     try testing.expectEqual(@as(usize, 2), errors.len);
@@ -2843,7 +2843,7 @@ test "serializeResult: the success arm has no errors key" {
     }, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     // `errors` belongs to the error arm only: on a successful run its
     // presence would tell a consumer branching on it that something failed.
@@ -2867,7 +2867,7 @@ test "serializeAssistant: text-only message carries model, id, stop_reason, usag
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("assistant", obj.get("type").?.string);
@@ -2894,7 +2894,7 @@ test "serializeResult: the measured durations ride on the envelope" {
     }, &.{});
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     // Both documented fields are serialized unconditionally, so a builder that
@@ -2922,7 +2922,7 @@ test "serializeAssistant: a mid-turn tool_use event carries its own step's usage
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const message = parsed.value.object.get("message").?.object;
     // Per-step usage is present on an in-progress event; stop_reason still is
@@ -2944,7 +2944,7 @@ test "serializeAssistant: an event with no response behind it omits usage (null 
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const message = parsed.value.object.get("message").?.object;
     try testing.expect(message.get("stop_reason").? == .null);
@@ -2965,7 +2965,7 @@ test "serializeAssistant: a thinking block round-trips" {
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
     try testing.expectEqualStrings("thinking", block.get("type").?.string);
@@ -2990,7 +2990,7 @@ test "headless-sdk-missed-184: a thinking block precedes the final text block, i
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const content = parsed.value.object.get("message").?.object.get("content").?.array.items;
     try testing.expectEqual(@as(usize, 2), content.len);
@@ -3008,7 +3008,7 @@ test "serializeAssistant: parent_tool_use_id null when top-level, string when se
         .content = &.{.{ .text = "x" }},
     });
     defer allocator.free(top);
-    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, top, .{});
+    var p1 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, top, .{});
     defer p1.deinit();
     try testing.expect(p1.value.object.get("parent_tool_use_id").? == .null);
 
@@ -3019,7 +3019,7 @@ test "serializeAssistant: parent_tool_use_id null when top-level, string when se
         .parent_tool_use_id = "tu-parent",
     });
     defer allocator.free(nested);
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, nested, .{});
+    var p2 = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, nested, .{});
     defer p2.deinit();
     try testing.expectEqualStrings("tu-parent", p2.value.object.get("parent_tool_use_id").?.string);
 }
@@ -3029,7 +3029,7 @@ test "serializeUserToolResult: emits a tool_result content block" {
     const line = try serializeUserToolResult(allocator, "sess-1", "tu-1", "file written", false, "u-4");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("user", obj.get("type").?.string);
@@ -3048,7 +3048,7 @@ test "serializeUserToolResult: is_error true for a denied/failed tool call" {
     const line = try serializeUserToolResult(allocator, "sess-1", "tu-2", "permission denied", true, "u-5");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
     try testing.expectEqual(true, block.get("is_error").?.bool);
@@ -3062,7 +3062,7 @@ test "serializePromptSuggestion: emits the predicted prompt shape" {
     const line = try serializePromptSuggestion(allocator, "add a test for the edge case", "sess-1", "u-1");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("prompt_suggestion", obj.get("type").?.string);
@@ -3077,7 +3077,7 @@ test "serializeCommandsChanged: pushes the full replacement command list" {
     const line = try serializeCommandsChanged(allocator, &commands, "sess-2", "u-2");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -3092,7 +3092,7 @@ test "serializeAuthStatus: carries isAuthenticating, output lines, and omits err
     const line = try serializeAuthStatus(allocator, true, &output_lines, "", "sess-3", "u-3");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("auth_status", obj.get("type").?.string);
@@ -3106,7 +3106,7 @@ test "serializeAuthStatus: carries an error message when set" {
     const line = try serializeAuthStatus(allocator, false, &.{}, "token exchange failed", "sess-4", "u-4");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("token exchange failed", parsed.value.object.get("error").?.string);
 }
@@ -3124,7 +3124,7 @@ test "serializeApiRetry: the documented system/api_retry shape" {
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -3150,7 +3150,7 @@ test "serializeApiRetry: an attempt with no HTTP response reports error_status n
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expect(obj.get("error_status").? == .null);
@@ -3175,7 +3175,7 @@ test "serializeInit: plugin_errors carries plugin/type/message/path when a plugi
     });
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const arr = parsed.value.object.get("plugin_errors").?.array;
     try testing.expectEqual(@as(usize, 1), arr.items.len);
@@ -3198,7 +3198,7 @@ test "serializeInit: plugin_errors is omitted entirely when nothing failed, and 
     const errors = [_]PluginErrorInfo{.{ .plugin = "dep", .type = "unsatisfied_dependency" }};
     const line = try serializeInit(allocator, .{ .model = "m", .uuid = "u", .plugin_errors = &errors });
     defer allocator.free(line);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const first = parsed.value.object.get("plugin_errors").?.array.items[0].object;
     try testing.expectEqualStrings("", first.get("message").?.string);
@@ -3217,7 +3217,7 @@ test "bench-r15 startup failure: the documented error_during_execution result" {
     );
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("result", obj.get("type").?.string);
@@ -3278,7 +3278,7 @@ test "bench-r15 session state: the documented SDKSessionStateChangedMessage shap
     const line = try serializeSessionStateChanged(allocator, .idle, "sess-state", "u-state");
     defer allocator.free(line);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqualStrings("system", obj.get("type").?.string);
@@ -3294,7 +3294,7 @@ test "bench-r15 session state: the three documented state values" {
     for ([_]SessionState{ .running, .idle, .requires_action }) |state| {
         const line = try serializeSessionStateChanged(allocator, state, "s", "u");
         defer allocator.free(line);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, line, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings(state.toString(), parsed.value.object.get("state").?.string);
     }

@@ -372,7 +372,7 @@ test "a vLLM OpenAI-compatible stream keeps its tool call and its usage" {
     // One call, named, with both argument fragments joined into valid JSON.
     try testing.expect(std.mem.indexOf(u8, calls, "\"Read\"") != null);
     try testing.expect(std.mem.indexOf(u8, calls, "notes.txt") != null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, calls, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, calls, .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
 
@@ -392,7 +392,7 @@ test "the OpenAI-shaped streaming body asks for the usage chunk" {
 
     var buf: [256]u8 = undefined;
     const body = try std.fmt.bufPrint(&buf, "{{\"model\":\"m\"{s}", .{tail});
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("stream").?.bool);
     try testing.expect(parsed.value.object.get("stream_options").?.object.get("include_usage").?.bool);

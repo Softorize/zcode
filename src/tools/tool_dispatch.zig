@@ -35,6 +35,8 @@ const session_worktree = @import("../core/session_worktree.zig");
 const worktree_launch = @import("../cli/worktree_launch.zig");
 const detached_commands = @import("../core/detached_commands.zig");
 const bash_security = @import("bash_security.zig");
+const resource_limits = @import("../core/resource_limits.zig");
+const sandbox_mod = @import("../core/sandbox.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -152,6 +154,14 @@ pub const ToolExecutionRequest = struct {
     /// parallel read-only batch, the API server, a future caller) keeps the
     /// floor it has today.
     path_safety_approved: bool = false,
+    /// True when the caller's in-process authorizer (`core/sandbox.zig`'s
+    /// `authorizeToolBounds`) held THIS call's paths to the working
+    /// directories -- not yolo, not `danger-full-access`, no bare allow rule
+    /// widening the tool. The file tools then hold the write itself to those
+    /// directories at the moment it happens, whatever the path did after the
+    /// check (`file_tool.Containment`). False (unknown) still guards a write
+    /// whose path was inside the directories when the tool started on it.
+    workspace_contained: bool = false,
     /// Which tool names `ToolSearch` may answer with a schema. Null means
     /// "every tool in the registry", which is what a caller outside the tool
     /// gate gets. See `ToolVisibilityFilter`.
@@ -413,6 +423,16 @@ pub fn dispatchDetailed(
     // the task the model was told to poll. Costs one `poll` syscall per
     // detached session, and nothing at all when there are none.
     if (mcp) |client| deliverMovedMcpCallAnswers(allocator, client, req.cwd);
+
+    // The opt-in `tool_limit_*` caps, from the loaded config, for every command
+    // this call may start. A call with no config (the API server, tests) keeps
+    // whatever was installed last; the default is no cap.
+    if (req.config_ctx) |cfg| resource_limits.installToolLimits(.{
+        .cpu_seconds = cfg.tool_limit_cpu_seconds,
+        .memory_mb = cfg.tool_limit_memory_mb,
+        .processes = cfg.tool_limit_processes,
+        .open_files = cfg.tool_limit_open_files,
+    });
 
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
@@ -870,7 +890,9 @@ fn parsePageRange(raw: []const u8) ?PageRange {
         const start = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[0..dash], " \t"), 10) catch return null;
         const end = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[dash + 1 ..], " \t"), 10) catch return null;
         if (end < start) return null;
-        return .{ .start = start, .count = end - start + 1 };
+        // Saturating: `pages: "0-18446744073709551615"` from a model used to
+        // overflow usize here (a panic in ReleaseSafe).
+        return .{ .start = start, .count = (end - start) +| 1 };
     }
     const page = std.fmt.parseInt(usize, trimmed, 10) catch return null;
     return .{ .start = page, .count = 1 };
@@ -883,7 +905,7 @@ fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
         return missingArg(allocator, "path");
     const content = getArg(req.args, "content") orelse return missingArg(allocator, "content");
     const append_mode = parseBool(getArg(req.args, "append") orelse "false");
-    return file_tool.writeApproved(allocator, req.cwd, path, content, append_mode, req.path_safety_approved) catch |err| switch (err) {
+    return file_tool.writeApproved(allocator, req.cwd, path, content, append_mode, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
         error.WriteRequiresPriorRead => std.fmt.allocPrint(
             allocator,
             "write failed: file '{s}' already exists and has not been read yet in this session. Call Read('{s}') first so the tool can verify you're not clobbering external changes. Use append=true to add without reading, or set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
@@ -904,8 +926,25 @@ fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
             "write failed: content for '{s}' is {d} bytes, exceeding the {d}-byte Write cap. Split the content across multiple Write/Edit calls, or bump ZCODE_FILE_WRITE_MAX_BYTES if you genuinely need to emit a larger file.",
             .{ path, content.len, file_tool.WRITE_MAX_BYTES_DEFAULT },
         ),
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
         else => err,
     };
+}
+
+/// The roots a file write is held to while it happens (`file_tool
+/// .Containment`): the working directory and the session's added
+/// directories, unless the profile has no workspace boundary at all.
+fn writeContainment(req: ToolExecutionRequest) ?file_tool.Containment {
+    if (sandbox_mod.isDangerProfile(req.sandbox_profile)) return null;
+    return .{ .cwd = req.cwd, .extra_dirs = req.extra_dirs, .confirmed = req.workspace_contained };
+}
+
+fn pathChangedRefusal(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "write failed: a directory on the path to '{s}' changed after the path was checked and now leads outside the working directories, so nothing was written. Check for a symlink that a running command replaced, then try again.",
+        .{path},
+    );
 }
 
 fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -927,7 +966,10 @@ fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
             getArg(req.args, "replace_all") orelse
             "false",
     );
-    return file_tool.editApproved(allocator, req.cwd, path, find_text, replace_text, replace_all, req.path_safety_approved);
+    return file_tool.editApproved(allocator, req.cwd, path, find_text, replace_text, replace_all, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -939,7 +981,10 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
-    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved);
+    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 fn handleGitStatus(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -1126,7 +1171,10 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     const target = notebook_tool.CellTarget.parse(
         getArg(req.args, "cell_number") orelse getArg(req.args, "cell_id"),
     );
-    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, target, edit_mode);
+    return notebook_tool.notebookEditAtContained(allocator, req.cwd, path, source, cell_type, target, edit_mode, writeContainment(req)) catch |err| switch (err) {
+        error.WritePathChangedAfterCheck => pathChangedRefusal(allocator, path),
+        else => err,
+    };
 }
 
 // --- Task handlers ---
@@ -1204,7 +1252,11 @@ fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) !Dispatch
     // unchanged for the record to validate + store opaquely (swarm-tasks-03/04).
     const active_form = getArg(req.args, "activeForm") orelse getArg(req.args, "active_form") orelse "";
     const metadata = getArg(req.args, "metadata") orelse "";
-    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
+    // Stored the way it will run: inside the shell sandbox, like a
+    // `run_in_background` Bash command. See `taskCommandForRun`.
+    const run_command = if (command) |cmd| try taskCommandForRun(allocator, req, cmd) else null;
+    defer if (run_command) |cmd| allocator.free(cmd);
+    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, run_command, active_form, metadata) catch |err| switch (err) {
         error.InvalidTaskMetadata => return .{ .text = try allocator.dupe(u8, "task create failed: metadata must be a JSON object") },
         else => return err,
     };
@@ -1366,7 +1418,23 @@ fn taskRun(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     const owner = getArg(req.args, "owner") orelse "";
     const priority = getArg(req.args, "priority") orelse "normal";
     const deps = getArg(req.args, "deps") orelse "";
-    return ext_tool.taskRun(allocator, req.cwd, task_id, title, command, summary, owner, priority, deps);
+    const run_command = if (command.len > 0) try taskCommandForRun(allocator, req, command) else try allocator.dupe(u8, "");
+    defer allocator.free(run_command);
+    return ext_tool.taskRun(allocator, req.cwd, task_id, title, run_command, summary, owner, priority, deps);
+}
+
+/// The command line a task runs for a model-supplied `command`: the same
+/// plan a `run_in_background` Bash call gets -- the OS sandbox when it is on,
+/// `excludedCommands`, the credential floor's scrub, the `tool_limit_*` caps.
+///
+/// `TaskCreate` and `TaskRun` used to store and spawn the model's text as it
+/// was, through `/bin/sh -lc`, so the one tool whose whole job is to run a
+/// command left the sandbox behind: under `bypassPermissions` or
+/// `--approve-high` a `TaskRun` reached everything a sandboxed `Bash` call is
+/// refused. A task created here is stored already wrapped, so a later
+/// `TaskRun` by id runs it the same way.
+fn taskCommandForRun(allocator: std.mem.Allocator, req: ToolExecutionRequest, command: []const u8) ![]u8 {
+    return shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, command, req.sandbox_profile, req.shell_snapshot_path, req.extra_dirs);
 }
 
 fn taskPoll(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -1871,11 +1939,33 @@ const WorktreeWork = enum {
 /// in the program writes it.
 var worktree_status_capture_limit: usize = 4 * 1024 * 1024;
 
+/// Is `abs_path` a worktree `git worktree list` shows for the repository at
+/// `cwd`? Compared canonically, as `canonicalDirPath` resolves both.
+fn registeredWorktree(allocator: std.mem.Allocator, cwd: []const u8, abs_path: []const u8) enum { yes, no, unknown } {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false", "worktree", "list", "--porcelain" },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return .unknown;
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        const listed = if (std.mem.startsWith(u8, line, "worktree ")) line["worktree ".len..] else continue;
+        const canonical = canonicalDirPath(allocator, cwd, listed) catch continue;
+        defer allocator.free(canonical);
+        if (std.mem.eql(u8, canonical, abs_path)) return .yes;
+    }
+    return .no;
+}
+
 fn worktreeWork(allocator: std.mem.Allocator, path: []const u8) WorktreeWork {
     // "changed or untracked files" -- the porcelain format is empty when
-    // there are none and non-empty when there are.
+    // there are none and non-empty when there are. `core.fsmonitor` off: it
+    // names a program, and this runs outside the shell sandbox.
     const status = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "-C", path, "status", "--porcelain" },
+        .argv = &.{ "git", "-C", path, "-c", "core.fsmonitor=false", "status", "--porcelain" },
         .stdout_limit = .limited(worktree_status_capture_limit),
         .stderr_limit = .limited(16 * 1024),
     }) catch return .unknown;
@@ -2040,6 +2130,28 @@ fn handleExitWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     // is the point: the work is only in the worktree, and removal "deletes
     // the worktree directory and its branch, along with all the work in
     // them".
+    // An explicit `path` that is not the session's own worktree must be one
+    // this repository registered before git is run INSIDE it. The probes
+    // below run there unsandboxed and read that directory's own config, so a
+    // directory a sandboxed command made into a repository -- with a
+    // `core.fsmonitor` or a clean filter of its choosing -- ran that program
+    // outside the sandbox. `git worktree list` runs in the session's own
+    // repository instead, and `git worktree remove` could only ever remove a
+    // registered worktree anyway.
+    if (!is_session_worktree) switch (registeredWorktree(allocator, req.cwd, abs_path)) {
+        .yes => {},
+        .no => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: {s} is not a worktree of this repository (`git worktree list` does not show it), so nothing was touched.",
+            .{path},
+        ),
+        .unknown => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: could not list this repository's worktrees to confirm {s} is one of them (git did not answer), so nothing was touched.",
+            .{path},
+        ),
+    };
+
     const discard_changes = if (getArg(req.args, "discard_changes")) |v| parseBool(v) else false;
     if (!discard_changes) switch (worktreeWork(allocator, abs_path)) {
         .some => return std.fmt.allocPrint(
@@ -2136,17 +2248,21 @@ fn removeWorktreeWithGit(
     force: bool,
     notify_hook: bool,
 ) ![]u8 {
-    var argv_buf: [5][]const u8 = undefined;
-    var argv: [][]const u8 = argv_buf[0..4];
+    // `--` before the path: it is the model's `path` argument as given, and
+    // must not be read as an option.
+    var argv_buf: [6][]const u8 = undefined;
+    var argv: [][]const u8 = argv_buf[0..5];
     argv_buf[0] = "git";
     argv_buf[1] = "worktree";
     argv_buf[2] = "remove";
     if (force) {
         argv_buf[3] = "--force";
-        argv_buf[4] = path;
-        argv = argv_buf[0..5];
+        argv_buf[4] = "--";
+        argv_buf[5] = path;
+        argv = argv_buf[0..6];
     } else {
-        argv_buf[3] = path;
+        argv_buf[3] = "--";
+        argv_buf[4] = path;
     }
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv,
@@ -2779,7 +2895,9 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
     if (std.mem.startsWith(u8, query, "select:")) {
         const names_csv = query["select:".len..];
         var out = std_io.StringBuilder.init(allocator);
-        errdefer out.deinit();
+        // `defer` (safe after `toOwnedSlice`): errdefer plus the explicit
+        // deinit on the no-match path deinit-ed it twice if allocPrint failed.
+        defer out.deinit();
         const w = out.writer();
         try w.writeAll("<functions>\n");
         var found: usize = 0;
@@ -2796,7 +2914,6 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
         }
         try w.writeAll("</functions>\n");
         if (found == 0) {
-            out.deinit();
             return std.fmt.allocPrint(allocator, "No tools matched the query: {s}", .{query});
         }
         return out.toOwnedSlice();
@@ -3117,7 +3234,7 @@ fn findingsStrField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// of crashing.
 fn handleReportFindings(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const findings_json = getArg(req.args, "findings") orelse return missingArg(allocator, "findings");
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, findings_json, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, findings_json, .{}) catch {
         return allocator.dupe(u8, "error: 'findings' must be a JSON array");
     };
     defer parsed.deinit();
@@ -3265,7 +3382,7 @@ test "bench-r1 headless-contract: StructuredOutput reads its kv args as the JSON
 
     const from_kv = try structuredOutputCandidate(alloc, "functions=[\"alpha\",\"beta\"]");
     defer alloc.free(from_kv);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, from_kv, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, from_kv, .{});
     defer parsed.deinit();
     const arr = parsed.value.object.get("functions").?.array;
     try testing.expectEqual(@as(usize, 2), arr.items.len);
@@ -3396,7 +3513,7 @@ test "bench-r9: every ToolSearch function entry is parseable JSON" {
         const after = rest[open + "<function>".len ..];
         const close = std.mem.indexOf(u8, after, "</function>") orelse break;
         const body = after[0..close];
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
         try testing.expect(parsed.value.object.get("name") != null);
@@ -4895,7 +5012,7 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
         return error.WorktreeCreateHookDidNotRun;
     };
     defer testing.allocator.free(create_data);
-    var create_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, create_data, .{});
+    var create_parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, create_data, .{});
     defer create_parsed.deinit();
     try testing.expectEqualStrings("feature-y", create_parsed.value.object.get("name").?.string);
 
@@ -4914,7 +5031,7 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(remove_data);
-    var remove_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
+    var remove_parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
     defer remove_parsed.deinit();
     try testing.expect(std.mem.indexOf(u8, remove_parsed.value.object.get("worktree_path").?.string, "hook-made-y") != null);
 }
@@ -5071,7 +5188,7 @@ test "bench-r18: a hook-created worktree is released through WorktreeRemove, not
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings(wt, parsed.value.object.get("worktree_path").?.string);
@@ -5233,7 +5350,7 @@ test "bench-r18-r2: a relative path to the session's own hook worktree still fir
         return error.WorktreeRemoveHookDidNotRun;
     };
     defer testing.allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
 
@@ -6055,4 +6172,83 @@ test "bench-r18: a repeated Write to an unread file stays refused" {
     const on_disk = try tmp.dir.readFileAlloc(rt.io, "precious.txt", allocator, .limited(4096));
     defer allocator.free(on_disk);
     try testing.expectEqualStrings("do not lose me\n", on_disk);
+}
+
+test "spawn audit: a TaskRun command runs inside the shell sandbox, like run_in_background" {
+    const builtin = @import("builtin");
+    const sandbox_settings = @import("../core/sandbox_settings.zig");
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    var out_tmp = testing.tmpDir(.{});
+    defer out_tmp.cleanup();
+    const helpers_mod = @import("../core/test_helpers.zig");
+    const ws = try helpers_mod.tmpDirCwd(testing.allocator, &ws_tmp);
+    defer testing.allocator.free(ws);
+    const outside = try helpers_mod.tmpDirCwd(testing.allocator, &out_tmp);
+    defer testing.allocator.free(outside);
+
+    const task_args = try std.fmt.allocPrint(
+        testing.allocator,
+        "\"command\":\"touch {s}/TASK_ESCAPED; touch inside.txt\"",
+        .{outside},
+    );
+    defer testing.allocator.free(task_args);
+    const out = try dispatch(testing.allocator, null, .{ .name = "TaskRun", .args = task_args, .cwd = ws, .sandbox_profile = "workspace-write" });
+    defer testing.allocator.free(out);
+
+    // The task ran: it is detached, so wait for its in-workspace marker.
+    var waited: usize = 0;
+    while (waited < 100) : (waited += 1) {
+        if (ws_tmp.dir.access(rt.io, "inside.txt", .{})) |_| break else |_| {}
+        try rt.io.sleep(.fromMilliseconds(100), .awake);
+    }
+    ws_tmp.dir.access(rt.io, "inside.txt", .{}) catch |err| {
+        std.debug.print("TaskRun output:\n{s}\n", .{out});
+        return err;
+    };
+    // And it could not write outside the workspace.
+    try testing.expectError(error.FileNotFound, out_tmp.dir.access(rt.io, "TASK_ESCAPED", .{}));
+}
+
+test "spawn audit: ExitWorktree runs no git inside a directory this repository never registered" {
+    // The probes run unsandboxed and read the target's own config, so a
+    // repository a sandboxed command made with a `core.fsmonitor` of its own
+    // choosing ran that program outside the sandbox.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(rt.io, "repo/planted");
+    const repo = try std.fs.path.join(testing.allocator, &.{ root, "repo" });
+    defer testing.allocator.free(repo);
+    const planted = try std.fs.path.join(testing.allocator, &.{ repo, "planted" });
+    defer testing.allocator.free(planted);
+    for ([_][]const u8{ repo, planted }) |dir| {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q", dir } }) catch return error.SkipZigTest;
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+    }
+    const marker = try std.fs.path.join(testing.allocator, &.{ root, "FSMONITOR_RAN" });
+    defer testing.allocator.free(marker);
+    const config = try std.fmt.allocPrint(testing.allocator, "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = \"touch {s}; false\"\n", .{marker});
+    defer testing.allocator.free(config);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/planted/.git/config", .data = config });
+
+    const out = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\"planted\",\"action\":\"remove\"", .cwd = repo });
+    defer testing.allocator.free(out);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "FSMONITOR_RAN", .{}));
+    try testing.expect(std.mem.indexOf(u8, out, "not a worktree of this repository") != null);
+    try tmp.dir.access(rt.io, "repo/planted/.git", .{});
+}
+
+test "parsePageRange with an end at maxInt(usize) saturates instead of overflowing" {
+    const r = parsePageRange("0-18446744073709551615").?;
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(std.math.maxInt(usize), r.count);
+    try testing.expectEqual(@as(usize, 5), parsePageRange("1-5").?.count);
 }

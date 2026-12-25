@@ -68,6 +68,7 @@ const terminal_caps = @import("core/terminal_caps.zig");
 const heap_diag = @import("core/heap_diag.zig");
 const ctx_viz = @import("core/ctx_viz.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const permission_rule_validation_mod = @import("core/permission_rule_validation.zig");
 const permission_rule_string_mod = @import("core/permission_rule_string.zig");
 const permission_reason_mod = @import("core/permission_reason.zig");
@@ -157,14 +158,47 @@ pub const BYPASS_DISABLED_BY_RESTRICTED =
     "--restricted (or CLAUDE_CODE_RESTRICTED) is in effect for this session and " ++
     "cannot be switched off from inside it. Approvals stay on.";
 
+/// A managed config locked `approval_mode`, so no in-session route can widen
+/// it (`core/managed_lock.zig`). Names the key and where it comes from, which
+/// is all the operator can act on: the lock is not theirs to lift.
+pub const BYPASS_DISABLED_BY_MANAGED_LOCK =
+    "Permission bypass is refused: `approval_mode` is locked by this machine's managed " ++
+    "configuration. Ask whoever manages zcode on this machine. Approvals stay on.";
+
 /// The message for a refusal reason. One mapping, so every in-session route
 /// (`/yolo`, the auto-mode dialog, `/permissions mode`, the Shift+Tab cycle)
 /// names the same cause with the same words.
 pub fn bypassRefusalText(reason: permission_rules_mod.BypassBlock) []const u8 {
     return switch (reason) {
+        .managed_lock => BYPASS_DISABLED_BY_MANAGED_LOCK,
         .restricted_mode => BYPASS_DISABLED_BY_RESTRICTED,
         .settings_key => BYPASS_DISABLED_BY_SETTINGS,
     };
+}
+
+/// The refusal text for `/yolo` under a managed lock. Owned by the caller.
+fn managedYoloRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    const key: []const u8 = if (posture.approval_mode != null) "approval_mode" else "sandbox";
+    const value = posture.approval_mode orelse posture.sandbox orelse "";
+    return managed_lock.refusalText(allocator, "/yolo", key, value);
+}
+
+/// Under a managed `strict`/`manual` lock only the administrator's allow rules
+/// approve anything, so adding one here would be a rule that silently does
+/// nothing. Say so instead. Null when the lock does not apply.
+fn managedAllowRuleRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime, what: []const u8) !?[]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    if (!managed_lock.allowRulesMustBeManaged(posture)) return null;
+    return try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+}
+
+/// Under a managed `sandbox` lock the working directories are pinned to the
+/// managed tier. Null when the lock does not apply.
+fn managedAddDirRefusal(allocator: std.mem.Allocator, runtime: *AgentRuntime, what: []const u8) !?[]u8 {
+    const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+    if (!managed_lock.sandboxWideningRefused(posture)) return null;
+    return try managed_lock.refusalText(allocator, what, "sandbox", posture.sandbox orelse "");
 }
 
 /// True when `arg` looks like a request for help: `help`, `-h`,
@@ -288,6 +322,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
     if (std.mem.eql(u8, command, "__plan_approve_on")) {
         runtime.plan_approved = true;
+        runtime.recordPermissionModeChange("plan", "plan approved", "ExitPlanMode");
         return null;
     }
     if (std.mem.eql(u8, command, "__plan_approve_off")) {
@@ -311,6 +346,15 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // yes to, and it reaches the chokepoint for the same argument: the
         // flag "refuses bypassPermissions", and `/yolo` is a route into that
         // posture that startup cannot see.
+        //
+        // A managed lock is the third: yolo approves every call AND skips the
+        // in-process sandbox containment, so it is refused under a managed
+        // `approval_mode` OR `sandbox` lock (`managed_lock.yoloRefused`).
+        if (managed_lock.yoloRefused(managed_lock.Posture.fromConfig(runtime.cfg))) {
+            runtime.yolo_mode = false;
+            runtime.auto_approve_high = runtime.original_auto_approve_high;
+            return @as(?[]u8, try managedYoloRefusal(allocator, runtime));
+        }
         if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
             runtime.yolo_mode = false;
             runtime.auto_approve_high = runtime.original_auto_approve_high;
@@ -318,9 +362,15 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
+        runtime.recordPermissionModeChange("", "yolo", "/yolo");
+        return null;
+    }
+    if (std.mem.eql(u8, command, "__trust_accepted")) {
+        runtime.recordTrustAccepted();
         return null;
     }
     if (std.mem.eql(u8, command, "__yolo_off")) {
+        if (runtime.yolo_mode) runtime.recordPermissionModeChange("yolo", "", "/yolo");
         runtime.yolo_mode = false;
         runtime.auto_approve_high = runtime.original_auto_approve_high;
         return null;
@@ -346,6 +396,12 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // dangerous Bash allow rules and leaving plan restores them.
     if (std.mem.startsWith(u8, command, "__set_permission_mode ")) {
         const name = std.mem.trim(u8, command["__set_permission_mode ".len..], " \t");
+        const mode_before = runtime.permission_mode_override;
+        defer if (runtime.permission_mode_override != mode_before) runtime.recordPermissionModeChange(
+            if (mode_before) |m| permission_decision_mod.modeToString(m) else "default",
+            if (runtime.permission_mode_override) |m| permission_decision_mod.modeToString(m) else "default",
+            "mode cycle",
+        );
         // The Shift+Tab cycle lands on `bypassPermissions` whenever bypass is
         // "available" (`core/permission_mode_cycle.zig`), and this wire wrote
         // `permission_mode_override` with no gate at all -- so the one route
@@ -356,6 +412,26 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (permission_rules_mod.isBypassModeName(name)) {
             if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
                 return @as(?[]u8, try allocator.dupe(u8, bypassRefusalText(reason)));
+            }
+        }
+        // A managed `approval_mode` lock: the cycle may move to a narrower
+        // mode, may not move to a wider one, and a mode that decides the same
+        // as the locked one lands back on the locked mode itself.
+        {
+            const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+            switch (managed_lock.checkApprovalMode(posture, name)) {
+                .refused => {
+                    const what = try std.fmt.allocPrint(allocator, "Switching to {s}", .{name});
+                    defer allocator.free(what);
+                    return @as(?[]u8, try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse ""));
+                },
+                .locked_equivalent => {
+                    if (posture.approval_mode != null) {
+                        try runtime.setApprovalMode(name);
+                        return null;
+                    }
+                },
+                .allowed => {},
             }
         }
         try applyPermissionModeCycle(
@@ -1096,12 +1172,18 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             try allocator.dupe(u8, expanded)
         else
             try std.fs.path.join(allocator, &.{ runtime.shell_cwd, expanded });
-        errdefer allocator.free(abs);
+        // Owned here until it becomes `runtime.shell_cwd`. The errdefer used
+        // to stay armed after the explicit frees below and after the hand-off,
+        // so a failing message allocation freed it twice, or freed the live
+        // shell cwd.
+        var abs_owned = true;
+        errdefer if (abs_owned) allocator.free(abs);
 
         // Validate that the target exists and is a directory before
         // we mutate shell_cwd -- a bad /cd should leave the previous
         // cwd intact.
         const stat = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch |err| {
+            abs_owned = false;
             allocator.free(abs);
             return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
@@ -1110,6 +1192,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             ));
         };
         if (stat.kind != .directory) {
+            abs_owned = false;
             allocator.free(abs);
             return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
@@ -1120,6 +1203,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
         const old_cwd = runtime.shell_cwd;
         runtime.shell_cwd = abs;
+        abs_owned = false;
         // hooks-permissions-03: fire CwdChanged for the /cd command itself
         // (agent_runtime.updateShellCwd covers the other real trigger, a
         // Bash `cd`). Fired before freeing old_cwd since it is passed by
@@ -1728,7 +1812,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // malformed schema into the request body breaks the provider
         // call with a confusing error; rejecting it here keeps the
         // feedback local. We parse and discard the result.
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, schema, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, schema, .{}) catch {
             return @as(?[]u8, try allocator.dupe(u8, "/format json: schema is not valid JSON"));
         };
         defer parsed.deinit();
@@ -1930,12 +2014,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // commands-30: reference /explain-usage -- "See where this session's
     // tokens went, in plain words". Narrates the exact structured data
     // /usage already computes, rather than a second accounting engine.
+    // The prompt wording below is zcode's own (rewritten 2026-12-24 so it no
+    // longer echoes the reference's command description; see PROVENANCE.md).
     if (std.mem.eql(u8, command, "/explain-usage")) {
         const summary = try renderUsageSummary(allocator, runtime);
         defer allocator.free(summary);
         const prompt = try std.fmt.allocPrint(
             allocator,
-            "Explain in plain, simple language where this session's tokens went, based on this structured usage summary. Include one simple text/ASCII chart (e.g. a bar made of repeated characters) proportioned to the numbers below -- do not just repeat the numbers verbatim.\n\n{s}",
+            "Using the usage summary below, tell the user in plain words what used up this session's tokens. Draw one small text chart, such as a bar of repeated characters per item sized to its share, instead of restating the figures.\n\n{s}",
             .{summary},
         );
         defer allocator.free(prompt);
@@ -2551,17 +2637,19 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     // commands-22: reference /recap -- "Generate a one-line session recap
-    // now". Exact reference copy for the empty-session and failure
-    // fallbacks (cc_strings.txt: "Nothing to recap yet — send a message
-    // first." / "Couldn't generate a recap. Run with --debug for details.").
+    // now". Provenance: the empty-session and failure fallbacks were
+    // originally exact reference copies (cc_strings.txt: "Nothing to recap
+    // yet — send a message first." / "Couldn't generate a recap. Run with
+    // --debug for details."). Replaced on 2026-12-24 with original zcode
+    // wording; see PROVENANCE.md.
     if (std.mem.eql(u8, command, "/recap")) {
         if (runtime.history.len() == 0) {
-            return @as(?[]u8, try allocator.dupe(u8, "Nothing to recap yet \xe2\x80\x94 send a message first."));
+            return @as(?[]u8, try allocator.dupe(u8, "There is nothing to recap: no messages have been sent yet."));
         }
         const result = runtime.handlePrompt(
             "In exactly one line (one sentence, no more), recap what has happened in this session so far.",
         ) catch {
-            return @as(?[]u8, try allocator.dupe(u8, "Couldn't generate a recap. Run with --debug for details."));
+            return @as(?[]u8, try allocator.dupe(u8, "The recap failed. Run zcode with --debug to see why."));
         };
         return @as(?[]u8, result);
     }
@@ -2618,6 +2706,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     if (std.mem.startsWith(u8, command, "/add-dir ")) {
         const arg = std.mem.trim(u8, command["/add-dir ".len..], " \t");
         if (arg.len == 0) return @as(?[]u8, try allocator.dupe(u8, "usage: /add-dir <path>"));
+        if (try managedAddDirRefusal(allocator, runtime, "/add-dir")) |text| return @as(?[]u8, text);
         const added = workspace_dirs_mod.add(allocator, arg) catch |err| switch (err) {
             error.DirectoryNotFound => return @as(?[]u8, try std.fmt.allocPrint(allocator, "directory does not exist: {s}", .{arg})),
             error.InvalidDirectory => return @as(?[]u8, try allocator.dupe(u8, "usage: /add-dir <path>")),
@@ -2824,8 +2913,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return @as(?[]u8, try allocator.dupe(u8, "language: (none; model will default to English)"));
     }
     if (std.mem.eql(u8, command, "/lang clear") or std.mem.eql(u8, command, "/lang none") or std.mem.eql(u8, command, "/lang off")) {
+        const reassigned_1 = try allocator.dupe(u8, "");
         allocator.free(runtime.preferred_language);
-        runtime.preferred_language = try allocator.dupe(u8, "");
+        runtime.preferred_language = reassigned_1;
         return @as(?[]u8, try allocator.dupe(u8, "language cleared; model will default to English"));
     }
     if (std.mem.startsWith(u8, command, "/lang ")) {
@@ -2838,8 +2928,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         }
         const unquoted = if (lang.len >= 2 and ((lang[0] == '"' and lang[lang.len - 1] == '"') or
             (lang[0] == '\'' and lang[lang.len - 1] == '\''))) lang[1 .. lang.len - 1] else lang;
+        const reassigned_2 = try allocator.dupe(u8, unquoted);
         allocator.free(runtime.preferred_language);
-        runtime.preferred_language = try allocator.dupe(u8, unquoted);
+        runtime.preferred_language = reassigned_2;
         return @as(?[]u8, try std.fmt.allocPrint(
             allocator,
             "language set to: {s}\n(takes effect on the next turn; persists for this session. To keep across sessions set `preferred_language = \"{s}\"` in ~/.zcode/config.toml.)",
@@ -3003,7 +3094,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
     if (std.mem.startsWith(u8, command, "/diff ")) {
         const raw_args = std.mem.trim(u8, command["/diff ".len..], " \t");
-        return @as(?[]u8, try runGitCommandWithArgs(allocator, runtime.cwd, &.{ "git", "diff" }, raw_args));
+        return @as(?[]u8, try runGitCommandWithArgs(allocator, runtime.cwd, &.{ "git", "-c", "core.fsmonitor=false", "diff" }, raw_args));
     }
 
     // sessions-storage-09: /fork COPIES the current conversation into a NEW,
@@ -3056,7 +3147,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         else
             "";
         // Quick check: anything to commit?
-        const status = try runGitCommand(allocator, runtime.cwd, &.{ "git", "status", "--short" });
+        const status = try runGitCommand(allocator, runtime.cwd, &.{ "git", "-c", "core.fsmonitor=false", "status", "--short" });
         defer allocator.free(status);
         if (std.mem.trim(u8, status, " \t\r\n").len == 0) {
             return @as(?[]u8, try allocator.dupe(u8, "nothing to commit (working tree clean)"));
@@ -3074,26 +3165,30 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         var prompt_buf = std_io.StringBuilder.init(allocator);
         defer prompt_buf.deinit();
         const w = prompt_buf.writer();
+        // Provenance: no comment recorded it, but this prompt's steps and
+        // several phrases closely tracked Claude Code's pull-request guidance.
+        // Replaced on 2026-12-24 with original zcode text written from a
+        // functional description of the prompt; see PROVENANCE.md.
         try w.writeAll(
-            \\Create a pull request for the current branch.
+            \\Open a pull request for the branch that is checked out.
             \\
-            \\1. First, gather context by running these commands:
-            \\   - git status (check for uncommitted changes)
-            \\   - git branch --show-current (get current branch name)
-            \\   - git log --oneline main..HEAD (see all commits on this branch)
-            \\   - git diff main...HEAD (see the full diff against main)
+            \\1. Collect the facts first:
+            \\   - git status, to spot uncommitted work
+            \\   - git branch --show-current, for the branch name
+            \\   - git log --oneline main..HEAD, for every commit on the branch
+            \\   - git diff main...HEAD, for the whole change against main
             \\
-            \\2. If there are uncommitted changes, commit them first.
+            \\2. Commit any uncommitted work before going on.
             \\
-            \\3. Push the branch to origin with: git push -u origin <branch>
+            \\3. Push with: git push -u origin <branch>
             \\
-            \\4. Create the PR using gh pr create:
-            \\   - Keep the PR title short (under 70 characters)
-            \\   - Write a clear description with a Summary section (1-3 bullet points)
-            \\   - Use HEREDOC for the body to preserve formatting:
+            \\4. Open the PR with gh pr create:
+            \\   - Give it a title shorter than 70 characters.
+            \\   - Start the body with a "## Summary" section of one to three bullets.
+            \\   - Pass the body through a heredoc so its formatting survives:
             \\     gh pr create --title "title" --body "$(cat <<'EOF'
             \\     ## Summary
-            \\     - bullet points of changes
+            \\     - what changed and why
             \\     EOF
             \\     )"
             \\
@@ -3670,6 +3765,9 @@ fn addPermissionRule(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
     const action_token = takeToken(rest) orelse return allocator.dupe(u8, "usage: /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]");
     const action = permission_rules_mod.Action.parse(action_token.value) orelse
         return std.fmt.allocPrint(allocator, "invalid permission action: {s}\nexpected one of: allow, deny, ask", .{action_token.value});
+    if (action == .allow) {
+        if (try managedAllowRuleRefusal(allocator, runtime, "/permissions add allow")) |text| return text;
+    }
     const tool_token = takeToken(action_token.rest) orelse return allocator.dupe(u8, "usage: /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]");
     const args_contains = std.mem.trim(u8, tool_token.rest, " \t");
     // hooks-permissions-11: reject the rule up front with a corrective
@@ -3741,6 +3839,9 @@ fn replacePermissionRules(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
         return allocator.dupe(u8, "usage: /permissions replace [--workspace] <allow|deny|ask> [tool[:args] ...]");
     const action = permission_rules_mod.Action.parse(action_token.value) orelse
         return std.fmt.allocPrint(allocator, "invalid permission action: {s}\nexpected one of: allow, deny, ask", .{action_token.value});
+    if (action == .allow) {
+        if (try managedAllowRuleRefusal(allocator, runtime, "/permissions replace allow")) |text| return text;
+    }
 
     const scope: permission_rules_mod.ScopeSpec = if (workspace_scope)
         .{ .workspace = runtime.cwd }
@@ -3818,6 +3919,31 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         }
     }
 
+    // A managed `approval_mode` lock: refuse what would widen it, and keep the
+    // session on the locked mode for what decides the same. Neither is
+    // persisted -- the managed value wins on the next start regardless.
+    {
+        const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+        switch (managed_lock.checkApprovalMode(posture, requested)) {
+            .refused => {
+                const what = try std.fmt.allocPrint(allocator, "/permissions mode {s}", .{requested});
+                defer allocator.free(what);
+                const text = try managed_lock.refusalText(allocator, what, "approval_mode", posture.approval_mode orelse "");
+                defer allocator.free(text);
+                return std.fmt.allocPrint(allocator, "{s} The permission mode is unchanged.", .{text});
+            },
+            .locked_equivalent => if (posture.approval_mode) |locked| {
+                try runtime.setApprovalMode(locked);
+                return std.fmt.allocPrint(
+                    allocator,
+                    "`approval_mode` is locked to \"{s}\" by this machine's managed configuration; {s} decides the same, so the session stays on {s} (not saved).",
+                    .{ locked, requested, locked },
+                );
+            },
+            .allowed => {},
+        }
+    }
+
     // Canonicalize to lowercase to match the config_parse normalization for
     // approval_mode (it stores lowercase, e.g. `tiered-auto`).
     const lowered = try std.ascii.allocLowerString(allocator, requested);
@@ -3834,6 +3960,10 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     };
 
+    if (config_parse.overrideNote(allocator, runtime.cwd, "approval_mode")) |note| {
+        defer allocator.free(note);
+        return std.fmt.allocPrint(allocator, "permission mode set to {s} (saved to config; {s})", .{ lowered, note });
+    }
     return std.fmt.allocPrint(allocator, "permission mode set to {s} (saved to config)", .{lowered});
 }
 
@@ -3842,6 +3972,7 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
 /// with sandbox authorization (Task 7).
 fn addPermissionDir(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_args: []const u8) ![]u8 {
     if (raw_args.len == 0) return allocator.dupe(u8, "usage: /permissions add-dir <path>");
+    if (try managedAddDirRefusal(allocator, runtime, "/permissions add-dir")) |text| return text;
     const added = workspace_dirs_mod.add(allocator, raw_args) catch |err| switch (err) {
         error.DirectoryNotFound => return std.fmt.allocPrint(allocator, "/permissions add-dir: no such directory: {s}", .{raw_args}),
         error.InvalidDirectory => return allocator.dupe(u8, "usage: /permissions add-dir <path>"),
@@ -4000,37 +4131,41 @@ fn runGitCommand(allocator: std.mem.Allocator, cwd: []const u8, argv: []const []
     return result.stdout;
 }
 
-/// Ported from Claude Code's OLD_INIT_PROMPT
-/// (claude-code-main/src/commands/init.ts). The reference's wording is
-/// load-bearing: the exclude-list ("do not repeat yourself", "do not
-/// make up `Common Development Tasks`") keeps the model from
-/// hallucinating generic boilerplate, and the "pick up existing AI
-/// configs" clause is how Cursor/Copilot rules get mirrored into the
-/// zcode context instead of being silently ignored. Adapted: CLAUDE.md
-/// -> ZCODE.md so the one-shot prompt targets the right file for this
-/// project without breaking the reference's guidance structure.
+/// The one-shot prompt `/init` sends to the model. It asks for a
+/// ZCODE.md built from the actual repository, steers away from generic
+/// boilerplate and invented sections, and has existing assistant config
+/// files (Cursor, Copilot, Windsurf, Cline, AGENTS.md, CLAUDE.md) folded
+/// in instead of silently ignored.
+///
+/// Provenance: originally ported from Claude Code's OLD_INIT_PROMPT
+/// (claude-code-main/src/commands/init.ts), adapted CLAUDE.md -> ZCODE.md.
+/// Replaced on 2026-12-24 with original zcode text written from a
+/// functional description of the prompt; see PROVENANCE.md.
 const INIT_PROMPT =
-    "Please analyze this codebase and create a ZCODE.md file, which will be given to future instances of zcode to operate in this repository.\n" ++
+    "Read through this repository and write a ZCODE.md file at its root. Future zcode sessions load that file as standing context, so it should hold what a newcomer could not learn from one quick look.\n" ++
     "\n" ++
-    "What to add:\n" ++
-    "1. Commands that will be commonly used, such as how to build, lint, and run tests. Include the necessary commands to develop in this codebase, such as how to run a single test.\n" ++
-    "2. High-level code architecture and structure so that future instances can be productive more quickly. Focus on the \"big picture\" architecture that requires reading multiple files to understand.\n" ++
+    "Put in:\n" ++
+    "1. The commands people actually run here: build, lint or format, the full test suite, and how to run one single test.\n" ++
+    "2. The architecture at a high level: the main parts, how they fit together, and anything you only understand after reading several files.\n" ++
     "\n" ++
-    "Usage notes:\n" ++
-    "- If there's already a ZCODE.md, suggest improvements to it. Do not silently overwrite it.\n" ++
-    "- When you make the initial ZCODE.md, do not repeat yourself and do not include obvious instructions like \"Provide helpful error messages to users\", \"Write unit tests for all new utilities\", \"Never include sensitive information (API keys, tokens) in code or commits\".\n" ++
-    "- Avoid listing every component or file structure that can be easily discovered.\n" ++
-    "- Don't include generic development practices.\n" ++
-    "- If there are Cursor rules (in .cursor/rules/ or .cursorrules), Copilot rules (in .github/copilot-instructions.md), Windsurf rules (.windsurfrules), Cline rules (.clinerules), or AGENTS.md, make sure to include the important parts.\n" ++
-    "- If there is a README.md, make sure to include the important parts.\n" ++
-    "- If there is a CLAUDE.md, lift over anything still relevant so a zcode-only contributor gets the same context.\n" ++
-    "- Do not make up information such as \"Common Development Tasks\", \"Tips for Development\", \"Support and Documentation\" unless this is expressly included in other files that you read.\n" ++
-    "- Be sure to prefix the file with the following text:\n" ++
+    "Pull in what already exists:\n" ++
+    "- The important rules from other assistant config files: AGENTS.md, CLAUDE.md (keep whatever still applies), .cursorrules or .cursor/rules/, .github/copilot-instructions.md, .windsurfrules and .clinerules.\n" ++
+    "- The important parts of README.md.\n" ++
+    "\n" ++
+    "Leave out:\n" ++
+    "- Generic advice that fits any project, such as \"write tests\" or \"keep secrets out of commits\".\n" ++
+    "- Lists of files or components that a directory listing already shows.\n" ++
+    "- Sections you would have to invent, such as tips, FAQs or support links, unless a file you read actually contains them.\n" ++
+    "- Saying the same thing twice.\n" ++
+    "\n" ++
+    "If ZCODE.md already exists, do not overwrite it silently. Propose concrete improvements to it instead.\n" ++
+    "\n" ++
+    "Start the file with exactly this header:\n" ++
     "\n" ++
     "```\n" ++
     "# ZCODE.md\n" ++
     "\n" ++
-    "This file provides guidance to zcode when working with code in this repository.\n" ++
+    "Guidance for zcode sessions working in this repository.\n" ++
     "```\n";
 
 fn runInitCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -4111,9 +4246,9 @@ fn exportSession(allocator: std.mem.Allocator, runtime: *AgentRuntime, filename:
 /// gained and lost, from `git diff --numstat`. When git cannot answer (not
 /// a repository, no git), the `git diff --stat` path says why.
 fn diffSummaryAnswer(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const fallback = [_][]const u8{ "git", "diff", "--stat", "--summary" };
+    const fallback = [_][]const u8{ "git", "-c", "core.fsmonitor=false", "diff", "--stat", "--summary" };
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "diff", "--numstat" },
+        .argv = &.{ "git", "-c", "core.fsmonitor=false", "diff", "--numstat" },
         .cwd = .{ .path = cwd },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(64 * 1024),
@@ -4707,8 +4842,16 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     if (std.mem.eql(u8, runtime.active_provider, "local") or std.mem.eql(u8, runtime.active_provider, "ollama")) {
         const ollama_url = try std.fmt.allocPrint(allocator, "{s}/api/tags", .{runtime.cfg.local_base_url});
         defer allocator.free(ollama_url);
-        const ollama_ok = checkCommand(allocator, &.{ "curl", "-s", "--max-time", "3", ollama_url });
-        try report.row("ollama", if (ollama_ok) "reachable" else "fail \xc2\xb7 not reachable\ncheck that ollama serve is running");
+        // Through the shared transport, not a bare `curl`: the probe is a
+        // connection zcode makes itself, so the managed egress allow/deny
+        // lists and the plaintext rule decide it like every other one.
+        if (@import("providers/common.zig").callHttp(allocator, .GET, ollama_url, &.{}, null, 3_000)) |body| {
+            allocator.free(body);
+            try report.row("ollama", "reachable");
+        } else |err| switch (err) {
+            error.UrlPolicyDenied => try report.row("ollama", "fail \xc2\xb7 refused by the egress policy\nthe managed egress allowlist / deny list or the plaintext rule does not permit local_base_url"),
+            else => try report.row("ollama", "fail \xc2\xb7 not reachable\ncheck that ollama serve is running"),
+        }
     } else {
         try report.rowFmt("connectivity", "not probed for the cloud provider {s}; check its API key env var", .{runtime.active_provider});
     }
@@ -5295,10 +5438,9 @@ fn appendCrossProviderModels(
             continue;
         }
 
-        catalog.ensureUnusedCapacity(1) catch {
-            allocator.free(prefixed);
-            return error.OutOfMemory;
-        };
+        // The errdefer above frees `prefixed` on this error; freeing it here
+        // as well was a double free.
+        try catalog.ensureUnusedCapacity(1);
         catalog.appendAssumeCapacity(.{
             .id = prefixed,
             .context_window = model.context_window,
@@ -6581,11 +6723,14 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     updateContextWindowForModel(allocator, runtime, models);
 
     // Persist to user config so the choice survives restarts
+    var persist_err: ?anyerror = null;
     config_parse.persistUserConfigField(allocator, "default_provider", runtime.active_provider) catch |err| {
         std.log.warn("failed to persist provider to config: {s}", .{@errorName(err)});
+        persist_err = err;
     };
     config_parse.persistUserConfigField(allocator, "default_model", runtime.active_model) catch |err| {
         std.log.warn("failed to persist model to config: {s}", .{@errorName(err)});
+        persist_err = err;
     };
 
     // The answer: what happened as a title, the model and the window zcode
@@ -6600,7 +6745,16 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     try answer_text.row(mw, "model", cells, std.fmt.bufPrint(&model_buf, "{s}/{s}", .{ runtime.active_provider, runtime.active_model }) catch runtime.active_model);
     var ctx_buf: [32]u8 = undefined;
     try answer_text.row(mw, "context", cells, std.fmt.bufPrint(&ctx_buf, "{d}k", .{@constCast(runtime.cfg).model_context_window / 1000}) catch "?");
-    try answer_text.note(mw, "saved to config");
+    if (persist_err) |err| {
+        var err_buf: [96]u8 = undefined;
+        try answer_text.note(mw, std.fmt.bufPrint(&err_buf, "not saved to config ({s}); applies to this session only", .{@errorName(err)}) catch "not saved to config");
+    } else if (config_parse.overrideNote(allocator, runtime.cwd, "default_model")) |note| {
+        defer allocator.free(note);
+        try answer_text.note(mw, "saved to config");
+        try answer_text.note(mw, note);
+    } else {
+        try answer_text.note(mw, "saved to config");
+    }
 
     // Surface a retirement warning when the newly-switched-to model is on the
     // deprecation table for the active provider. Rare path, so a stack buffer
@@ -6614,14 +6768,17 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     return try msg_out.toOwnedSlice();
 }
 
+// Provenance: the description line and the examples were originally ported
+// from Claude Code's /loop usage text. Replaced on 2026-12-24 with original
+// zcode text; the usage syntax and the interval grammar are unchanged.
 const LOOP_USAGE =
     "Usage: /loop [interval] <prompt>\n\n" ++
-    "Run a prompt or slash command on a recurring interval.\n" ++
-    "Intervals: Ns, Nm, Nh, Nd (e.g. 5m, 30m, 2h, 1d). Default 10m.\n\n" ++
+    "Repeats the prompt, or a slash command, once per interval.\n" ++
+    "An interval is a number plus s, m, h or d (45s, 15m, 3h, 1d); 10m if omitted.\n\n" ++
     "Examples:\n" ++
-    "  /loop 5m /babysit-prs\n" ++
-    "  /loop 30m check the deploy\n" ++
-    "  /loop check the deploy every 20m\n";
+    "  /loop 15m /review\n" ++
+    "  /loop 1h triage new issues\n" ++
+    "  /loop rerun tests every 30m\n";
 
 const LoopArgs = struct { interval: []const u8, prompt: []const u8 };
 
@@ -7258,8 +7415,9 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
     for (runtime.snapshot.recent_tool_outcomes) |outcome| {
         runtime.allocator.free(outcome);
     }
+    const reassigned_3 = try runtime.allocator.alloc([]const u8, 0);
     runtime.allocator.free(runtime.snapshot.recent_tool_outcomes);
-    runtime.snapshot.recent_tool_outcomes = try runtime.allocator.alloc([]const u8, 0);
+    runtime.snapshot.recent_tool_outcomes = reassigned_3;
 
     // Also wipe the terminal scrollback so the old conversation
     // text disappears from the user's view. Matches Claude Code's
@@ -7940,6 +8098,9 @@ fn renderSandboxStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]
 /// current branch.
 fn fetchPrComments(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
+    if (@import("core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(allocator, "pr-comments: gh was not run: {s} is refused by the managed egress lists.", .{host});
+    }
 
     // Step 1: get PR number for the current branch.
     const view = std.process.run(allocator, rt.io, .{
@@ -8038,6 +8199,9 @@ fn derivePrReviewState(is_draft: bool, review_decision: []const u8) []const u8 {
 ///   - gh not installed       -> null with install hint
 fn fetchPrStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
+    if (@import("core/egress.zig").ghRefusedHost()) |host| {
+        return std.fmt.allocPrint(allocator, "pr-status: gh was not run: {s} is refused by the managed egress lists.", .{host});
+    }
 
     const view = std.process.run(allocator, rt.io, .{
         .argv = &.{
@@ -8070,7 +8234,7 @@ fn fetchPrStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     }
 
     // Parse the JSON. Small response, bounded by max_output_bytes.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, view.stdout, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, view.stdout, .{}) catch {
         return allocator.dupe(u8, "pr-status: could not parse `gh pr view` JSON response");
     };
     defer parsed.deinit();
@@ -8178,7 +8342,7 @@ fn handleUpgrade(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![
 /// wants the billable part alone, with the cache counters billed at their own
 /// rates.
 fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
-    return metrics.last_input_tokens + metrics.last_cache_read_tokens + metrics.last_cache_creation_tokens;
+    return metrics.last_input_tokens +| metrics.last_cache_read_tokens +| metrics.last_cache_creation_tokens;
 }
 
 /// Claude Code's /usage: a richer view of the session's token usage
@@ -8192,8 +8356,8 @@ fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
 fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     const metrics = runtime.statusMetrics();
     const ctx_window = runtime.cfg.model_context_window;
-    const last_total = metrics.last_input_tokens + metrics.last_output_tokens;
-    const session_total = metrics.total_input_tokens + metrics.total_output_tokens;
+    const last_total = metrics.last_input_tokens +| metrics.last_output_tokens;
+    const session_total = metrics.total_input_tokens +| metrics.total_output_tokens;
     const last_prompt_total = contextOccupiedTokens(metrics);
     const pct: f64 = if (ctx_window > 0)
         (@as(f64, @floatFromInt(last_prompt_total)) * 100.0) / @as(f64, @floatFromInt(ctx_window))
@@ -8553,12 +8717,14 @@ fn setReplPreprocessorEnabled(allocator: std.mem.Allocator, runtime: *AgentRunti
     runtime.preprocessor_enabled = enabled;
     if (enabled) {
         if (runtime.preprocessor_provider.len == 0) {
+            const reassigned_4 = try allocator.dupe(u8, runtime.active_provider);
             allocator.free(runtime.preprocessor_provider);
-            runtime.preprocessor_provider = try allocator.dupe(u8, runtime.active_provider);
+            runtime.preprocessor_provider = reassigned_4;
         }
         if (runtime.preprocessor_model.len == 0) {
+            const reassigned_5 = try allocator.dupe(u8, runtime.active_model);
             allocator.free(runtime.preprocessor_model);
-            runtime.preprocessor_model = try allocator.dupe(u8, runtime.active_model);
+            runtime.preprocessor_model = reassigned_5;
         }
     }
 
@@ -8624,12 +8790,14 @@ fn switchReplPreprocessor(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
     runtime.preprocessor_enabled = true;
 
     if (cleared_api_key_override) {
+        const reassigned_6 = try allocator.dupe(u8, "");
         allocator.free(runtime.preprocessor_api_key);
-        runtime.preprocessor_api_key = try allocator.dupe(u8, "");
+        runtime.preprocessor_api_key = reassigned_6;
     }
     if (cleared_base_url_override) {
+        const reassigned_7 = try allocator.dupe(u8, "");
         allocator.free(runtime.preprocessor_base_url);
-        runtime.preprocessor_base_url = try allocator.dupe(u8, "");
+        runtime.preprocessor_base_url = reassigned_7;
     }
 
     return std.fmt.allocPrint(
@@ -8878,16 +9046,18 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         // Switch to fast model for the current provider
         const fast_model = fastModelForProvider(runtime.active_provider);
         const ctx_win = contextWindowForModel(runtime.active_provider, fast_model);
+        const reassigned_8 = try allocator.dupe(u8, fast_model);
         allocator.free(runtime.active_model);
-        runtime.active_model = try allocator.dupe(u8, fast_model);
+        runtime.active_model = reassigned_8;
         @constCast(runtime.cfg).model_context_window = ctx_win;
         return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode on", fast_model, ctx_win, "/fast off goes back to the quality model"));
     } else if (!should_enable and is_fast) {
         // Switch to quality model for the current provider
         const quality_model = qualityModelForProvider(runtime.active_provider);
         const ctx_win = contextWindowForModel(runtime.active_provider, quality_model);
+        const reassigned_9 = try allocator.dupe(u8, quality_model);
         allocator.free(runtime.active_model);
-        runtime.active_model = try allocator.dupe(u8, quality_model);
+        runtime.active_model = reassigned_9;
         @constCast(runtime.cfg).model_context_window = ctx_win;
         return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode off", quality_model, ctx_win, "/fast on switches to the faster model"));
     }
@@ -8955,34 +9125,38 @@ fn contextWindowForModel(provider: []const u8, model: []const u8) usize {
 /// zcode <noreply@zcode.dev>" trailer instruction -- `false` tells the model
 /// to leave it out entirely, mirroring the reference's `includeCoAuthoredBy
 /// === false -> attribution = {commit: "", pr: ""}` (kJo() in the bundle).
+///
+/// Provenance: no comment recorded it, but the prompt's git safety rules
+/// and several phrases closely tracked Claude Code's commit guidance.
+/// Replaced on 2026-12-24 with original zcode text written from a
+/// functional description of the prompt; see PROVENANCE.md.
 fn buildCommitPrompt(allocator: std.mem.Allocator, cfg: *const config_mod.Config, extra: []const u8) ![]u8 {
     var prompt_buf = std_io.StringBuilder.init(allocator);
     defer prompt_buf.deinit();
     const w = prompt_buf.writer();
     try w.writeAll(
-        \\Review the current git changes and create a single commit.
+        \\Turn the current git changes into one new commit.
         \\
-        \\1. First, gather context by running these commands:
+        \\1. Start by looking:
         \\   - git status
-        \\   - git diff HEAD (to see staged and unstaged changes)
-        \\   - git log --oneline -10 (to match the repo's commit message style)
+        \\   - git diff HEAD, which shows staged and unstaged changes together
+        \\   - git log --oneline -10, to see how this repository words its commit messages
         \\
-        \\2. Git safety rules:
-        \\   - NEVER update git config
-        \\   - NEVER skip hooks (no --no-verify or --no-gpg-sign)
-        \\   - ALWAYS create NEW commits, never use git commit --amend
-        \\   - Do NOT commit files that likely contain secrets (.env, credentials, etc.)
-        \\   - Never use interactive flags (-i) as they are not supported
-        \\   - If there are no changes, do not create an empty commit
+        \\2. Rules:
+        \\   - Leave git config alone.
+        \\   - Let hooks and signing run: no --no-verify, no --no-gpg-sign.
+        \\   - Make a new commit. Do not amend an existing one.
+        \\   - Skip files that look like they hold secrets, such as .env or credential files.
+        \\   - Interactive flags such as -i do not work here, so do not use them.
+        \\   - If nothing has changed, stop without making an empty commit.
         \\
-        \\3. Analyze all changes and draft a commit message:
-        \\   - Look at recent commits to follow the repo's commit message style
-        \\   - Summarize the nature of the changes (new feature, enhancement, bug fix, refactoring, etc.)
-        \\   - Draft a concise (1-2 sentences) commit message focusing on "why" not "what"
-        \\   - "add" = wholly new feature, "update" = enhancement, "fix" = bug fix
+        \\3. Write the message:
+        \\   - Match the style of the recent commits.
+        \\   - In one or two sentences, say what kind of change this is (new feature, improvement, bug fix, refactor) and why it was made.
+        \\   - Use "add" only for something wholly new, "update" for an improvement to something that exists, and "fix" for a bug fix.
         \\
-        \\4. Stage relevant files with git add (prefer specific files over git add -A)
-        \\   and commit using HEREDOC syntax:
+        \\4. Stage the files that belong to the change by name (not git add -A), then
+        \\   commit with a heredoc so the message keeps its line breaks:
         \\   git commit -m "$(cat <<'EOF'
         \\   Your commit message here.
         \\
@@ -9048,11 +9222,33 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
         if (ht.tail.len == 0) {
             return @as(?[]u8, try std.fmt.allocPrint(allocator, "usage: /config set {s} <value>", .{ht.head}));
         }
+        // A managed lock holds for the session, not only at load: `/config
+        // set approval_mode tiered-auto` or `/config set sandbox
+        // danger-full-access` used to drop the fleet's posture with one line
+        // (POLICY-03). `managed_lock.keyWriteRefusal` is the one judge --
+        // approval mode and sandbox by what they decide, so a tightening still
+        // goes through, and every other locked key only to its current value.
+        {
+            const what = try std.fmt.allocPrint(allocator, "/config set {s}", .{ht.head});
+            defer allocator.free(what);
+            if (try managed_lock.keyWriteRefusal(allocator, runtime.cfg, what, ht.head, ht.tail)) |text| {
+                return @as(?[]u8, text);
+            }
+        }
+        // An approval mode that decides the same as the locked one keeps the
+        // session on the locked mode itself, as every other route does.
+        var config_value: []const u8 = ht.tail;
+        if (std.mem.eql(u8, ht.head, "approval_mode")) {
+            const posture = managed_lock.Posture.fromConfig(runtime.cfg);
+            if (posture.approval_mode) |locked| {
+                if (managed_lock.checkApprovalMode(posture, ht.tail) == .locked_equivalent) config_value = locked;
+            }
+        }
         // Mutate the live config. Note: cfg is *const Config in the runtime,
         // but we cast to mutable for interactive overrides -- same pattern
         // used by /lang which directly mutates runtime.preferred_language.
         const mutable_cfg: *config_mod.Config = @constCast(runtime.cfg);
-        config_parse.applyKeyValue(allocator, mutable_cfg, ht.head, ht.tail) catch |err| switch (err) {
+        config_parse.applyKeyValue(allocator, mutable_cfg, ht.head, config_value) catch |err| switch (err) {
             error.UnknownConfigKey => return @as(?[]u8, try std.fmt.allocPrint(
                 allocator,
                 "unknown config key: {s}\n\nRun /config to see all available keys.",
@@ -9079,7 +9275,7 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
         return @as(?[]u8, try std.fmt.allocPrint(
             allocator,
             "{s} = {s}\n(session-only; add to ~/.zcode/config.toml to persist)",
-            .{ ht.head, ht.tail },
+            .{ ht.head, config_value },
         ));
     }
 
@@ -10432,10 +10628,12 @@ const RewindTestHarness = struct {
     /// read_only_tools gate -- without any network. `intent_reprompt_enabled`
     /// is disabled so a plain no-tool-call answer ends the loop cleanly.
     fn useMockProvider(self: *RewindTestHarness) !void {
+        const reassigned_10 = try self.allocator.dupe(u8, "mock");
         self.allocator.free(self.runtime.active_provider);
-        self.runtime.active_provider = try self.allocator.dupe(u8, "mock");
+        self.runtime.active_provider = reassigned_10;
+        const reassigned_11 = try self.allocator.dupe(u8, "mock-agent");
         self.allocator.free(self.runtime.active_model);
-        self.runtime.active_model = try self.allocator.dupe(u8, "mock-agent");
+        self.runtime.active_model = reassigned_11;
         self.cfg.intent_reprompt_enabled = false;
     }
 
@@ -11787,7 +11985,7 @@ test "hooks-permissions-03: /config set fires ConfigChange with source=user_sett
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, allocator, .limited(4096));
     defer allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("user_settings", parsed.value.object.get("source").?.string);
@@ -11825,7 +12023,7 @@ test "hooks-permissions-03: /reload-skills fires ConfigChange with source=skills
 
     const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, allocator, .limited(4096));
     defer allocator.free(data);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ConfigChange", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("skills", parsed.value.object.get("source").?.string);
@@ -11844,8 +12042,10 @@ test "config-layout-17: buildCommitPrompt includes the Co-Authored-By trailer on
     const without_trailer = try buildCommitPrompt(allocator, &cfg, "");
     defer allocator.free(without_trailer);
     try testing.expect(std.mem.indexOf(u8, without_trailer, "Co-Authored-By") == null);
-    // The rest of the template is unaffected.
+    // The rest of the template is unaffected, safety rules included.
     try testing.expect(std.mem.indexOf(u8, without_trailer, "git commit -m") != null);
+    try testing.expect(std.mem.indexOf(u8, without_trailer, "--no-verify") != null);
+    try testing.expect(std.mem.indexOf(u8, without_trailer, "git diff HEAD") != null);
 }
 
 test "commands-03: /security-review and /security_review both reach the surviving handler" {
@@ -12540,7 +12740,7 @@ test "commands-22: /recap with no prior turns returns the exact empty-session st
     const out = try replCommandCallback(runtime, allocator, "/recap");
     try testing.expect(out != null);
     defer allocator.free(out.?);
-    try testing.expectEqualStrings("Nothing to recap yet \xe2\x80\x94 send a message first.", out.?);
+    try testing.expectEqualStrings("There is nothing to recap: no messages have been sent yet.", out.?);
 }
 
 test "commands-22: /recap with prior turns attempts a model call (does not early-return the empty-session string)" {
@@ -12559,10 +12759,10 @@ test "commands-22: /recap with prior turns attempts a model call (does not early
     const out = try replCommandCallback(runtime, allocator, "/recap");
     try testing.expect(out != null);
     defer allocator.free(out.?);
-    // Whatever handlePrompt returns (a real recap, or the reference's own
-    // "Couldn't generate a recap" fallback on a provider error) is fine here
+    // Whatever handlePrompt returns (a real recap, or the "The recap
+    // failed" fallback on a provider error) is fine here
     // -- the point proven is that the guard did NOT fire.
-    try testing.expect(!std.mem.eql(u8, out.?, "Nothing to recap yet \xe2\x80\x94 send a message first."));
+    try testing.expect(!std.mem.eql(u8, out.?, "There is nothing to recap: no messages have been sent yet."));
 }
 
 // ============================================================================
@@ -13100,5 +13300,72 @@ test "the /command and /security-review bodies abort with a reason when an injec
             defer allocator.free(p);
             try testing.expect(std.mem.indexOf(u8, p, "GOOD-BODY-REPL") != null);
         },
+    }
+}
+
+test "POLICY-02/03: under managed locks every interactive route refuses a widening and names the key" {
+    // `/config set approval_mode tiered-auto` and `/config set sandbox
+    // danger-full-access` each dropped a fleet's posture with one line, and
+    // `/permissions mode`, the Shift+Tab wire, `/yolo` and `/add-dir` never
+    // asked about the lock at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    defer managed_lock.resetForTest();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_locked_keys, "approval_mode,sandbox,update_require_signature");
+    try h.cfg.setOwnedString(allocator, &h.cfg.approval_mode, "strict");
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_approval_mode, "strict");
+    try h.cfg.setOwnedString(allocator, &h.cfg.sandbox, "workspace-write");
+    try h.cfg.setOwnedString(allocator, &h.cfg.managed_sandbox, "workspace-write");
+    h.cfg.update_require_signature = true;
+    managed_lock.install(managed_lock.Posture.fromConfig(&h.cfg));
+
+    const refused = [_]struct { command: []const u8, key: []const u8 }{
+        .{ .command = "/config set approval_mode tiered-auto", .key = "`approval_mode`" },
+        .{ .command = "/config set sandbox danger-full-access", .key = "`sandbox`" },
+        .{ .command = "/config set update_require_signature false", .key = "`update_require_signature`" },
+        .{ .command = "/permissions mode acceptEdits", .key = "`approval_mode`" },
+        .{ .command = "/permissions mode bypassPermissions", .key = "`approval_mode`" },
+        .{ .command = "__set_permission_mode acceptEdits", .key = "`approval_mode`" },
+        .{ .command = "__yolo_on", .key = "`approval_mode`" },
+        .{ .command = "/add-dir /", .key = "`sandbox`" },
+        .{ .command = "/permissions add-dir /", .key = "`sandbox`" },
+    };
+    for (refused) |case| {
+        const reply = (try replCommandCallback(runtime, allocator, case.command)) orelse {
+            std.debug.print("{s}: no refusal\n", .{case.command});
+            return error.NotRefused;
+        };
+        defer allocator.free(reply);
+        if (std.mem.indexOf(u8, reply, case.key) == null) {
+            std.debug.print("{s}: refusal does not name {s}: {s}\n", .{ case.command, case.key, reply });
+            return error.RefusalDoesNotNameKey;
+        }
+    }
+    try testing.expectEqualStrings("strict", h.cfg.approval_mode);
+    try testing.expectEqualStrings("workspace-write", h.cfg.sandbox);
+    try testing.expect(h.cfg.update_require_signature);
+    try testing.expect(!runtime.yolo_mode);
+    try testing.expect(runtime.permission_mode_override == null);
+
+    // A tightening still goes through, and so does an unlocked key.
+    {
+        const reply = (try replCommandCallback(runtime, allocator, "/config set sandbox read-only")).?;
+        defer allocator.free(reply);
+        try testing.expectEqualStrings("read-only", h.cfg.sandbox);
+    }
+    {
+        const reply = (try replCommandCallback(runtime, allocator, "/config set default_model some-model")).?;
+        defer allocator.free(reply);
+        try testing.expectEqualStrings("some-model", h.cfg.default_model);
     }
 }

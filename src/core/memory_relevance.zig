@@ -42,16 +42,20 @@ pub const SELECTED_MEMORIES_SCHEMA =
 /// to 5 to match at the wiring site.
 pub const MAX_SELECTED: usize = 5;
 
-/// System prompt for the selection side-query. Ported in spirit from
-/// SELECT_MEMORIES_SYSTEM_PROMPT. No long dashes (project rule).
+/// System prompt for the selection side-query. No long dashes (project rule).
+///
+/// Provenance: originally ported in spirit from the reference's
+/// SELECT_MEMORIES_SYSTEM_PROMPT. Replaced on 2026-12-24 with original zcode
+/// text written from a functional description; see PROVENANCE.md. The JSON
+/// shape and the cap of 5 are unchanged.
 pub const SELECT_MEMORIES_SYSTEM_PROMPT =
-    "You are a memory relevance selector. You are given a user query and a list of available memory files, " ++
-    "one per line, each with an optional [type] tag, a filename, an ISO timestamp, and a short description. " ++
-    "Select ONLY the memory files whose content is directly relevant to answering the current query. " ++
-    "Prefer warnings, gotchas, and durable preferences. Skip API reference docs for tools the user is not asking about. " ++
-    "Return at most " ++ "5" ++ " filenames. " ++
-    "Respond with strict JSON: an object {\"selected_memories\": [\"file-a.md\", \"file-b.md\"]} listing the chosen filenames. " ++
-    "If nothing is relevant, return an empty array.";
+    "Your job is to choose which stored memory files will help answer a query. " ++
+    "The message gives the query, then the available memories, one per line: an optional [type] tag, the filename, an ISO timestamp, and a short description. " ++
+    "Choose a file only if its content bears directly on the query. " ++
+    "Warnings, gotchas, and lasting user preferences are the most useful picks; reference docs for tools the query is not about are not worth choosing. " ++
+    "Choose no more than " ++ "5" ++ " files. " ++
+    "Reply with strict JSON only, an object of the form {\"selected_memories\": [\"file-a.md\", \"file-b.md\"]} listing the chosen filenames, " ++
+    "and use an empty array when none of them fits.";
 
 /// The model-call callback injected by the caller. `ctx` is the caller's
 /// opaque state (e.g. the AgentRuntime). The callback runs ONE structured
@@ -202,7 +206,7 @@ fn parseSelection(
     // the buffer and let the parser reject it.
     const json_text = extractFirstJsonObject(response[json_start..]) orelse response[json_start..];
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
         return allocator.alloc([]u8, 0);
     };
     defer parsed.deinit();

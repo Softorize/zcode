@@ -28,7 +28,12 @@ pub const Frame = struct {
     }
 };
 
-const WS_GUID = "258EAFA5-E914-47DA-95CA-5AB5DC525C76";
+/// RFC 6455 §1.3. The value here used to be a different GUID, so every
+/// accept key zcode computed or checked disagreed with every real WebSocket
+/// peer: the `ws://` MCP client failed its handshake right after the 101, and
+/// the Chrome bridge's 101 was rejected by any real browser. Its own test
+/// stubs carried the same wrong GUID, which is why nothing noticed.
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 const MAX_CONTROL_PAYLOAD: u64 = 125;
 
@@ -148,7 +153,32 @@ pub fn writePongFrame(stream: std.Io.net.Stream, payload: []const u8) !void {
 
 /// Read one WebSocket frame from any buffered reader.
 pub fn readFrameReader(allocator: std.mem.Allocator, reader: *Io.Reader, mode: FrameMode) !Frame {
+    return readFrameReaderWait(allocator, reader, mode, null);
+}
+
+/// Called before every read that would block on the socket. Returns an error
+/// to abandon the frame (a deadline passed); returns normally when the read
+/// may proceed.
+pub const ReadWaiter = struct {
+    ctx: *anyopaque,
+    wait: *const fn (ctx: *anyopaque) anyerror!void,
+};
+
+/// Have at least `n` bytes buffered (`n` must fit the reader's buffer),
+/// consulting `waiter` before each read that has to touch the source.
+fn fillWaiting(reader: *Io.Reader, n: usize, waiter: ?ReadWaiter) !void {
+    while (reader.bufferedLen() < n) {
+        if (waiter) |w| try w.wait(w.ctx);
+        try reader.fillMore();
+    }
+}
+
+/// `readFrameReader`, but with `waiter` consulted before every read, so the
+/// caller can put a deadline on a peer that goes quiet -- before the header
+/// or halfway through a payload.
+pub fn readFrameReaderWait(allocator: std.mem.Allocator, reader: *Io.Reader, mode: FrameMode, waiter: ?ReadWaiter) !Frame {
     var header: [2]u8 = undefined;
+    try fillWaiting(reader, 2, waiter);
     try reader.readSliceAll(&header);
 
     const fin = (header[0] & 0x80) != 0;
@@ -159,11 +189,13 @@ pub fn readFrameReader(allocator: std.mem.Allocator, reader: *Io.Reader, mode: F
     const payload_len: u64 = switch (len7) {
         126 => blk: {
             var ext: [2]u8 = undefined;
+            try fillWaiting(reader, 2, waiter);
             try reader.readSliceAll(&ext);
             break :blk std.mem.readInt(u16, &ext, .big);
         },
         127 => blk: {
             var ext: [8]u8 = undefined;
+            try fillWaiting(reader, 8, waiter);
             try reader.readSliceAll(&ext);
             break :blk std.mem.readInt(u64, &ext, .big);
         },
@@ -175,13 +207,20 @@ pub fn readFrameReader(allocator: std.mem.Allocator, reader: *Io.Reader, mode: F
 
     var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
     if (masked) {
+        try fillWaiting(reader, 4, waiter);
         try reader.readSliceAll(&mask_key);
     }
 
     const payload = try allocator.alloc(u8, @intCast(payload_len));
     errdefer allocator.free(payload);
-    if (payload.len > 0) {
-        try reader.readSliceAll(payload);
+    // In pieces no larger than what the reader has buffered, so a payload far
+    // bigger than its buffer still gets a wait before every read.
+    var filled: usize = 0;
+    while (filled < payload.len) {
+        try fillWaiting(reader, 1, waiter);
+        const take = @min(reader.bufferedLen(), payload.len - filled);
+        try reader.readSliceAll(payload[filled..][0..take]);
+        filled += take;
     }
 
     if (masked) {
@@ -357,11 +396,13 @@ fn matchHeaderIgnoreCase(line: []const u8, prefix: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
-test "computeAcceptKey known vector" {
-    // Verified against Python hashlib.sha1 + base64 and system shasum
+test "NET-21: computeAcceptKey matches the RFC 6455 example" {
+    // RFC 6455 §1.3: key "dGhlIHNhbXBsZSBub25jZQ==" -> accept
+    // "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=". The old expected value here was
+    // computed with the wrong GUID and so agreed only with itself.
     var result: [28]u8 = undefined;
     computeAcceptKey(&result, "dGhlIHNhbXBsZSBub25jZQ==");
-    try testing.expectEqualStrings("msZWndP7GZ1Uj7JuJBNzwNcPzRs=", &result);
+    try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &result);
 }
 
 test "parseUpgradeRequest extracts key" {

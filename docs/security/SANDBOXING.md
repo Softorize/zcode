@@ -45,19 +45,39 @@ looks like.
    installers, etc., before the child ever spawns.
 4. **SSRF guard** (`src/core/ssrf_guard.zig`). URL-level check
    that refuses RFC1918, link-local, loopback (where not allowed),
-   and AWS/GCP metadata endpoints.
+   and AWS/GCP metadata endpoints, in every IP spelling curl accepts
+   (`inet_aton` forms, zone ids, NAT64 / IPv4-compatible / 6to4) and
+   by the metadata names. URLs the model chooses are resolved, every
+   address checked, and the connection pinned to those addresses;
+   behind a proxy the proxy resolves, so only the literal and
+   metadata-name checks apply.
 5. **Egress chokepoint** (`src/core/egress.zig`). Central policy
    decision combining scheme checks, SSRF defense, managed-config
-   allowlists, and private-LAN plaintext opt-in.
-6. **Resource caps** (`src/core/resource_limits.zig`). `setrlimit`
-   wrapper that caps memory, CPU seconds, file descriptors, and
-   child process count for spawned tools on macOS/Linux.
+   allow/deny lists (case-insensitive, trailing dot ignored, IP entries
+   compared as addresses), and private-LAN plaintext opt-in. curl
+   follows no redirect: every hop passes this check again
+   (`src/providers/redirects.zig`), and credentials, custom headers,
+   the client certificate and the body never cross to another origin.
+6. **Resource limits** (`src/core/resource_limits.zig`). On by
+   default: core dumps disabled for zcode and every child, and a
+   foreground command's wall-clock timeout, after which its whole
+   process group is killed. **No memory, CPU-seconds, process-count or open-file
+   cap is applied by default**: each of those breaks ordinary
+   developer work at any value low enough to matter (see the module
+   header). They are opt-in `config.toml` keys, lockable by managed
+   config: `tool_limit_cpu_seconds`, `tool_limit_memory_mb` (Linux
+   only; macOS refuses the limit, and a configured cap there stops
+   every command), `tool_limit_processes` (counts all of the user's
+   processes) and `tool_limit_open_files`. They apply to the
+   commands the model runs (`Bash`, `Monitor`, `TaskCreate`,
+   `TaskRun`) as hard limits set by the shell zcode starts, inside
+   the OS sandbox when it is on.
 
 ## Known gaps (D14 roadmap)
 
 ### Linux: seccomp-bpf + Landlock
 
-Today's `bwrap` profile isolates filesystem and network namespaces
+Today's `bwrap` profile isolates filesystem, network and process namespaces
 but doesn't filter syscalls. A compromised tool that breaks out of
 a chroot or accesses `/proc` via a clever path can still invoke
 arbitrary syscalls.
@@ -86,9 +106,14 @@ Current profile is coarse. Refinement plan:
   destructive-shell) and defers the OS-specific work to the end
   because its value compounds only after everything above is
   already in place.
-- Egress allowlists are process-wide managed policy; include every
+- Egress allowlists are managed policy for the connections zcode itself
+  makes. Programs it starts (Bash commands, stdio MCP servers, command
+  hooks, plugins, language servers) are not covered by them; use the
+  `no-network` sandbox or a host firewall for those. Include every
   provider, update, MCP, marketplace, and internal control-plane host
-  needed by the fleet before enforcing a non-empty list.
+  needed by the fleet before enforcing a non-empty list. A redirect
+  hop is checked against the list too, so `zcode update` also needs
+  GitHub's release asset hosts (`*.githubusercontent.com`).
 
 ## For operators
 

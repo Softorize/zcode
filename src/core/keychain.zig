@@ -9,11 +9,20 @@
 //!              exercised on CI yet because our CI matrix skips
 //!              Windows. Linux/macOS paths are the initial coverage.)
 //!
-//! For each OS we also ship a fallback that stores the secret in an
-//! encrypted file under $XDG_STATE_HOME (or ~/.local/state/zcode/),
-//! keyed by a machine-id salt. Fallback kicks in when:
-//!   - the OS has no keychain (minimal Docker images, CI runners), or
-//!   - the user sets ZCODE_KEYCHAIN_BACKEND=file explicitly.
+//! For each OS we also ship a FILE STORE: each secret is encrypted with
+//! ChaCha20-Poly1305 into `<zcode_home>/keychain/<account>.bin`, under a
+//! random 256-bit key kept in `<zcode_home>/keychain.seed` -- in the same
+//! directory tree, owner-only (0600), and protected by nothing but those
+//! file permissions. It is NOT equivalent to an OS keychain: anyone who can
+//! read the zcode home can read every secret in it. It is used when:
+//!   - ZCODE_KEYCHAIN_BACKEND=file is set explicitly (CI, containers), or
+//!   - the OS backend failed (no `secret-tool`, no D-Bus session on a
+//!     headless or SSH Linux host). Every such fallback write prints a
+//!     warning once per process, `doctor enterprise` reports the file store
+//!     as WARN, and `keychain_require_os_backend = true` (managed-lockable)
+//!     refuses the fallback outright.
+//! A locked macOS keychain is never a reason to fall back: that is an
+//! error with the unlock hint.
 //!
 //! All services share the namespace `zcode` and all accounts are
 //! provider-qualified, e.g. `zcode:openai`, `zcode:anthropic`, so
@@ -55,16 +64,32 @@ pub const Backend = enum {
     windows_dpapi,
     file_fallback,
 
+    /// The backend a `ZCODE_KEYCHAIN_BACKEND` value names; null for a value
+    /// zcode does not know, which falls back to OS detection.
+    pub fn fromName(name: []const u8) ?Backend {
+        if (std.mem.eql(u8, name, "file")) return .file_fallback;
+        if (std.mem.eql(u8, name, "macos")) return .macos_security;
+        if (std.mem.eql(u8, name, "linux")) return .linux_secret_tool;
+        if (std.mem.eql(u8, name, "windows")) return .windows_dpapi;
+        return null;
+    }
+
     pub fn detect() Backend {
         // Operator-forced override lets CI and locked-down environments
         // skip the OS keychain entirely.
         if (@import("env.zig").getenv("ZCODE_KEYCHAIN_BACKEND")) |raw| {
             const v = std.mem.trim(u8, raw, " \t\r\n");
-            if (std.mem.eql(u8, v, "file")) return .file_fallback;
-            if (std.mem.eql(u8, v, "macos")) return .macos_security;
-            if (std.mem.eql(u8, v, "linux")) return .linux_secret_tool;
-            if (std.mem.eql(u8, v, "windows")) return .windows_dpapi;
+            if (fromName(v)) |backend| {
+                // A unit test must never reach the developer's login keychain.
+                if (builtin.is_test and backend == .macos_security) return .file_fallback;
+                return backend;
+            }
+            if (v.len > 0) warnUnknownBackendOnce(v);
         }
+        // Nor, by default, any OS keychain: tests that exercise the Linux
+        // backend's failure path ask for it explicitly, with no secret-tool
+        // reachable.
+        if (builtin.is_test) return .file_fallback;
 
         return switch (builtin.os.tag) {
             .macos => .macos_security,
@@ -76,6 +101,49 @@ pub const Backend = enum {
 };
 
 const service_name = "zcode";
+
+/// `keychain_require_os_backend`: when true, a secret is never written to
+/// (or read from) the file store because the OS backend failed. Set once
+/// from config before any keychain call.
+pub var require_os_backend: bool = false;
+
+/// Which store the last successful `set` in this process wrote to.
+pub var last_store: ?Backend = null;
+
+/// Where the last successful `set` put the secret, in words for a user.
+pub fn lastStoreName() []const u8 {
+    const b = last_store orelse return "the keychain";
+    return switch (b) {
+        .macos_security => "the macOS login keychain",
+        .linux_secret_tool => "the Secret Service keyring (secret-tool)",
+        .windows_dpapi, .file_fallback => "zcode's file store (~/.zcode/keychain/, key beside it in keychain.seed)",
+    };
+}
+
+var unknown_backend_warned: bool = false;
+
+fn warnUnknownBackendOnce(value: []const u8) void {
+    if (unknown_backend_warned or builtin.is_test) return;
+    unknown_backend_warned = true;
+    @import("std_io.zig").stderrWriter().print(
+        "warning: ZCODE_KEYCHAIN_BACKEND={f} is not one of file, macos, linux, windows; using this system's default.\n",
+        .{@import("display_safe.zig").text(value)},
+    ) catch {};
+}
+
+var fallback_warned: bool = false;
+
+fn warnFallbackOnce(account: []const u8, cause: anyerror) void {
+    if (fallback_warned) return;
+    fallback_warned = true;
+    const w = @import("std_io.zig").stderrWriter();
+    w.print(
+        "warning: the OS keychain is not available ({s}); the secret '{s}' was stored in zcode's file store instead.\n" ++
+            "  The file store keeps its encryption key beside the secrets (~/.zcode/keychain.seed), so it is only as private as ~/.zcode.\n" ++
+            "  Set keychain_require_os_backend = true to refuse this, or set ZCODE_KEYCHAIN_BACKEND=file to choose it deliberately.\n",
+        .{ @errorName(cause), account },
+    ) catch {};
+}
 
 pub fn qualifyAccount(
     allocator: std.mem.Allocator,
@@ -103,7 +171,12 @@ pub fn set(
     // DPAPI lands) have no separate OS primary to reconcile against -- a
     // single setFile is the whole story.
     switch (backend) {
-        .windows_dpapi, .file_fallback => return setFile(allocator, account, secret),
+        .windows_dpapi, .file_fallback => {
+            if (require_os_backend) return Error.BackendUnavailable;
+            try setFile(allocator, account, secret);
+            last_store = .file_fallback;
+            return;
+        },
         .macos_security, .linux_secret_tool => {},
     }
 
@@ -120,13 +193,21 @@ pub fn set(
         // after the OS backend is later removed. Best-effort: ignore
         // "not found" and any other delete error (reference #30337).
         deleteFile(allocator, account) catch {};
-    } else |_| {
-        // Any OS-backend failure (binary missing, daemon unavailable,
-        // locked keychain, StoreFailed from a non-zero exit) falls back
-        // to the authenticated-file store so a headless CI / test /
-        // container / locked-keychain environment still gets durable
-        // persistence. The file store's own failures are surfaced.
+        last_store = backend;
+    } else |err| {
+        // A locked keychain is not "no keychain": falling back would leave
+        // two different values -- the file one now, the keychain one again
+        // as soon as it is unlocked. Surface it with the unlock hint.
+        if (err == Error.KeychainLocked) return err;
+        if (require_os_backend) return err;
+        // Any other OS-backend failure (binary missing, daemon unavailable,
+        // StoreFailed from a non-zero exit) falls back to the
+        // authenticated-file store so a headless CI / test / container
+        // environment still gets durable persistence -- loudly, once. The
+        // file store's own failures are surfaced.
         try setFile(allocator, account, secret);
+        warnFallbackOnce(account, err);
+        last_store = .file_fallback;
         // Fallback write succeeded. Delete the stale OS-keychain primary
         // so `get` (which prefers the OS backend first) cannot shadow the
         // fresh file secret with a rotated-away keychain token. Best-
@@ -154,6 +235,7 @@ pub fn get(
     defer allocator.free(account);
 
     const backend = Backend.detect();
+    if (require_os_backend and (backend == .file_fallback or backend == .windows_dpapi)) return Error.BackendUnavailable;
     return switch (backend) {
         .macos_security => getMacos(allocator, account),
         .linux_secret_tool => getLinux(allocator, account),
@@ -164,6 +246,8 @@ pub fn get(
         // retry), not a "backend missing" one -- propagate it distinctly
         // instead of masking it with a NotFound from the empty file store.
         if (err == Error.KeychainLocked) return Error.KeychainLocked;
+        if (backend == .file_fallback or backend == .windows_dpapi) return err;
+        if (require_os_backend) return err;
         // Any other OS-backend failure falls through to the file store so
         // a single install path works whether or not the OS keychain is
         // available. This pairs with `set`'s symmetric fallback.
@@ -550,23 +634,92 @@ fn stateDir(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, path_set.zcode_home);
 }
 
+/// What is wrong with the file store's seed, for the doctor, or null. Reads
+/// but never creates it.
+pub fn fileStoreProblem(allocator: std.mem.Allocator) ?[]const u8 {
+    const state_dir = stateDir(allocator) catch return null;
+    defer allocator.free(state_dir);
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, key_file_name }) catch return null;
+    defer allocator.free(path);
+    const seed = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64)) catch |err| switch (err) {
+        error.FileNotFound => return if (fileStoreHoldsSecrets(allocator, state_dir)) "keychain.seed is missing but secrets sealed under it remain in keychain/; restore the seed from a backup" else null,
+        error.StreamTooLong => return "keychain.seed is damaged (not 32 bytes); restore it from a backup",
+        else => return "keychain.seed cannot be read",
+    };
+    defer {
+        std.crypto.secureZero(u8, seed);
+        allocator.free(seed);
+    }
+    return if (seed.len == 32) null else "keychain.seed is damaged (not 32 bytes); restore it from a backup";
+}
+
+/// Why the last file-store call failed, for messages. Static strings.
+pub var file_store_detail: []const u8 = "";
+
 fn loadOrCreateSeed(allocator: std.mem.Allocator) Error![32]u8 {
     const state_dir = stateDir(allocator) catch return Error.BackendUnavailable;
     defer allocator.free(state_dir);
 
-    std.Io.Dir.cwd().createDirPath(rt.io, state_dir) catch {};
+    paths.ensureDir(state_dir) catch {};
 
     const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, key_file_name }) catch return Error.OutOfMemory;
     defer allocator.free(path);
 
     if (std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64))) |existing| {
-        defer allocator.free(existing);
+        defer {
+            std.crypto.secureZero(u8, existing);
+            allocator.free(existing);
+        }
         if (existing.len == 32) {
             var out: [32]u8 = undefined;
             @memcpy(&out, existing[0..32]);
             return out;
         }
-    } else |_| {}
+        // A seed of the wrong length is damaged, not absent. Replacing it
+        // would make every secret sealed under it unreadable for good, so
+        // it is left exactly as it is.
+        file_store_detail = "keychain.seed is damaged (not 32 bytes); restore it from a backup";
+        return Error.FetchFailed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            file_store_detail = "keychain.seed cannot be read";
+            return Error.FetchFailed;
+        },
+    }
+
+    // No seed. Creating one is serialised across processes: two first runs
+    // that each wrote their own seed used to leave the loser's secrets
+    // sealed under a seed that no longer existed. Under the lock, re-read --
+    // the winner's seed may be there now.
+    var lock = try SeedLock.acquire(allocator, state_dir);
+    defer lock.release();
+    if (std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64))) |existing| {
+        defer {
+            std.crypto.secureZero(u8, existing);
+            allocator.free(existing);
+        }
+        if (existing.len == 32) {
+            var out: [32]u8 = undefined;
+            @memcpy(&out, existing[0..32]);
+            return out;
+        }
+        file_store_detail = "keychain.seed is damaged (not 32 bytes); restore it from a backup";
+        return Error.FetchFailed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            file_store_detail = "keychain.seed cannot be read";
+            return Error.FetchFailed;
+        },
+    }
+
+    // Secrets sealed under a previous seed would be orphaned by a new one:
+    // refuse while any exist.
+    if (fileStoreHoldsSecrets(allocator, state_dir)) {
+        file_store_detail = "keychain.seed is missing but secrets sealed under it remain in keychain/; restore the seed from a backup";
+        return Error.FetchFailed;
+    }
 
     var seed: [32]u8 = undefined;
     rng.secureBytes(&seed);
@@ -580,12 +733,116 @@ fn loadOrCreateSeed(allocator: std.mem.Allocator) Error![32]u8 {
     return seed;
 }
 
+/// Exclusive advisory lock on `<zcode_home>/keychain.lock` while a seed is
+/// created.
+const SeedLock = struct {
+    file: ?std.Io.File = null,
+
+    fn acquire(allocator: std.mem.Allocator, state_dir: []const u8) Error!SeedLock {
+        const lock_path = std.fmt.allocPrint(allocator, "{s}/keychain.lock", .{state_dir}) catch return .{};
+        defer allocator.free(lock_path);
+        const flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true };
+        const fd = @import("std_io.zig").openFlagsAlloc(rt.gpa, lock_path, flags, 0o600) catch return .{};
+        const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+        const state_file = @import("state_file.zig");
+        state_file.lockFile(file, lock_path, state_file.default_lock_wait_ns) catch |err| switch (err) {
+            error.StateFileLocked => {
+                file.close(rt.io);
+                file_store_detail = "another zcode process kept keychain.lock for too long";
+                return Error.BackendUnavailable;
+            },
+            else => {},
+        };
+        return .{ .file = file };
+    }
+
+    fn release(self: *SeedLock) void {
+        if (self.file) |f| {
+            f.unlock(rt.io);
+            f.close(rt.io);
+        }
+        self.file = null;
+    }
+};
+
+fn fileStoreHoldsSecrets(allocator: std.mem.Allocator, state_dir: []const u8) bool {
+    const dir_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, data_dir_name }) catch return true;
+    defer allocator.free(dir_path);
+    var dir = std.Io.Dir.cwd().openDir(rt.io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(rt.io);
+    var it = dir.iterate();
+    while (it.next(rt.io) catch return true) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".bin")) return true;
+    }
+    return false;
+}
+
+/// The accounts whose secret currently sits in the file store, for the
+/// doctor. Caller frees each name and the slice.
+pub fn fileStoreAccounts(allocator: std.mem.Allocator) ![][]u8 {
+    const state_dir = try stateDir(allocator);
+    defer allocator.free(state_dir);
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, data_dir_name });
+    defer allocator.free(dir_path);
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |n| allocator.free(n);
+        out.deinit(allocator);
+    }
+    var dir = std.Io.Dir.cwd().openDir(rt.io, dir_path, .{ .iterate = true }) catch return out.toOwnedSlice(allocator);
+    defer dir.close(rt.io);
+    var it = dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".bin")) continue;
+        try out.append(allocator, try allocator.dupe(u8, entry.name[0 .. entry.name.len - ".bin".len]));
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Can the OS backend `detect` picked actually be used? Checks only that
+/// its tool and (on Linux) a D-Bus session exist -- it never reads or
+/// writes a secret, so it is safe to call from the doctor. Returns null when
+/// it looks usable, or why not.
+pub fn osBackendProblem(backend: Backend) ?[]const u8 {
+    switch (backend) {
+        .file_fallback => return "ZCODE_KEYCHAIN_BACKEND=file selects the file store",
+        .windows_dpapi => return "the Windows backend is the file store until DPAPI support lands",
+        .macos_security => {
+            if (std.Io.Dir.accessAbsolute(rt.io, "/usr/bin/security", .{})) |_| return null else |_| return "/usr/bin/security is missing";
+        },
+        .linux_secret_tool => {
+            if (!onPath("secret-tool")) return "secret-tool (libsecret) is not installed";
+            const env = @import("env.zig");
+            const bus = env.getenv("DBUS_SESSION_BUS_ADDRESS") orelse "";
+            if (bus.len == 0) {
+                var buf: [64]u8 = undefined;
+                const p = std.fmt.bufPrint(&buf, "/run/user/{d}/bus", .{std.c.getuid()}) catch return "no D-Bus session";
+                if (std.Io.Dir.accessAbsolute(rt.io, p, .{})) |_| return null else |_| return "no D-Bus session bus (headless or SSH session)";
+            }
+            return null;
+        },
+    }
+}
+
+fn onPath(name: []const u8) bool {
+    const path_env = @import("env.zig").getenv("PATH") orelse return false;
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+        if (!std.fs.path.isAbsolute(full)) continue;
+        if (std.Io.Dir.accessAbsolute(rt.io, full, .{ .execute = true })) |_| return true else |_| {}
+    }
+    return false;
+}
+
 fn secretFilePath(allocator: std.mem.Allocator, account: []const u8) ![]u8 {
     const state_dir = try stateDir(allocator);
     defer allocator.free(state_dir);
     const dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, data_dir_name });
     defer allocator.free(dir);
-    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch {};
+    paths.ensureDir(dir) catch {};
     return try std.fmt.allocPrint(allocator, "{s}/{s}.bin", .{ dir, account });
 }
 
@@ -653,9 +910,11 @@ fn getFile(allocator: std.mem.Allocator, account: []const u8) Error![]u8 {
     const ct = blob[28..];
 
     const pt = allocator.alloc(u8, ct.len) catch return Error.OutOfMemory;
+    // The errdefer alone frees `pt` on the error return below; freeing it in
+    // the catch as well was a double free that crashed every command.
     errdefer allocator.free(pt);
     std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(pt, ct, tag, "", nonce, seed) catch {
-        allocator.free(pt);
+        file_store_detail = "a file-store secret does not decrypt under keychain.seed (seed replaced, or the blob was altered)";
         return Error.FetchFailed;
     };
     return pt;
@@ -682,9 +941,31 @@ test "qualifyAccount rejects invalid chars" {
     try testing.expectEqualStrings("openai", ok);
 }
 
+/// Point HOME at a throwaway directory for one test, so the file store's
+/// seed and secrets are never the developer's real ones.
+const TestHome = struct {
+    tmp: std.testing.TmpDir,
+
+    fn init() !TestHome {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+        defer testing.allocator.free(root);
+        const env = @import("env.zig");
+        try env.setOverride("HOME", root);
+        try env.setOverride("XDG_CONFIG_HOME", "");
+        return .{ .tmp = tmp };
+    }
+
+    fn deinit(self: *TestHome) void {
+        @import("env.zig").clearOverrides();
+        self.tmp.cleanup();
+    }
+};
+
 test "file fallback roundtrips a secret" {
-    // Uses the real ~/.zcode/keychain/ dir; account name is namespaced
-    // to avoid collisions with actual entries. Cleanup is best-effort.
+    var home = try TestHome.init();
+    defer home.deinit();
     const allocator = testing.allocator;
     const account = "zcode-test-roundtrip";
     defer _ = deleteFile(allocator, account) catch {};
@@ -704,6 +985,8 @@ test "set under file backend rotates a secret cleanly" {
     // OS primary to reconcile, so `set` is a pure setFile + getFile
     // roundtrip -- this guards against the file-backend short-circuit
     // branch of the new reconciliation logic regressing.
+    var home = try TestHome.init();
+    defer home.deinit();
     const allocator = testing.allocator;
     const provider = "zcode-test-rotate";
     _ = setenv("ZCODE_KEYCHAIN_BACKEND", "file", 1);
@@ -731,6 +1014,8 @@ test "primary-success branch deletes the stale file secondary" {
     // the deleteFile the success branch performs removes the stale
     // secondary -- is exercised deterministically via the file
     // primitives regardless of OS-backend presence.
+    var home = try TestHome.init();
+    defer home.deinit();
     const allocator = testing.allocator;
     const account = "zcode-test-stale-secondary";
 

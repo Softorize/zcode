@@ -300,7 +300,7 @@ pub fn parseSgrMouse(payload: []const u8) ?MouseEvent {
             continue;
         }
         if (ch < '0' or ch > '9') return null;
-        nums[field] = nums[field] * 10 + (ch - '0');
+        nums[field] = nums[field] *| 10 +| (ch - '0');
         saw[field] = true;
     }
     if (!saw[0] or !saw[1] or !saw[2]) return null;
@@ -785,8 +785,9 @@ fn debugInputLog() ?std.Io.File {
     _ = path_buf;
     const path = @import("../core/env.zig").getenv("ZCODE_DEBUG_INPUT") orelse return null;
     if (path.len == 0) return null;
-    const file = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return null;
-    // 0.16: no seek; writes go positional
+    // O_APPEND (see `std_io.openAppend`): a create-without-truncate
+    // descriptor writes from offset 0, over the other debug writers' lines.
+    const file = std_io.openAppend(path, 0o600) catch return null;
     debug_input_log = file;
     return debug_input_log;
 }
@@ -1173,7 +1174,7 @@ pub fn parseCsiNumeric(payload: []const u8) CsiNumeric {
     var saw_first = false;
     while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
         saw_first = true;
-        first = first * 10 + (payload[i] - '0');
+        first = first *| 10 +| (payload[i] - '0');
     }
     if (!saw_first) return out;
     out.first = first;
@@ -1184,7 +1185,7 @@ pub fn parseCsiNumeric(payload: []const u8) CsiNumeric {
         var saw_second = false;
         while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
             saw_second = true;
-            second = second * 10 + (payload[i] - '0');
+            second = second *| 10 +| (payload[i] - '0');
         }
         if (saw_second) out.second = second;
     }
@@ -1286,6 +1287,15 @@ fn readDcsOscResponse(fd: std.posix.fd_t, framing: u8) !?InputEvent {
         if (ch == '\\' and seq[len - 2] == 0x1b) {
             terminated = true;
             break;
+        }
+        // An ESC followed by anything but `\` starts a NEW escape sequence,
+        // which no DCS/OSC reply contains: the `ESC P` / `ESC ]` was typed.
+        // Hand everything back now -- typically it is a bracketed paste
+        // (`ESC [200~ ...`) right behind a stray Escape, and running on to the
+        // 160-byte overflow below silently dropped the first 158 bytes of it.
+        if (len >= 4 and seq[len - 2] == 0x1b and ch != '\\') {
+            unreadBytes(seq[1..len]);
+            return null;
         }
     }
 
@@ -1444,7 +1454,7 @@ fn parseEscapeSequenceCursorInternal(
             const ch = seq[i];
             if (ch == ';') break;
             if (ch < '0' or ch > '9') break;
-            num = num * 10 + (ch - '0');
+            num = num *| 10 +| (ch - '0');
         }
         if (num == 64) return .mouse_scroll_up;
         if (num == 65) return .mouse_scroll_down;
@@ -1745,7 +1755,7 @@ pub fn parseKittyKeyPayload(payload: []const u8) ?KittyKeyPayload {
     var saw_codepoint = false;
     while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
         saw_codepoint = true;
-        codepoint = codepoint * 10 + (payload[i] - '0');
+        codepoint = codepoint *| 10 +| (payload[i] - '0');
     }
     if (!saw_codepoint) return null;
 
@@ -1755,7 +1765,7 @@ pub fn parseKittyKeyPayload(payload: []const u8) ?KittyKeyPayload {
         var saw_mods = false;
         while (i < payload.len and payload[i] >= '0' and payload[i] <= '9') : (i += 1) {
             saw_mods = true;
-            mods = mods * 10 + (payload[i] - '0');
+            mods = mods *| 10 +| (payload[i] - '0');
         }
         if (!saw_mods) return null;
     }
@@ -2719,6 +2729,23 @@ test "an unterminated DCS run is handed back whole, not swallowed" {
     try testing.expectEqualStrings("", buf.items());
 }
 
+test "a paste right behind a stray ESC ] is handed back, not dropped at the overflow" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // ESC ] typed, then a bracketed paste of 200 bytes (more than the
+    // 160-byte DCS/OSC buffer) with no BEL or ST anywhere in it.
+    const payload = "]" ++ "\x1b[200~" ++ @import("../core/comptime_str.zig").repeat("x", 200) ++ "\x1b[201~";
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe(payload, &buf, &cursor));
+    // The bytes taken so far go back, in order; the paste itself was never
+    // consumed, so the input loop reads all of it next. Before, the
+    // assembler kept reading to its 160-byte limit and dropped those bytes.
+    try testing.expectEqualStrings("]\x1b[", pendingPushBack());
+}
+
 test "a lone framing byte after Esc is a keystroke, not a framing" {
     // vim NORMAL mode's `O` (open line above) and `P` (paste before) collide
     // with the SS3 and DCS framings. With nothing behind them there is no
@@ -2909,4 +2936,18 @@ test "takeLastMouseEvent consumes and clears the recorded event" {
     try std.testing.expectEqual(@as(u32, 9), taken.row);
     // The slot is cleared after taking.
     try std.testing.expect(takeLastMouseEvent() == null);
+}
+
+// Unsettled (ReleaseSafe panics): a CSI parameter of 21+ digits overflowed
+// `usize` (`n * 10 + d`) -- harmless wrap-around in ReleaseFast, a panic in
+// the shipped ReleaseSafe build and in this Debug test build. A terminal, a
+// paste without bracketed paste, or anything writing to the tty can send it.
+test "overlong CSI, SGR and kitty numbers saturate instead of overflowing" {
+    const huge = "123456789012345678901234567890";
+    const csi = parseCsiNumeric(huge ++ ";" ++ huge);
+    try std.testing.expectEqual(@as(?usize, std.math.maxInt(usize)), csi.first);
+    try std.testing.expectEqual(@as(?usize, std.math.maxInt(usize)), csi.second);
+    _ = parseKittyKeyPayload(huge ++ ";" ++ huge);
+    _ = parseSgrMouse("<" ++ huge ++ ";" ++ huge ++ ";" ++ huge ++ "M");
+    _ = parseSgrMouse("<4294967296;1;1M");
 }

@@ -116,7 +116,9 @@ pub fn buildSnapshotScript(
         try w.writeAll("# No user config file to source\n");
     }
 
-    // Create/clear the snapshot file.
+    // Create/clear the snapshot file, owner-only: it holds the user's
+    // functions and aliases. After the rc, which may set its own umask.
+    try w.writeAll("umask 077\n");
     try w.writeAll("echo \"# Snapshot file\" >| \"$SNAPSHOT_FILE\"\n");
     // When sourced, unalias everything first so aliases do not collide with
     // function definitions that were frozen at definition time.
@@ -213,8 +215,9 @@ pub fn createForSessionImpl(
     defer allocator.free(shell_path);
     const kind = shellKindOf(shell_path);
 
-    const home = env.getOwned(allocator, "HOME") catch
-        try allocator.dupe(u8, "/tmp");
+    // Never "/tmp": a `/tmp/.zshrc` belongs to whoever wrote it first, and
+    // the snapshot script sources this file. No known home means no snapshot.
+    const home = paths.homeDirAlloc(allocator) catch return null;
     defer allocator.free(home);
 
     const config_file = try std.fs.path.join(allocator, &.{ home, configFileName(kind) });

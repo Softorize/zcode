@@ -254,7 +254,7 @@ fn buildHeaders(
 
     if (def.headers_json.len == 0) return headers.toOwnedSlice(allocator);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, def.headers_json, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, def.headers_json, .{}) catch
         return headers.toOwnedSlice(allocator);
     defer parsed.deinit();
     if (parsed.value != .object) return headers.toOwnedSlice(allocator);

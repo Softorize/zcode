@@ -215,7 +215,7 @@ test "fuzz an Anthropic-shaped message with arbitrary tool output stays parseabl
             const body = out.written();
 
             try testing.expect(std.unicode.utf8ValidateSlice(body));
-            var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{}) catch |e| {
+            var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{}) catch |e| {
                 std.debug.print("unparseable Anthropic message for {any}: {t}\n", .{ input, e });
                 return e;
             };
@@ -231,4 +231,37 @@ test "fuzz an Anthropic-shaped message with arbitrary tool output stays parseabl
         "plain text",
         "",
     } });
+}
+
+// -- Nesting depth (OPS-15) --
+//
+// A generated input is used as a recipe, not as the document: its first two
+// bytes pick a nesting depth up to 64k, the rest is the text placed at the
+// bottom. The model-output parser must never overflow the stack, whatever
+// the depth (60k `[` used to SIGSEGV it).
+
+fn deepDocument(allocator: std.mem.Allocator, recipe: []const u8) ![]u8 {
+    const depth: usize = if (recipe.len >= 2) (@as(usize, recipe[0]) << 8 | recipe[1]) else 70_000;
+    const middle = if (recipe.len > 2) recipe[2..] else "1";
+    const opener: u8 = if (recipe.len > 0 and recipe[0] & 1 == 1) '{' else '[';
+    const out = try allocator.alloc(u8, depth * 2 + middle.len);
+    @memset(out[0..depth], opener);
+    @memcpy(out[depth..][0..middle.len], middle);
+    @memset(out[depth + middle.len ..], if (opener == '{') '}' else ']');
+    return out;
+}
+
+test "fuzz model output nesting depth" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [64]u8 = undefined;
+            const fuzz_n = smith.slice(&fuzz_buf);
+            const doc = try deepDocument(testing.allocator, fuzz_buf[0..fuzz_n]);
+            defer testing.allocator.free(doc);
+            var out = @import("model_output.zig").parse(testing.allocator, doc) catch return;
+            out.deinit(testing.allocator);
+            var lenient = json_normalize.parseJsonLenient(testing.allocator, doc) catch return;
+            if (lenient) |*r| r.deinit(testing.allocator);
+        }
+    }.run, .{ .corpus = &.{ "", "\xea\x60", "\xff\xff\"x\"", "\x01\x00{\"tool_calls\":[]}", "\x00\x05" } });
 }

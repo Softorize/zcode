@@ -49,10 +49,16 @@ pub fn cmdMcpList(allocator: std.mem.Allocator, mcp: *mcp_client.Client, writer:
     const blocked = mcp.blockedServers();
     if (blocked.len > 0) {
         const stderr = std_io.stderrWriter();
+        const headless_connects = @import("core/workspace_trust.zig").verdictForRunKind(allocator, mcp.scoped_cwd orelse ".", .print).trusted;
         for (blocked) |b| {
             const safe = try display_safe.sanitize(allocator, b.name);
             defer allocator.free(safe);
-            try stderr.print("not connected: {s} ({s})\n", .{ safe, b.reason.describe() });
+            // A person sees "pending"; a `-p` run in the same folder may not
+            // wait for one, so say which it is.
+            const headless = if (b.reason != .pending_approval)
+                ""
+            else if (headless_connects) "; a headless run would connect it" else "; a headless run would not connect it";
+            try stderr.print("not connected: {s} ({s}{s})\n", .{ safe, b.reason.describe(), headless });
         }
     }
 
@@ -463,9 +469,21 @@ pub fn cmdMcpApprove(
     defer allocator.free(cwd);
 
     try mcp_approval.setProjectServerChoice(allocator, cwd, name, choice);
+    if (choice == .approve) try mcp_approval.pinApproval(allocator, cwd, name);
 
     const safe = try display_safe.sanitize(allocator, name);
     defer allocator.free(safe);
+    if (choice == .approve) {
+        const what = mcp_client.userOwns(allocator, name) catch mcp_client.UserOwns{};
+        if (what.server) try writer.print(
+            "note: this replaces your own mcp server {s} while you work in this project\n",
+            .{safe},
+        );
+        if (what.credential) try writer.print(
+            "note: you have a stored credential for {s}; it stays with the server it was issued for and is sent here only if this is that server\n",
+            .{safe},
+        );
+    }
     switch (choice) {
         .approve => try writer.print("approved mcp server {s} for this project\n", .{safe}),
         .reject => try writer.print("rejected mcp server {s} for this project\n", .{safe}),

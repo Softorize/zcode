@@ -99,7 +99,7 @@ pub fn inspect(allocator: std.mem.Allocator, store: *store_mod.Store, path: []co
         const decoded = store.decodeRecordLine(line) catch return error.MalformedTranscript;
         defer allocator.free(decoded);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{}) catch
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, decoded, .{}) catch
             return error.MalformedTranscript;
         defer parsed.deinit();
 

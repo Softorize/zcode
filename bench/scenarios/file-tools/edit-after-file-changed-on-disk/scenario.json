@@ -7,13 +7,6 @@
   "timeout_sec": 60,
   "setup": {
     "git_init": true,
-    "settings": {
-      "permissions": {
-        "allow": [
-          "Bash(cp:*)"
-        ]
-      }
-    },
     "user_settings": {
       "permissions": {
         "allow": [

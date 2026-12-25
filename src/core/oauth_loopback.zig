@@ -14,6 +14,7 @@ const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("rng.zig");
+const clock = @import("clock.zig");
 
 /// Loopback port the callback listener binds. Fixed rather than ephemeral
 /// because OAuth providers require the redirect URI to be registered ahead of
@@ -195,11 +196,8 @@ pub fn awaitCallback(allocator: std.mem.Allocator, auth_url: []const u8) !Callba
 
     try openBrowserUrl(allocator, auth_url);
 
-    const stream = try acceptWithTimeout(&server, default_timeout_seconds * 1000);
-    errdefer stream.close(rt.io);
-
-    const request = try readHttpRequest(allocator, stream);
-    return .{ .request = request, .stream = stream, .allocator = allocator };
+    const accepted = try acceptHttpRequest(allocator, &server, default_timeout_seconds * 1000);
+    return .{ .request = accepted.request, .stream = accepted.stream, .allocator = allocator };
 }
 
 pub fn acceptWithTimeout(server: *std.Io.net.Server, timeout_ms: i32) !std.Io.net.Stream {
@@ -213,19 +211,72 @@ pub fn acceptWithTimeout(server: *std.Io.net.Server, timeout_ms: i32) !std.Io.ne
     return server.accept(rt.io);
 }
 
+/// How long one accepted connection may take to deliver its request head.
+/// A browser sends the callback's few hundred bytes at once; a connection
+/// that says nothing for this long is a speculative preconnect or a stray
+/// local client, not the redirect.
+pub const request_read_timeout_ms: i32 = 10_000;
+
+/// Read one HTTP request head, waiting at most `request_read_timeout_ms` in
+/// total. It used to wait for a 1024-byte buffer to FILL or the peer to close
+/// (`std_io.streamRead` was not a short read), and a browser does neither, so
+/// a login could hang with no deadline at all.
 pub fn readHttpRequest(allocator: std.mem.Allocator, stream: std.Io.net.Stream) ![]u8 {
+    return readHttpRequestTimeout(allocator, stream, request_read_timeout_ms);
+}
+
+pub fn readHttpRequestTimeout(allocator: std.mem.Allocator, stream: std.Io.net.Stream, timeout_ms: i32) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
 
+    const deadline_ns = clock.monotonicNanos() +| @as(u64, @intCast(@max(timeout_ms, 0))) * std.time.ns_per_ms;
     var buf: [1024]u8 = undefined;
     while (true) {
-        const n = try std_io.streamRead(stream, &buf);
+        const now = clock.monotonicNanos();
+        if (now >= deadline_ns) return Error.CallbackTimeout;
+        const remaining_ms: i32 = @intCast(@min((deadline_ns - now) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+        const n = std_io.streamReadTimeout(stream, &buf, remaining_ms) catch |err| switch (err) {
+            error.Timeout => return Error.CallbackTimeout,
+            else => |e| return e,
+        };
         if (n == 0) break;
         try out.appendSlice(buf[0..n]);
         if (std.mem.indexOf(u8, out.items(), "\r\n\r\n") != null) break;
         if (out.items().len > 16 * 1024) return Error.HttpHeaderTooLarge;
     }
     return out.toOwnedSlice();
+}
+
+pub const AcceptedRequest = struct {
+    stream: std.Io.net.Stream,
+    request: []u8,
+};
+
+/// Accept connections on `server` until one delivers an HTTP request head,
+/// or `timeout_ms` passes in total. A connection that sends nothing within
+/// `request_read_timeout_ms` (a browser's speculative preconnect does exactly
+/// that) or closes without a request is dropped and the next one accepted,
+/// so it cannot stand in front of the real redirect.
+pub fn acceptHttpRequest(allocator: std.mem.Allocator, server: *std.Io.net.Server, timeout_ms: i32) !AcceptedRequest {
+    const deadline_ns = clock.monotonicNanos() +| @as(u64, @intCast(@max(timeout_ms, 0))) * std.time.ns_per_ms;
+    while (true) {
+        const now = clock.monotonicNanos();
+        if (now >= deadline_ns) return Error.CallbackTimeout;
+        const remaining_ms: i32 = @intCast(@min((deadline_ns - now) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+        const stream = try acceptWithTimeout(server, remaining_ms);
+        const per_conn: i32 = @min(remaining_ms, request_read_timeout_ms);
+        const request = readHttpRequestTimeout(allocator, stream, per_conn) catch |err| {
+            stream.close(rt.io);
+            if (err == Error.CallbackTimeout) continue;
+            return err;
+        };
+        if (request.len == 0) {
+            allocator.free(request);
+            stream.close(rt.io);
+            continue;
+        }
+        return .{ .stream = stream, .request = request };
+    }
 }
 
 pub fn requestQuery(request: []const u8) ?[]const u8 {
@@ -322,4 +373,34 @@ test "callback url matches the port the listener binds" {
     var buf: [64]u8 = undefined;
     const expected = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/callback", .{default_callback_port});
     try testing.expectEqualStrings(expected, url);
+}
+
+test "NET-05: the OAuth callback is read without waiting for a full buffer or a half-close" {
+    const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try any.listen(rt.io, .{ .reuse_address = true });
+    defer server.deinit(rt.io);
+    const addr = server.socket.address;
+
+    // A silent preconnect first, then the real redirect on a second
+    // connection that stays open after its ~60-byte request.
+    const silent = try std.Io.net.IpAddress.connect(&addr, rt.io, .{ .mode = .stream });
+    defer silent.close(rt.io);
+    const real = try std.Io.net.IpAddress.connect(&addr, rt.io, .{ .mode = .stream });
+    defer real.close(rt.io);
+    try std_io.streamWriteAll(real, "GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+
+    var timer = try clock.Timer.start();
+    const accepted = try acceptHttpRequest(testing.allocator, &server, 30_000);
+    defer accepted.stream.close(rt.io);
+    defer testing.allocator.free(accepted.request);
+    try testing.expect(std.mem.startsWith(u8, accepted.request, "GET /callback?code=abc"));
+    // The silent connection cost at most its read deadline, never the whole wait.
+    try testing.expect(timer.read() / std.time.ns_per_ms < 15_000);
+}
+
+test "NET-05: a callback that never arrives ends at the deadline" {
+    const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try any.listen(rt.io, .{ .reuse_address = true });
+    defer server.deinit(rt.io);
+    try testing.expectError(Error.CallbackTimeout, acceptHttpRequest(testing.allocator, &server, 200));
 }

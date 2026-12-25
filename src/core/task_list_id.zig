@@ -42,7 +42,7 @@ var mutex: std.Io.Mutex = .init;
 /// reference. Idempotent enough -- re-binding to the same name just re-copies.
 pub fn setLeaderTeamName(allocator: std.mem.Allocator, name: []const u8) !void {
     const copy = try allocator.dupe(u8, name);
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     if (leader_team_name) |old| allocator.free(old);
     leader_team_name = copy;
@@ -51,7 +51,7 @@ pub fn setLeaderTeamName(allocator: std.mem.Allocator, name: []const u8) !void {
 /// Clear the leader binding (e.g. on team delete / session end). Frees the
 /// stored copy with `allocator`.
 pub fn clearLeaderTeamName(allocator: std.mem.Allocator) void {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     if (leader_team_name) |old| allocator.free(old);
     leader_team_name = null;
@@ -60,7 +60,7 @@ pub fn clearLeaderTeamName(allocator: std.mem.Allocator) void {
 /// True when a leader team is currently bound. Used by one-team-per-leader
 /// enforcement (swarm-tasks-07).
 pub fn hasLeaderTeam() bool {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     return leader_team_name != null;
 }
@@ -68,7 +68,7 @@ pub fn hasLeaderTeam() bool {
 /// Return an owned copy of the bound leader team name, or null when unbound.
 /// Caller frees.
 pub fn leaderTeamNameAlloc(allocator: std.mem.Allocator) !?[]u8 {
-    mutex.lock(rt.io) catch {};
+    mutex.lockUncancelable(rt.io);
     defer mutex.unlock(rt.io);
     const name = leader_team_name orelse return null;
     return try allocator.dupe(u8, name);
@@ -83,7 +83,7 @@ pub fn resolveAlloc(allocator: std.mem.Allocator) ![]u8 {
         if (trimmed.len > 0) return sanitizeAlloc(allocator, trimmed);
     }
     {
-        mutex.lock(rt.io) catch {};
+        mutex.lockUncancelable(rt.io);
         defer mutex.unlock(rt.io);
         if (leader_team_name) |name| {
             // `name` is already sanitized by `setLeaderTeamName`'s caller, but
@@ -117,8 +117,11 @@ pub fn sanitizeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     const slice = buf[0..n];
     // A bare "." or ".." would escape the tasks dir; reject and fall back.
     if (n == 0 or std.mem.eql(u8, slice, ".") or std.mem.eql(u8, slice, "..")) {
+        // Allocate the fallback BEFORE freeing `buf`: with the errdefer
+        // still armed, a failed dupe after the free freed `buf` twice.
+        const fallback = try allocator.dupe(u8, DEFAULT_LIST_ID);
         allocator.free(buf);
-        return allocator.dupe(u8, DEFAULT_LIST_ID);
+        return fallback;
     }
     return allocator.realloc(buf, n) catch slice;
 }
@@ -173,4 +176,13 @@ test "sanitizeAlloc rejects traversal forms and replaces separators" {
         defer testing.allocator.free(s);
         try testing.expectEqualStrings("ok-name_1.2", s);
     }
+}
+
+fn sanitizeNoLeak(allocator: std.mem.Allocator, raw: []const u8) !void {
+    const out = try sanitizeAlloc(allocator, raw);
+    allocator.free(out);
+}
+
+test "OPS-17 sweep: sanitizeAlloc's '..' fallback frees exactly once whichever allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sanitizeNoLeak, .{".."});
 }

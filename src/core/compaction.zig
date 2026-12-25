@@ -111,6 +111,13 @@ fn stripMediaMarkers(allocator: std.mem.Allocator, content: []const u8) !?[]u8 {
 /// (compaction-15, Task 10): inlined image/document forms collapse to
 /// `[image]`/`[document]` markers and re-injected skill-listing turns are
 /// dropped, so the summarization call itself does not bloat or overflow.
+///
+/// Provenance: the instruction text's numbered section list followed Claude
+/// Code's compaction prompt (services/compact/prompt.ts). It carried no port
+/// note of its own but sits in a module built against that reference, so on
+/// 2026-12-24 it was replaced with original zcode text written from a
+/// functional description of the passage; see PROVENANCE.md. The
+/// `## Compact Instructions` heading and the `CONVERSATION:` label are kept.
 pub fn buildCompactionPrompt(
     allocator: std.mem.Allocator,
     history: []const types.HistoryTurn,
@@ -121,18 +128,17 @@ pub fn buildCompactionPrompt(
     const w = out.writer();
 
     try w.writeAll(
-        "You are a conversation summarizer. Create a detailed summary of this conversation.\n\n" ++
-            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n" ++
-            "Your summary must include:\n" ++
-            "1. Primary Request: What the user asked for\n" ++
-            "2. Key Technical Concepts: Important technical details, patterns, architectures\n" ++
-            "3. Files and Code: Specific files examined, modified, or created with brief reasons\n" ++
-            "4. Errors and Fixes: Problems encountered and how they were resolved\n" ++
-            "5. Decisions Made: Key choices and their rationale\n" ++
-            "6. Current Work: What was being worked on most recently\n" ++
-            "7. Next Steps: What should happen next\n\n" ++
-            "Be thorough with file paths, function names, and code patterns.\n" ++
-            "Focus especially on the most recent messages.\n\n",
+        "Summarize the conversation below so the work can carry on from your summary alone. Favour detail over brevity.\n\n" ++
+            "Reply in plain text only. Do not call any tools.\n\n" ++
+            "Cover these points, in this order:\n" ++
+            "1. Goal: what the user wants done, in their terms\n" ++
+            "2. Background: the technical concepts, patterns and architecture the work relies on\n" ++
+            "3. Files: each file that was read, changed or created, and why\n" ++
+            "4. Problems: errors that came up and how each was resolved\n" ++
+            "5. Decisions: the choices made and the reasons behind them\n" ++
+            "6. In progress: what was being done most recently\n" ++
+            "7. Next: what should happen after that\n\n" ++
+            "Name exact file paths, functions and code patterns. Give the latest messages the most weight.\n\n",
     );
 
     if (custom_instructions.len > 0) {
@@ -159,7 +165,7 @@ pub fn buildCompactionPrompt(
         try w.print("{s}: {s}\n\n", .{ role_str, content });
     }
 
-    try w.writeAll("\nNow write the summary following the sections above.");
+    try w.writeAll("\nWrite the summary now, using the numbered points above.");
 
     return out.toOwnedSlice();
 }
@@ -200,7 +206,7 @@ pub fn mergeHookInstructions(
 /// carries it with `tool_choice: "none"`.
 ///
 /// bench-r18: this used to send no `tools` array at all, with a line of prose
-/// in the prompt ("Respond with TEXT ONLY. Do NOT call any tools.") standing
+/// in the prompt (today "Reply in plain text only. Do not call any tools.") standing
 /// in for the wire field that says so. Two things were wrong with that. The
 /// prose is a request the model may decline, while `tool_choice: none` is a
 /// constraint the endpoint enforces -- and a summarisation call with no tools
@@ -1222,11 +1228,15 @@ pub const PartialDirection = enum { from, up_to };
 /// `range` of turns to be summarized. The two templates differ in framing: the
 /// `.from` variant summarizes the RECENT portion that follows retained earlier
 /// context; the `.up_to` variant summarizes a prefix that will sit at the start
-/// of a continuing session with newer messages after it. Ports
-/// `PARTIAL_COMPACT_PROMPT` and `PARTIAL_COMPACT_UP_TO_PROMPT`
-/// (services/compact/prompt.ts:145-291). Media/skill-listing stripping is reused
-/// from `buildCompactionPrompt`'s pass so the partial call does not bloat.
-/// Caller frees the returned slice.
+/// of a continuing session with newer messages after it. Media/skill-listing
+/// stripping is reused from `buildCompactionPrompt`'s pass so the partial call
+/// does not bloat. Caller frees the returned slice.
+///
+/// Provenance: both instruction texts were originally ported from Claude
+/// Code's `PARTIAL_COMPACT_PROMPT` and `PARTIAL_COMPACT_UP_TO_PROMPT`
+/// (services/compact/prompt.ts:145-291). Replaced on 2026-12-24 with original
+/// zcode text written from a functional description of the passage; see
+/// PROVENANCE.md. The two-direction split and the stripping pass are unchanged.
 pub fn buildPartialCompactPrompt(
     allocator: std.mem.Allocator,
     range: []const types.HistoryTurn,
@@ -1239,41 +1249,37 @@ pub fn buildPartialCompactPrompt(
 
     switch (direction) {
         .from => try w.writeAll(
-            "Your task is to create a detailed summary of the RECENT portion of the " ++
-                "conversation - the messages that follow earlier retained context. The " ++
-                "earlier messages are being kept intact and do NOT need to be summarized. " ++
-                "Focus your summary on what was discussed, learned, and accomplished in the " ++
-                "recent messages only.\n\n" ++
-                "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n" ++
-                "Your summary must include:\n" ++
-                "1. Primary Request and Intent\n" ++
-                "2. Key Technical Concepts\n" ++
-                "3. Files and Code Sections\n" ++
-                "4. Errors and Fixes\n" ++
-                "5. Problem Solving\n" ++
-                "6. All user messages from the recent portion\n" ++
-                "7. Pending Tasks\n" ++
-                "8. Current Work\n" ++
-                "9. Optional Next Step\n\n",
+            "Only the later part of this conversation needs a summary. The messages " ++
+                "before it stay in the history as they are, so leave them out. Describe " ++
+                "what this later part discussed, found out and got done, in detail.\n\n" ++
+                "Reply in plain text only. Do not call any tools.\n\n" ++
+                "Cover these points:\n" ++
+                "1. What the user asked for and why\n" ++
+                "2. Technical background the work relies on\n" ++
+                "3. Files and code involved\n" ++
+                "4. Errors and how they were fixed\n" ++
+                "5. How problems were worked through\n" ++
+                "6. Every user message in this later part\n" ++
+                "7. Tasks still open\n" ++
+                "8. What is being worked on now\n" ++
+                "9. The next step, if one is clear\n\n",
         ),
         .up_to => try w.writeAll(
-            "Your task is to create a detailed summary of this conversation. This summary " ++
-                "will be placed at the start of a continuing session; newer messages that " ++
-                "build on this context will follow after your summary (you do not see them " ++
-                "here). Summarize thoroughly so that someone reading only your summary and " ++
-                "then the newer messages can fully understand what happened and continue " ++
-                "the work.\n\n" ++
-                "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n" ++
-                "Your summary must include:\n" ++
-                "1. Primary Request and Intent\n" ++
-                "2. Key Technical Concepts\n" ++
-                "3. Files and Code Sections\n" ++
-                "4. Errors and Fixes\n" ++
-                "5. Problem Solving\n" ++
-                "6. All user messages\n" ++
-                "7. Pending Tasks\n" ++
-                "8. Work Completed\n" ++
-                "9. Context for Continuing Work\n\n",
+            "Your summary will open a session that keeps going: newer messages, which " ++
+                "you cannot see here, will follow it and build on it. Make it complete " ++
+                "enough that a reader with only your summary and those newer messages " ++
+                "knows what happened and can carry on the work.\n\n" ++
+                "Reply in plain text only. Do not call any tools.\n\n" ++
+                "Cover these points:\n" ++
+                "1. What the user asked for and why\n" ++
+                "2. Technical background the work relies on\n" ++
+                "3. Files and code involved\n" ++
+                "4. Errors and how they were fixed\n" ++
+                "5. How problems were worked through\n" ++
+                "6. Every user message\n" ++
+                "7. Tasks still open\n" ++
+                "8. What has been finished\n" ++
+                "9. What a newcomer needs to carry on\n\n",
         ),
     }
 
@@ -1296,7 +1302,7 @@ pub fn buildPartialCompactPrompt(
         try w.print("{s}: {s}\n\n", .{ role_str, content });
     }
 
-    try w.writeAll("\nNow write the summary following the sections above.");
+    try w.writeAll("\nWrite the summary now, using the numbered points above.");
 
     return out.toOwnedSlice();
 }
@@ -2086,6 +2092,26 @@ test "buildCompactionPrompt includes Compact Instructions only when non-empty" {
     }
 }
 
+test "buildCompactionPrompt asks for a tool-free summary covering the work's state" {
+    const allocator = testing.allocator;
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "do the thing", .timestamp = 0 },
+    };
+    const out = try buildCompactionPrompt(allocator, &history, "");
+    defer allocator.free(out);
+    // The prose no-tools rule stays beside the wire-level tool_choice: none.
+    try testing.expect(std.mem.indexOf(u8, out, "Do not call any tools.") != null);
+    // The points a continuation needs: files with reasons, errors and fixes,
+    // decisions, the latest work and the next step.
+    try testing.expect(std.mem.indexOf(u8, out, "changed or created, and why") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "how each was resolved") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "reasons behind them") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "most recently") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "7. Next:") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "latest messages the most weight") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "CONVERSATION:\n\nuser: do the thing") != null);
+}
+
 test "mergeHookInstructions combines user and hook directives" {
     const allocator = testing.allocator;
 
@@ -2406,24 +2432,31 @@ test "buildPartialCompactPrompt uses direction-specific framing and instructions
         .{ .role = .user, .content = "summarize me", .timestamp = 0 },
     };
 
-    // .from variant frames the RECENT portion and lists "Current Work".
+    // .from variant summarizes only the later part, leaves the kept earlier
+    // messages out, and asks for the current work.
     {
         const out = try buildPartialCompactPrompt(allocator, &range, .from, "focus on errors");
         defer allocator.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "RECENT portion") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "Current Work") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "Only the later part") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "leave them out") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "Every user message in this later part") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "What is being worked on now") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "Do not call any tools.") != null);
         try testing.expect(std.mem.indexOf(u8, out, "Compact Instructions") != null);
         try testing.expect(std.mem.indexOf(u8, out, "focus on errors") != null);
         try testing.expect(std.mem.indexOf(u8, out, "summarize me") != null);
     }
 
-    // .up_to variant frames a continuing session and lists "Work Completed".
+    // .up_to variant frames a session that keeps going after the summary and
+    // asks for finished work and what is needed to carry on.
     {
         const out = try buildPartialCompactPrompt(allocator, &range, .up_to, "");
         defer allocator.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "continuing session") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "Work Completed") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "Context for Continuing Work") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "newer messages") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "What has been finished") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "What a newcomer needs to carry on") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "Do not call any tools.") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "Only the later part") == null);
         // No instructions section when empty.
         try testing.expect(std.mem.indexOf(u8, out, "Compact Instructions") == null);
     }

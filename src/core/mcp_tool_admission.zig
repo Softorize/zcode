@@ -340,7 +340,9 @@ fn appendRequired(out: *std.array_list.Managed([]const u8), value: std.json.Valu
 /// that declared two of them says so.
 fn describeGroups(allocator: std.mem.Allocator, combinators: []const Combinator) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
+    // `defer` (safe after `toOwnedSlice`): an errdefer plus the explicit
+    // deinit on the no-clauses path deinit-ed it twice if allocPrint failed.
+    defer out.deinit();
     const w = out.writer();
 
     var clauses: usize = 0;
@@ -373,7 +375,6 @@ fn describeGroups(allocator: std.mem.Allocator, combinators: []const Combinator)
         // Nothing nameable in any branch: say the schema was rewritten
         // anyway, so a reader of the tool's description is not left thinking
         // the server's declaration reached the API unchanged.
-        out.deinit();
         return std.fmt.allocPrint(
             allocator,
             "This tool's input schema declared a root-level {s}, which was flattened into one object.",

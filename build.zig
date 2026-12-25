@@ -6,6 +6,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const app_version_override = b.option([]const u8, "app_version_override", "Override app version string for release builds");
+    // Release assets pass -Dstrip=true (scripts/release/build_release_asset.sh).
+    // Without it every published binary carried its full DWARF -- the Linux
+    // ones as `with debug_info, not stripped` -- which the release audit
+    // rejects, so no tag could ever have published. Only the executable is
+    // stripped; tests keep their debug info for readable failures.
+    const strip = b.option(bool, "strip", "Omit debug info from the zcode executable (release assets)");
 
     // `readChangelogContent` and `readBaseVersionFromManifest` below read these
     // two files during the *configure* phase, which 0.17 caches. An undeclared
@@ -53,6 +59,7 @@ pub fn build(b: *std.Build) void {
             // used by keychain.zig and session_date.zig. macOS links libc
             // implicitly; setting this unconditionally is a no-op there.
             .link_libc = true,
+            .strip = strip,
         }),
     });
     exe.root_module.addImport("build_options", build_options_module);

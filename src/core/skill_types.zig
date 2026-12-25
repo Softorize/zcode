@@ -549,7 +549,7 @@ fn nestedJsonObject(allocator: std.mem.Allocator, fm: []const u8, key: []const u
     var keep = false;
     defer if (!keep) allocator.free(json);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
 

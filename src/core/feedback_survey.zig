@@ -131,7 +131,7 @@ test "appendRating writes a well-formed JSONL line preserving the rating" {
 
     // The line is valid JSON and the rating round-trips as 4.
     const line = std.mem.trim(u8, content, "\n");
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    const parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, line, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
     try testing.expectEqual(@as(i64, 4), obj.get("rating").?.integer);
@@ -163,11 +163,11 @@ test "appendRating appends without truncating prior records" {
     const first = it.next().?;
     const second = it.next().?;
 
-    const p1 = try std.json.parseFromSlice(std.json.Value, alloc, first, .{});
+    const p1 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, first, .{});
     defer p1.deinit();
     try testing.expectEqual(@as(i64, 5), p1.value.object.get("rating").?.integer);
 
-    const p2 = try std.json.parseFromSlice(std.json.Value, alloc, second, .{});
+    const p2 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, second, .{});
     defer p2.deinit();
     try testing.expectEqual(@as(i64, 2), p2.value.object.get("rating").?.integer);
     try testing.expectEqualStrings("needs work", p2.value.object.get("note").?.string);

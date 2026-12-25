@@ -5,6 +5,7 @@ const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
 const paths = @import("paths.zig");
 const repo_root = @import("repo_root.zig");
+const state_file = @import("state_file.zig");
 
 pub const TrustSource = enum {
     none,
@@ -64,43 +65,58 @@ pub fn status(allocator: std.mem.Allocator, cwd: []const u8) !TrustStatus {
     };
 }
 
+/// One `allow` or `revoke` applied to the store's CURRENT contents, under the
+/// store lock (`state_file.update`). Before OPS-05 both read the store, edited
+/// a private copy and renamed it over the file without a lock, so 16 parallel
+/// `trust allow` runs kept anywhere from 1 to 15 of their 16 roots.
+const TrustEdit = struct {
+    root: []const u8,
+    store_path: []const u8,
+    add: bool,
+    /// allow: the root was already present. revoke: the root was removed.
+    hit: *bool,
+
+    fn modify(e: TrustEdit, a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+        const entries = try parseEntries(a, current orelse return if (e.add) try serializeEntries(a, &.{e.root}) else null, e.store_path);
+        defer freeEntries(a, entries);
+
+        var updated = std.array_list.Managed([]const u8).init(a);
+        defer updated.deinit();
+        for (entries) |entry| {
+            if (std.mem.eql(u8, entry, e.root)) {
+                e.hit.* = true;
+                if (!e.add) continue;
+            }
+            try updated.append(entry);
+        }
+        if (e.add) {
+            if (!e.hit.*) try updated.append(e.root);
+        } else if (!e.hit.*) {
+            return null;
+        }
+        return try serializeEntries(a, updated.items);
+    }
+};
+
+fn editStore(allocator: std.mem.Allocator, root: []const u8, add: bool, hit: *bool) !void {
+    const store_path = try userTrustStorePath(allocator);
+    defer allocator.free(store_path);
+    // `.replace`: a symlink at the store path is never followed -- not when
+    // reading (see `loadEntriesForRoot`) and not when writing.
+    try state_file.update(allocator, store_path, .{ .create_mode = 0o600, .max_bytes = 512 * 1024, .symlink = .replace }, TrustEdit{
+        .root = root,
+        .store_path = store_path,
+        .add = add,
+        .hit = hit,
+    }, TrustEdit.modify);
+}
+
 pub fn allow(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8) ![]u8 {
     const root = try targetRoot(allocator, cwd, target);
     defer allocator.free(root);
 
-    const store_path = try userTrustStorePath(allocator);
-    defer allocator.free(store_path);
-
-    const entries = try loadEntriesForRoot(allocator, store_path);
-    defer freeEntries(allocator, entries);
-
-    var updated = std.array_list.Managed([]u8).init(allocator);
-    defer {
-        for (updated.items) |entry| allocator.free(entry);
-        updated.deinit();
-    }
-
     var already_present = false;
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry, root)) {
-            already_present = true;
-        }
-        const duped = try allocator.dupe(u8, entry);
-        updated.append(duped) catch |err| {
-            allocator.free(duped);
-            return err;
-        };
-    }
-
-    if (!already_present) {
-        const duped = try allocator.dupe(u8, root);
-        updated.append(duped) catch |err| {
-            allocator.free(duped);
-            return err;
-        };
-    }
-
-    try writeEntries(allocator, store_path, updated.items);
+    try editStore(allocator, root, true, &already_present);
     mutation_epoch +%= 1;
     try writeWorkspaceMarker(allocator, root);
 
@@ -111,31 +127,8 @@ pub fn revoke(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8
     const root = try targetRoot(allocator, cwd, target);
     defer allocator.free(root);
 
-    const store_path = try userTrustStorePath(allocator);
-    defer allocator.free(store_path);
-
-    const entries = try loadEntriesForRoot(allocator, store_path);
-    defer freeEntries(allocator, entries);
-
-    var updated = std.array_list.Managed([]u8).init(allocator);
-    defer {
-        for (updated.items) |entry| allocator.free(entry);
-        updated.deinit();
-    }
-
     var removed = false;
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry, root)) {
-            removed = true;
-            continue;
-        }
-        const duped = try allocator.dupe(u8, entry);
-        updated.append(duped) catch |err| {
-            allocator.free(duped);
-            return err;
-        };
-    }
-
+    try editStore(allocator, root, false, &removed);
     if (!removed) {
         // Nothing was trusted for this root - tell the caller so the
         // CLI can exit 1 for parity with `mcp remove`,
@@ -144,8 +137,6 @@ pub fn revoke(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8
         // path that was never granted) instead of reporting success.
         return error.TrustEntryNotFound;
     }
-
-    try writeEntries(allocator, store_path, updated.items);
     mutation_epoch +%= 1;
     deleteWorkspaceMarker(allocator, root) catch {};
 
@@ -274,14 +265,19 @@ fn loadEntriesForRoot(allocator: std.mem.Allocator, store_path_or_null: ?[]const
         else => return err,
     };
     defer allocator.free(bytes);
+    return parseEntries(allocator, bytes, store_path);
+}
 
+/// The trusted roots in a store document. `store_path` only names the file
+/// in the error message.
+fn parseEntries(allocator: std.mem.Allocator, bytes: []const u8, store_path: []const u8) ![][]u8 {
     // Corrupt trust store used to bubble up `error.SyntaxError`
     // through the agent-runtime envelope, which looked like a
     // provider crash on `zcode trust status`. Before we silently
     // returned an empty list the operator would lose visibility
     // on which workspaces are trusted; we want them to KNOW the
     // file is broken and fix it.
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
         error.SyntaxError, error.UnexpectedToken, error.InvalidCharacter, error.UnexpectedEndOfInput => {
             std_io.stderrWriter().print(
                 "error: trust: trust store is not valid JSON ({s}): {s}\n  - Fix or delete the file; a new empty store will be created on next `trust allow`.\n",
@@ -296,27 +292,34 @@ fn loadEntriesForRoot(allocator: std.mem.Allocator, store_path_or_null: ?[]const
     if (parsed.value != .array) return allocator.alloc([]u8, 0);
 
     var out = std.array_list.Managed([]u8).init(allocator);
-    defer out.deinit();
+    errdefer {
+        for (out.items) |entry| allocator.free(entry);
+        out.deinit();
+    }
 
     for (parsed.value.array.items) |item| {
-        switch (item) {
-            .string => |s| try out.append(try allocator.dupe(u8, s)),
-            .object => |obj| {
+        const path = switch (item) {
+            .string => |str| str,
+            .object => |obj| blk: {
                 const path_value = obj.get("path") orelse continue;
                 if (path_value != .string) continue;
-                try out.append(try allocator.dupe(u8, path_value.string));
+                break :blk path_value.string;
             },
-            else => {},
-        }
+            else => continue,
+        };
+        const owned = try allocator.dupe(u8, path);
+        out.append(owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
     }
 
     return out.toOwnedSlice();
 }
 
-fn writeEntries(allocator: std.mem.Allocator, store_path: []const u8, entries: []const []u8) !void {
-    const parent = std.fs.path.dirname(store_path) orelse return error.InvalidPath;
-    try paths.ensureDir(parent);
-
+/// The store document for `entries`. Written atomically, under the store
+/// lock, by `state_file.update` (see `editStore`).
+fn serializeEntries(allocator: std.mem.Allocator, entries: []const []const u8) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     try buf.appendSlice("[\n");
@@ -328,25 +331,7 @@ fn writeEntries(allocator: std.mem.Allocator, store_path: []const u8, entries: [
         }, .{})});
     }
     try buf.appendSlice("\n]\n");
-
-    // Atomic write: stage into a sibling .tmp, fsync, rename over the
-    // target. This prevents a crash mid-write from leaving the trust
-    // store truncated (losing all trusted roots), and it mitigates a
-    // symlink-replacement race because the tmp file is opened fresh.
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ store_path, clock.nowNanos() });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, buf.items());
-        file.sync(rt.io) catch {};
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("trust: chmod failed: {s}", .{@errorName(err)});
-        };
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, store_path, rt.io);
+    return buf.toOwnedSlice();
 }
 
 fn pathContains(parent: []const u8, child: []const u8) bool {
@@ -445,4 +430,54 @@ test "writeWorkspaceMarker + markerExists + deleteWorkspaceMarker round-trip" {
 
     // Deleting a non-existent marker is idempotent, not an error.
     try deleteWorkspaceMarker(testing.allocator, cwd);
+}
+
+fn ops05AllowWorker(dir: []const u8, failures: *std.atomic.Value(u32)) void {
+    const msg = allow(std.heap.smp_allocator, dir, null) catch {
+        _ = failures.fetchAdd(1, .acq_rel);
+        return;
+    };
+    std.heap.smp_allocator.free(msg);
+}
+
+test "OPS-05: concurrent trust allow keeps every root" {
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const home = try std.fs.path.join(testing.allocator, &.{ root, "home" });
+    defer testing.allocator.free(home);
+    var home_override = try test_helpers.HomeOverride.install(testing.allocator, home);
+    defer home_override.deinit();
+
+    const n = 8;
+    var dirs: [n][]u8 = undefined;
+    for (&dirs, 0..) |*d, i| {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "repo{d}", .{i});
+        try tmp.dir.createDirPath(rt.io, name);
+        d.* = try std.fs.path.join(testing.allocator, &.{ root, name });
+        // The tmp dir sits inside this checkout, so without a repo of its own
+        // every directory would resolve to the same (checkout) root.
+        const r = try std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q", d.* } });
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+    defer for (dirs) |d| testing.allocator.free(d);
+
+    var failures = std.atomic.Value(u32).init(0);
+    var threads: [n]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, ops05AllowWorker, .{ dirs[i], &failures });
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), failures.load(.acquire));
+
+    const entries = try loadEntriesForRoot(testing.allocator, null);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expectEqual(@as(usize, n), entries.len);
+
+    // revoke shares the lock; revoking twice reports the miss.
+    const revoked = try revoke(testing.allocator, dirs[0], null);
+    testing.allocator.free(revoked);
+    try testing.expectError(error.TrustEntryNotFound, revoke(testing.allocator, dirs[0], null));
 }

@@ -94,7 +94,7 @@ pub fn responseErrorCode(allocator: std.mem.Allocator, body: []const u8) ?i64 {
 pub fn classify(allocator: std.mem.Allocator, body: []const u8) !?Message {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return null;
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;

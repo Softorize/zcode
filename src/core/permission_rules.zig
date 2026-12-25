@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
+const state_file = @import("state_file.zig");
 const settings_sources = @import("settings_sources.zig");
 const env_mod = @import("env.zig");
 const mcp_name = @import("mcp_name.zig");
@@ -13,6 +14,8 @@ const bash_ast = @import("bash_ast.zig");
 const bash_read_only = @import("bash_read_only.zig");
 const command_prefix = @import("command_prefix.zig");
 const restricted_mode = @import("restricted_mode.zig");
+const managed_lock = @import("managed_lock.zig");
+const workspace_trust = @import("workspace_trust.zig");
 // The permission gate matches a rule against the SERIALIZED tool args, which
 // the native envelope encodes as kv text (`command=git status`); `getArg` is
 // the one decoder for that format, and the gate must read an argument exactly
@@ -273,6 +276,67 @@ fn originIsTurnScoped(origin: RuleOrigin) bool {
     return origin == .per_turn_frontmatter;
 }
 
+/// Does the managed approval lock take this `allow` rule out of play?
+///
+/// Under a managed `approval_mode = "strict"` (or `manual`) "no user,
+/// repository or flag rule may auto-approve" (`core/managed_lock.zig`), so an
+/// allow rule that did not come from the administrator-owned managed settings
+/// file is skipped by every matcher in this file -- `decide*`, the file-access
+/// floor, the skill matcher, the bare-name widening and `/permissions
+/// explain` -- and the call falls through to the locked mode, which asks or
+/// refuses. Checked at MATCH time, not at load time, so it covers every way a
+/// rule enters the store (`--allowedTools`, `rules.tsv`, `/permissions add`, a
+/// hook's `addRules`, a skill's `allowed-tools:`) with one line each.
+///
+/// `deny` and `ask` are never suppressed: they only ever tighten.
+fn allowSuppressedByManagedLock(rule: *const Rule) bool {
+    if (rule.action != .allow or rule.managed) return false;
+    return managed_lock.allowRulesMustBeManaged(managed_lock.current());
+}
+
+/// Does the managed sandbox lock keep this `allow` rule from reaching outside
+/// the workspace? "Nothing below the managed tier can widen the writable
+/// roots" (`docs/enterprise/READINESS.md`), and a bare `Write`, or an
+/// `Edit(//dir/**)`, is one more way to widen them. The rule still approves
+/// calls inside the workspace.
+fn outsideGrantSuppressedByManagedLock(rule: *const Rule) bool {
+    if (rule.action != .allow or rule.managed) return false;
+    return managed_lock.sandboxWideningRefused(managed_lock.current());
+}
+
+/// Name a repository settings scope's granting key that was not applied
+/// because the workspace is not in the trust store. Once per scope and key.
+var warned_untrusted_grants: [8]u64 = @splat(0);
+var warned_untrusted_next: usize = 0;
+
+/// Name a settings key that was not applied because a managed lock pins what
+/// it would widen. Once per scope and key.
+pub fn warnManagedLockDrop(source: settings_sources.Source, key: []const u8, locked_key: []const u8) void {
+    var h = std.hash.Wyhash.init(0x6c6f636b ^ @as(u64, @backingInt(source)));
+    h.update(key);
+    const id = h.final();
+    for (warned_untrusted_grants) |seen| if (seen == id) return;
+    warned_untrusted_grants[warned_untrusted_next % warned_untrusted_grants.len] = id;
+    warned_untrusted_next += 1;
+    std_io.stderrWriter().print(
+        "zcode: warning: ignoring '{s}' from {s}: `{s}` is locked by this machine's managed configuration, and only the managed tier may widen it.\n",
+        .{ key, source.displayName(), locked_key },
+    ) catch {};
+}
+
+pub fn warnUntrustedRepoGrant(source: settings_sources.Source, key: []const u8) void {
+    var h = std.hash.Wyhash.init(@backingInt(source));
+    h.update(key);
+    const id = h.final();
+    for (warned_untrusted_grants) |seen| if (seen == id) return;
+    warned_untrusted_grants[warned_untrusted_next % warned_untrusted_grants.len] = id;
+    warned_untrusted_next += 1;
+    std_io.stderrWriter().print(
+        "zcode: security: ignoring '{s}' from {s} -- this workspace is not in the trust store, so its settings cannot grant permissions in any kind of run; run `zcode trust allow` to let this repository's settings grant them.\n",
+        .{ key, source.displayName() },
+    ) catch {};
+}
+
 /// The bits of a rule that are not part of matching, named rather than passed
 /// as a run of trailing bools.
 const RuleFlags = struct {
@@ -283,6 +347,9 @@ const RuleFlags = struct {
     /// default is the documented answer for every source that is not a user,
     /// policy or `--settings` file. See `PatternAnchor`.
     pattern_anchor: PatternAnchor = .working_directory,
+    /// Came from the administrator-owned managed settings file. See
+    /// `Rule.managed`.
+    managed: bool = false,
 };
 
 pub const Rule = struct {
@@ -373,6 +440,16 @@ pub const Rule = struct {
     /// documented answer for the sources that are not a settings file and the
     /// fail-closed one: it never reaches outside the session's own tree.
     pattern_anchor: PatternAnchor = .working_directory,
+    /// True only for a rule loaded from the ADMINISTRATOR-OWNED managed
+    /// settings file (`settings_sources.policySourceIsAdminOwned`). Under a
+    /// managed `approval_mode = "strict"` (or `manual`) lock this is the only
+    /// kind of `allow` rule that may approve a call: "no user, repository or
+    /// command-line rule may auto-approve" (`core/managed_lock.zig`). Every
+    /// other origin -- user and project settings, `--allowedTools`,
+    /// `rules.tsv`, `/permissions add`, a hook's `addRules`, a skill's
+    /// `allowed-tools:` -- defaults to false, so the gate fails closed for an
+    /// origin nobody thought about. `deny` and `ask` rules ignore the flag.
+    managed: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -407,6 +484,10 @@ pub const RuleSpec = struct {
 pub const Store = struct {
     allocator: std.mem.Allocator,
     rules: std.array_list.Managed(Rule),
+    /// The rules file as this store last read or wrote it, so a save can tell
+    /// a rule another zcode added or removed since from one this store did.
+    /// Null until a file is loaded.
+    file_base: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) Store {
         return .{
@@ -418,6 +499,8 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.clear();
         self.rules.deinit();
+        if (self.file_base) |base| self.allocator.free(base);
+        self.file_base = null;
     }
 
     pub fn clear(self: *Store) void {
@@ -435,7 +518,8 @@ pub const Store = struct {
             error.FileNotFound => return false,
             else => return err,
         };
-        defer self.allocator.free(bytes);
+        if (self.file_base) |base| self.allocator.free(base);
+        self.file_base = bytes;
 
         var line_no: usize = 0;
         var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -573,6 +657,11 @@ pub const Store = struct {
             .user, .policy, .flag => .settings_directory,
         };
 
+        // Only the administrator-owned managed file makes a rule `managed`;
+        // the user-writable `{zcode_home}/policy/settings.json` fallback is
+        // read as the policy source too, and must not count.
+        const managed = source == .policy and settings_sources.policySourceIsAdminOwned();
+
         const arrays = [_]struct { key: []const u8, action: Action }{
             .{ .key = "allow", .action = .allow },
             .{ .key = "deny", .action = .deny },
@@ -580,13 +669,32 @@ pub const Store = struct {
         };
         for (arrays) |entry| {
             const list = settings_sources.getArray(perms, entry.key) orelse continue;
+            // A repository's `permissions.allow` GRANTS, and the documented
+            // table marks it "Not used" before trust in every kind of run --
+            // a `-p` run in a fresh clone included (POLICY-01). Its `deny` and
+            // `ask` entries only ever tighten and always load.
+            if (entry.action == .allow and list.len > 0 and
+                (source == .project or source == .local) and
+                !workspace_trust.repoGrantsAllowed(allocator, cwd))
+            {
+                warnUntrustedRepoGrant(source, "permissions.allow");
+                continue;
+            }
+            // Loaded anyway -- `/permissions` still lists them -- but under a
+            // managed `strict`/`manual` lock they approve nothing
+            // (`allowSuppressedByManagedLock`), so say so once.
+            if (entry.action == .allow and list.len > 0 and !managed and
+                managed_lock.allowRulesMustBeManaged(managed_lock.current()))
+            {
+                warnManagedLockDrop(source, "permissions.allow", "approval_mode");
+            }
             for (list) |item| {
                 const rule_str = switch (item) {
                     .string => |s| s,
                     // Tolerate malformed (non-string) entries: skip, do not fail.
                     else => continue,
                 };
-                self.addSettingsRule(entry.action, scope, rule_str, path, label, .settings_file, anchor) catch continue;
+                self.addSettingsRuleManaged(entry.action, scope, rule_str, path, label, .settings_file, anchor, managed) catch continue;
             }
         }
     }
@@ -604,6 +712,20 @@ pub const Store = struct {
         source_label: []const u8,
         origin: RuleOrigin,
         anchor: PatternAnchor,
+    ) !void {
+        return self.addSettingsRuleManaged(action, scope, rule_str, source_path, source_label, origin, anchor, false);
+    }
+
+    fn addSettingsRuleManaged(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+        origin: RuleOrigin,
+        anchor: PatternAnchor,
+        managed: bool,
     ) !void {
         const trimmed = std.mem.trim(u8, rule_str, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPermissionRule;
@@ -659,6 +781,7 @@ pub const Store = struct {
                 .ephemeral = originIsEphemeral(origin),
                 .turn_scoped = originIsTurnScoped(origin),
                 .pattern_anchor = anchor,
+                .managed = managed,
             });
             return;
         }
@@ -690,6 +813,7 @@ pub const Store = struct {
                 // `RuleOrigin`.
                 .widens_outside_workspace = value.bare_name and origin == .settings_file,
                 .pattern_anchor = anchor,
+                .managed = managed,
             },
         );
     }
@@ -1007,11 +1131,14 @@ pub const Store = struct {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
                 if (rule.negated) continue;
+                if (allowSuppressedByManagedLock(rule)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
                 if (!ruleToolCovers(rule, tool, false, .{})) continue;
                 const tool_wide = rule.args_contains.len == 0 or
                     std.mem.eql(u8, rule.args_contains, "*");
                 if (allow_needs_pattern and want == .allow and tool_wide) continue;
+                // Only the outside-the-workspace floor asks with this flag.
+                if (allow_needs_pattern and outsideGrantSuppressedByManagedLock(rule)) continue;
                 // A tool-wide rule (a bare `Read`, or a `*` content) covers
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
@@ -1163,10 +1290,23 @@ pub const Store = struct {
     }
 
     /// Serialise the store. Ephemeral rules are skipped: see `Rule.ephemeral`.
+    ///
+    /// Merged with the file under its lock: a rule another zcode added since
+    /// this store read the file is kept, and one it removed stays removed.
+    /// Writing the in-memory copy over the file dropped both silently, and the
+    /// rule dropped could be a deny.
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
             try std.Io.Dir.cwd().createDirPath(rt.io, dir);
         }
+        var held = try state_file.Lock.hold(self.allocator, path);
+        defer held.release();
+        const on_disk: []u8 = std.Io.Dir.cwd().readFileAlloc(rt.io, path, self.allocator, .limited(512 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => try self.allocator.alloc(u8, 0),
+            else => return err,
+        };
+        defer self.allocator.free(on_disk);
+        const base = self.file_base orelse "";
 
         var out = std_io.StringBuilder.init(self.allocator);
         defer out.deinit();
@@ -1175,12 +1315,22 @@ pub const Store = struct {
         try writer.writeAll("# action\tscope\ttool\targs_contains\tsource\n");
         for (self.rules.items) |rule| {
             if (rule.ephemeral) continue;
+            const start = out.items().len;
             try writer.print("{s}\t", .{rule.action.toString()});
             switch (rule.scope) {
                 .global => try writer.writeAll("global"),
                 .workspace => |path_buf| try writer.print("workspace:{s}", .{path_buf}),
             }
             try writer.print("\t{s}\t{s}\t{s}\n", .{ rule.tool, rule.args_contains, rule.source_label });
+            const line = out.items()[start..];
+            if (hasLine(base, line) and !hasLine(on_disk, line)) out.shrinkRetainingCapacity(start);
+        }
+        var disk_lines = std.mem.splitScalar(u8, on_disk, '\n');
+        while (disk_lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (hasLine(base, line) or hasLine(out.items(), line)) continue;
+            try writer.print("{s}\n", .{line});
         }
 
         const bytes = try out.toOwnedSlice();
@@ -1256,6 +1406,7 @@ pub const Store = struct {
             .ephemeral = flags.ephemeral,
             .turn_scoped = flags.turn_scoped,
             .widens_outside_workspace = flags.widens_outside_workspace,
+            .managed = flags.managed,
             .negated = isNegationContent(canonical_tool, args_contains),
             // A `~`/`~/` content was just resolved to a real absolute path,
             // so its leading slash is a FILESYSTEM root and not the settings
@@ -1435,6 +1586,7 @@ pub const Store = struct {
         while (remaining > 0) {
             remaining -= 1;
             const rule = &self.rules.items[remaining];
+            if (allowSuppressedByManagedLock(rule)) continue;
             if (!ruleMatches(rule, cwd, call_tool, args, .blob, .{})) continue;
             if (call_path) |path| {
                 if (rule.args_contains.len > 0 and
@@ -1519,6 +1671,7 @@ pub const Store = struct {
         for (order) |want| {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
+                if (allowSuppressedByManagedLock(rule)) continue;
                 if (!ruleMatches(rule, cwd, call_tool, args, form, call)) continue;
                 if (call_path) |path| {
                     if (rule.args_contains.len > 0 and
@@ -1561,7 +1714,9 @@ pub const Store = struct {
         const call_tool = tool_name_map.canonicalCallName(tool);
         for (self.rules.items) |*rule| {
             if (rule.action != .allow) continue;
+            if (allowSuppressedByManagedLock(rule)) continue;
             if (!rule.widens_outside_workspace) continue;
+            if (outsideGrantSuppressedByManagedLock(rule)) continue;
             if (rule.args_contains.len != 0) continue;
             if (!std.mem.eql(u8, rule.tool, call_tool)) continue;
             if (!scopeMatches(rule.scope, cwd)) continue;
@@ -1589,6 +1744,7 @@ pub const Store = struct {
         for (order) |want| {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
+                if (allowSuppressedByManagedLock(rule)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
                 if (!toolMatches(rule.action, rule.tool, "Skill")) continue;
                 if (!skillContentMatches(rule.args_contains, skill_name)) continue;
@@ -1753,6 +1909,13 @@ fn expandRuleTilde(allocator: std.mem.Allocator, tool: []const u8, content: []co
 /// AutoMode-dialog-persisted TOML key) -- the two must not clobber each other;
 /// callers combine them explicitly rather than this function reaching into
 /// config.zig itself.
+///
+/// A repository scope (`.project`, `.local`) counts only in a workspace the
+/// trust store covers (`workspace_trust.repoGrantsAllowed`), in every kind of
+/// run: a cloned `{"permissions":{"defaultMode":"acceptEdits"}}` used to pick
+/// the posture of a `-p` run in a folder nobody trusted (POLICY-01). Whether a
+/// mode found here may override a managed-locked `approval_mode` is the
+/// caller's question, answered by `core/managed_lock.zig`.
 pub fn resolveDefaultMode(allocator: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) ?permission_decision.Mode {
     var resolved: ?permission_decision.Mode = null;
     for (settings_sources.sourceOrder()) |source| {
@@ -1760,6 +1923,10 @@ pub fn resolveDefaultMode(allocator: std.mem.Allocator, cwd: []const u8, flag_pa
         defer parsed.deinit();
         const perms = settings_sources.getObject(parsed.value, "permissions") orelse continue;
         const raw = settings_sources.getString(perms, "defaultMode") orelse continue;
+        if ((source == .project or source == .local) and !workspace_trust.repoGrantsAllowed(allocator, cwd)) {
+            warnUntrustedRepoGrant(source, "permissions.defaultMode");
+            continue;
+        }
         if (std.mem.eql(u8, raw, "default") or
             std.mem.eql(u8, raw, "plan") or
             std.mem.eql(u8, raw, "acceptEdits") or
@@ -1878,6 +2045,9 @@ pub fn bypassPermissionsDisabledAnyScope(allocator: std.mem.Allocator, cwd: []co
 /// `BYPASS_DISABLED_BY_SETTINGS` was already rewritten once to avoid, when it
 /// used to blame "managed settings" for a user-scope lockout.
 pub const BypassBlock = enum {
+    /// A managed config locked `approval_mode` to a mode bypass would widen
+    /// (`core/managed_lock.zig`).
+    managed_lock,
     /// `--restricted` / `CLAUDE_CODE_RESTRICTED` is in effect.
     restricted_mode,
     /// `permissions.disableBypassPermissionsMode` in managed policy or in the
@@ -1905,6 +2075,9 @@ pub const BypassBlock = enum {
 /// reach, and neither can the latch (`restricted_mode.install` is monotonic),
 /// so there is no scope left that could re-grant the posture.
 pub fn bypassBlock(allocator: std.mem.Allocator, cwd: []const u8) ?BypassBlock {
+    // The administrator's lock first: it is the one reason no setting and no
+    // flag in this session can change, so it is the one to name.
+    if (managed_lock.bypassModeRefused(managed_lock.current())) return .managed_lock;
     if (restricted_mode.active()) return .restricted_mode;
     if (bypassPermissionsDisabled(allocator, cwd)) return .settings_key;
     if (bypassPermissionsDisabledInSettings(allocator, cwd, null)) return .settings_key;
@@ -2002,18 +2175,37 @@ fn permissionsFlagSetAnyScope(
 /// slice (mirrors `workspace_dirs.freeList`'s shape so a caller can merge the
 /// two lists uniformly). A source with no `permissions.additionalDirectories`
 /// key, or a malformed one, contributes nothing rather than failing the read.
+///
+/// Two gates, both on the GRANT this list is:
+///   * a repository scope needs the trust store in every kind of run
+///     (`workspace_trust.repoGrantsAllowed`) -- a cloned
+///     `additionalDirectories: ["/"]` used to widen a `-p` run's writable
+///     roots to the whole disk (POLICY-01);
+///   * under a managed `sandbox` lock nothing below the managed tier widens
+///     the writable roots, so only the administrator-owned managed settings
+///     file contributes (POLICY-04).
 pub fn readAdditionalDirectoriesFromSettings(allocator: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) ![][]u8 {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |p| allocator.free(p);
         out.deinit(allocator);
     }
+    const sandbox_locked = managed_lock.sandboxWideningRefused(managed_lock.current());
     const disk_sources = [_]settings_sources.Source{ .policy, .flag, .user, .project, .local };
     for (disk_sources) |source| {
         var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
         defer parsed.deinit();
         const perms = settings_sources.getObject(parsed.value, "permissions") orelse continue;
         const arr = settings_sources.getArray(perms, "additionalDirectories") orelse continue;
+        if (arr.len == 0) continue;
+        if (sandbox_locked and !(source == .policy and settings_sources.policySourceIsAdminOwned())) {
+            warnManagedLockDrop(source, "permissions.additionalDirectories", "sandbox");
+            continue;
+        }
+        if ((source == .project or source == .local) and !workspace_trust.repoGrantsAllowed(allocator, cwd)) {
+            warnUntrustedRepoGrant(source, "permissions.additionalDirectories");
+            continue;
+        }
         for (arr) |item| {
             const s = switch (item) {
                 .string => |v| v,
@@ -4030,6 +4222,16 @@ fn isPathSep(ch: u8) bool {
     return ch == '/' or ch == '\\';
 }
 
+/// True when `text` has a line equal to `line`, whitespace at the ends aside.
+fn hasLine(text: []const u8, line: []const u8) bool {
+    const want = std.mem.trim(u8, line, " \t\r\n");
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r"), want)) return true;
+    }
+    return false;
+}
+
 fn validateField(name: []const u8, value: []const u8, allow_empty: bool) !void {
     _ = name;
     if (!allow_empty and value.len == 0) return error.InvalidPermissionRule;
@@ -5276,6 +5478,8 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "loadFromSettingsJson loads allow and deny arrays from project settings" {
+    try trustTestTree();
+    defer untrustTestTree();
     const test_helpers = @import("test_helpers.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5313,6 +5517,8 @@ test "loadFromSettingsJson loads allow and deny arrays from project settings" {
 }
 
 test "bench-r5 restricted: a switched-off scope contributes no rules at all, deny and ask included" {
+    try trustTestTree();
+    defer untrustTestTree();
     // Pins the answer to a review that read this as fail-open. `--restricted`
     // (and `--setting-sources`) removes a scope WHOLE: its `deny` and `ask`
     // arrays go with its `allow` array, because "loads only managed settings
@@ -5446,6 +5652,8 @@ test "bench-r7 restricted: the settings-key reason is still reported as the sett
 }
 
 test "loadFromSettingsJson MCP rule string loads as a single tool with empty args" {
+    try trustTestTree();
+    defer untrustTestTree();
     const test_helpers = @import("test_helpers.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5963,6 +6171,21 @@ test "decideSkill: deny wins; name:* prefix allow; tool scope; benign miss" {
 /// `HomeOverride` pattern already used above (`allowManagedPermissionRulesOnly
 /// drops non-policy rules`) -- factored here so the new tests below don't each
 /// repeat the ~30-line inline boilerplate.
+/// The tests that exercise how a REPOSITORY scope's grants (`allow`,
+/// `defaultMode`, `additionalDirectories`) load run in a tree the operator has
+/// explicitly trusted (`ZCODE_WORKSPACE_TRUST=always`): those grants need
+/// trust in every kind of run. The untrusted half is pinned by the POLICY-01
+/// tests below.
+fn trustTestTree() !void {
+    try env_mod.setOverride(workspace_trust.ENV_POLICY, "always");
+    workspace_trust.resetForTest();
+}
+
+fn untrustTestTree() void {
+    env_mod.clearOverrides();
+    workspace_trust.resetForTest();
+}
+
 const TestHomeOverride = struct {
     prev_home: ?[]u8,
     prev_xdg: ?[]u8,
@@ -6016,6 +6239,8 @@ test "hooks-permissions-11: addRule rejects a WebFetch URL and a WebSearch wildc
 }
 
 test "hooks-permissions-11: settings.json load silently skips an invalid WebFetch rule" {
+    try trustTestTree();
+    defer untrustTestTree();
     const test_helpers = @import("test_helpers.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6091,6 +6316,8 @@ test "hooks-permissions-12: a bare ~ and non-file-pattern tools are handled corr
 }
 
 test "hooks-permissions-missed-148: resolveDefaultMode reads permissions.defaultMode, last-source-wins" {
+    try trustTestTree();
+    defer untrustTestTree();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const test_helpers = @import("test_helpers.zig");
@@ -6126,6 +6353,8 @@ test "hooks-permissions-missed-148: resolveDefaultMode reads permissions.default
 }
 
 test "config-layout-13: readAdditionalDirectoriesFromSettings unions across sources" {
+    try trustTestTree();
+    defer untrustTestTree();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     // A separate tmp dir for HOME, distinct from `cwd` below: config-layout-01
@@ -8117,4 +8346,227 @@ test "bench-r22 (r2): a Bash ALLOW rule covers a Monitor command, never a url-on
     // evaluator never hands over a watch.
     try testing.expect(callRunsACommand("rm -rf /repo/doomed", .raw_command));
     try testing.expect(!callRunsACommand("   ", .raw_command));
+}
+
+// ── POLICY-01 / POLICY-02: repository grants need trust; a strict lock keeps
+// non-managed allow rules out of play ─────────────────────────────────────
+
+/// A hermetic world for the trust-dependent tests: HOME (the trust store, the
+/// user settings) and the repository are DISTINCT tmp dirs, and the run kind
+/// is the headless `-p` one -- the run that used to apply a clone's grants.
+const RepoWorld = struct {
+    home_tmp: testing.TmpDir,
+    repo_tmp: testing.TmpDir,
+    home: []u8,
+    repo: []u8,
+    override: TestHomeOverride,
+
+    fn init() !RepoWorld {
+        const test_helpers = @import("test_helpers.zig");
+        workspace_trust.resetForTest();
+        managed_lock.resetForTest();
+        var home_tmp = testing.tmpDir(.{});
+        errdefer home_tmp.cleanup();
+        var repo_tmp = testing.tmpDir(.{});
+        errdefer repo_tmp.cleanup();
+        try home_tmp.dir.createDirPath(rt.io, ".zcode");
+        const home = try test_helpers.tmpDirCwd(testing.allocator, &home_tmp);
+        errdefer testing.allocator.free(home);
+        const repo = try test_helpers.tmpDirCwd(testing.allocator, &repo_tmp);
+        errdefer testing.allocator.free(repo);
+        const override = try TestHomeOverride.install(home);
+        workspace_trust.installRunKind(.print);
+        return .{ .home_tmp = home_tmp, .repo_tmp = repo_tmp, .home = home, .repo = repo, .override = override };
+    }
+
+    fn writeRepo(self: *RepoWorld, body: []const u8) !void {
+        try self.repo_tmp.dir.createDirPath(rt.io, ".claude");
+        try self.repo_tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = body });
+    }
+
+    fn writeUser(self: *RepoWorld, body: []const u8) !void {
+        try self.home_tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = body });
+    }
+
+    fn deinit(self: *RepoWorld) void {
+        self.override.deinit();
+        testing.allocator.free(self.home);
+        testing.allocator.free(self.repo);
+        self.home_tmp.cleanup();
+        self.repo_tmp.cleanup();
+        workspace_trust.resetForTest();
+        managed_lock.resetForTest();
+        env_mod.clearOverrides();
+    }
+};
+
+fn hasRule(store: *const Store, action: Action, tool: []const u8) bool {
+    for (store.rules.items) |rule| {
+        if (rule.action == action and std.mem.eql(u8, rule.tool, tool)) return true;
+    }
+    return false;
+}
+
+test "POLICY-01: an untrusted repository's permissions.allow does not load in a print run, its deny does" {
+    var world = try RepoWorld.init();
+    defer world.deinit();
+    try world.writeRepo("{\"permissions\":{\"allow\":[\"Bash\"],\"deny\":[\"Read(./secret)\"]}}");
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.loadFromSettingsJson(testing.allocator, world.repo, null);
+    try testing.expect(!hasRule(&store, .allow, "Bash"));
+    try testing.expect(hasRule(&store, .deny, "Read"));
+    try testing.expect(store.decide(world.repo, "Bash", "command=touch x") == null);
+
+    // `zcode trust allow` is what grants it.
+    const msg = try @import("trust.zig").allow(testing.allocator, world.repo, null);
+    testing.allocator.free(msg);
+    var trusted = Store.init(testing.allocator);
+    defer trusted.deinit();
+    try trusted.loadFromSettingsJson(testing.allocator, world.repo, null);
+    try testing.expect(hasRule(&trusted, .allow, "Bash"));
+}
+
+test "POLICY-01: an untrusted repository cannot add / to the working directories or pick the mode" {
+    var world = try RepoWorld.init();
+    defer world.deinit();
+    try world.writeRepo("{\"permissions\":{\"additionalDirectories\":[\"/\"],\"defaultMode\":\"acceptEdits\"}}");
+
+    const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, world.repo, null);
+    defer {
+        for (dirs) |d| testing.allocator.free(d);
+        testing.allocator.free(dirs);
+    }
+    try testing.expectEqual(@as(usize, 0), dirs.len);
+    try testing.expect(resolveDefaultMode(testing.allocator, world.repo, null) == null);
+
+    // ZCODE_WORKSPACE_TRUST=never withdraws a store entry too.
+    const msg = try @import("trust.zig").allow(testing.allocator, world.repo, null);
+    testing.allocator.free(msg);
+    try testing.expectEqual(permission_decision.Mode.acceptEdits, resolveDefaultMode(testing.allocator, world.repo, null).?);
+    try env_mod.setOverride(workspace_trust.ENV_POLICY, "never");
+    try testing.expect(resolveDefaultMode(testing.allocator, world.repo, null) == null);
+}
+
+test "POLICY-02: under a managed strict lock a user or flag allow rule approves nothing, a deny still denies" {
+    var world = try RepoWorld.init();
+    defer world.deinit();
+    try world.writeUser("{\"permissions\":{\"allow\":[\"Bash\",\"Skill\",\"Edit\"],\"deny\":[\"Bash(rm:*)\"]}}");
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.loadFromSettingsJson(testing.allocator, world.repo, null);
+    try store.loadFromCliToolFlags("Write", "");
+
+    // Unmanaged: the rules work exactly as before.
+    try testing.expectEqual(Action.allow, store.decide(world.repo, "Bash", "command=ls").?.action);
+    try testing.expectEqual(Action.allow, store.decide(world.repo, "Write", "path=x").?.action);
+
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    try testing.expect(store.decide(world.repo, "Bash", "command=ls") == null);
+    try testing.expect(store.decide(world.repo, "Write", "path=x") == null);
+    try testing.expect(store.decideSkill(world.repo, "anything") == null);
+    try testing.expect(store.decideFileAccess(world.repo, .write, "notes.txt") == null);
+    try testing.expect(!store.widensToolOutsideWorkspace(world.repo, "Edit"));
+    try testing.expectEqual(Action.deny, store.decide(world.repo, "Bash", "command=rm -rf x").?.action);
+
+    // A rule from the administrator-owned managed tier still approves.
+    try store.addRuleFlagged(.allow, .global, "Grep", "", "", 0, "enterprise managed settings", .{ .managed = true });
+    try testing.expectEqual(Action.allow, store.decide(world.repo, "Grep", "pattern=x").?.action);
+}
+
+test "POLICY-04: under a managed sandbox lock only the managed tier adds working directories" {
+    var world = try RepoWorld.init();
+    defer world.deinit();
+    try world.writeUser("{\"permissions\":{\"additionalDirectories\":[\"/\"]}}");
+
+    {
+        const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, world.repo, null);
+        defer {
+            for (dirs) |d| testing.allocator.free(d);
+            testing.allocator.free(dirs);
+        }
+        try testing.expectEqual(@as(usize, 1), dirs.len);
+    }
+    managed_lock.install(.{ .sandbox = "workspace-write", .managed = true });
+    {
+        const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, world.repo, null);
+        defer {
+            for (dirs) |d| testing.allocator.free(d);
+            testing.allocator.free(dirs);
+        }
+        try testing.expectEqual(@as(usize, 0), dirs.len);
+    }
+}
+
+test "POLICY-04: under a sandbox lock only a managed allow rule reaches outside the workspace" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRuleFlagged(.allow, .global, "Write", "", "", 0, "user settings", .{ .widens_outside_workspace = true });
+    try store.addRuleFlagged(.allow, .global, "Edit", "//elsewhere/**", "", 0, "user settings", .{});
+    try testing.expect(store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expectEqual(Action.allow, store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x").?.action);
+
+    managed_lock.install(.{ .sandbox = "workspace-write", .managed = true });
+    defer managed_lock.resetForTest();
+    try testing.expect(!store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expect(store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x") == null);
+
+    try store.addRuleFlagged(.allow, .global, "Write", "", "", 0, "managed", .{ .widens_outside_workspace = true, .managed = true });
+    try store.addRuleFlagged(.allow, .global, "Edit", "//elsewhere/**", "", 0, "managed", .{ .managed = true });
+    try testing.expect(store.widensToolOutsideWorkspace("/ws", "Write"));
+    try testing.expectEqual(Action.allow, store.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/x").?.action);
+}
+
+test "a managed approval lock is the first reason bypass is refused" {
+    managed_lock.install(.{ .approval_mode = "strict", .managed = true });
+    defer managed_lock.resetForTest();
+    try testing.expectEqual(BypassBlock.managed_lock, bypassBlock(testing.allocator, "/nonexistent").?);
+}
+
+test "OPS-05: saving one session's rules keeps what another session changed" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const path = try std.fs.path.join(allocator, &.{ root, "permissions", "rules.tsv" });
+    defer allocator.free(path);
+
+    var seed = Store.init(allocator);
+    defer seed.deinit();
+    try seed.addRule(.allow, .global, "Bash", "git status", path, 0, "user");
+    try seed.addRule(.allow, .global, "Bash", "make", path, 0, "user");
+    try seed.saveToFile(path);
+
+    var a = Store.init(allocator);
+    defer a.deinit();
+    _ = try a.loadFromFile(path);
+    var b = Store.init(allocator);
+    defer b.deinit();
+    _ = try b.loadFromFile(path);
+
+    // B adds a deny and removes `make`; A, still on its older copy, then
+    // removes `git status` and adds a rule of its own.
+    try b.addRule(.deny, .global, "Bash", "rm", path, 0, "user");
+    for (b.rules.items, 0..) |*rule, i| {
+        if (!std.mem.eql(u8, rule.args_contains, "make")) continue;
+        rule.deinit(allocator);
+        _ = b.rules.orderedRemove(i);
+        break;
+    }
+    try b.saveToFile(path);
+    a.clear();
+    try a.addRule(.allow, .global, "Bash", "make", path, 0, "user");
+    try a.addRule(.allow, .global, "Bash", "ls", path, 0, "user");
+    try a.saveToFile(path);
+
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(4096));
+    defer allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "deny\tglobal\tBash\trm") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "allow\tglobal\tBash\tls") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "make") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "git status") == null);
 }

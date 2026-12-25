@@ -61,14 +61,14 @@ pub const Emitter = struct {
 
     /// Install (or clear, with null) the listener.
     pub fn setListener(self: *Emitter, listener: ?Listener) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.listener = listener;
     }
 
     /// Broadcast one refusal. A no-op when nothing is subscribed.
     pub fn emit(self: *Emitter, denial: Denial) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         const listener = self.listener;
         self.mutex.unlock(rt.io);
         if (listener) |l| l(denial);

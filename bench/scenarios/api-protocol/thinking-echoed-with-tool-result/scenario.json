@@ -6,7 +6,7 @@
   "notes": "'Pass thinking blocks back complete and unmodified: when you return a tool result, the thinking blocks from the assistant message must come back with it' and 'Echo the assistant message exactly as received'. The scripted turn carries a thinking block alongside the tool_use, so the next request's assistant message must still carry one. The assertion counts blocks of that type and never reads their text.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(echo:*)"

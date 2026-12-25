@@ -598,6 +598,8 @@ pub fn appendBashAllowRules(allocator: std.mem.Allocator, settings_path: []const
         if (dir.len > 0) std.Io.Dir.cwd().createDirPath(rt.io, dir) catch {};
     }
 
+    var held = try @import("core/state_file.zig").Lock.hold(allocator, settings_path);
+    defer held.release();
     const existing = std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try allocator.dupe(u8, ""),
         else => return err,
@@ -606,10 +608,14 @@ pub fn appendBashAllowRules(allocator: std.mem.Allocator, settings_path: []const
 
     var parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed) |*p| p.deinit();
-    if (existing.len > 0) {
-        if (parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(existing))) |p| {
-            parsed = p;
-        } else |_| {}
+    if (std.mem.trim(u8, existing, " \t\r\n").len > 0) {
+        // Writing over a file that does not parse would throw away its deny
+        // and ask rules and its hooks.
+        parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(existing)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.SettingsFileInvalid,
+        };
+        if (parsed.?.value != .object) return error.SettingsFileInvalid;
     }
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -1059,10 +1065,12 @@ const DispatchTestHarness = struct {
         // that reaches a provider-calling command (e.g. /subtask's
         // background agent spawn) never touches the network. The default
         // config's "anthropic" needs a real key.
+        const reassigned_1 = try allocator.dupe(u8, "mock");
         allocator.free(self.cfg.default_provider);
-        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.cfg.default_provider = reassigned_1;
+        const reassigned_2 = try allocator.dupe(u8, "mock-agent");
         allocator.free(self.cfg.default_model);
-        self.cfg.default_model = try allocator.dupe(u8, "mock-agent");
+        self.cfg.default_model = reassigned_2;
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();
         self.audit = try logger_mod.AuditLogger.init(allocator, self.logs_dir);
@@ -1311,7 +1319,7 @@ test "bench-r27: dispatch: /style <name> switches the session AND saves the choi
     defer alloc.free(path);
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
     defer alloc.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     // The style's own spelling, not the argument's.
     try testing.expectEqualStrings("Concise", parsed.value.object.get("outputStyle").?.string);
@@ -1533,7 +1541,7 @@ test "appendBashAllowRules preserves deny/ask and other top-level fields byte-fo
     const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(1024 * 1024));
     defer alloc.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
 
     const perms = parsed.value.object.get("permissions").?.object;

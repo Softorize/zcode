@@ -21,6 +21,7 @@ const std = @import("std");
 const config_mod = @import("../core/config.zig");
 const config_parse = @import("../core/config_parse.zig");
 const ui_theme = @import("../core/ui_theme.zig");
+const managed_lock = @import("../core/managed_lock.zig");
 
 /// Kind of a supported setting, used to validate a write before applying it.
 pub const Kind = enum {
@@ -245,10 +246,27 @@ pub fn run(
         return err_msg;
     }
 
-    const previous = try applyWrite(allocator, c, setting, v);
+    // The model reaches the same posture keys `/config set` does, so it
+    // answers to the same managed lock (POLICY-02): a write that would widen
+    // a managed-locked key is refused with the key named, and an approval
+    // mode that decides the same as the locked one leaves the locked mode in
+    // place rather than a look-alike that differs elsewhere.
+    if (try managed_lock.keyWriteRefusal(allocator, c, "This Config tool write", setting.configKey(), v)) |text| {
+        defer allocator.free(text);
+        return std.fmt.allocPrint(allocator, "error: {s}", .{text});
+    }
+    var effective_value: []const u8 = v;
+    if (std.mem.eql(u8, setting.configKey(), "approval_mode")) {
+        const posture = managed_lock.Posture.fromConfig(c);
+        if (posture.approval_mode) |locked| {
+            if (managed_lock.checkApprovalMode(posture, v) == .locked_equivalent) effective_value = locked;
+        }
+    }
+
+    const previous = try applyWrite(allocator, c, setting, effective_value);
     defer allocator.free(previous);
 
-    const new_value = readValue(c, setting_key) orelse v;
+    const new_value = readValue(c, setting_key) orelse effective_value;
     return std.fmt.allocPrint(
         allocator,
         "setting={s} previous={s} new={s}",
@@ -367,4 +385,22 @@ test "config model write accepts any non-empty string" {
     const out2 = try run(testing.allocator, &cfg, "model", "");
     defer testing.allocator.free(out2);
     try testing.expect(std.mem.startsWith(u8, out2, "error: 'model' cannot be set to an empty value"));
+}
+
+test "POLICY-02: the Config tool cannot widen a managed-locked approval mode" {
+    // With `--approve-high` the model's own `Config` call was auto-approved
+    // and switched a managed `strict` session to `tiered-auto`, then
+    // persisted it.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "approval_mode");
+    try cfg.setOwnedString(alloc, &cfg.approval_mode, "strict");
+    try cfg.setOwnedString(alloc, &cfg.managed_approval_mode, "strict");
+
+    const out = try run(alloc, &cfg, "approval_mode", "tiered-auto");
+    defer alloc.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "error: "));
+    try testing.expect(std.mem.indexOf(u8, out, "`approval_mode`") != null);
+    try testing.expectEqualStrings("strict", cfg.approval_mode);
 }

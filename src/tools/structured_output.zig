@@ -34,12 +34,16 @@ const parse_helpers = @import("../core/parse_helpers.zig");
 /// (SyntheticOutputTool.ts:20).
 pub const TOOL_NAME = "StructuredOutput";
 
-/// The model-facing prompt/usage hint. Verbatim from the reference
-/// (SyntheticOutputTool.ts:50-52).
+/// The model-facing prompt/usage hint. Provenance: originally copied verbatim
+/// from the reference (SyntheticOutputTool.ts:50-52). Replaced on 2026-12-24
+/// with original zcode text written from a functional description of the
+/// passage (final answer goes through this tool as structured JSON, called
+/// exactly once, last); see PROVENANCE.md. The tool name above is an
+/// interoperability fact and is unchanged.
 pub const PROMPT =
-    "Use this tool to return your final response in the requested structured " ++
-    "format. You MUST call this tool exactly once at the end of your response " ++
-    "to provide the structured output.";
+    "Give your final answer through this tool, as JSON in the structured " ++
+    "format that was requested. Call it exactly once, as the last step of " ++
+    "your response.";
 
 /// True when the StructuredOutput tool should be added to the tool set. Mirrors
 /// `isSyntheticOutputToolEnabled` (SyntheticOutputTool.ts:22-26): the tool is
@@ -91,7 +95,7 @@ pub fn validate(
 ) !ValidationResult {
     // Parse the candidate first; an unparseable candidate is always a failure.
     const cand_trimmed = std.mem.trim(u8, candidate_json, " \t\r\n");
-    var cand_parsed = std.json.parseFromSlice(
+    var cand_parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         cand_trimmed,
@@ -113,7 +117,7 @@ pub fn validate(
         return ValidationResult{ .ok = true };
     }
 
-    var schema_parsed = std.json.parseFromSlice(
+    var schema_parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         schema_trimmed,
@@ -289,7 +293,7 @@ pub fn extractFinalResult(
     candidate_json: []const u8,
 ) ![]u8 {
     const trimmed = std.mem.trim(u8, candidate_json, " \t\r\n");
-    var parsed = std.json.parseFromSlice(
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         trimmed,

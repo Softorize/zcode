@@ -1,0 +1,11 @@
+# Check runs that must have passed on the exact commit a release tag points
+# at (scripts/release/require_ci_green.sh). Names are the job names GitHub
+# shows on the commit. Keep this in step with the jobs in ci.yml,
+# secret-scan.yml and codeql.yml, and with the required status checks on main.
+security scan
+build-and-test (ubuntu-latest)
+build-and-test (macos-latest)
+reproducible build
+gitleaks
+CodeQL (javascript-typescript)
+CodeQL (actions)

@@ -28,7 +28,7 @@ var override_mutex: std.Io.Mutex = .init;
 /// runs. The allocator is the long-lived process allocator (rt.gpa); the map
 /// outlives any single request.
 pub fn setOverride(name: []const u8, value: []const u8) !void {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
 
     const gpa = rt.gpa;
@@ -52,7 +52,7 @@ pub fn setOverride(name: []const u8, value: []const u8) !void {
 /// Read the override for `name`, or null if none. The returned slice borrows
 /// the map's storage and must not be freed or retained across a clearOverrides.
 pub fn getOverride(name: []const u8) ?[]const u8 {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
     return override_map.get(name);
 }
@@ -60,7 +60,7 @@ pub fn getOverride(name: []const u8) ?[]const u8 {
 /// Drop all overrides and free their storage. Tests call this to keep the
 /// process-global map from leaking across cases; production rarely needs it.
 pub fn clearOverrides() void {
-    override_mutex.lock(rt.io) catch {};
+    override_mutex.lockUncancelable(rt.io);
     defer override_mutex.unlock(rt.io);
     const gpa = rt.gpa;
     var it = override_map.iterator();
@@ -108,7 +108,15 @@ pub fn isDefinedFalsy(value: ?[]const u8) bool {
 /// link libc). Returns null when unset; returns a slice borrowing
 /// libc's static storage otherwise -- caller must NOT free it and
 /// must not retain it across other env mutations.
+///
+/// `HOME` and the XDG base-directory variables come back normalized (see
+/// `normalizeDirVar`): a value that is not an absolute path is never
+/// returned, and `HOME` falls back to the account's home directory.
 pub fn getenv(name: []const u8) ?[]const u8 {
+    return normalizeDirVar(name, rawGetenv(name));
+}
+
+fn rawGetenv(name: []const u8) ?[]const u8 {
     // An in-process override (set via update_environment_variables) shadows the
     // real environment for all callers; consult it first. The borrowed slice is
     // stable for the lifetime of the override entry.
@@ -123,6 +131,96 @@ pub fn getenv(name: []const u8) ?[]const u8 {
     const name_z: [*:0]const u8 = @ptrCast(&name_buf);
     const ptr = std.c.getenv(name_z) orelse return null;
     return std.mem.span(ptr);
+}
+
+/// The XDG base-directory variables. The spec says a relative value is
+/// invalid and must be ignored.
+const XDG_DIR_VARS = [_][]const u8{
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+};
+
+/// Every reader of `HOME` and `XDG_*_HOME` goes through `getenv`, so this is
+/// the one place that decides what those directories are.
+///
+/// They name where zcode keeps the keychain seed, the session key, the audit
+/// HMAC key, transcripts and config. An empty `HOME` used to join to the
+/// relative `.zcode`, which is the current checkout's own folder, so a
+/// `--print` run wrote its keys and transcripts into the repo, one
+/// `git add -A` from a push; a relative `XDG_CONFIG_HOME` did the same. A
+/// missing `HOME` became `/tmp`, shared with every local user. Now:
+///   - `HOME` is returned when it is an absolute path; otherwise the home
+///     directory the user database records for this uid; otherwise null, and
+///     the caller stops (`paths.homeDirAlloc` says why).
+///   - An XDG variable is returned only when it is an absolute path;
+///     otherwise it is treated as unset and the caller uses its default
+///     under `HOME`.
+fn normalizeDirVar(name: []const u8, raw: ?[]const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "HOME")) return chooseHomeDir(raw, accountHomeDir());
+    for (XDG_DIR_VARS) |xdg| {
+        if (std.mem.eql(u8, name, xdg)) {
+            const value = raw orelse return null;
+            return if (isAbsoluteDir(value)) value else null;
+        }
+    }
+    return raw;
+}
+
+fn isAbsoluteDir(value: []const u8) bool {
+    return value.len > 0 and std.fs.path.isAbsolute(value);
+}
+
+/// `HOME` when it is an absolute path, else the account's home when that is,
+/// else null. Pure, for tests.
+pub fn chooseHomeDir(home_env: ?[]const u8, account_home: ?[]const u8) ?[]const u8 {
+    if (home_env) |h| {
+        if (isAbsoluteDir(h)) return h;
+    }
+    if (account_home) |h| {
+        if (isAbsoluteDir(h)) return h;
+    }
+    return null;
+}
+
+/// The account's home directory from the user database (`getpwuid_r` on the
+/// real uid), looked up once and kept for the process's lifetime, or null
+/// where there is no such database or no entry. Thread-safe.
+pub fn accountHomeDir() ?[]const u8 {
+    const has_passwd = switch (@import("builtin").target.os.tag) {
+        .macos, .linux, .freebsd, .openbsd, .netbsd, .dragonfly => true,
+        else => false,
+    };
+    if (comptime !has_passwd) return null;
+    while (true) {
+        switch (account_home_state.load(.acquire)) {
+            2 => return if (account_home_len > 0) account_home_buf[0..account_home_len] else null,
+            1 => std.atomic.spinLoopHint(),
+            else => if (account_home_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+                account_home_len = lookupAccountHome(&account_home_buf);
+                account_home_state.store(2, .release);
+            },
+        }
+    }
+}
+
+var account_home_buf: [1024]u8 = undefined;
+var account_home_len: usize = 0;
+/// 0 = not looked up, 1 = lookup running, 2 = done.
+var account_home_state = std.atomic.Value(u8).init(0);
+
+fn lookupAccountHome(out: *[1024]u8) usize {
+    var entry: std.c.passwd = undefined;
+    var result: ?*std.c.passwd = null;
+    var scratch: [4096]u8 = undefined;
+    if (std.c.getpwuid_r(std.c.getuid(), &entry, &scratch, scratch.len, &result) != 0) return 0;
+    const found = result orelse return 0;
+    const dir = std.mem.span(found.dir orelse return 0);
+    if (dir.len > out.len) return 0;
+    @memcpy(out[0..dir.len], dir);
+    return dir.len;
 }
 
 /// Heap-allocated copy of the env var (caller owns memory). Returns

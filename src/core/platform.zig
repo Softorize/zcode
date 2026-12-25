@@ -38,7 +38,7 @@ var cache_mutex: std.Io.Mutex = .init;
 
 pub fn detect() Platform {
     if (cached_platform) |p| return p;
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
     if (cached_platform) |p| return p;
     const result = computePlatform();
@@ -50,7 +50,7 @@ pub fn detect() Platform {
 /// the WSL detection path without relying on the host's actual
 /// /proc/version.
 pub fn resetCacheForTesting() void {
-    cache_mutex.lock(rt.io) catch {};
+    cache_mutex.lockUncancelable(rt.io);
     defer cache_mutex.unlock(rt.io);
     cached_platform = null;
 }

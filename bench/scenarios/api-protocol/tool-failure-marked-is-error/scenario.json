@@ -6,7 +6,7 @@
   "notes": "'When a client tool fails or a call is invalid, send a tool_result block with is_error set to true.' The scripted command reads a path that cannot exist, so the tool genuinely fails; the run must still finish cleanly. A CLI that reports the failure as a successful result fails the is_error assertion.",
   "setup": {
     "git_init": true,
-    "settings": {
+    "user_settings": {
       "permissions": {
         "allow": [
           "Bash(cat:*)"

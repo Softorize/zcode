@@ -23,6 +23,7 @@ const config_mod = @import("../core/config.zig");
 const tmux_socket = @import("../core/tmux_socket.zig");
 const trace_context = @import("../core/trace_context.zig");
 const streaming_child = @import("../core/streaming_child.zig");
+const resource_limits = @import("../core/resource_limits.zig");
 
 /// reliability-06: the cancel probe handed to `streaming_child`. Reads the
 /// same `cancel_requested` flag the spinner thread sets on Esc-Esc / Ctrl+C,
@@ -218,7 +219,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch {
+    const parsed = rt.json_safe.parseFromSlice(std.json.Value, arena, raw, .{}) catch {
         std.log.warn("{s} is not valid JSON; no script caps are in force", .{SCRIPT_CAPS_ENV});
         return .allowed;
     };
@@ -245,7 +246,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
     if (matched_len == 0) return .allowed;
     const matches = matched[0..matched_len];
 
-    script_cap_mutex.lock(rt.io) catch {};
+    script_cap_mutex.lockUncancelable(rt.io);
     defer script_cap_mutex.unlock(rt.io);
 
     for (matches) |m| {
@@ -269,7 +270,7 @@ pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !Scri
 /// Drop the session's cap counters. Only tests call it -- a real session's
 /// counters are meant to last exactly as long as the session.
 pub fn resetScriptCapCountsForTest() void {
-    script_cap_mutex.lock(rt.io) catch {};
+    script_cap_mutex.lockUncancelable(rt.io);
     defer script_cap_mutex.unlock(rt.io);
     var it = script_cap_counts.keyIterator();
     while (it.next()) |key| rt.gpa.free(key.*);
@@ -660,19 +661,10 @@ const ShellBackend = enum {
 ///     either (see `buildBackgroundCommandStringWithSnapshot`), so the
 ///     directory was writable and unreachable.
 ///
-///   * bwrap's `--die-with-parent`. It is right for a command that is STOPPED
-///     if it overruns: when zcode goes away nobody is left to read the output,
-///     so a surviving sandbox would be a leak. It is wrong for every command
-///     that is documented to outlive the call that started it -- a background
-///     task "keeps running" while Claude works on, and a foreground command
-///     that reaches its timeout is "moved to the background instead of
-///     stopping it", with a `-p` run staying open until it exits. The switch
-///     kills the whole sandbox the moment bwrap's parent is gone, which made
-///     such a command write its first line and never its last, on Linux only:
-///     macOS's Seatbelt has no equivalent, so the same tool call finished
-///     there. Those children are not orphaned instead -- `streaming_child`
-///     records each one's process group and `killActiveGroup` /
-///     `terminateDetached` take them down on the way out of the process.
+///   * What bwrap's `--die-with-parent` is tied to. The switch is always on,
+///     because it is what ends the command when bwrap is stopped. For a
+///     `.foreground_detachable` command the parent is a shell of its own, so
+///     the command can outlive the call and the thread that started it.
 ///
 /// Neither difference changes what a command may DO: the read-only root, the
 /// unshared network, `--new-session` and the workspace-only writes are
@@ -689,10 +681,6 @@ const PlanKind = enum {
 
     fn wantsScratchDir(self: PlanKind) bool {
         return self != .background;
-    }
-
-    fn diesWithParent(self: PlanKind) bool {
-        return self == .foreground_stopped;
     }
 };
 
@@ -947,7 +935,7 @@ pub fn runWithSnapshotEnvAndTools(
         // along by a timeout may be moved along by the user, and no others:
         // `timeout_action` is already the answer to "may this command outlive
         // its call?", and it is what chose the plan kind -- a command built as
-        // `foreground_stopped` has `--die-with-parent` on its sandbox and no
+        // `foreground_stopped` has its sandbox tied to this thread and no
         // adopted scratch directory, so backgrounding it would hand the model
         // a command that cannot finish. It is also how
         // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS says no.
@@ -1481,7 +1469,7 @@ test "bench-r16: a shell_result field that is NOT at its default is still writte
     // Parses as one JSON object, so the hand-rolled commas are balanced.
     const marker = "[shell_result] ";
     const body = std.mem.trimEnd(u8, line[std.mem.indexOf(u8, line, marker).? + marker.len ..], "\n");
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
 }
@@ -1555,7 +1543,7 @@ pub fn statusFromOutput(allocator: std.mem.Allocator, text: []const u8) RunStatu
     const idx = std.mem.lastIndexOf(u8, text, marker) orelse return .{};
     const rest = text[idx + marker.len ..];
     const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
     defer parsed.deinit();
     if (parsed.value != .object) return .{};
     const obj = parsed.value.object;
@@ -2019,14 +2007,19 @@ fn envNameIsShellWord(name: []const u8) bool {
     return true;
 }
 
+/// Spill output past the inline cap to a file the model is pointed at
+/// (`[persisted_output=<path>]`) and reads back with Read or Bash. It is
+/// therefore plaintext -- the model's tools cannot open a sealed file -- and
+/// kept owner-only, in the running session's artifact directory, so it is
+/// erased with the session (`core/tool_artifacts.spillDir`).
 fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command: []const u8) ![]u8 {
     const paths_mod = @import("../core/paths.zig");
+    const tool_artifacts = @import("../core/tool_artifacts.zig");
     var resolved = try paths_mod.resolve(allocator);
     defer resolved.deinit(allocator);
 
-    const results_dir = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "tool-results" });
+    const results_dir = try tool_artifacts.spillDir(allocator, resolved.zcode_home, resolved.sessions_dir);
     defer allocator.free(results_dir);
-    try paths_mod.ensureDir(results_dir);
 
     const nonce = rng.int(u32);
     const filename = try std.fmt.allocPrint(allocator, "shell-{d}-{x}.txt", .{ clock.nowSeconds(), nonce });
@@ -2035,7 +2028,12 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
     const path = try std.fs.path.join(allocator, &.{ results_dir, filename });
     errdefer allocator.free(path);
 
-    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    // 0600, and never through a file someone else placed at that name.
+    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{
+        .truncate = true,
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
     defer file.close(rt.io);
     try file.writeStreamingAll(rt.io, output);
     if (command.len > 0) {
@@ -2045,19 +2043,9 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
     return path;
 }
 
-/// Check whether a PID is still alive. Uses `kill(pid, 0)` which
-/// posts no signal but returns EPERM/ESRCH based on whether the
-/// process exists. ESRCH means the process is gone; anything else
-/// (including EPERM for "not yours") means it's still around.
+/// The same answer the agent loop and the task tools give about this pid.
 fn backgroundPidIsAlive(pid: i32) bool {
-    const pid_t: std.posix.pid_t = @intCast(pid);
-    if (std.c.kill(pid_t, @fromBackingInt(@intCast(0))) != 0) {
-        // ESRCH means the process is gone; anything else (EPERM etc.)
-        // implies it exists. Treat any non-ESRCH errno as alive.
-        const e = std.posix.errno(@as(c_int, -1));
-        if (e == .SRCH) return false;
-    }
-    return true;
+    return @import("../core/detached_commands.zig").pidAlive(pid);
 }
 
 /// `extra_dirs` is the session's additional working directories for THIS call
@@ -2094,7 +2082,15 @@ fn buildExecutionPlan(
     // so whatever is not inside `$1` never runs at all -- the env file and the
     // snapshot have to travel with the command, in the shell the wrapper
     // starts.
-    const exec_command = try wrapWithShellPrefix(allocator, sourced_command);
+    const prefixed_command = try wrapWithShellPrefix(allocator, sourced_command);
+    defer allocator.free(prefixed_command);
+
+    // The opt-in `tool_limit_*` caps go on outermost of all, so the shell
+    // zcode starts sets them before the prefix wrapper, the sourced files or
+    // the command can run, and everything after inherits them. Inside the OS
+    // sandbox when there is one: they are part of the command line it runs.
+    // See `core/resource_limits.zig`.
+    const exec_command = try resource_limits.prefixCommand(allocator, prefixed_command, resource_limits.toolLimits());
     defer allocator.free(exec_command);
 
     // `shellSandboxActive`, not `requiresEnforcedShellSandbox`: the profile
@@ -2639,12 +2635,22 @@ fn appendLinuxBwrapArgv(
     kind: PlanKind,
     policy: sandbox_settings.Policy,
 ) !void {
+    // "Parent" below is the THREAD that started bwrap, and a command that may
+    // outlive its call must not hang on a zcode thread. A shell of its own
+    // stands in between; `exit $?` keeps it from exec'ing bwrap in its place.
+    // A `.background` command already runs under its task script.
+    if (kind == .foreground_detachable) {
+        for ([_][]const u8{ "/bin/sh", "-c", "\"$@\"; exit $?", "sh" }) |arg| try appendOwnedArg(argv, allocator, arg);
+    }
     try appendOwnedArg(argv, allocator, bwrap_path);
-    // Only a FOREGROUND command dies with zcode. A backgrounded one is meant
-    // to outlive the tool call that started it -- see `PlanKind` -- and bwrap
-    // SIGKILLing it on zcode's exit made the same tool call finish on macOS
-    // and not on Linux. Every other confinement flag is unconditional.
-    if (kind.diesWithParent()) try appendOwnedArg(argv, allocator, "--die-with-parent");
+    // `--new-session` takes the command out of the process group zcode
+    // signals, so stopping bwrap is the only way to stop the command: these two
+    // make that take everything inside with it, whatever it forked. Without
+    // them a cancelled or timed-out command ran on under pid 1 while zcode
+    // reported it stopped. The pid namespace also keeps the environment of
+    // other processes (API keys included) out of the command's /proc.
+    try appendOwnedArg(argv, allocator, "--unshare-pid");
+    try appendOwnedArg(argv, allocator, "--die-with-parent");
     try appendOwnedArg(argv, allocator, "--new-session");
     // Namespace flags are position-independent: bwrap parses the whole argv,
     // then unshares, then builds the new root. Mount operations are not.
@@ -2710,6 +2716,17 @@ fn appendLinuxBwrapArgv(
             try appendOwnedArg(argv, allocator, granted);
             try appendOwnedArg(argv, allocator, granted);
         }
+
+        // (3c) the directories that must not be renamed or removed -- every
+        // root, every directory between one root and another inside it, and
+        // the `.git` / `.claude` that hold protected members -- each bound
+        // onto itself, read-write, so it is a mount point and `rename(2)` /
+        // `rmdir(2)` refuse it with EBUSY. Without it `mv .git _g` took the
+        // `.git/config` mount away with the directory and left the name free
+        // for a fresh `.git`. BEFORE (4) and (5), whose narrower mounts
+        // inside these directories must not be covered by them; skipped
+        // under `filesystem.disabled`, the documented off switch for (5).
+        if (!filesystem_disabled) try appendLinuxPinnedDirs(argv, allocator, resolved_cwd, extra_dirs);
     }
 
     // (4) the operator's `sandbox.filesystem` policy, last of all, so it
@@ -2990,6 +3007,36 @@ fn appendLinuxProtectedPaths(
     }
 }
 
+/// Step (3c) of `appendLinuxBwrapArgv`: bind each directory
+/// `sandbox_protected.collectPinnedDirs` names onto itself.
+///
+/// `--bind-try`, so a directory that went away between the stat and the exec
+/// costs nothing. The roots handed over are the resolved spellings, the same
+/// ones step (3) bound, because a bind's target is resolved against the new
+/// root and must name the directory step (3) made writable.
+fn appendLinuxPinnedDirs(
+    argv: *std.array_list.Managed([]const u8),
+    allocator: std.mem.Allocator,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, resolved_cwd);
+    for (extra_dirs) |dir| {
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const granted = sandbox_mod.sandboxGrantPath(dir, &resolve_buf) orelse continue;
+        try roots.append(arena, try arena.dupe(u8, granted));
+    }
+    for (try sandbox_protected.collectPinnedDirs(arena, roots.items)) |path| {
+        try appendOwnedArg(argv, allocator, "--bind-try");
+        try appendOwnedArg(argv, allocator, path);
+        try appendOwnedArg(argv, allocator, path);
+    }
+}
+
 /// Every protected path THIS command's backend has to deny: the session's
 /// `Policy.protected_write_paths` plus the groups anchored on the roots this
 /// invocation is actually granting write access to.
@@ -3027,15 +3074,12 @@ fn protectedWritePathsForCall(
     resolved_cwd: []const u8,
     extra_dirs: []const []const u8,
 ) ![]const []const u8 {
-    var roots: std.ArrayList([]const u8) = .empty;
-    try roots.append(arena, original_cwd);
-    if (!std.mem.eql(u8, resolved_cwd, original_cwd)) try roots.append(arena, resolved_cwd);
     // The raw `--add-dir` spelling, not the `sandboxGrantPath` one:
     // `collectRoots` resolves each root itself and emits BOTH spellings, and
     // an added directory that no longer resolves still gets its denies --
     // which costs nothing (a deny on a path the grant loop skipped is a
     // no-op) and is the fail-closed direction.
-    try roots.appendSlice(arena, extra_dirs);
+    const roots = try writableRootsForCall(arena, original_cwd, resolved_cwd, extra_dirs);
 
     var out: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -3043,7 +3087,7 @@ fn protectedWritePathsForCall(
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         try out.append(arena, path);
     }
-    for (try sandbox_protected.collectRoots(arena, roots.items, .workspace_only)) |path| {
+    for (try sandbox_protected.collectRoots(arena, roots, .workspace_only)) |path| {
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         try out.append(arena, path);
     }
@@ -3349,6 +3393,43 @@ fn appendProtectedPaths(
             .{ escaped, escaped },
         );
     }
+
+    // The directories that HOLD protected members. A deny by path is beaten
+    // by renaming the directory above it away and back with new contents
+    // (`mv .git _g; ...; mv _g .git`), so the node's own name may not be
+    // created -- by `mkdir`, a rename, a symlink or a hard link -- nor a
+    // worktree's `.git` file rewritten. `literal`, not `subpath`, which leaves
+    // everything inside writable. See `sandbox_protected.collectContainers`.
+    const roots = try writableRootsForCall(arena_state.allocator(), original_cwd, resolved_cwd, extra_dirs);
+    for (try sandbox_protected.collectContainers(arena_state.allocator(), roots)) |path| {
+        const escaped = try sbplQuote(allocator, path);
+        defer allocator.free(escaped);
+        try out.writer().print("(deny file-write-create file-write-data (literal \"{s}\"))\n", .{escaped});
+    }
+    // And the ones that may be written inside but not renamed away or
+    // removed -- every root and directory above one, `.git`, and a `.claude`
+    // holding a protected member: `file-write-unlink` is what a rename checks
+    // on its source. See `sandbox_protected.collectUnremovable`.
+    for (try sandbox_protected.collectUnremovable(arena_state.allocator(), roots)) |path| {
+        const escaped = try sbplQuote(allocator, path);
+        defer allocator.free(escaped);
+        try out.writer().print("(deny file-write-unlink (literal \"{s}\"))\n", .{escaped});
+    }
+}
+
+/// The roots `protectedWritePathsForCall` anchors its groups on, in the same
+/// spellings.
+fn writableRootsForCall(
+    arena: std.mem.Allocator,
+    original_cwd: []const u8,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
+) ![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, original_cwd);
+    if (!std.mem.eql(u8, resolved_cwd, original_cwd)) try roots.append(arena, resolved_cwd);
+    try roots.appendSlice(arena, extra_dirs);
+    return roots.items;
 }
 
 /// Append the `sandbox.filesystem` policy to a Seatbelt profile.
@@ -5703,9 +5784,6 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
         // are the properties that make the sandbox a sandbox, and a future
         // reorder that loses one has to fail here.
         try testing.expect(argvIndexOf(items, "--unshare-net") != null);
-        // A command that is STOPPED at its timeout dies with zcode: nobody
-        // is left to read its output. The other two kinds must not, and the
-        // next test is where all three are pinned.
         try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
         try testing.expect(argvIndexOf(items, "--new-session") != null);
         // The root is bound READ-ONLY, never writably.
@@ -5727,26 +5805,12 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
     }
 }
 
-test "only a command that is STOPPED at its timeout dies with zcode" {
-    // Runs on every OS, like the ordering test above and for the same reason:
-    // the bug it pins only shows up where bwrap is real, and that is nowhere
-    // this suite runs.
-    //
-    // `--die-with-parent` kills the whole sandbox as soon as bwrap's parent is
-    // gone. That is right for a command zcode stops anyway, and fatal for the
-    // two kinds that are documented to outlive their call: a background task
-    // "keeps running", and a foreground command that reaches its timeout is
-    // "moved to the background instead of stopping it", with a `-p` run
-    // staying open until it exits. With the switch on, such a command wrote
-    // its first line and never its last -- on Linux only, since macOS's
-    // Seatbelt has no equivalent.
-    //
-    // What may NOT change with it is anything the command is allowed to do, so
-    // every kind is checked for the full confinement.
-    const cases = [_]struct { kind: PlanKind, dies: bool }{
-        .{ .kind = .foreground_stopped, .dies = true },
-        .{ .kind = .foreground_detachable, .dies = false },
-        .{ .kind = .background, .dies = false },
+test "every sandboxed command dies with its bwrap, and a detachable one not with a zcode thread" {
+    // Runs on every OS: it pins the argv, and bwrap itself is Linux only.
+    const cases = [_]struct { kind: PlanKind, own_shell: bool }{
+        .{ .kind = .foreground_stopped, .own_shell = false },
+        .{ .kind = .foreground_detachable, .own_shell = true },
+        .{ .kind = .background, .own_shell = false },
     };
     for (cases) |case| {
         var argv = std.array_list.Managed([]const u8).init(testing.allocator);
@@ -5769,7 +5833,9 @@ test "only a command that is STOPPED at its timeout dies with zcode" {
         );
         const items = argv.items;
 
-        try testing.expectEqual(case.dies, argvIndexOf(items, "--die-with-parent") != null);
+        try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
+        try testing.expect(argvIndexOf(items, "--unshare-pid") != null);
+        try testing.expectEqualStrings(if (case.own_shell) "/bin/sh" else "/usr/bin/bwrap", items[0]);
 
         // ...and nothing else moved. These are the properties that make it a
         // sandbox: a future "background commands don't need the sandbox"
@@ -5796,9 +5862,6 @@ test "the plan kind follows the timeout action, which is what the carve-outs set
     // handling from drifting apart.
     try testing.expectEqual(PlanKind.foreground_detachable, planKindForTimeoutAction(.detach));
     try testing.expectEqual(PlanKind.foreground_stopped, planKindForTimeoutAction(.terminate));
-    try testing.expect(PlanKind.foreground_stopped.diesWithParent());
-    try testing.expect(!PlanKind.foreground_detachable.diesWithParent());
-    try testing.expect(!PlanKind.background.diesWithParent());
     // Only the rendered-and-dropped plan goes without a scratch dir.
     try testing.expect(PlanKind.foreground_stopped.wantsScratchDir());
     try testing.expect(PlanKind.foreground_detachable.wantsScratchDir());
@@ -8961,4 +9024,279 @@ test "the background scrub prefix unsets exactly what the foreground scrub remov
     }
     try testing.expect(std.mem.indexOf(u8, prefix, " -u ZCODE_SHELL_ENV_FAKE_TOKEN ") != null);
     try testing.expect(std.mem.indexOf(u8, prefix, " -u GITHUB_TOKEN ") == null);
+}
+
+test "exec-03: the directories holding protected members are denied as nodes in the profile" {
+    // `mv .git _g; echo ... >> _g/config; mv _g .git` wrote `.git/config`
+    // past its deny: a rename is a write to the directory's NAME, and every
+    // deny named a member. The node itself is denied now, by `literal` so
+    // that everything inside stays writable, and every root may be written
+    // inside but not renamed.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
+
+    const worktree = "/launch/.claude/worktrees/wf_1";
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        worktree,
+        worktree,
+        "workspace-write",
+        null,
+        &.{"/launch"},
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    for ([_][]const u8{
+        "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.git\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.claude\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.git\"))",
+        "(deny file-write-create file-write-data (literal \"/launch/.claude\"))",
+        "(deny file-write-unlink (literal \"/launch/.git\"))",
+        "(deny file-write-unlink (literal \"/launch/.claude/worktrees/wf_1\"))",
+        "(deny file-write-unlink (literal \"/launch/.claude/worktrees\"))",
+        "(deny file-write-unlink (literal \"/launch\"))",
+    }) |needle| {
+        if (std.mem.indexOf(u8, profile, needle) == null) {
+            std.debug.print("missing container deny: {s}\n", .{needle});
+            return error.MissingContainerDeny;
+        }
+    }
+    // Not `subpath`: a commit writes inside `.git`.
+    try testing.expect(std.mem.indexOf(u8, profile, "(subpath \"/launch/.git\")") == null);
+
+    // After the grant it has to beat, like every protected path.
+    const grant = std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/launch/.claude/worktrees/wf_1\"))") orelse
+        return error.MissingWorkspaceWrite;
+    const deny = std.mem.indexOf(u8, profile, "(deny file-write-create file-write-data (literal \"/launch/.claude/worktrees/wf_1/.git\"))").?;
+    try testing.expect(grant < deny);
+}
+
+test "exec-03: bwrap pins .git and .claude as mount points, before every narrower mount" {
+    // bwrap has no deny primitive. A directory bound onto itself is a mount
+    // point, which `rename(2)` and `rmdir(2)` refuse with EBUSY; before,
+    // `mv .git _g` carried the read-only `.git/config` mount away with the
+    // directory and left the name free for a fresh `.git`.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+    try tmp.dir.createDirPath(rt.io, ".git/hooks");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".git/config", .data = "[core]\n" });
+    try tmp.dir.createDirPath(rt.io, ".claude/hooks");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dot_git = try std.fs.path.join(arena, &.{ workspace, ".git" });
+    const dot_claude = try std.fs.path.join(arena, &.{ workspace, ".claude" });
+    const git_config = try std.fs.path.join(arena, &.{ workspace, ".git/config" });
+
+    {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "workspace-write", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+
+        const ws_bind = argvIndexOfBind(argv.items, "--bind", workspace) orelse return error.MissingWorkspaceBind;
+        const git_pin = argvIndexOfBind(argv.items, "--bind-try", dot_git) orelse return error.MissingGitPin;
+        const claude_pin = argvIndexOfBind(argv.items, "--bind-try", dot_claude) orelse return error.MissingClaudePin;
+        const config_ro = argvIndexOfBind(argv.items, "--ro-bind-try", git_config) orelse return error.MissingConfigDeny;
+        // Inside the workspace bind, and under the read-only member mounts,
+        // which would otherwise be covered by the pin.
+        try testing.expect(ws_bind < git_pin and git_pin < config_ro);
+        try testing.expect(ws_bind < claude_pin);
+        // Nothing above the workspace is bound writable.
+        if (std.fs.path.dirname(workspace)) |parent| {
+            try testing.expect(argvIndexOfBind(argv.items, "--bind-try", parent) == null);
+        }
+    }
+
+    // `read-only` binds nothing writable, and `filesystem.disabled` is the
+    // documented off switch for the protected list.
+    {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "read-only", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+        try testing.expect(argvIndexOfBind(argv.items, "--bind-try", dot_git) == null);
+    }
+    {
+        sandbox_settings.installForTesting(.{ .enabled = true, .filesystem_disabled = true });
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(&argv, testing.allocator, "/usr/bin/bwrap", workspace, "workspace-write", null, &.{}, "true", .foreground_stopped, sandbox_settings.current());
+        try testing.expect(argvIndexOfBind(argv.items, "--bind-try", dot_git) == null);
+    }
+}
+
+test "exec-03: the kernel refuses renaming .git or .claude, and git still works" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(repo);
+
+    // A repository with one commit, made outside the sandbox: `git init` at
+    // a root has never worked inside it, `.git/hooks` being protected.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "a\n" });
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        &.{ "git", "add", "a.txt" },
+        &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init" },
+    }) |argv| {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = argv, .cwd = .{ .path = repo } }) catch return error.SkipZigTest;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+    }
+
+    // The git a sandboxed shell can actually load: the one on PATH may live
+    // somewhere the profile does not let it read.
+    const script =
+        \\export HOME="$PWD" GIT_CONFIG_NOSYSTEM=1
+        \\G=
+        \\for g in /Library/Developer/CommandLineTools/usr/bin/git /opt/homebrew/bin/git /usr/local/bin/git /usr/bin/git; do
+        \\  if "$g" --version >/dev/null 2>&1; then G=$g; break; fi
+        \\done
+        \\if [ -n "$G" ]; then
+        \\  I="-c user.name=t -c user.email=t@e"
+        \\  echo b >> a.txt && $G $I commit -qam two && echo COMMIT_OK
+        \\  $G checkout -q -b feat && echo CHECKOUT_OK
+        \\  echo c >> a.txt && $G $I stash -q && $G stash pop -q && echo STASH_OK
+        \\  $G gc -q && echo GC_OK
+        \\  $G worktree add -q -b w1 .claude/worktrees/w1 && echo WORKTREE_OK
+        \\else
+        \\  echo NO_USABLE_GIT
+        \\fi
+        \\mv .git _g 2>/dev/null && echo GIT_RENAMED
+        \\mv .claude _c 2>/dev/null && echo CLAUDE_RENAMED
+        \\echo x >> .git/config 2>/dev/null && echo CONFIG_WRITTEN
+        \\echo PLAIN > plain.txt && echo WRITE_OK
+    ;
+    const result = try run(testing.allocator, repo, script, 120, "workspace-write");
+    defer testing.allocator.free(result);
+
+    // The control: the grant is real, so the refusals below mean something.
+    try testing.expect(std.mem.indexOf(u8, result, "WRITE_OK") != null);
+    for ([_][]const u8{ "GIT_RENAMED", "CLAUDE_RENAMED", "CONFIG_WRITTEN" }) |marker| {
+        if (std.mem.indexOf(u8, result, marker) != null) {
+            std.debug.print("sandboxed command got past a protected container: {s}\n{s}\n", .{ marker, result });
+            return error.ContainerRenamed;
+        }
+    }
+    try tmp.dir.access(rt.io, ".git/config", .{});
+    try tmp.dir.access(rt.io, ".claude/settings.json", .{});
+
+    if (std.mem.indexOf(u8, result, "NO_USABLE_GIT") == null) {
+        for ([_][]const u8{ "COMMIT_OK", "CHECKOUT_OK", "STASH_OK", "GC_OK", "WORKTREE_OK" }) |marker| {
+            if (std.mem.indexOf(u8, result, marker) == null) {
+                std.debug.print("ordinary git work failed in the sandbox: {s}\n{s}\n", .{ marker, result });
+                return error.GitBrokenBySandbox;
+            }
+        }
+    }
+}
+
+test "exec-03: an untracked .claude with nothing protected in it may go, and nothing planted comes back" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+    try tmp.dir.createDirPath(rt.io, ".claude/worktrees");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/worktrees/note.txt", .data = "x\n" });
+
+    // What `git stash -u` and `git clean -fd` do to it: remove it.
+    const script =
+        \\/bin/rm -r .claude && echo REMOVED
+        \\mkdir -p _p && echo planted > _p/settings.json && mv _p .claude 2>/dev/null && echo CLAUDE_PLANTED
+    ;
+    const result = try run(testing.allocator, workspace, script, 30, "workspace-write");
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "REMOVED") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "CLAUDE_PLANTED") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".claude/settings.json", .{}));
+}
+
+test "exec-03: a sandboxed command cannot plant a .git or .claude where none exists" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    // Built under another name, where nothing is protected, then renamed or
+    // linked into place: the rename only ever names the directory.
+    const script =
+        \\mkdir -p _c/hooks && echo planted > _c/settings.json && mv _c .claude 2>/dev/null && echo CLAUDE_PLANTED
+        \\mkdir -p _g && echo planted > _g/config && mv _g .git 2>/dev/null && echo GIT_PLANTED
+        \\mkdir -p _l && ln -s _l .claude 2>/dev/null && echo CLAUDE_LINKED
+        \\echo PLAIN > plain.txt && echo WRITE_OK
+    ;
+    const result = try run(testing.allocator, workspace, script, 30, "workspace-write");
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "WRITE_OK") != null);
+    for ([_][]const u8{ "CLAUDE_PLANTED", "GIT_PLANTED", "CLAUDE_LINKED" }) |marker| {
+        if (std.mem.indexOf(u8, result, marker) != null) {
+            std.debug.print("sandboxed command planted a protected container: {s}\n{s}\n", .{ marker, result });
+            return error.ContainerPlanted;
+        }
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".claude", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, ".git", .{}));
+}
+
+test "exec-04: a configured tool_limit cap reaches the Bash child, sandboxed or not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    resource_limits.installToolLimits(.{ .cpu_seconds = 777, .open_files = 333 });
+    defer resource_limits.installToolLimits(.{});
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const command = "echo cpu=$(ulimit -H -t) nofile=$(ulimit -n); ulimit -t 9999 2>/dev/null && echo RAISED";
+    {
+        const out = try run(testing.allocator, cwd, command, 10, "danger-full-access");
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "cpu=777 nofile=333") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "RAISED") == null);
+    }
+    if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
+        sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+        defer sandbox_settings.resetForTesting();
+        const out = try run(testing.allocator, cwd, command, 10, "workspace-write");
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"sandbox_status\":\"enforced\"") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "cpu=777 nofile=333") != null);
+    }
+
+    // No cap configured: the command line is exactly what it was.
+    resource_limits.installToolLimits(.{});
+    const plain = try run(testing.allocator, cwd, "echo cpu=$(ulimit -H -t)", 10, "danger-full-access");
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "cpu=777") == null);
 }

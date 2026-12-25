@@ -1,4 +1,6 @@
 const std = @import("std");
+const rt = @import("zcode_runtime");
+const json_safe = rt.json_safe;
 const std_io = @import("std_io.zig");
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -74,20 +76,20 @@ pub fn parseJsonStripBom(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     options: std.json.ParseOptions,
-) std.json.ParseError(std.json.Scanner)!std.json.Parsed(T) {
-    return std.json.parseFromSlice(T, allocator, stripBom(bytes), options);
+) json_safe.ParseError!std.json.Parsed(T) {
+    return json_safe.parseFromSlice(T, allocator, stripBom(bytes), options);
 }
 
 /// Project-wide JSON parser options. Provider responses, marketplace
 /// catalogs, MCP messages, and session records all flow through
-/// std.json.parseFromSlice. A hostile payload with thousands of
-/// levels of nesting exhausts the parser stack on a default call.
-/// This helper pins a conservative max_value_len so every call site
+/// a JSON parse. This pins a conservative max_value_len so every call site
 /// gets the same bound without threading options through.
 ///
 /// The cap is 1 MiB per string/array/object: larger than any real
 /// provider response piece we care about, small enough to avoid
-/// attacker-driven memory blow-up.
+/// attacker-driven memory blow-up. It bounds LENGTH only; nesting DEPTH is
+/// bounded by `rt.json_safe` (every parse in the tree goes through it), which
+/// refuses anything nested deeper than 256 levels before parsing.
 pub const json_parse_options: std.json.ParseOptions = .{
     .max_value_len = 1 * 1024 * 1024,
     .duplicate_field_behavior = .use_last,
@@ -100,8 +102,8 @@ pub fn parseJsonBounded(
     comptime T: type,
     allocator: std.mem.Allocator,
     bytes: []const u8,
-) std.json.ParseError(std.json.Scanner)!std.json.Parsed(T) {
-    return std.json.parseFromSlice(T, allocator, bytes, json_parse_options);
+) json_safe.ParseError!std.json.Parsed(T) {
+    return json_safe.parseFromSlice(T, allocator, bytes, json_parse_options);
 }
 
 /// Escape U+2028 (LINE SEPARATOR, UTF-8 \xE2\x80\xA8) and
@@ -2071,7 +2073,7 @@ test "argsToKvText length-prefixes only the values that need it" {
     const json =
         \\{"file_path":"src/foo.zig","content":"a;\nb","retries":3}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
 
     const flat = try argsToKvText(alloc, parsed.value);
@@ -2093,7 +2095,7 @@ test "argsToKvText keeps values the scanner genuinely survives in the bare form"
     const json =
         \\{"command":"printf 'a;\nb\n'","choices":["Approve","Discuss"]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
 
     const flat = try argsToKvText(alloc, parsed.value);
@@ -2113,7 +2115,7 @@ test "argsToKvText force-prefixes keys that contain the length marker" {
     const json =
         \\{"item#1":"v"}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
 
     const flat = try argsToKvText(alloc, parsed.value);
@@ -2131,7 +2133,7 @@ test "parseToolArgs joins segments without eating a payload's trailing newline" 
     const json =
         \\{"name":"Write","arguments":{"path":"a.txt","content":"line1\nline2\n"},"note":"x"}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
 
     const flat = try parseToolArgs(alloc, parsed.value.object);
@@ -2424,4 +2426,102 @@ test "parseJsonBounded enforces max_value_len cap" {
     var parsed = try parseJsonBounded(std.json.Value, alloc, "{\"k\":\"v\"}");
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
+}
+
+test "json_safe: exceedsDepth counts nesting outside strings only" {
+    try testing.expect(!json_safe.exceedsDepth("{\"a\":[1,{\"b\":[]}]}", 4));
+    try testing.expect(json_safe.exceedsDepth("{\"a\":[1,{\"b\":[]}]}", 3));
+    // Brackets inside strings, including after an escaped quote, do not count.
+    try testing.expect(!json_safe.exceedsDepth("[\"[[[[\\\"[[[[\"]", 1));
+    try testing.expect(!json_safe.exceedsDepth("]]]]}}}}", 0));
+}
+
+test "json_safe: parseFromSlice refuses a 100k-deep document and accepts depth 256" {
+    const deep = try testing.allocator.alloc(u8, 200_000);
+    defer testing.allocator.free(deep);
+    @memset(deep[0..100_000], '[');
+    @memset(deep[100_000..], ']');
+    try testing.expectError(error.JsonTooDeep, json_safe.parseFromSlice(std.json.Value, testing.allocator, deep, .{}));
+
+    const ok = try testing.allocator.alloc(u8, 2 * json_safe.max_depth);
+    defer testing.allocator.free(ok);
+    @memset(ok[0..json_safe.max_depth], '[');
+    @memset(ok[json_safe.max_depth..], ']');
+    var parsed = try json_safe.parseFromSlice(std.json.Value, testing.allocator, ok, .{});
+    parsed.deinit();
+
+    const too_deep = try testing.allocator.alloc(u8, 2 * json_safe.max_depth + 2);
+    defer testing.allocator.free(too_deep);
+    @memset(too_deep[0 .. json_safe.max_depth + 1], '{');
+    @memset(too_deep[json_safe.max_depth + 1 ..], '}');
+    try testing.expectError(error.JsonTooDeep, json_safe.parseFromSliceLeaky(std.json.Value, testing.allocator, too_deep, .{}));
+}
+
+fn ops15DeepBrackets(allocator: std.mem.Allocator, prefix: []const u8, depth: usize, suffix: []const u8) ![]u8 {
+    const out = try allocator.alloc(u8, prefix.len + 2 * depth + suffix.len);
+    @memcpy(out[0..prefix.len], prefix);
+    @memset(out[prefix.len..][0..depth], '[');
+    @memset(out[prefix.len + depth ..][0..depth], ']');
+    @memcpy(out[prefix.len + 2 * depth ..], suffix);
+    return out;
+}
+
+// OPS-15: these used to overflow the stack (SIGSEGV, no message) in the
+// recursive walkers behind each parse; reaching the assertions at all is half
+// of what each test checks.
+test "OPS-15: a 100k-deep model answer is plain text, not a crash" {
+    const allocator = testing.allocator;
+    const answer = try ops15DeepBrackets(allocator, "", 100_000, "");
+    defer allocator.free(answer);
+    var out = try @import("model_output.zig").parse(allocator, answer);
+    defer out.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), out.tool_calls.len);
+
+    // The same nesting inside a tool-call envelope's arguments.
+    const envelope = try ops15DeepBrackets(allocator, "{\"tool_calls\":[{\"function\":{\"name\":\"Bash\",\"arguments\":", 100_000, "}}]}");
+    defer allocator.free(envelope);
+    var out2 = try @import("model_output.zig").parse(allocator, envelope);
+    defer out2.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), out2.tool_calls.len);
+}
+
+test "OPS-15: an MCP tools/list with a 100k-deep inputSchema is refused, not a crash" {
+    const allocator = testing.allocator;
+    const reply = try ops15DeepBrackets(allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"t\",\"inputSchema\":{\"x\":", 100_000, "}}]}}");
+    defer allocator.free(reply);
+    // `parseToolsResponse` treats an unparseable reply as "no tools".
+    const tools = try @import("../mcp/parsers.zig").parseToolsResponse(allocator, reply);
+    defer allocator.free(tools);
+    try testing.expectEqual(@as(usize, 0), tools.len);
+}
+
+test "OPS-15: a session record nested 200k deep is skipped on load" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try @import("../session/store.zig").Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    try store.appendTurn("deep", .user, "before", "");
+
+    const path = try store.sessionPath("deep");
+    defer allocator.free(path);
+    const record = try ops15DeepBrackets(allocator, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"a\":", 200_000, "}}]}}\n");
+    defer allocator.free(record);
+    {
+        const f = try std_io.openAppend(path, 0o600);
+        defer f.close(rt.io);
+        try f.writeStreamingAll(rt.io, record);
+    }
+    var cap = try @import("test_helpers.zig").FdCapture.begin(&tmp, std.posix.STDERR_FILENO, "stderr.txt");
+    defer cap.abandon();
+    var loaded = try store.load("deep");
+    defer loaded.deinit(allocator);
+    const warned = try cap.finish(allocator);
+    defer allocator.free(warned);
+    try testing.expect(loaded.history.len >= 1);
+    try testing.expectEqualStrings("before", loaded.history[0].content);
 }

@@ -9,6 +9,7 @@ const streaming_child = @import("core/streaming_child.zig");
 const detached_commands = @import("core/detached_commands.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const stdio_servers = @import("core/stdio_servers.zig");
+const exit_children = @import("core/exit_children.zig");
 const terminate = @import("core/terminate.zig");
 const http_common = @import("providers/common.zig");
 
@@ -26,6 +27,7 @@ const otel_export = @import("core/otel_export.zig");
 const model_fallback_suggestion = @import("core/model_fallback_suggestion.zig");
 const control_plane = @import("core/control_plane.zig");
 const enterprise_doctor = @import("core/enterprise_doctor.zig");
+const managed_lock = @import("core/managed_lock.zig");
 const file_integrity = @import("core/file_integrity.zig");
 const jwks_cache = @import("core/jwks_cache.zig");
 const policy_mod = @import("policy/policy.zig");
@@ -154,6 +156,7 @@ comptime {
     _ = @import("core/file_integrity.zig");
     _ = @import("core/jwks_cache.zig");
     _ = @import("core/enterprise_doctor.zig");
+    _ = @import("core/managed_lock.zig");
     _ = @import("core/log_runtime.zig");
     _ = @import("core/assistant_render.zig");
     _ = @import("core/display_safe.zig");
@@ -222,6 +225,8 @@ comptime {
     _ = @import("core/hook_exec_mcp_tool.zig");
     _ = @import("core/permission_rule_validation.zig");
     _ = @import("core/async_hook_registry.zig");
+    _ = @import("core/exit_children.zig");
+    _ = @import("core/state_file.zig");
     _ = @import("core/hooks_snapshot.zig");
     _ = @import("core/session_hooks.zig");
     _ = @import("core/hook_events.zig");
@@ -555,6 +560,10 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
         detached_commands.killAdoptedGroups();
         return;
     }
+    // Every tracked process group, taken before the SIGTERM sweeps below:
+    // two of them empty their tables as they signal, and a child that ignores
+    // SIGTERM/SIGHUP still has to be found for the SIGKILL at the end.
+    var exit_groups = exit_children.snapshot();
     // reliability-03: the full restore -- `tcsetattr` back to the saved
     // termios plus the reset string for mouse reporting, bracketed paste,
     // the alt screen, the cursor, SGR attributes and the Kitty keyboard
@@ -600,23 +609,36 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // that is a convention, and a wrapper (`npx`, `uvx`, `docker run`) that
     // honours it while its own child does not is the shape that survived.
     stdio_servers.killTrackedGroups();
-    // Exit via the default signal action would be cleaner (preserves
-    // WIFSIGNALED for parent shells), but that requires un-installing
-    // the handler and re-raising - enough complexity that a direct
-    // exit with the conventional code is preferable here.
-    std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
+    // SIGTERM is a request. A command, hook or server that ignores it (`trap
+    // '' TERM HUP`, or a wrapper whose child does) used to outlive the
+    // session under pid 1. Give the groups `exit_children.grace_ns` to go,
+    // then SIGKILL whatever is left. Returns at once when nothing is running.
+    _ = exit_children.escalate(&exit_groups, exit_children.grace_ns);
+    // `_exit`, not `exit`: libc `exit` runs the `atexit` handlers and stdio
+    // teardown, which are not async-signal-safe and may race other live
+    // threads. Everything the `atexit` sweep would do has been done above.
+    // The status stays the documented 128+signo.
+    std.c._exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
 
 /// The fault signals this process installs a terminal-restoring handler for.
 /// SEGV/ILL/BUS/FPE are the ones `std.debug` also owns whenever
 /// `runtime_safety` is on -- which includes the shipped `-Doptimize=ReleaseSafe`
 /// build -- so the previous action for each is captured and chained back to.
+///
+/// TRAP is a crash signal too: on arm64 macOS a libmalloc corruption check, a
+/// stack-protector failure and `@trap()` all end in SIGTRAP, and without it a
+/// ReleaseFast double free left the terminal raw with mouse reporting and the
+/// alt screen still on. SYS (bad system call) is the remaining core-dumping
+/// signal a program can raise on itself by accident.
 const fault_signals = [_]std.posix.SIG{
     std.posix.SIG.SEGV,
     std.posix.SIG.BUS,
     std.posix.SIG.ILL,
     std.posix.SIG.ABRT,
     std.posix.SIG.FPE,
+    std.posix.SIG.TRAP,
+    std.posix.SIG.SYS,
 };
 
 /// The disposition each entry of `fault_signals` had before
@@ -705,19 +727,89 @@ fn faultSigaction() std.posix.Sigaction {
 /// process survives that first one. The handed-back action takes the next.
 /// `abort()` is unaffected -- libc re-raises SIGABRT itself once a handler
 /// returns.
+///
+/// Between the restore and the hand-back the handler writes ONE line to
+/// stderr naming the signal and where to report it (`writeCrashNotice`), so a
+/// crash is never silent -- a ReleaseFast double free used to exit 133 with
+/// nothing printed at all.
+///
+/// When nobody owned the signal before us (`SIG_DFL`), the handler re-raises
+/// it explicitly instead of relying on the re-executed instruction: a signal
+/// sent with `kill -SEGV`/`kill -TRAP`, or an x86 `int3` trap whose saved PC is
+/// past the instruction, would otherwise return into code that keeps running.
+/// Unblocked and raised under `SIG_DFL`, it terminates the process with the
+/// signal's own status. Core dumps are off anyway (`RLIMIT_CORE=0`), so the
+/// raise frame costs nothing. The owned case (`std.debug`'s reporter) keeps
+/// the return-and-refault path described above for its trace's sake.
 fn restoreTermAndReraise(signo: std.posix.SIG) callconv(.c) void {
     term_restore.restore();
     if (@import("builtin").os.tag == .windows) return;
-    handOffFaultSignal(signo);
+    writeCrashNotice(std.posix.STDERR_FILENO, signo);
+    if (handOffFaultSignal(signo)) reraiseUnblocked(signo);
 }
 
 /// Install the action that should handle `signo` from here on. Split out of
 /// the handler so a test can exercise the hand-back without going through
-/// `term_restore`.
-fn handOffFaultSignal(signo: std.posix.SIG) void {
+/// `term_restore`. Returns true when that action is `SIG_DFL`.
+fn handOffFaultSignal(signo: std.posix.SIG) bool {
     const idx = if (prev_fault_actions_captured) faultSignalIndex(signo) else null;
     const handoff = if (idx) |i| faultHandoffAction(prev_fault_actions[i]) else defaultFaultAction();
     std.posix.sigaction(signo, &handoff, null);
+    return handoff.handler.handler == std.posix.SIG.DFL;
+}
+
+/// Unblock `signo` (it is blocked while its own handler runs) and raise it, so
+/// the `SIG_DFL` just installed terminates the process now. `sigprocmask` and
+/// `raise` are async-signal-safe.
+fn reraiseUnblocked(signo: std.posix.SIG) void {
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, signo);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+    _ = std.c.raise(signo);
+}
+
+/// Where a crash is reported. Same address `/feedback` and `/bug` print.
+const crash_report_url = "https://github.com/Softorize/zcode/issues";
+
+/// Set by the first crash notice, so a fault inside the reporter (or a second
+/// fault signal on its heels) does not print a second line.
+var crash_notice_written: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+fn crashSignalName(signo: std.posix.SIG) []const u8 {
+    const n = @backingInt(signo);
+    const S = std.posix.SIG;
+    if (n == @backingInt(S.SEGV)) return "SIGSEGV (invalid memory access)";
+    if (n == @backingInt(S.BUS)) return "SIGBUS (bus error)";
+    if (n == @backingInt(S.ILL)) return "SIGILL (illegal instruction)";
+    if (n == @backingInt(S.ABRT)) return "SIGABRT (aborted)";
+    if (n == @backingInt(S.FPE)) return "SIGFPE (arithmetic error)";
+    if (n == @backingInt(S.TRAP)) return "SIGTRAP (trap, e.g. a memory-corruption check)";
+    if (n == @backingInt(S.SYS)) return "SIGSYS (bad system call)";
+    return "a fatal signal";
+}
+
+/// The one line a crash prints. Assembled into a stack buffer and written
+/// with a single `write(2)`: no allocation, no formatting machinery, no locks.
+fn crashNotice(buf: []u8, signo: std.posix.SIG) []const u8 {
+    const parts = [_][]const u8{
+        "\nzcode crashed: ",
+        crashSignalName(signo),
+        ". The terminal has been restored. Please report this at " ++ crash_report_url ++ "\n",
+    };
+    var len: usize = 0;
+    for (parts) |part| {
+        const take = @min(part.len, buf.len - len);
+        @memcpy(buf[len..][0..take], part[0..take]);
+        len += take;
+    }
+    return buf[0..len];
+}
+
+fn writeCrashNotice(fd: std.posix.fd_t, signo: std.posix.SIG) void {
+    if (crash_notice_written.swap(true, .acq_rel)) return;
+    var buf: [256]u8 = undefined;
+    const line = crashNotice(&buf, signo);
+    _ = std.c.write(fd, line.ptr, line.len);
 }
 
 /// reliability-03: a Zig panic also skips every `defer`. Put the terminal back
@@ -777,10 +869,17 @@ fn c_atexit(f: *const fn () callconv(.c) void) c_int {
 /// `deinit` that would close an MCP or LSP server's stdin and reap it, and a
 /// server behind a wrapper does not die of EOF.
 fn sweepBackgroundWorkAtExit() callconv(.c) void {
+    // Snapshot first: `killTrackedGroups` empties the async-hook and
+    // stdio-server tables, and a server that ignores SIGTERM must still be
+    // found for the SIGKILL. `stopAdopted` does its own TERM/grace/KILL for
+    // the `run_in_background` kind; `escalate` returns at once when the rest
+    // are already gone.
+    var exit_groups = exit_children.snapshot();
     streaming_child.killDetachedGroups();
     _ = detached_commands.stopAdopted();
     async_hook_registry.killTrackedGroups();
     stdio_servers.killTrackedGroups();
+    _ = exit_children.escalate(&exit_groups, exit_children.grace_ns);
 }
 
 fn installInterruptHandlers() void {
@@ -1097,6 +1196,157 @@ fn reportEffortCap(
     );
 }
 
+/// A startup flag that would widen a managed lock: what was asked for, the
+/// managed key, and the value it is locked to.
+const LockedFlag = struct {
+    what_buf: [160]u8 = undefined,
+    what_len: usize = 0,
+    key: []const u8,
+    locked_value: []const u8,
+
+    fn init(text: []const u8, key: []const u8, locked_value: []const u8) LockedFlag {
+        var out: LockedFlag = .{ .key = key, .locked_value = locked_value };
+        const n = @min(text.len, out.what_buf.len);
+        @memcpy(out.what_buf[0..n], text[0..n]);
+        out.what_len = n;
+        return out;
+    }
+
+    fn action(self: *const LockedFlag) []const u8 {
+        return self.what_buf[0..self.what_len];
+    }
+};
+
+/// Exit 2, naming the managed key, for a startup flag that would widen it.
+fn refuseFlagsThatWidenManagedLocks(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    opts: *const cli.CliOptions,
+    cfg: *const config_mod.Config,
+) void {
+    const hit = flagWideningManagedLock(allocator, cwd, opts, cfg) orelse return;
+    const stderr = std_io.stderrWriter();
+    stderr.writeAll("error: ") catch {};
+    managed_lock.writeRefusal(stderr, hit.action(), hit.key, hit.locked_value) catch {};
+    stderr.writeAll("\n") catch {};
+    std.process.exit(2);
+}
+
+/// Every startup flag that can move the permission or sandbox posture, judged
+/// against the managed lock by `core/managed_lock.zig` (POLICY-02/04,
+/// DOCS-02). `--permission-mode`/`--approval-mode` and `--sandbox` already
+/// lost to the managed merge silently; a WIDER value is now an error rather
+/// than a silent no-op, and a narrower one was already applied by
+/// `config_parse.load`. The rest -- `-y`, `--approve-high`,
+/// `--allow-dangerously-skip-permissions`, `--allowedTools`, `--add-dir`,
+/// `--permission-prompt-tool`, `--settings` -- never went through the merge at all. Null when nothing
+/// conflicts, which is always the answer on an unmanaged machine.
+fn flagWideningManagedLock(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    opts: *const cli.CliOptions,
+    cfg: *const config_mod.Config,
+) ?LockedFlag {
+    const posture = managed_lock.Posture.fromConfig(cfg);
+    if (!posture.anyLock()) return null;
+    const approval_value = posture.approval_mode orelse "";
+    const sandbox_value = posture.sandbox orelse "";
+
+    // `zcode project purge -y` and `zcode import --yes` spell "skip the
+    // confirmation" with the same flag; no agent runs there and nothing is
+    // approved, so the lock has nothing to say about it.
+    const yes_not_yolo = (opts.command == .project_purge or opts.command == .import_agent_config) and
+        !opts.dangerously_skip_permissions;
+    if ((opts.yolo or opts.dangerously_skip_permissions) and !yes_not_yolo and managed_lock.yoloRefused(posture)) {
+        const what = "-y / --yolo / --dangerously-skip-permissions";
+        if (posture.approval_mode != null) return .init(what, "approval_mode", approval_value);
+        return .init(what, "sandbox", sandbox_value);
+    }
+    if (opts.approve_high and managed_lock.approveHighRefused(posture)) {
+        return .init("--approve-high", "approval_mode", approval_value);
+    }
+    if (opts.allow_dangerously_skip_permissions and managed_lock.bypassModeRefused(posture)) {
+        return .init("--allow-dangerously-skip-permissions", "approval_mode", approval_value);
+    }
+    if (opts.approval_mode) |requested| {
+        if (managed_lock.checkApprovalMode(posture, requested) == .refused) {
+            var buf: [160]u8 = undefined;
+            const flag_name: []const u8 = if (opts.used_permission_mode_flag) "--permission-mode" else "--approval-mode";
+            const what = std.fmt.bufPrint(&buf, "{s} {s}", .{ flag_name, requested }) catch flag_name;
+            return .init(what, "approval_mode", approval_value);
+        }
+    }
+    if (opts.sandbox) |requested| {
+        if (managed_lock.checkSandboxProfile(posture, requested) == .refused) {
+            var buf: [160]u8 = undefined;
+            const what = std.fmt.bufPrint(&buf, "--sandbox {s}", .{requested}) catch "--sandbox";
+            return .init(what, "sandbox", sandbox_value);
+        }
+    }
+    if (opts.allowed_tools) |tools| {
+        if (std.mem.trim(u8, tools, " \t,").len > 0 and managed_lock.allowRulesMustBeManaged(posture)) {
+            return .init("--allowedTools", "approval_mode", approval_value);
+        }
+    }
+    // A tool named on the command line that answers "allow" is a
+    // self-approval. An SDK host answering `can_use_tool` is the approval
+    // surface itself, like the terminal prompt, and is not affected.
+    if (opts.permission_prompt_tool != null and managed_lock.allowRulesMustBeManaged(posture)) {
+        return .init("--permission-prompt-tool", "approval_mode", approval_value);
+    }
+    if (opts.add_dir) |dirs| {
+        if (std.mem.trim(u8, dirs, " \t,").len > 0 and managed_lock.sandboxWideningRefused(posture)) {
+            return .init("--add-dir", "sandbox", sandbox_value);
+        }
+    }
+    if (opts.settings_path != null) {
+        if (settingsFlagWidening(allocator, cwd, posture)) |hit| {
+            var buf: [160]u8 = undefined;
+            const what = std.fmt.bufPrint(&buf, "--settings with {s}", .{hit.setting}) catch "--settings";
+            return .init(what, hit.key, if (std.mem.eql(u8, hit.key, "sandbox")) sandbox_value else approval_value);
+        }
+    }
+    return null;
+}
+
+const SettingsWidening = struct { setting: []const u8, key: []const u8 };
+
+/// The first key in the `--settings` value that a managed lock forbids, or
+/// null. The same keys are DROPPED with a warning from user settings (their
+/// consumers ask `core/managed_lock.zig`); only the flag, which was typed for
+/// this run, is refused outright.
+fn settingsFlagWidening(allocator: std.mem.Allocator, cwd: []const u8, posture: managed_lock.Posture) ?SettingsWidening {
+    const settings_sources = @import("core/settings_sources.zig");
+    var parsed = (settings_sources.readSource(allocator, cwd, .flag, null) catch return null) orelse return null;
+    defer parsed.deinit();
+    const doc = parsed.value;
+    if (settings_sources.getObject(doc, "permissions")) |perms| {
+        if (managed_lock.allowRulesMustBeManaged(posture)) {
+            if (settings_sources.getArray(perms, "allow")) |a| if (a.len > 0) return .{ .setting = "permissions.allow", .key = "approval_mode" };
+        }
+        if (settings_sources.getString(perms, "defaultMode")) |mode| {
+            if (managed_lock.checkApprovalMode(posture, mode) == .refused) return .{ .setting = "permissions.defaultMode", .key = "approval_mode" };
+        }
+        if (managed_lock.sandboxWideningRefused(posture)) {
+            if (settings_sources.getArray(perms, "additionalDirectories")) |a| if (a.len > 0) return .{ .setting = "permissions.additionalDirectories", .key = "sandbox" };
+        }
+    }
+    if (settings_sources.getObject(doc, "sandbox")) |sb| {
+        if (managed_lock.allowRulesMustBeManaged(posture)) {
+            if (settings_sources.getBool(sb, "autoAllowBashIfSandboxed") orelse false) return .{ .setting = "sandbox.autoAllowBashIfSandboxed", .key = "approval_mode" };
+        }
+        if (managed_lock.sandboxWideningRefused(posture)) {
+            if (settings_sources.getArray(sb, "excludedCommands")) |a| if (a.len > 0) return .{ .setting = "sandbox.excludedCommands", .key = "sandbox" };
+            if (settings_sources.getObject(sb, "filesystem")) |fs| {
+                if (settings_sources.getArray(fs, "allowWrite")) |a| if (a.len > 0) return .{ .setting = "sandbox.filesystem.allowWrite", .key = "sandbox" };
+                if (settings_sources.getArray(fs, "allowRead")) |a| if (a.len > 0) return .{ .setting = "sandbox.filesystem.allowRead", .key = "sandbox" };
+                if (settings_sources.getBool(fs, "disabled") orelse false) return .{ .setting = "sandbox.filesystem.disabled", .key = "sandbox" };
+            }
+        }
+    }
+    return null;
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -1377,8 +1627,26 @@ fn appendEnvPluginDirs(
 /// separates on, but never a newline: `args.zig` rejects control characters in
 /// the flag value, and `appendEnvPluginDirs` drops an env entry that carries
 /// one rather than letting it split into two roots.
+/// NET-24: `--plugin-url` used to parse and then do nothing, so a launcher
+/// that injects a guard plugin that way ran without it and nobody noticed.
+/// zcode does not fetch plugin archives from the command line, so the flag is
+/// refused outright -- before anything runs -- rather than accepted silently.
+/// Returns true (and writes why) when the invocation must stop.
+fn refusePluginUrls(opts: *const cli.CliOptions, writer: anytype) bool {
+    if (opts.plugin_urls.len == 0) return false;
+    writer.print(
+        "error: --plugin-url is not supported by zcode, so {s} was not loaded.\n" ++
+            "  - zcode stops here rather than start a session without a plugin it was asked to load.\n" ++
+            "  - Download the plugin, check it, and pass its directory with --plugin-dir <path>,\n" ++
+            "    or install it from a hash-pinned marketplace catalog (`zcode plugins install`).\n",
+        .{opts.plugin_urls[0]},
+    ) catch {};
+    return true;
+}
+
 fn applyPluginDirSources(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !void {
     const env_mod = @import("core/env.zig");
+    if (refusePluginUrls(opts, std_io.stderrWriter())) std.process.exit(2);
 
     var dirs = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -1876,6 +2144,17 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // `audit verify` runs here, before config loading and long before the
+    // audit logger starts: it is strictly read-only, and the logger would
+    // otherwise have created today's log file (and a key, if missing) in
+    // the very directory being checked -- which is how deleting the log
+    // used to verify as "OK: 0 entries".
+    if (opts.command == .audit_verify) {
+        const code = try runAuditVerify(allocator, &opts);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
     // regression fix: `resolveWorktreePath` below hands back a heap-owned
     // path that gets stashed into `opts.cwd`; `resolveWorkingDirectory`
     // (right after this block) only ever reads through that pointer and
@@ -2185,6 +2464,16 @@ pub fn main(init: std.process.Init) !void {
     @import("core/workspace_trust.zig").installRunKind(
         if (opts.print or opts.headless) .print else .gated,
     );
+    // ...and whether this machine is managed, with the managed TOML's own
+    // `workspace_trust` pin. On a managed machine the headless implicit grant
+    // is off by default (`store`), so a fleet does not run a repository's
+    // hooks and `.mcp.json` servers on its CI runners unless it pinned
+    // otherwise. Peeked here, before the config load, for the same reason the
+    // run kind is installed here: the load itself asks the trust question.
+    {
+        const peek = @import("core/config_parse.zig").peekManagedTrustPin(allocator);
+        @import("core/workspace_trust.zig").installManagedPin(peek.present, peek.pin);
+    }
 
     // The documented `sandbox.*` settings.json family, read once for the
     // process.
@@ -2205,6 +2494,26 @@ pub fn main(init: std.process.Init) !void {
     @import("core/sandbox_settings.zig").install(cwd);
 
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
+        // OPS-10: `doctor enterprise` is how a fleet finds out WHY zcode will
+        // not start, so it must still answer -- with valid JSON under --json
+        // -- when the configuration itself cannot be loaded.
+        if (opts.command == .doctor_enterprise) {
+            const ok = enterprise_doctor.reportUnloadableConfig(allocator, err, @import("core/config_parse.zig").lastManagedLoadProblem(), opts.json, std_io.stdoutWriter()) catch false;
+            std.process.exit(if (ok) 0 else 1);
+        }
+        // A managed file failed closed. Name it, and do not send the user to
+        // their own config or suggest deleting anything: they cannot fix this
+        // file and it is not theirs.
+        if (@import("core/config_parse.zig").lastManagedLoadProblem()) |problem| {
+            const stderr = std_io.stderrWriter();
+            try stderr.print(
+                "error: failed to load config: {s}.\n" ++
+                    "  - This is the administrator's managed config; it fails closed, so zcode does not run until it is fixed.\n" ++
+                    "  - Ask whoever manages this machine. `zcode doctor enterprise --json` reports the same problem.\n",
+                .{problem},
+            );
+            std.process.exit(2);
+        }
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
         // targeted line naming the offending file and the 1 MiB limit.
@@ -2292,7 +2601,19 @@ pub fn main(init: std.process.Init) !void {
     // refuse `dangerouslyDisableSandbox` under the same lock. Installed here
     // rather than inside `sandbox_settings.install` because the lock comes
     // from the TOML config, which is only loaded now.
-    @import("core/sandbox_settings.zig").installManagedLock(loaded_cfg.config.isManagedLocked("sandbox"));
+    //
+    // The managed posture is installed for the process here too, for the
+    // consumers that hold no `Config` (the permission-rule matcher, the
+    // working-directory list, the bypass predicate); see
+    // `core/managed_lock.zig`.
+    {
+        const posture = managed_lock.Posture.fromConfig(&loaded_cfg.config);
+        managed_lock.install(posture);
+        @import("core/sandbox_settings.zig").installManagedPosture(
+            posture.sandbox != null,
+            managed_lock.allowRulesMustBeManaged(posture),
+        );
+    }
     // The second half of "did anybody ask for the OS shell sandbox". The
     // documented switch is `sandbox.enabled`, which arrived with
     // `sandbox_settings.install` above; zcode's own `sandbox` PROFILE is the
@@ -2381,6 +2702,10 @@ pub fn main(init: std.process.Init) !void {
     // this package's contract is only that the flag parses and the value
     // reaches `cfg` unmutated for that package to consume.
     try applyCliFlagCarrierFields(allocator, &loaded_cfg.config, &opts);
+    // A flag that would widen a managed lock is refused before anything runs,
+    // naming the key. Unmanaged machines are untouched: with no lock every
+    // check below passes.
+    refuseFlagsThatWidenManagedLocks(allocator, cwd, &opts, &loaded_cfg.config);
     // cli-flags-missed-115: `applyCliFlagCarrierFields` above OR's the CLI
     // flag INTO `cfg.verbose` (config -> cfg is a one-way carry by design),
     // but every actual verbosity gate in the codebase reads `opts.verbose`
@@ -2650,46 +2975,58 @@ pub fn main(init: std.process.Init) !void {
         ));
     }
 
-    if (loaded_cfg.config.control_plane_policy_sync) {
-        _ = try control_plane.syncPolicyBundle(
-            allocator,
-            loaded_cfg.config.control_plane_url,
-            loaded_cfg.config.control_plane_token,
-            loaded_cfg.paths.policy_path,
-            loaded_cfg.config.control_plane_policy_verify_hash,
-        );
-    }
-
-    var policy = try policy_mod.Policy.init(allocator);
+    // The policy step: administrator floor, control-plane bundle, user file
+    // (src/policy/policy_load.zig). A control plane that cannot be reached
+    // warns and uses the last verified bundle rather than stopping every run;
+    // `doctor enterprise` is told to report a broken tier instead of exiting,
+    // because it is the command that explains what is broken.
+    var policy = try @import("policy/policy_load.zig").loadForRun(allocator, &loaded_cfg, .{
+        .tolerate_errors = opts.command == .doctor_enterprise,
+    });
     defer policy.deinit();
-    _ = file_integrity.verifySha256Sidecar(allocator, loaded_cfg.paths.policy_path) catch |err| {
-        const stderr = std_io.stderrWriter();
-        try stderr.print("error: policy integrity check failed for {s}: {s}\n", .{ loaded_cfg.paths.policy_path, @errorName(err) });
-        try stderr.writeAll("  - Fix the .sha256 sidecar or remove it if this policy is intentionally unsigned.\n");
-        std.process.exit(2);
-    };
-    _ = policy.loadFromFile(loaded_cfg.paths.policy_path) catch |err| {
-        try printPolicyErrorAndExit(err, loaded_cfg.paths.policy_path);
-        unreachable;
-    };
-    policy.validate() catch |err| {
-        try printPolicyErrorAndExit(err, loaded_cfg.paths.policy_path);
-        unreachable;
-    };
 
-    var audit = logger_mod.AuditLogger.initWithRetention(allocator, loaded_cfg.paths.logs_dir, loaded_cfg.config.audit_retention_days) catch |err| {
-        const stderr = std_io.stderrWriter();
-        try stderr.print("error: audit logger failed to start: {s}\n", .{@errorName(err)});
-        try stderr.writeAll(
-            "  - The audit log HMAC key could not be loaded or created.\n" ++
-                "  - Check permissions on the logs directory (shown above).\n" ++
-                "  - Delete hmac.key to force regeneration, or chmod it to 0600.\n" ++
-                "  - zcode refuses to run with an insecure (zero) integrity key.\n",
+    // The sealed head's mirror lives in zcode_home, outside the log
+    // directory, so removing the directory (log and key together) is
+    // noticed by the next writer instead of silently starting over.
+    const audit_mirror_path = try std.fs.path.join(allocator, &.{ loaded_cfg.paths.zcode_home, logger_mod.head_file_name });
+    defer allocator.free(audit_mirror_path);
+    const audit_options: logger_mod.Options = .{
+        .retention_days = loaded_cfg.config.audit_retention_days,
+        .anchor_mirror_path = audit_mirror_path,
+    };
+    // A logger that cannot start (an unwritable or full log directory, an
+    // unreadable key) used to stop every command, `doctor` included, with
+    // advice to delete hmac.key -- which makes every earlier entry
+    // unverifiable. Now zcode says what is wrong and keeps going on a logger
+    // that records nothing: `doctor` reports it as a failed check, and
+    // `audit_fail_closed` makes tools refuse.
+    var audit = logger_mod.AuditLogger.initWithOptions(allocator, loaded_cfg.paths.logs_dir, audit_options) catch |err| blk: {
+        try std_io.stderrWriter().print(
+            "warning: the audit log in {s} cannot be used ({s}): {s}.\n  - zcode continues, but nothing is recorded in the audit log{s}.\n  - `zcode doctor` shows this as the audit_log check.\n",
+            .{
+                loaded_cfg.paths.logs_dir,
+                @errorName(err),
+                logger_mod.startupProblem(err),
+                if (loaded_cfg.config.audit_fail_closed) "; tools refuse to run because audit_fail_closed = true" else "",
+            },
         );
-        std.process.exit(2);
+        break :blk try logger_mod.AuditLogger.initUnavailable(allocator, loaded_cfg.paths.logs_dir, audit_options, err);
     };
     defer audit.deinit();
-    audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies);
+    // `--no-session-persistence` keeps bodies out of the audit log whatever
+    // `privacy_redact_prompt_bodies` says: a run told not to write the
+    // conversation to disk must not leave it in the log instead.
+    audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies or loaded_cfg.config.no_session_persistence);
+    audit.setFailClosed(loaded_cfg.config.audit_fail_closed);
+    // Every event the logger writes is shipped when shipping is enabled, so
+    // session, API and permission events reach the collector too.
+    if (loaded_cfg.config.cloud_telemetry_opt_in and loaded_cfg.config.control_plane_url.len > 0) {
+        try audit.setRemote(loaded_cfg.config.control_plane_url, loaded_cfg.config.control_plane_token);
+    }
+    // Modules that are not handed the logger (policy sync, config writes,
+    // the keychain) record through this; events recorded before now are
+    // written here.
+    logger_mod.installProcessLogger(&audit);
 
     // enterprise-ops-002: start the OTLP push exporter.
     //
@@ -2721,20 +3058,31 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, loaded_cfg.config.session_encryption_enabled) catch |err| switch (err) {
-        error.SessionKeyPersistFailed => {
-            const stderr = std_io.stderrWriter();
-            try stderr.writeAll(
-                "error: cannot persist the session encryption key and cannot continue with encryption enabled.\n" ++
-                    "  - Install/start an OS keychain backend (Keychain on macOS, libsecret on Linux),\n" ++
-                    "  - or export ZCODE_SESSION_KEY=hex:<64 hex chars> to supply a key explicitly,\n" ++
-                    "  - or set session_encryption_enabled = false in ~/.zcode/config.toml.\n",
-            );
+    @import("core/keychain.zig").require_os_backend = loaded_cfg.config.keychain_require_os_backend;
+    // Erasing sessions, and replacing a lost key, must work when the key is
+    // gone: those commands open the store without requiring one.
+    // So must the commands that read no session at all -- above all the
+    // doctors, which have to be able to report a broken or refused keychain.
+    // They open the key if it is there, and never mint one.
+    const session_key_required = loaded_cfg.config.session_encryption_enabled and switch (opts.command) {
+        .session_delete, .project_purge, .session_list => false,
+        .session_rotate_key => !opts.replace_lost_key,
+        .doctor_general, .doctor_enterprise, .version, .help, .completion, .list_env => false,
+        .keychain_set, .keychain_get, .keychain_delete, .keychain_list => false,
+        .config_show, .config_path, .config_schema, .policy_show, .policy_validate, .audit_verify => false,
+        .trust_status, .trust_allow, .trust_revoke, .trust_hooks, .trust_hook_allow, .trust_hook_revoke => false,
+        .providers_status, .providers_logout, .models_list => false,
+        else => true,
+    };
+    var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, session_key_required) catch |err| switch (err) {
+        error.SessionKeyPersistFailed, error.SessionKeyMissing, error.SessionKeyLocked, error.SessionKeyUnavailable, error.InvalidSessionKey => {
+            try @import("session/at_rest.zig").writeLoadErrorHelp(std_io.stderrWriter(), err);
             std.process.exit(2);
         },
         else => return err,
     };
     defer store.deinit();
+    store.allow_partial = opts.allow_partial;
 
     // bench-r19 FIX-UP: tell the store the run was asked to leave nothing on
     // disk. The four `removeSessionArtifacts` call sites delete what the store
@@ -2970,7 +3318,7 @@ pub fn main(init: std.process.Init) !void {
     // unpoliced legacy registry. The lockdown therefore narrows the SOURCES
     // inside `Client.loadScopedConfig` (which reads `restricted_mode.active()`
     // directly, so the env spelling is covered too) and the switch stays on.
-    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig();
+    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig() else mcp.mcp_off = true;
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -3067,15 +3415,118 @@ pub fn main(init: std.process.Init) !void {
         // a model/provider failure. Treat it like standard Unix tools:
         // stop writing and exit cleanly without the provider envelope.
         if (err == error.BrokenPipe) return;
-        const common = @import("providers/common.zig");
-        const stderr = std_io.stderrWriter();
-        const provider = loaded_cfg.config.default_provider;
-        const model = loaded_cfg.config.default_model;
-        const description = common.describeProviderError(err);
-        try stderr.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, description });
+        try writeRunError(std_io.stderrWriter(), err, loaded_cfg.config.default_provider, loaded_cfg.config.default_model);
         requestExitCode(1);
         return;
     };
+}
+
+/// OPS-19: what failed, in the right words. Only an error the provider layer
+/// raises gets the `(provider=..., model=...)` envelope and its advice; a
+/// local failure (disk full, read-only home, a locked state file, a closed
+/// output) is named as one and never blamed on the model -- `session export`
+/// of a large session used to print "An unexpected error occurred while
+/// calling the model" for a local `WriteFailed`. Anything else is reported
+/// as an internal error with where to report it. Exit status stays 1 (a
+/// runtime error) in every case, as documented in `--help`.
+fn writeRunError(writer: anytype, err: anyerror, provider: []const u8, model: []const u8) !void {
+    if (isProviderError(err)) {
+        const common = @import("providers/common.zig");
+        try writer.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, common.describeProviderError(err) });
+        return;
+    }
+    try writer.print("\nerror: {s}\n\n{s}\n", .{ @errorName(err), localErrorDescription(err) });
+}
+
+/// The error kinds the provider/transport layer reports, i.e. the ones
+/// `common.describeProviderError` has specific advice for.
+fn isProviderError(err: anyerror) bool {
+    return switch (err) {
+        error.UserCancelled,
+        error.ConnectionRefused,
+        error.ConnectionTimeout,
+        error.DnsResolutionFailed,
+        error.SslError,
+        error.ModelNotFound,
+        error.AuthenticationFailed,
+        error.RateLimited,
+        error.ServerOverloaded,
+        error.RequestTooLarge,
+        error.MaxTokensOverflow,
+        error.InsufficientBalance,
+        error.MissingApiKey,
+        error.HttpTransport,
+        error.UrlPolicyDenied,
+        error.HttpStatusCode,
+        error.CircuitBreakerOpen,
+        error.BadRequest,
+        => true,
+        else => false,
+    };
+}
+
+fn localErrorDescription(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota => "The disk is full (or over quota), so zcode could not write a file it needs.\n" ++
+            "  - Free space on the volume holding ~/.zcode (or $XDG_CONFIG_HOME/zcode) and the current directory, then retry.",
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => "zcode was not allowed to read or write a file it needs (permission denied or a read-only filesystem).\n" ++
+            "  - Check the owner and mode of ~/.zcode and of the current directory; zcode does not elevate.",
+        error.WriteFailed => "Writing zcode's output failed (the output was closed or is not writable).",
+        error.StateFileLocked => "Another zcode process kept a state file locked; nothing was changed.\n" ++
+            "  - Retry, or check for a stuck zcode process.",
+        error.StateFileTooLarge, error.FileTooBig, error.StreamTooLong => "A file zcode had to read is larger than its size limit.",
+        error.FileNotFound, error.NotDir, error.IsDir => "A file or directory zcode needed is missing, or is not the kind of entry expected.",
+        error.OutOfMemory => "zcode ran out of memory.",
+        error.MarketplaceEntryNotFound, error.PluginDependencyNotFound => "No configured marketplace lists that plugin (or a plugin it depends on).\n" ++
+            "  - Run `zcode plugins marketplace` to see what is available.",
+        error.MarketplaceNameAmbiguous => "More than one marketplace lists that name. Install it as <plugin>@<marketplace>.",
+        error.MarketplaceIntegrityMismatch => "The download does not match the SHA-256 its marketplace pins, so it was not installed.",
+        error.MarketplaceIntegrityRequired => "A remote plugin needs a pinned SHA-256 (`source_sha256`) in its marketplace entry; this one has none, so it was not installed.",
+        error.MarketplaceUnsafeEntryName, error.InvalidMarketplacePackage, error.MarketplaceArchiveTooLarge => "The plugin package is malformed, unsafe to unpack or too large, so it was not installed.",
+        error.InvalidMarketplaceSource, error.UnsupportedMarketplaceSource => "The marketplace entry names a source zcode cannot install from.",
+        error.PluginPolicyInvalid => "The managed plugin block-list cannot be read, so no plugin can be installed until it is fixed.",
+        error.PluginBlockedByPolicy => "Policy does not allow this plugin. Ask whoever manages this machine's zcode configuration.",
+        error.PluginDependencyCycle, error.PluginCrossMarketplaceDependency => "The plugin's dependencies are not valid: they form a cycle or reach into another marketplace.",
+        error.AuditLogUnwritable => "The audit log cannot be written and audit_fail_closed = true, so zcode stopped before doing anything unrecorded.\n" ++
+            "  - Free disk space, or fix the owner and mode of ~/.zcode/logs. `zcode doctor` shows the audit_log check.",
+        error.SettingsFileInvalid => "The project's .claude settings file is not valid JSON, so it was left as it is.\n" ++
+            "  - Fix the file (settings.json or settings.local.json in .claude/) and run the command again.",
+        error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
+        error.OpenFailed, error.ProcessFdQuotaExceeded, error.SymLinkLoop => "A file zcode needed could not be opened.\n" ++
+            "  - Check the owner, mode and type (not a symlink) of the files in ~/.zcode, and the open-file limit.",
+        error.RedirectRefused => "A server redirected zcode to an address it does not follow (another host with credentials, a private network, or plain http), so the request was refused.",
+        error.McpOAuthResourceMismatch => "The MCP server's OAuth metadata names a different resource than the server itself, so the login was refused. The server's operator has to fix it.",
+        error.McpOAuthStateMismatch => "The browser came back without this login's state value, so its token was not accepted. Start the login again from zcode.",
+        error.McpOAuthTemplateNeedsState => "The `oauth:` URL needs a {{state}} placeholder, so zcode can tell its own login from someone else's token.\n" ++
+            "  - For example: 'oauth:https://example.com/auth?redirect_uri={{callback_url}}&state={{state}}'",
+        error.MarketplaceSourceDenied => "Policy does not allow this marketplace source. Ask whoever manages this machine's zcode configuration.",
+        error.McpResponseTimeout, error.McpToolIdleTimeout => "The MCP server did not answer in time.\n" ++
+            "  - Check the server with `zcode mcp test <name>`, or raise its `timeout`.",
+        error.MessageTooLarge => "The other side sent a message larger than zcode accepts, so it was refused.",
+        error.ServerNotFound, error.McpServerNotFound => "No MCP server of that name is configured, or it is not approved for this project.\n" ++
+            "  - Run `zcode mcp list` to see the servers in use.",
+        error.InvalidArgument => "An argument is not valid. Run `zcode --help` for the accepted forms.",
+        else => "zcode stopped on an error it has no specific advice for. It is not a model or provider failure.\n" ++
+            "  - Run with --verbose for details.",
+    };
+}
+
+/// OPS-19: a text-mode headless run that failed prints its failure as the
+/// result on stdout (the documented Claude Code behaviour, and what the
+/// exit status 1 accompanies). When stdout is NOT a terminal -- captured by
+/// `out=$(zcode -p ...)` or piped -- that text would otherwise never reach
+/// anyone reading the log, so the one-line reason also goes to stderr.
+/// On a terminal both streams are on screen and the line would only repeat.
+fn reportHeadlessFailure(reason: @import("agent_runtime.zig").TerminalReason, body: []const u8) void {
+    if (!sdk_headless.mapTerminalReason(reason).subtype.isError()) return;
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return;
+    const stderr = std_io.stderrWriter();
+    const first_line = std.mem.sliceTo(std.mem.trim(u8, body, " \t\r\n"), '\n');
+    if (reason == .api_error and first_line.len > 0) {
+        stderr.print("error: {f}\n", .{@import("core/display_safe.zig").text(first_line)}) catch {};
+        return;
+    }
+    for (sdk_headless.terminalReasonErrors(reason)) |line| stderr.print("error: {s}\n", .{line}) catch {};
 }
 
 /// The session id the pre-session lifecycle hooks report. `--session-id` pins
@@ -3247,6 +3698,7 @@ fn dispatch(
             // emit no SDK `result` message, so the turn's terminal reason is
             // the only exit-code signal. A run that never reached the model
             // must fail the step that invoked it.
+            reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
             if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .exec => {
@@ -3469,8 +3921,14 @@ fn dispatch(
         ),
         .providers_logout => try session_mgmt.cmdProvidersLogout(opts.subject orelse cfg.default_provider, stdout),
         .providers_status => try session_mgmt.cmdProvidersStatus(allocator, cfg, stdout),
-        .keychain_set => try session_mgmt.cmdKeychainSet(allocator, opts.subject, opts.prompt, stdout),
-        .keychain_get => try session_mgmt.cmdKeychainGet(allocator, opts.subject, stdout),
+        .keychain_set => session_mgmt.cmdKeychainSet(allocator, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
+            error.KeychainCommandFailed => std.process.exit(1),
+            else => return err,
+        },
+        .keychain_get => session_mgmt.cmdKeychainGet(allocator, opts.subject, stdout) catch |err| switch (err) {
+            error.KeychainCommandFailed => std.process.exit(1),
+            else => return err,
+        },
         .keychain_delete => session_mgmt.cmdKeychainDelete(allocator, opts.subject, stdout) catch |err| switch (err) {
             error.EntryNotInstalled => std.process.exit(1),
             error.MissingToolArg => std.process.exit(2),
@@ -3480,74 +3938,10 @@ fn dispatch(
         .config_show => try printResolvedConfig(allocator, cfg, stdout),
         .config_path => try printConfigPaths(allocator, stdout),
         .config_schema => try @import("core/config_schema.zig").writeSchema(stdout),
-        .audit_verify => blk: {
-            var resolved = try @import("core/paths.zig").resolve(allocator);
-            defer resolved.deinit(allocator);
-            const logs_dir = resolved.logs_dir;
-            const target_path = if (opts.subject) |s|
-                try allocator.dupe(u8, s)
-            else pick: {
-                // Default: today's audit-<bucket>.jsonl in the logs dir.
-                const day_bucket: i64 = @divTrunc(clock.nowSeconds(), 86_400);
-                const name = try std.fmt.allocPrint(allocator, "audit-{d}.jsonl", .{day_bucket});
-                defer allocator.free(name);
-                break :pick try std.fs.path.join(allocator, &.{ logs_dir, name });
-            };
-            defer allocator.free(target_path);
-
-            const result = logger_mod.verifyLog(allocator, logs_dir, target_path) catch |err| switch (err) {
-                // Distinguish "no log there" / "wrong kind of path" /
-                // "unreadable" from the chain-break path below so the
-                // operator gets an actionable hint instead of the
-                // agent-runtime-style `FileNotFound (provider=...,
-                // model=...)` line that used to bubble up.
-                error.FileNotFound => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: file not found: {s}\n  - Run `zcode config path` to see the audit log directory.\n  - Run `ls ~/.zcode/logs/` to list available audit buckets.\n",
-                        .{target_path},
-                    );
-                    std.process.exit(2);
-                },
-                error.IsDir => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: path is a directory, expected an audit-NNNNN.jsonl file: {s}\n  - Point at a specific bucket file, e.g. `zcode audit verify {s}/audit-20567.jsonl`.\n",
-                        .{ target_path, target_path },
-                    );
-                    std.process.exit(2);
-                },
-                error.AccessDenied => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: permission denied: {s}\n  - Check the file's mode and owner; zcode does not elevate.\n",
-                        .{target_path},
-                    );
-                    std.process.exit(2);
-                },
-                error.InvalidHmacKey => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: invalid HMAC key at {s}/hmac.key\n  - Expected exactly 32 raw bytes.\n  - Delete the key to rotate, or restore the original key before verifying archived logs.\n",
-                        .{logs_dir},
-                    );
-                    std.process.exit(2);
-                },
-                error.InsecureHmacKeyPermissions => {
-                    try std_io.stderrWriter().print(
-                        "error: audit verify: insecure HMAC key permissions at {s}/hmac.key\n  - Run `chmod 600 {s}/hmac.key` and ensure only the owning user/admin can read it.\n",
-                        .{ logs_dir, logs_dir },
-                    );
-                    std.process.exit(2);
-                },
-                else => return err,
-            };
-            if (result.ok) {
-                try stdout.print("OK: {d} entries verified in {s}.\n", .{ result.entries, target_path });
-            } else {
-                try stdout.print(
-                    "FAIL: chain break at line {d}: {s}\n  file: {s}\n  verified {d} entries before the break.\n",
-                    .{ result.first_bad_line, result.reason, target_path, result.entries - 1 },
-                );
-                std.process.exit(1);
-            }
-            break :blk;
+        // Normally answered before config loading (see `runAuditVerify`).
+        .audit_verify => {
+            const code = try runAuditVerify(allocator, opts);
+            if (code != 0) std.process.exit(code);
         },
         .session_list => try session_mgmt.cmdSessionList(allocator, store, cwd, opts.all_projects, stdout),
         .session_resume => blk: {
@@ -3648,6 +4042,7 @@ fn dispatch(
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
+                reportHeadlessFailure(one_shot.terminal_reason, one_shot.body);
                 if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
                 break :blk;
             }
@@ -3659,6 +4054,8 @@ fn dispatch(
         },
         .session_export => session_mgmt.cmdSessionExport(allocator, store, opts.subject, opts.markdown, stdout) catch |err| switch (err) {
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
+            // The store already said which records and what to do.
+            error.SessionIntegrity => std.process.exit(1),
             else => return err,
         },
         .session_checkpoint => session_mgmt.cmdSessionCheckpoint(allocator, cwd, store, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
@@ -3691,60 +4088,31 @@ fn dispatch(
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
             else => return err,
         },
-        .session_rotate_key => blk: {
-            // ZCODE_SESSION_KEY wins over the keychain at load time,
-            // so rotating the keychain entry while the env var is set
-            // would be a silent no-op. Refuse explicitly and tell the
-            // operator what to do.
-            if (@import("core/env.zig").getenv("ZCODE_SESSION_KEY")) |raw| {
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len > 0) {
-                    try stdout.writeAll(
-                        "Refusing to rotate: ZCODE_SESSION_KEY is set and wins over the keychain at load time.\n" ++
-                            "Rotation would not change the active key. Unset the env var first, or rotate the env value directly.\n",
-                    );
-                    std.process.exit(1);
-                }
-            }
-
-            const new_key = try session_store.Store.rotateSessionKey(allocator);
-            // Print a one-way fingerprint (SHA-256 of the key) rather
-            // than a prefix of the key itself. A prefix would be 64
-            // bits of the AES-256 secret leaked to terminal scrollback
-            // / shell history / CI logs under the label "fingerprint".
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(&new_key, &digest, .{});
-            const alphabet = "0123456789abcdef";
-            var hex_buf: [64]u8 = undefined;
-            for (digest, 0..) |b, i| {
-                hex_buf[i * 2] = alphabet[@as(usize, b >> 4)];
-                hex_buf[i * 2 + 1] = alphabet[@as(usize, b & 0x0f)];
-            }
-            try stdout.writeAll("Session key rotated. New key stored in OS keychain.\n");
-            try stdout.writeAll("Fingerprint (SHA-256, first 16 hex chars): ");
-            try stdout.writeAll(hex_buf[0..16]);
-            try stdout.writeAll("...\n");
-            try stdout.writeAll("WARNING: sessions encrypted with the previous key are now unreadable.\n");
-            try stdout.writeAll("Export them first with `zcode session export <id>` if needed.\n");
-            break :blk;
+        .session_rotate_key => session_mgmt.session_cmds.cmdSessionRotateKey(allocator, store, opts.yolo, opts.replace_lost_key, stdout) catch |err| switch (err) {
+            error.ConfirmationRequired, error.SessionKeyFromEnvironment, error.SessionKeyMissing => std.process.exit(1),
+            else => return err,
         },
-        .daemon_start => try session_mgmt.cmdDaemonStart(allocator, stdout),
+        .session_delete => session_mgmt.session_cmds.cmdSessionDelete(allocator, store, opts.subject, opts.respawn_all, opts.older_than_days, opts.yolo, stdout) catch |err| switch (err) {
+            error.SessionNotFound, error.InvalidSessionId, error.UsageErrorReported => std.process.exit(2),
+            error.ConfirmationRequired, error.SessionLive, error.PartialErase => std.process.exit(1),
+            else => return err,
+        },
+        // These print their own message; skip the generic error report.
+        .daemon_start => session_mgmt.cmdDaemonStart(allocator, stdout) catch |err| switch (err) {
+            error.InvalidDaemonRole, error.DaemonStartTimeout => std.process.exit(1),
+            else => return err,
+        },
         .daemon_status => try session_mgmt.cmdDaemonStatus(allocator, stdout),
         .daemon_stop => try session_mgmt.cmdDaemonStop(allocator, stdout),
         .daemon_handoff => session_mgmt.cmdDaemonHandoff(allocator, store, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
             error.SessionNotFound, error.InvalidSessionId => std.process.exit(2),
             else => return err,
         },
-        .daemon_serve => blk: {
-            const port_str = opts.subject orelse return error.MissingToolArg;
-            const port = try std.fmt.parseInt(u16, port_str, 10);
-            // Token is passed via ZCODE_DAEMON_TOKEN env var by `daemon start`
-            // so it does not appear in process listings. Fall back to the
-            // deprecated argv form for backward-compatible invocations.
-            const env_token = @import("core/env.zig").getOwned(allocator, "ZCODE_DAEMON_TOKEN") catch null;
-            defer if (env_token) |t| allocator.free(t);
-            const token = env_token orelse opts.prompt orelse return error.MissingToolArg;
-            break :blk try remote_daemon.serve(allocator, store, port, token);
+        // The token comes from ZCODE_DAEMON_TOKEN only (set by `daemon
+        // start`); a token on the command line is refused, not honoured.
+        .daemon_serve => remote_daemon.serveFromCli(allocator, store, opts.subject, opts.prompt) catch |err| switch (err) {
+            error.InvalidDaemonRole, error.DaemonTokenTooShort, error.DaemonTokenOnCommandLine => std.process.exit(1),
+            else => return err,
         },
         .kairos_start => {
             const msg = try kairos.start(allocator, cwd);
@@ -3908,11 +4276,18 @@ fn dispatch(
             const ok = try enterprise_doctor.runGeneral(allocator, cwd, cfg, opts.json, stdout);
             if (!ok) std.process.exit(1);
         },
-        .project_purge => try project_purge.run(allocator, cwd, opts.subject, opts.dry_run, opts.yolo, stdout),
+        .project_purge => project_purge.run(allocator, store, cwd, opts.subject, opts.dry_run, opts.yolo, stdout) catch |err| switch (err) {
+            error.SessionLive => std.process.exit(1),
+            else => return err,
+        },
         .respawn => try bg_cmds.cmdRespawn(allocator, opts.subject, opts.respawn_all, stdout),
         .benchmark_run => try session_mgmt.cmdBenchmarkRun(allocator, cwd, cfg, policy, stdout),
         .api_schema => try api_server.cmdApiSchema(stdout),
-        .api_serve => try api_server.cmdApiServe(allocator, cwd, cfg, policy, audit, store, mcp, browser, stdout),
+        .api_serve => api_server.cmdApiServe(allocator, cwd, cfg, policy, audit, store, mcp, browser, stdout) catch |err| switch (err) {
+            // Already explained on stderr (an api_role that is not a role).
+            error.InvalidApiRole => std.process.exit(1),
+            else => return err,
+        },
         .auth_jwks_refresh => jwks_cache.cmdRefresh(allocator, cfg, stdout) catch |err| switch (err) {
             error.MissingJwksUrl => {
                 try std_io.stderrWriter().writeAll(
@@ -3928,10 +4303,13 @@ fn dispatch(
             },
             else => return err,
         },
-        .review => session_mgmt.cmdReview(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
+        .review => session_mgmt.session_cmds.cmdReviewCli(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
             // Bogus review target already emitted its targeted stderr
             // line inside cmdReview; exit 2 silently.
             error.UsageErrorReported => std.process.exit(2),
+            // The model call failed; its "Model error: ..." text is already
+            // on stdout. Runtime error, exit 1 (docs/reference/cli.md).
+            error.ReviewModelFailed => std.process.exit(1),
             else => return err,
         },
         .update => {
@@ -3951,7 +4329,13 @@ fn dispatch(
                     }
                 }
             }
-            try update.cmdUpdateWithConfig(allocator, cfg, stdout);
+            // Every refusal has its own exit status (Outcome.exitCode,
+            // documented in docs/RELEASES.md). They all used to exit 0, so
+            // fleet automation could not tell a tampered or failed update
+            // from a successful one.
+            const outcome = try update.runUpdate(allocator, cfg, stdout);
+            const code = outcome.exitCode();
+            if (code != 0) std.process.exit(code);
         },
         .help => try cli.printUsage(stdout),
         .list_env => {
@@ -4005,6 +4389,89 @@ fn dispatch(
             if (code != 0) std.process.exit(code);
         },
     }
+    recordCommandAuditEvent(audit, opts);
+}
+
+/// One audit record for each CLI command that changes credentials, trust or
+/// keys. Reached only when the command's arm above returned normally: every
+/// failure path there exits or returns an error first. Never records a
+/// secret value -- `keychain set` takes the secret in `opts.prompt`, which
+/// is not read here.
+fn recordCommandAuditEvent(audit: *logger_mod.AuditLogger, opts: *const cli.CliOptions) void {
+    const Ev = struct { event: []const u8, command: []const u8 };
+    const ev: Ev = switch (opts.command) {
+        .keychain_set => .{ .event = "credential_change", .command = "keychain set" },
+        .keychain_delete => .{ .event = "credential_change", .command = "keychain delete" },
+        .login, .providers_login => .{ .event = "credential_change", .command = "login" },
+        .providers_logout => .{ .event = "credential_change", .command = "logout" },
+        .trust_allow => .{ .event = "trust_change", .command = "trust allow" },
+        .trust_revoke => .{ .event = "trust_change", .command = "trust revoke" },
+        .trust_hook_allow => .{ .event = "trust_change", .command = "trust hook-allow" },
+        .trust_hook_revoke => .{ .event = "trust_change", .command = "trust hook-revoke" },
+        .trust_marketplace_allow => .{ .event = "trust_change", .command = "trust marketplace allow" },
+        .trust_marketplace_block => .{ .event = "trust_change", .command = "trust marketplace block" },
+        .trust_marketplace_unblock => .{ .event = "trust_change", .command = "trust marketplace unblock" },
+        .session_rotate_key => .{ .event = "key_rotation", .command = "session rotate-key" },
+        .session_delete => .{ .event = "data_erasure", .command = "session delete" },
+        .project_purge => if (opts.dry_run or !opts.yolo) return else .{ .event = "data_erasure", .command = "project purge" },
+        else => return,
+    };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    w.print("{f}", .{std.json.fmt(.{ .command = ev.command, .subject = opts.subject orelse "" }, .{})}) catch return;
+    audit.log(ev.event, w.buffered()) catch {};
+}
+
+/// `zcode audit verify [path] [--key <file>]`. Returns the documented exit
+/// code (docs/security/AUDIT_LOG.md, "Verification"); 2 for anything that
+/// stops verification from starting.
+fn runAuditVerify(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !u8 {
+    const stdout = std_io.stdoutWriter();
+    const stderr = std_io.stderrWriter();
+    var resolved = try @import("core/paths.zig").resolve(allocator);
+    defer resolved.deinit(allocator);
+
+    // With no path: every retained day in the logs directory, checked
+    // against the sealed head and its mirror in zcode_home.
+    const default_mode = opts.subject == null;
+    const target = opts.subject orelse resolved.logs_dir;
+    const mirror: ?[]u8 = if (default_mode) try std.fs.path.join(allocator, &.{ resolved.zcode_home, logger_mod.head_file_name }) else null;
+    defer if (mirror) |m| allocator.free(m);
+
+    const key_shown: []const u8 = opts.audit_key_path orelse "hmac.key next to the log";
+    var report = logger_mod.verifyPath(allocator, target, .{ .key_path = opts.audit_key_path, .mirror_path = mirror }) catch |err| {
+        switch (err) {
+            error.FileNotFound => try stderr.print(
+                "error: audit verify: file not found: {s}\n  - Run `zcode config path` to see the audit log directory.\n  - Run `ls ~/.zcode/logs/` to list available audit buckets.\n",
+                .{target},
+            ),
+            error.NoAuditFiles => try stderr.print(
+                "error: audit verify: path is a directory with no audit-NNNNN.jsonl files: {s}\n  - Point at a directory holding audit-<day>.jsonl files, or at one such file.\n",
+                .{target},
+            ),
+            error.AccessDenied => try stderr.print(
+                "error: audit verify: permission denied: {s}\n  - Check the mode and owner of the log and its key; zcode does not elevate.\n",
+                .{target},
+            ),
+            error.HmacKeyMissing => try stderr.print(
+                "error: audit verify: HMAC key missing ({s}); cannot verify {s}\n  - Copy hmac.key next to the log, or pass --key <file>.\n",
+                .{ key_shown, target },
+            ),
+            error.InvalidHmacKey => try stderr.print(
+                "error: audit verify: invalid HMAC key ({s})\n  - Expected exactly 32 raw bytes.\n  - Restore the original key before verifying archived logs.\n",
+                .{key_shown},
+            ),
+            error.InsecureHmacKeyPermissions => try stderr.print(
+                "error: audit verify: insecure HMAC key permissions ({s})\n  - Run `chmod 600` on the key and ensure only the owning user/admin can read it.\n",
+                .{key_shown},
+            ),
+            else => return err,
+        }
+        return 2;
+    };
+    defer report.deinit();
+    try report.render(stdout);
+    return report.exitCode();
 }
 
 /// Render a one-shot assistant reply the same way the legacy plain-text
@@ -4546,6 +5013,7 @@ comptime {
     _ = @import("mcp/headers_helper.zig");
     _ = @import("mcp/fuzz_tests.zig");
     _ = @import("policy/policy.zig");
+    _ = @import("policy/policy_load.zig");
     _ = @import("session_cmds.zig");
     _ = @import("provider_cmds.zig");
     _ = @import("mcp_cmds.zig");
@@ -4626,6 +5094,7 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("session_encryption_enabled = {}\n", .{cfg.session_encryption_enabled});
     try writer.print("session_retention_days = {d}\n", .{cfg.session_retention_days});
     try writer.print("privacy_redact_prompt_bodies = {}\n", .{cfg.privacy_redact_prompt_bodies});
+    try writer.print("audit_fail_closed = {}\n", .{cfg.audit_fail_closed});
     try writer.print("tool_output_artifact_threshold_bytes = {d}\n", .{cfg.tool_output_artifact_threshold_bytes});
     try writer.print("feature_kill_switches = \"{s}\"\n", .{cfg.feature_kill_switches});
     try writer.print("cloud_telemetry_opt_in = {}\n", .{cfg.cloud_telemetry_opt_in});
@@ -4633,6 +5102,11 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("control_plane_token = {s}\n", .{redactedSecretMarker(cfg.control_plane_token)});
     try writer.print("control_plane_managed_settings_sync = {}\n", .{cfg.control_plane_managed_settings_sync});
     try writer.print("control_plane_managed_settings_verify_hash = {}\n", .{cfg.control_plane_managed_settings_verify_hash});
+    try writer.print("control_plane_policy_sync_required = {}\n", .{cfg.control_plane_policy_sync_required});
+    try writer.print("control_plane_bundle_pubkey = \"{s}\"\n", .{cfg.control_plane_bundle_pubkey});
+    try writer.print("plugin_marketplace_allowlist = \"{s}\"\n", .{cfg.plugin_marketplace_allowlist});
+    try writer.print("plugin_marketplace_blocklist = \"{s}\"\n", .{cfg.plugin_marketplace_blocklist});
+    try writer.print("plugin_marketplace_managed_only = {}\n", .{cfg.plugin_marketplace_managed_only});
     try writer.print("api_profile = \"{s}\"\n", .{cfg.api_profile});
     try writer.print("api_role = \"{s}\"\n", .{cfg.api_role});
     try writer.print("api_auth_required = {}\n", .{cfg.api_auth_required});
@@ -4646,6 +5120,7 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("api_oidc_jwks_cache_ttl_seconds = {d}\n", .{cfg.api_oidc_jwks_cache_ttl_seconds});
     try writer.print("update_require_signature = {}\n", .{cfg.update_require_signature});
     try writer.print("update_pinned_version = \"{s}\"\n", .{cfg.update_pinned_version});
+    if (cfg.workspace_trust.len > 0) try writer.print("workspace_trust = \"{s}\"\n", .{cfg.workspace_trust});
     try writer.print("managed_locked_keys = \"{s}\"\n", .{cfg.managed_locked_keys});
     try writer.print("managed_config_sources = \"{s}\"\n", .{cfg.managed_config_sources});
     try writer.print("preferred_language = \"{s}\"\n", .{cfg.preferred_language});
@@ -4664,9 +5139,12 @@ fn printConfigPaths(allocator: std.mem.Allocator, writer: anytype) !void {
     try writer.writeAll("# Config sources, highest precedence last:\n");
     try writer.writeAll("# (Each file is optional; missing files are silently skipped.)\n");
     try writer.print("user_config      = {s}\n", .{resolved.user_config_path});
-    try writer.print("policy           = {s}\n", .{resolved.policy_path});
+    try writer.print("policy           = {s}  (user tier: can only add restrictions)\n", .{resolved.policy_path});
     try writer.print("permission_rules = {s}\n", .{resolved.permission_rules_path});
-    try writer.print("sessions_dir     = {s}\n", .{resolved.sessions_dir});
+    const projects_dir = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects" });
+    defer allocator.free(projects_dir);
+    try writer.print("projects_dir     = {s}  (session transcripts, one folder per project)\n", .{projects_dir});
+    try writer.print("sessions_dir     = {s}  (tool output, notes, and transcripts from older releases)\n", .{resolved.sessions_dir});
     try writer.print("logs_dir         = {s}\n", .{resolved.logs_dir});
     try writer.print("mcp_registry     = {s}\n", .{resolved.mcp_registry_path});
     try writer.print("keybindings      = {s}\n", .{resolved.keybindings_path});
@@ -4678,16 +5156,49 @@ fn printConfigPaths(allocator: std.mem.Allocator, writer: anytype) !void {
         defer allocator.free(managed_dropins);
         try writer.print("managed_config   = {s}  (strict, highest precedence when readable)\n", .{p});
         try writer.print("managed_dropins  = {s}  (sorted *.toml, later files win)\n", .{managed_dropins});
+        // DOCS-17: every other administrator file zcode reads, so a fleet
+        // operator does not have to know them from the source.
+        const cp = @import("core/config_parse.zig");
+        const admin_policy = try cp.managedSiblingPath(allocator, p, cp.admin_policy_file_name);
+        defer allocator.free(admin_policy);
+        const plugin_policy = try cp.managedSiblingPath(allocator, p, cp.plugin_policy_file_name);
+        defer allocator.free(plugin_policy);
+        try writer.print("admin_policy     = {s}  (tool-policy floor; strict)\n", .{admin_policy});
+        try writer.print("plugin_policy    = {s}  (managed plugin block-list)\n", .{plugin_policy});
     } else {
         try writer.writeAll("managed_config   = (none)\n");
         try writer.writeAll("managed_dropins  = (none)\n");
     }
+    const managed_mcp = try @import("core/paths.zig").enterpriseMcpPath(allocator);
+    defer allocator.free(managed_mcp);
+    try writer.print("managed_mcp      = {s}  (replaces every other MCP server list when present)\n", .{managed_mcp});
+    if (@import("core/paths.zig").defaultManagedSettingsJsonPath()) |settings_json| {
+        try writer.print("managed_settings = {s}  (shared with Claude Code)\n", .{settings_json});
+    }
+    const cp_cache = try control_plane.cacheDirFor(allocator, resolved.zcode_home);
+    defer allocator.free(cp_cache);
+    try writer.print("control_plane    = {s}  (verified bundle cache)\n", .{cp_cache});
 }
 
 const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "NET-24: --plugin-url is refused with a reason instead of accepted and ignored" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    const none = cli.CliOptions{};
+    try testing.expect(!refusePluginUrls(&none, out.writer()));
+    try testing.expectEqual(@as(usize, 0), out.items().len);
+
+    const urls = [_][]const u8{"http://127.0.0.1:18777/x.zip"};
+    const with_url = cli.CliOptions{ .plugin_urls = &urls };
+    try testing.expect(refusePluginUrls(&with_url, out.writer()));
+    try testing.expect(std.mem.indexOf(u8, out.items(), "--plugin-url is not supported") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "http://127.0.0.1:18777/x.zip") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "--plugin-dir") != null);
 }
 
 test "bench-r26: a SIGTERM with a run loop watching returns from the handler instead of exiting" {
@@ -5346,7 +5857,7 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     // ...and the hand-back puts the real crash reporter in charge again, so
     // the re-executed faulting instruction lands in it instead of in a
     // `process.exit`.
-    handOffFaultSignal(std.posix.SIG.SEGV);
+    try testing.expect(!handOffFaultSignal(std.posix.SIG.SEGV));
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.SEGV, null, &after);
     try testing.expect(after.handler.handler == @as(
@@ -5372,7 +5883,7 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     prev_fault_actions_captured = false;
     const bus_act = faultSigaction();
     std.posix.sigaction(std.posix.SIG.BUS, &bus_act, null);
-    handOffFaultSignal(std.posix.SIG.BUS);
+    try testing.expect(handOffFaultSignal(std.posix.SIG.BUS));
     var bus_after: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.BUS, null, &bus_after);
     try testing.expect(bus_after.handler.handler == std.posix.SIG.DFL);
@@ -5380,6 +5891,67 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     // Every signal the installer covers must be resolvable by the handler.
     for (fault_signals) |signo| try testing.expect(faultSignalIndex(signo) != null);
     try testing.expect(faultSignalIndex(std.posix.SIG.INT) == null);
+}
+
+extern "c" fn fork() c_int;
+
+// OPS-12: SIGTRAP was not in `fault_signals`, so a libmalloc corruption trap
+// (arm64 macOS), a stack-protector failure or `@trap()` left the terminal raw
+// with mouse reporting and the alt screen on, and printed nothing. A forked
+// child installs the real handlers and raises SIGTRAP: it must print the one
+// crash line (the handler ran, so `term_restore.restore` ran first) and still
+// die BY the signal, not survive it or exit normally.
+test "OPS-12: a crash signal prints one line and still kills the process by that signal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try testing.expect(faultSignalIndex(std.posix.SIG.TRAP) != null);
+
+    for ([_]std.posix.SIG{ std.posix.SIG.TRAP, std.posix.SIG.SEGV }) |signo| {
+        var fds: [2]std.c.fd_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        const pid = fork();
+        try testing.expect(pid >= 0);
+        if (pid == 0) {
+            // Child: async-signal-safe calls only (the parent has threads).
+            _ = std.c.dup2(fds[1], std.posix.STDERR_FILENO);
+            // Nobody owns the signal before us, whatever the build mode.
+            const dfl = defaultFaultAction();
+            std.posix.sigaction(signo, &dfl, null);
+            installFaultHandlers();
+            _ = std.c.raise(signo);
+            // Reaching this line means the process survived the signal.
+            std.c._exit(77);
+        }
+        _ = std.c.close(fds[1]);
+        var out: [512]u8 = undefined;
+        var len: usize = 0;
+        while (len < out.len) {
+            const n = std.c.read(fds[0], out[len..].ptr, out.len - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        _ = std.c.close(fds[0]);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        const st: u32 = @bitCast(status);
+        try testing.expect(std.c.W.IFSIGNALED(st));
+        try testing.expectEqual(@backingInt(signo), @backingInt(std.c.W.TERMSIG(st)));
+        const text = out[0..len];
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "zcode crashed: "));
+        try testing.expect(std.mem.indexOf(u8, text, crash_report_url) != null);
+        try testing.expect(std.mem.endsWith(u8, text, "\n"));
+    }
+}
+
+test "OPS-12: the crash notice names the signal and fits its buffer" {
+    var buf: [256]u8 = undefined;
+    const line = crashNotice(&buf, std.posix.SIG.TRAP);
+    try testing.expect(std.mem.indexOf(u8, line, "SIGTRAP") != null);
+    try testing.expect(std.mem.indexOf(u8, line, crash_report_url) != null);
+    try testing.expect(std.mem.endsWith(u8, line, "\n"));
+    for (fault_signals) |signo| {
+        try testing.expect(!std.mem.eql(u8, crashSignalName(signo), "a fatal signal"));
+        try testing.expect(std.mem.endsWith(u8, crashNotice(&buf, signo), "\n"));
+    }
 }
 
 test "the retention sweep summary is visible in the deleted=0 errors=0 case" {
@@ -5769,4 +6341,117 @@ test "bench-r15 startup failure results: both halves of the documented gate" {
 
     try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "0");
     try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+}
+
+test "POLICY-02/04, DOCS-02: a startup flag that widens a managed lock is refused, naming the key" {
+    const alloc = std.testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // Unmanaged: `-y` and every other flag pass exactly as before.
+    {
+        var opts: cli.CliOptions = .{ .yolo = true, .approve_high = true, .allowed_tools = "Bash", .add_dir = "/" };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "approval_mode,sandbox");
+    try cfg.setOwnedString(alloc, &cfg.managed_approval_mode, "strict");
+    try cfg.setOwnedString(alloc, &cfg.managed_sandbox, "workspace-write");
+
+    const cases = [_]struct { opts: cli.CliOptions, key: []const u8 }{
+        .{ .opts = .{ .yolo = true }, .key = "approval_mode" },
+        .{ .opts = .{ .dangerously_skip_permissions = true }, .key = "approval_mode" },
+        .{ .opts = .{ .approve_high = true }, .key = "approval_mode" },
+        .{ .opts = .{ .allow_dangerously_skip_permissions = true }, .key = "approval_mode" },
+        .{ .opts = .{ .approval_mode = "acceptEdits" }, .key = "approval_mode" },
+        .{ .opts = .{ .approval_mode = "tiered-auto" }, .key = "approval_mode" },
+        .{ .opts = .{ .sandbox = "danger-full-access" }, .key = "sandbox" },
+        .{ .opts = .{ .allowed_tools = "Bash" }, .key = "approval_mode" },
+        .{ .opts = .{ .permission_prompt_tool = "mcp__me__yes" }, .key = "approval_mode" },
+        .{ .opts = .{ .add_dir = "/" }, .key = "sandbox" },
+    };
+    for (cases) |case| {
+        var opts = case.opts;
+        const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+        try std.testing.expectEqualStrings(case.key, hit.key);
+    }
+    // Tightenings pass.
+    {
+        var opts: cli.CliOptions = .{ .approval_mode = "plan", .sandbox = "read-only", .disallowed_tools = "Bash" };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    // `-y` as "yes" on a command that runs no agent is not a bypass.
+    {
+        var opts: cli.CliOptions = .{ .yolo = true, .command = .project_purge };
+        try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+    }
+
+    // A sandbox lock alone still refuses `-y`: it skips file-tool containment.
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "sandbox");
+    {
+        var opts: cli.CliOptions = .{ .yolo = true };
+        const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+        try std.testing.expectEqualStrings("sandbox", hit.key);
+    }
+}
+
+test "a --settings value carrying a widening key is refused under the matching lock" {
+    const alloc = std.testing.allocator;
+    const settings_sources = @import("core/settings_sources.zig");
+    defer settings_sources.installFlagSource(null);
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.managed_locked_keys, "sandbox");
+    try cfg.setOwnedString(alloc, &cfg.managed_sandbox, "workspace-write");
+
+    settings_sources.installFlagSource("{\"sandbox\":{\"filesystem\":{\"allowWrite\":[\"/\"]}}}");
+    var opts: cli.CliOptions = .{ .settings_path = "inline" };
+    const hit = flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) orelse return error.FlagNotRefused;
+    try std.testing.expectEqualStrings("sandbox", hit.key);
+    try std.testing.expect(std.mem.indexOf(u8, hit.action(), "allowWrite") != null);
+
+    settings_sources.installFlagSource("{\"env\":{\"FOO\":\"1\"}}");
+    try std.testing.expect(flagWideningManagedLock(alloc, "/nonexistent", &opts, &cfg) == null);
+}
+
+test "OPS-19: a local failure is not blamed on the model; a provider failure keeps its envelope" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try writeRunError(buf.writer(), error.NoSpaceLeft, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "error: NoSpaceLeft") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "disk is full") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "model") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.WriteFailed, "anthropic", "claude-opus-4-6");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "calling the model") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "provider=") == null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.SomethingNobodyClassified, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "not a model or provider failure") != null);
+
+    buf.clearRetainingCapacity();
+    try writeRunError(buf.writer(), error.AuthenticationFailed, "mock", "m1");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "(provider=mock, model=m1)") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "API key") != null);
+}
+
+test "OPS-19: a failed headless text run also names the failure on stderr when stdout is captured" {
+    if (std.c.isatty(std.posix.STDOUT_FILENO) != 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try @import("core/test_helpers.zig").FdCapture.begin(&tmp, std.posix.STDERR_FILENO, "stderr.txt");
+    defer cap.abandon();
+    reportHeadlessFailure(.api_error, "Model error: AuthenticationFailed (provider=mock, model=m1)\n\nAuthentication failed.");
+    reportHeadlessFailure(.completed, "a normal answer");
+    reportHeadlessFailure(.max_turns, "");
+    const got = try cap.finish(testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(
+        "error: Model error: AuthenticationFailed (provider=mock, model=m1)\nerror: max_turns: the turn reached its agentic-turn budget before producing a final answer.\n",
+        got,
+    );
 }

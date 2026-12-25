@@ -415,8 +415,9 @@ fn logInputByte(tag: []const u8, byte: u8) void {
         debug_log_overlay_checked = true;
         const path = @import("../core/env.zig").getenv("ZCODE_DEBUG_INPUT") orelse return;
         if (path.len == 0) return;
-        const f = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return;
-        // 0.16: no seek; writes go positional
+        // O_APPEND: the three ZCODE_DEBUG_INPUT writers share one file, and
+        // a create-without-truncate descriptor each wrote from offset 0.
+        const f = std_io.openAppend(path, 0o600) catch return;
         debug_log_overlay = f;
     }
     const log = debug_log_overlay orelse return;
@@ -1176,7 +1177,7 @@ const ApprovalView = struct {
             // Every hunk, in order, as one list of changed lines; the cap
             // and its "+N more lines" row cover the list as a whole.
             const edits_json = arg_parse.getArg(c.args, "edits") orelse return;
-            var parsed = std.json.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
+            var parsed = rt.json_safe.parseFromSlice(std.json.Value, rt.gpa, edits_json, .{}) catch return;
             defer parsed.deinit();
             if (parsed.value != .array) return;
             // The whole change at once when it can be worked out: the file
@@ -1372,7 +1373,7 @@ fn notebookCellSource(allocator: std.mem.Allocator, notebook_path: []const u8, t
     if (target.len == 0) return null;
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, notebook_path, allocator, .limited(16 * 1024 * 1024)) catch return null;
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const cells = parsed.value.object.get("cells") orelse return null;
@@ -2600,7 +2601,7 @@ pub fn parseModelPickerData(allocator: std.mem.Allocator, payload: []const u8) !
 }
 
 pub fn parseMessageSelectorData(allocator: std.mem.Allocator, payload: []const u8) !MessageSelectorData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidMessageSelectorData;
@@ -2645,7 +2646,7 @@ pub fn parseMessageSelectorData(allocator: std.mem.Allocator, payload: []const u
 }
 
 pub fn parseBackgroundTasksData(allocator: std.mem.Allocator, payload: []const u8) !BackgroundTasksData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidTaskOverlayData;
@@ -2713,7 +2714,7 @@ pub fn parseBackgroundTasksData(allocator: std.mem.Allocator, payload: []const u
 }
 
 pub fn parseSessionSwitcherData(allocator: std.mem.Allocator, payload: []const u8) !SessionSwitcherData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidSessionSwitcherData;
@@ -3625,8 +3626,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = 'n';
                         query_len += 1;
+                        const new_matches_1 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_1;
                         current_match = 0;
                         if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     }
@@ -3644,8 +3646,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = 'N';
                         query_len += 1;
+                        const new_matches_2 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_2;
                         current_match = 0;
                         if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     }
@@ -3675,8 +3678,9 @@ pub fn runTranscriptOverlayLoop(
                 if (search_open) {
                     @memcpy(query_buf[0..previous_query_len], previous_query_buf[0..previous_query_len]);
                     query_len = previous_query_len;
+                    const new_matches_3 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_3;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                     search_open = false;
@@ -3692,8 +3696,9 @@ pub fn runTranscriptOverlayLoop(
             .backspace => {
                 if (search_open and query_len > 0) {
                     query_len -= 1;
+                    const new_matches_4 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_4;
                     current_match = 0;
                     if (matches.len > 0) {
                         scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
@@ -3712,8 +3717,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = '/';
                     query_len += 1;
+                    const new_matches_5 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_5;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3730,8 +3736,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = key.char;
                     query_len += 1;
+                    const new_matches_6 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_6;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3745,8 +3752,9 @@ pub fn runTranscriptOverlayLoop(
                 } else if (query_len < query_buf.len) {
                     query_buf[query_len] = '[';
                     query_len += 1;
+                    const new_matches_7 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                     data.allocator.free(matches);
-                    matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                    matches = new_matches_7;
                     current_match = 0;
                     if (matches.len > 0) scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);
                 }
@@ -3756,8 +3764,9 @@ pub fn runTranscriptOverlayLoop(
                     if (query_len < query_buf.len) {
                         query_buf[query_len] = key.char;
                         query_len += 1;
+                        const new_matches_8 = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
                         data.allocator.free(matches);
-                        matches = try buildTranscriptMatches(data.allocator, data.text, line_ranges, query_buf[0..query_len]);
+                        matches = new_matches_8;
                         current_match = 0;
                         if (matches.len > 0) {
                             scroll_offset = centerTranscriptScroll(matches[current_match], visible_rows, line_ranges.len);

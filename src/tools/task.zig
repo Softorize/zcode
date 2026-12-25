@@ -221,7 +221,7 @@ pub const CreateOutcome = struct {
 fn validateMetadata(allocator: std.mem.Allocator, metadata_json: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, metadata_json, " \t\r\n");
     if (trimmed.len == 0) return "";
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidTaskMetadata;
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidTaskMetadata;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTaskMetadata;
     return trimmed;
@@ -979,7 +979,7 @@ pub fn taskRun(
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
     defer rec.deinit(allocator);
 
-    if (rec.run_pid > 0 and isProcessRunning(allocator, cwd, rec.run_pid)) {
+    if (rec.run_pid > 0 and taskPidAlive(rec.run_pid)) {
         return std.fmt.allocPrint(allocator, "task already running\nid={s}\npid={d}", .{ rec.id, rec.run_pid });
     }
 
@@ -1632,22 +1632,6 @@ fn taskRunLogSnapshot(allocator: std.mem.Allocator, cwd: []const u8, run_result:
     return raw;
 }
 
-fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) bool {
-    if (pid <= 0) return false;
-    const cmd = std.fmt.allocPrint(allocator, "kill -0 {d} >/dev/null 2>&1", .{pid}) catch return false;
-    defer allocator.free(cmd);
-    const argv = [_][]const u8{ "/bin/sh", "-lc", cmd };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
-    }) catch return false;
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    return result.term == .exited and result.term.exited == 0;
-}
-
 /// The kill script, minus its `pid=` first line (prepended by
 /// `killProcessTree`). Kept as a plain literal rather than a format string so
 /// the embedded awk needs no brace escaping.
@@ -1669,15 +1653,29 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
 ///
 /// Enumerating first is load-bearing: the moment the wrapper dies its children
 /// are reparented to init, so the ppid chain that identifies them is gone and
-/// a list gathered afterwards is empty. `ps ax -o pid=,ppid=` is the spelling
-/// both procps (Linux) and BSD ps (macOS) accept.
+/// a list gathered afterwards is empty.
 ///
 /// The group is still signalled too, which costs nothing and catches a process
 /// forked after the enumeration. Zombies are treated as gone: `kill -0`
 /// cannot tell an unreaped zombie from a live process, so a KILLed tree whose
 /// parent has not reaped it yet would otherwise be reported as a failed stop.
 const KILL_TREE_SCRIPT =
-    \\targets="$pid $(ps ax -o pid=,ppid= 2>/dev/null | awk -v root=$pid '
+    \\# Slim container images have no ps; Linux has /proc either way.
+    \\table() {
+    \\  if [ -r /proc/self/stat ]; then
+    \\    cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) (.*) [A-Za-z] \([0-9]*\) .*/\1 \2/p'
+    \\  else
+    \\    ps ax -o pid=,ppid= 2>/dev/null
+    \\  fi
+    \\}
+    \\state() {
+    \\  if [ -r /proc/self/stat ]; then
+    \\    sed -n 's/^.*) \([A-Za-z]\) .*/\1/p' "/proc/$1/stat" 2>/dev/null
+    \\  else
+    \\    ps -o stat= -p "$1" 2>/dev/null | tr -d ' '
+    \\  fi
+    \\}
+    \\targets="$pid $(table | awk -v root=$pid '
     \\  { kid[NR]=$1+0; par[NR]=$2+0; n=NR }
     \\  END {
     \\    want[root]=1
@@ -1691,7 +1689,7 @@ const KILL_TREE_SCRIPT =
     \\live() {
     \\  for t in $targets; do
     \\    kill -0 "$t" 2>/dev/null || continue
-    \\    st=$(ps -o stat= -p "$t" 2>/dev/null | tr -d ' ')
+    \\    st=$(state "$t")
     \\    case "$st" in Z*) continue ;; "") continue ;; esac
     \\    return 0
     \\  done
@@ -1775,9 +1773,10 @@ fn appendTaskNotification(
     const escaped_status = try helpers.escapeTextAlloc(allocator, status);
     defer allocator.free(escaped_status);
 
-    const file = try std.Io.Dir.cwd().createFile(rt.io, note_path, .{ .truncate = false, .read = true });
+    // O_APPEND: a create-without-truncate descriptor starts at offset 0 and
+    // overwrote the start of the log with every notification.
+    const file = try std_io.openAppend(note_path, 0o600);
     defer file.close(rt.io);
-    // 0.16: no seek; subsequent writes go positional
     try std_io.fileWriter(file).print(
         "ts={d};task_id={s};event={s};status={s};message={s}\n",
         .{ clock.nowSeconds(), task_id, event, escaped_status, escaped_message },
@@ -1879,8 +1878,7 @@ fn readExitCodeAt(allocator: std.mem.Allocator, exit_abs: []const u8) ?i32 {
 
 /// Is the task's own process still there?
 ///
-/// `detached_commands.pidAlive` and not `isProcessRunning`, for two reasons.
-/// It is the function the AGENT LOOP asks about the very same command, so a
+/// `detached_commands.pidAlive`, for two reasons. It is the function the AGENT LOOP asks about the very same command, so a
 /// poll and the loop can no longer give the model opposite answers about one
 /// pid -- which is exactly what the `run_state=running` defect did. And it is
 /// a bare `kill(pid, 0)` rather than a `/bin/sh -lc "kill -0 N"` subprocess,
@@ -2081,7 +2079,7 @@ fn parseTaskRecordBytes(allocator: std.mem.Allocator, data: []const u8) !TaskRec
 }
 
 fn parseJsonTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskRecord {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, data, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTaskRecord;
     // CLAUDE.md ObjectMap rule: take the object by pointer; do not value-copy it
@@ -2147,7 +2145,7 @@ fn jsonGetInt(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| n,
-        .float => |f| @intFromFloat(f),
+        .float => |f| std.math.lossyCast(i64, f),
         .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };
@@ -3401,7 +3399,7 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
     // enough to publish a pid, the reason is in the task's own captured
     // output (a shell that parsed the command differently, a missing
     // interpreter), and a `TestUnexpectedResult` hides it.
-    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+    if (grandchild_pid <= 0 or !taskPidAlive(grandchild_pid)) {
         const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
         defer allocator.free(wr_state);
         const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
@@ -3422,8 +3420,8 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
     // sees a live process.
     if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
         std.mem.indexOf(u8, stop_result, "stopped") == null or
-        isProcessRunning(allocator, cwd, grandchild_pid) or
-        isProcessRunning(allocator, cwd, wrapper_pid))
+        taskPidAlive(grandchild_pid) or
+        taskPidAlive(wrapper_pid))
     {
         const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
         defer allocator.free(gc_state);
@@ -3434,10 +3432,10 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
             .{
                 stop_result,
                 grandchild_pid,
-                isProcessRunning(allocator, cwd, grandchild_pid),
+                taskPidAlive(grandchild_pid),
                 gc_state,
                 wrapper_pid,
-                isProcessRunning(allocator, cwd, wrapper_pid),
+                taskPidAlive(wrapper_pid),
                 wr_state,
             },
         );
@@ -3602,7 +3600,7 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
     // enough to publish a pid, the reason is in the task's own captured
     // output (a shell that parsed the command differently, a missing
     // interpreter), and a `TestUnexpectedResult` hides it.
-    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+    if (grandchild_pid <= 0 or !taskPidAlive(grandchild_pid)) {
         const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
         defer allocator.free(wr_state);
         const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
@@ -3623,8 +3621,8 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
     // sees a live process.
     if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
         std.mem.indexOf(u8, stop_result, "stopped") == null or
-        isProcessRunning(allocator, cwd, grandchild_pid) or
-        isProcessRunning(allocator, cwd, wrapper_pid))
+        taskPidAlive(grandchild_pid) or
+        taskPidAlive(wrapper_pid))
     {
         const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
         defer allocator.free(gc_state);
@@ -3635,10 +3633,10 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
             .{
                 stop_result,
                 grandchild_pid,
-                isProcessRunning(allocator, cwd, grandchild_pid),
+                taskPidAlive(grandchild_pid),
                 gc_state,
                 wrapper_pid,
-                isProcessRunning(allocator, cwd, wrapper_pid),
+                taskPidAlive(wrapper_pid),
                 wr_state,
             },
         );
@@ -3913,4 +3911,42 @@ test "taskOutput restarts from the beginning when the log is truncated" {
     defer allocator.free(after);
     try testing.expect(std.mem.indexOf(u8, after, "truncated or rotated") != null);
     try testing.expect(std.mem.indexOf(u8, after, "fresh") != null);
+}
+
+test "OPS-18: two task notifications leave two intact lines" {
+    const test_helpers = @import("../core/test_helpers.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The first record is longer than the second: with a descriptor that
+    // starts at offset 0, the second overwrote the head of the first.
+    try appendTaskNotification(allocator, cwd, "1", "completed", "completed", "first-event-line-is-long");
+    try appendTaskNotification(allocator, cwd, "2", "failed", "failed", "second");
+
+    const note_path = try helpers.workspacePathAlloc(allocator, cwd, TASK_NOTIFICATIONS_SUBPATH);
+    defer allocator.free(note_path);
+    const got = try std.Io.Dir.cwd().readFileAlloc(rt.io, note_path, allocator, .limited(1 << 16));
+    defer allocator.free(got);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, got, "\n"), '\n');
+    const first = lines.next().?;
+    const second = lines.next().?;
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expect(std.mem.startsWith(u8, first, "ts="));
+    try std.testing.expect(std.mem.indexOf(u8, first, "task_id=1;event=completed;") != null);
+    try std.testing.expect(std.mem.endsWith(u8, first, "message=first-event-line-is-long"));
+    try std.testing.expect(std.mem.indexOf(u8, second, "task_id=2;event=failed;") != null);
+    try std.testing.expect(std.mem.endsWith(u8, second, "message=second"));
+}
+
+test "a JSON float outside i64 in a task record clamps instead of panicking" {
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "created_ts", .{ .float = 1e300 });
+    try obj.put(std.testing.allocator, "neg", .{ .float = -1e300 });
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), jsonGetInt(&obj, "created_ts"));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), jsonGetInt(&obj, "neg"));
 }

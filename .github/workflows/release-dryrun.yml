@@ -1,0 +1,127 @@
+name: Release dry run
+
+# The whole release path without publishing or signing: the gate's tag and
+# version checks, every target built and executed on a matching runner
+# (release-build.yml, the same workflow a tag uses), SBOMs, the VSIX, the
+# publish phases with placeholder signatures and attestations, the full
+# release-set audit, and the air-gap installers exercised offline. A release
+# that would break is found on the pull request that breaks it, not on the
+# tag. Nothing here has id-token or write access.
+
+on:
+  # Every pull request, including one stacked on another branch.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-build.yml
+      - .github/workflows/release-dryrun.yml
+      - scripts/release/**
+      - scripts/ci/cli_smoke.sh
+      - install.sh
+      - build.zig
+      - build.zig.zon
+      - extensions/vscode/**
+      - src/update.zig
+      - docs/man/zcode.1
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-build.yml
+      - .github/workflows/release-dryrun.yml
+      - scripts/release/**
+      - scripts/ci/cli_smoke.sh
+      - install.sh
+      - build.zig
+      - build.zig.zon
+      - extensions/vscode/**
+      - src/update.zig
+      - docs/man/zcode.1
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: release gate (dry run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+      prerelease: ${{ steps.gate.outputs.prerelease }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: The tag this tree would be released as passes the gate
+        id: gate
+        run: |
+          version="$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | sed -n '1p')"
+          bash scripts/release/release_gate.sh "v$version" "$GITHUB_SHA" --dry-run
+
+  build:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+      sign_macos: false
+
+  assemble:
+    name: assemble and audit (placeholder signatures)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ZCODE_RELEASE_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      ZCODE_RELEASE_SIGNER: dummy
+      ZCODE_RELEASE_DRY_RUN: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run the publish phases
+        run: |
+          bash scripts/release/assemble_release.sh sign "$VERSION" dist
+          bash scripts/release/assemble_release.sh dummy-attest "$VERSION" dist build
+          bash scripts/release/assemble_release.sh trusted-root "$VERSION" dist
+          bash scripts/release/assemble_release.sh airgap "$VERSION" dist
+          bash scripts/release/assemble_release.sh dummy-attest "$VERSION" dist airgap
+          bash scripts/release/assemble_release.sh finalize "$VERSION" dist
+
+      - name: Exercise the Linux air-gap installer offline
+        run: bash scripts/release/check_airgap_bundle.sh "dist/zcode-$VERSION-linux-x86_64-airgap.tar.gz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dryrun-dist
+          path: |
+            dist/
+            release-meta/RELEASE_NOTES.md
+          retention-days: 3

@@ -63,7 +63,7 @@ var ring_allocator: ?std.mem.Allocator = null;
 /// initialised with a different allocator, the request is
 /// silently dropped to avoid cross-allocator frees on eviction.
 pub fn record(allocator: std.mem.Allocator, message: []const u8) !void {
-    ring_mutex.lock(rt.io) catch {};
+    ring_mutex.lockUncancelable(rt.io);
     defer ring_mutex.unlock(rt.io);
 
     if (ring_state == null) {
@@ -97,7 +97,7 @@ pub fn record(allocator: std.mem.Allocator, message: []const u8) !void {
 /// an empty slice allocated through `out_allocator` so the caller
 /// can free it uniformly.
 pub fn recent(out_allocator: std.mem.Allocator, max: usize) ![]Entry {
-    ring_mutex.lock(rt.io) catch {};
+    ring_mutex.lockUncancelable(rt.io);
     defer ring_mutex.unlock(rt.io);
 
     if (ring_state == null) {
@@ -133,7 +133,7 @@ pub fn freeRecent(out_allocator: std.mem.Allocator, entries: []Entry) void {
 /// Number of entries currently in the ring (capped at
 /// `RING_CAPACITY`). Useful for status displays.
 pub fn count() usize {
-    ring_mutex.lock(rt.io) catch {};
+    ring_mutex.lockUncancelable(rt.io);
     defer ring_mutex.unlock(rt.io);
     if (ring_state == null) return 0;
     return ring_state.?.length();
@@ -143,7 +143,7 @@ pub fn count() usize {
 /// initialised so subsequent `record()` calls don't reallocate.
 /// Mirrors the reference's `inMemoryErrorLog = []` reset path.
 pub fn clear() void {
-    ring_mutex.lock(rt.io) catch {};
+    ring_mutex.lockUncancelable(rt.io);
     defer ring_mutex.unlock(rt.io);
     if (ring_state == null) return;
     // Capture the allocator into a local before any mutation so the
@@ -160,7 +160,7 @@ pub fn clear() void {
 /// the global state doesn't leak across test cases. Outside tests
 /// the ring lives for the entire process lifetime.
 pub fn resetForTesting() void {
-    ring_mutex.lock(rt.io) catch {};
+    ring_mutex.lockUncancelable(rt.io);
     defer ring_mutex.unlock(rt.io);
     if (ring_state == null) return;
     // Capture the allocator into a local FIRST. Without this, the

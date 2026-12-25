@@ -4,6 +4,11 @@ const std_io = @import("std_io.zig");
 /// Actionable suggestions for reducing context usage. Ported from
 /// claude-code-main/src/utils/contextSuggestions.ts generateContextSuggestions.
 ///
+/// Provenance: the checks and thresholds are that port. The suggestion
+/// texts were originally ported with them and were replaced on 2026-12-24
+/// with original zcode text written from a functional description of each
+/// suggestion; see PROVENANCE.md. The short titles are kept.
+///
 /// The reference returns five kinds of suggestions driven by shape
 /// and breakdown of the current context window. zcode's prompt engine
 /// does not yet track per-tool token breakdown or memory-file sizing
@@ -161,12 +166,12 @@ fn checkNearCapacity(
     const detail: []u8 = if (data.auto_compact_enabled)
         try allocator.dupe(
             u8,
-            "Autocompact will trigger soon, which discards older messages. Use /compact now to control what gets kept.",
+            "Autocompact will trigger soon and drop the oldest messages. Run /compact now to choose what stays.",
         )
     else
         try allocator.dupe(
             u8,
-            "Autocompact is disabled. Use /compact to free space, or enable autocompact in your config.",
+            "Autocompact is disabled. Run /compact to make room, or turn autocompact back on in your config.",
         );
     errdefer allocator.free(detail);
 
@@ -192,7 +197,7 @@ fn checkAutoCompactDisabled(
 
     const detail = try allocator.dupe(
         u8,
-        "Without autocompact, you will hit context limits and lose the conversation. Enable it in your config or use /compact manually.",
+        "With autocompact off, the conversation will eventually fill the context window and be lost. Turn it on in your config, or run /compact yourself.",
     );
     errdefer allocator.free(detail);
 
@@ -220,7 +225,7 @@ fn checkMemoryBloat(
 
     const detail = try allocator.dupe(
         u8,
-        "Review and prune stale memory entries with /memory. Large memory files burn context on every turn.",
+        "Open /memory and remove entries that are out of date. Memory files are sent with every turn, so their size costs context each time.",
     );
     errdefer allocator.free(detail);
 
@@ -291,15 +296,15 @@ fn isGrepName(name: []const u8) bool {
 
 fn toolBloatHint(name: []const u8) []const u8 {
     if (isBashName(name)) {
-        return "Pipe output through head, tail, or grep to reduce result size. Avoid cat on large files; use Read with offset/limit instead.";
+        return "Cut command output down with head, tail, or grep. For a big file, use Read with offset and limit instead of cat.";
     }
     if (isReadName(name)) {
-        return "Use offset and limit to read only the sections you need. Avoid re-reading entire files when you only need a few lines.";
+        return "Read only the part you need with offset and limit. Do not read a whole file again when a few lines will do.";
     }
     if (isGrepName(name)) {
-        return "Add more specific patterns or narrow file types. Consider Glob for file discovery instead of Grep.";
+        return "Use a tighter pattern or restrict the file types. To find files by name, Glob is cheaper than Grep.";
     }
-    return "This tool is consuming a significant portion of context. Narrow its scope or summarize its output.";
+    return "This tool's results take up a large share of the context. Ask it for less, or summarize what it returns.";
 }
 
 fn toolSavingsNumerator(name: []const u8) usize {

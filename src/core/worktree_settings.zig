@@ -390,7 +390,7 @@ test "appendDirEntries keeps usable entries and drops the rest" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "[\"node_modules\",\"../escape\",42,\".git\",\" .cache/ \",\"\"]",
@@ -407,7 +407,7 @@ test "appendDirEntries keeps usable entries and drops the rest" {
     // A second source (how `sparsePaths` accumulates) contributes only what
     // the list does not already hold -- in either spelling, since the
     // comparison is of normalized entries.
-    var again = try std.json.parseFromSlice(
+    var again = try @import("zcode_runtime").json_safe.parseFromSlice(
         std.json.Value,
         allocator,
         "[\"node_modules/\",\".cache\",\"pkg/app\"]",

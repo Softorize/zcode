@@ -71,10 +71,12 @@ const agent_isolation_mod = @import("../core/agent_isolation.zig");
 
 const MOUSE_WHEEL_SCROLL_ROWS: usize = 3;
 
-/// Goodbye lines shown on `/exit` / `/quit`. Mirrors the reference
-/// ExitFlow.tsx GOODBYE_MESSAGES so the farewell varies across runs.
+/// Goodbye lines shown on `/exit` / `/quit`. Like the reference
+/// ExitFlow.tsx GOODBYE_MESSAGES, the farewell varies across runs.
 /// Brand voice: plain, no exclamation marks.
-const GOODBYE_MESSAGES = [_][]const u8{ "Goodbye.", "See you.", "Bye.", "Until next time." };
+/// Provenance: the earlier set echoed the reference list; replaced on
+/// 2026-12-24 with an original zcode set (see PROVENANCE.md).
+const GOODBYE_MESSAGES = [_][]const u8{ "Session closed.", "Done for now.", "Talk soon.", "Until next time." };
 
 /// Pick a goodbye line at random. Uses the project rng shim (rng.bytes via
 /// uintLessThanBiased), not std.crypto.random, per project convention. The
@@ -744,7 +746,7 @@ fn liveScrollRedraw(ctx: *anyopaque, delta: i32) void {
         _ = std.c.write(std.Io.File.stderr().handle, (msg).ptr, (msg).len);
     }
 
-    lsc.write_mutex.lock(rt.io) catch {};
+    lsc.write_mutex.lockUncancelable(rt.io);
     defer lsc.write_mutex.unlock(rt.io);
 
     // Apply the delta. Positive = user scrolled UP (see older
@@ -942,11 +944,50 @@ fn parseModeName(text: []const u8) ?SessionMode {
 /// (strip dangerous Bash allow rules on plan entry, restore on exit). The REPL
 /// reaches the runtime only across this opaque callback, mirroring how
 /// `__yolo_on`/`__consume_requested_mode` thread other REPL->runtime state.
-fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, mode: permission_decision.Mode) void {
-    const cmd_cb = handler.command orelse return;
+///
+/// Returns null when the runtime took the mode, or its refusal text (owned by
+/// the caller) when a managed lock or the bypass kill switch forbids it. The
+/// caller must then keep showing the mode that is really in force.
+fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, mode: permission_decision.Mode) ?[]u8 {
+    const cmd_cb = handler.command orelse return null;
     var cmd_buf: [64]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "__set_permission_mode {s}", .{permission_decision.modeToString(mode)}) catch return;
-    _ = cmd_cb(handler.ctx, allocator, cmd) catch null;
+    const cmd = std.fmt.bufPrint(&cmd_buf, "__set_permission_mode {s}", .{permission_decision.modeToString(mode)}) catch return null;
+    return cmd_cb(handler.ctx, allocator, cmd) catch null;
+}
+
+const ModeChange = struct {
+    mode: permission_decision.Mode,
+    /// Why the wanted mode was not taken; owned, null when it was.
+    refusal: ?[]u8 = null,
+};
+
+/// Shift+Tab: move to the next mode the runtime accepts. A refused mode is
+/// skipped rather than retried, so a managed lock on one mode does not stop
+/// the cycle from reaching the ones after it. When nothing else is accepted
+/// the mode stays and the refusal says why.
+fn cyclePermissionMode(handler: Handler, allocator: std.mem.Allocator, current: permission_decision.Mode, bypass_available: bool) ModeChange {
+    const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
+    var refusal: ?[]u8 = null;
+    var candidate = current;
+    for (0..std.enums.values(permission_decision.Mode).len) |_| {
+        candidate = permission_mode_cycle.getNext(candidate, bypass_available);
+        if (candidate == current) break;
+        const reply = pushPermissionModeToRuntime(handler, allocator, candidate);
+        if (reply == null) {
+            if (refusal) |r| allocator.free(r);
+            return .{ .mode = candidate };
+        }
+        if (refusal) |r| allocator.free(r);
+        refusal = reply;
+    }
+    return .{ .mode = current, .refusal = refusal };
+}
+
+/// Move to `wanted`, or to `fallback` when the runtime refuses it.
+fn requestPermissionMode(handler: Handler, allocator: std.mem.Allocator, wanted: permission_decision.Mode, fallback: permission_decision.Mode) ModeChange {
+    const refusal = pushPermissionModeToRuntime(handler, allocator, wanted) orelse return .{ .mode = wanted };
+    if (pushPermissionModeToRuntime(handler, allocator, fallback)) |second| allocator.free(second);
+    return .{ .mode = fallback, .refusal = refusal };
 }
 
 fn applyThemeSelection(options: *Options, setting: ui_theme.ThemeSetting) void {
@@ -3152,7 +3193,7 @@ fn snapshotQueuedPromptPreview(
     out: *QueuePreviewSnapshot,
 ) void {
     out.* = .{};
-    state.mutex.lock(rt.io) catch {};
+    state.mutex.lockUncancelable(rt.io);
     defer state.mutex.unlock(rt.io);
 
     const count = @min(state.prompt_queue_count, out.items.len);
@@ -7107,7 +7148,7 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     try appendWelcomeCommand(allocator, transcript, color, options, "Esc Esc", "cancel turn  •  Ctrl+C x3 to exit");
 
     // Contextual example based on the repo's git history: "Try
-    // 'refactor src/core/format.zig'". Best-effort -- if git isn't
+    // 'add tests for src/core/format.zig'". Best-effort -- if git isn't
     // available, the workspace isn't a repo, or every candidate got
     // filtered as non-core, we silently skip the tip. Ported from
     // claude-code-main/src/utils/exampleCommands.ts.
@@ -7173,7 +7214,9 @@ fn buildReleaseNotesOnStartup(allocator: std.mem.Allocator, current_version: []c
     // Always stamp the current version as seen (best-effort) so the surface
     // appears at most once per upgrade.
     runtime_state_mod.setLastReleaseNotesSeen(&state, current_base);
-    runtime_state_mod.save(&state);
+    // A locked update of the one field, not a save of the whole document
+    // loaded above (which would undo another process's changes since).
+    runtime_state_mod.recordReleaseNotesSeen(allocator, current_base);
 
     if (first_run) return null;
 
@@ -7500,21 +7543,22 @@ fn emitTurnProgressClear(writer: anytype) void {
 /// `false` when the workspace is already trusted, the user accepted, or there
 /// was nothing to show. On accept, trust is persisted via `trust.allow` so a
 /// trusted repo never re-prompts.
-// repl-ux-08: reference-style trust-gate copy (cc_strings.txt: "Accessing
-// workspace:" title; "Quick safety check: Is this a project you created or
-// one you trust? (Like your own code, a well-known open source project, or
-// work from your team). If not, take a moment to review what's in this
-// folder first." opening sentence; "These will apply without asking. Only
-// proceed if you trust this configuration." closing caveat; "Yes, I trust
-// this folder" affirmative option) -- factored into named constants and a
-// pure body-line composer so the copy is unit-testable without driving the
-// interactive overlay loop.
+// repl-ux-08: reference-style trust-gate copy (cc_strings.txt: the
+// "Accessing workspace:" title, the opening safety-check sentences, the
+// closing caveat, and the "Yes, I trust this folder" affirmative option) --
+// factored into named constants and a pure body-line composer so the copy is
+// unit-testable without driving the interactive overlay loop.
+// Provenance: the intro and closing sentences were originally that
+// reference copy, and this comment quoted it in full until 2026-12-24 (see
+// Git history). On 2026-12-24 both were replaced with original zcode text
+// written from a functional description (see PROVENANCE.md). The short title
+// and the two choice labels are kept as they were.
 const TRUST_GATE_TITLE: []const u8 = "Accessing workspace:";
 const TRUST_GATE_INTRO: []const u8 =
-    "Quick safety check: Is this a project you created or one you trust? " ++
-    "(Like your own code, a well-known open source project, or work from " ++
-    "your team). If not, take a moment to review what's in this folder first.";
-const TRUST_GATE_CLOSING: []const u8 = "These will apply without asking. Only proceed if you trust this configuration.";
+    "Before zcode works here, confirm that you trust this folder: your own " ++
+    "code, a well-known open source project, or your team's work. If you are " ++
+    "not sure, look through what it contains first.";
+const TRUST_GATE_CLOSING: []const u8 = "Everything listed above takes effect with no further prompt. Continue only if you trust it.";
 const TRUST_GATE_CHOICES = [_][]const u8{ "No, exit", "Yes, I trust this folder" };
 
 /// Assemble the trust-gate body: the safety-check intro, a blank line, the
@@ -7532,7 +7576,7 @@ fn buildTrustGateBodyLines(list: *std.array_list.Managed([]const u8), capability
     list.append(TRUST_GATE_CLOSING) catch {};
 }
 
-fn runTrustGate(allocator: std.mem.Allocator, cwd: []const u8, bottom_margin_rows: usize) !bool {
+fn runTrustGate(allocator: std.mem.Allocator, handler: Handler, cwd: []const u8, bottom_margin_rows: usize) !bool {
     // Fast path: a workspace already in the user trust store never re-prompts
     // (the `checkHasTrustDialogAccepted` equivalent).
     var trust_status = trust_mod.status(allocator, cwd) catch return false;
@@ -7569,6 +7613,11 @@ fn runTrustGate(allocator: std.mem.Allocator, cwd: []const u8, bottom_margin_row
         // Accepted: persist trust so future launches skip the gate.
         const msg = trust_mod.allow(allocator, cwd, null) catch return false;
         allocator.free(msg);
+        // The runtime owns the audit log; `zcode trust allow` records the same
+        // event for the same decision taken on the command line.
+        if (handler.command) |command| {
+            if (command(handler.ctx, allocator, "__trust_accepted") catch null) |reply| allocator.free(reply);
+        }
         return false;
     }
     // Declined ("No, exit" or Esc): tell the caller to exit.
@@ -7593,19 +7642,25 @@ pub fn shouldShowBypassGate(bypass_active: bool, skip_flag: bool) bool {
 /// DECLINED (the caller should exit the REPL) and `false` when the gate should
 /// not show, the user accepted, or a read error occurred. On accept, persists
 /// `skip_dangerous_mode_permission_prompt = true` so it never re-shows.
+///
+/// Provenance: the warning title and body followed the reference's bypass
+/// warning copy closely. Replaced on 2026-12-24 with original zcode text
+/// written from a functional description (no approvals in this mode; use it
+/// only in an isolated sandbox without internet or sensitive data); see
+/// PROVENANCE.md. The docs line and choice labels are unchanged.
 fn runBypassGate(allocator: std.mem.Allocator, bottom_margin_rows: usize) !bool {
     const body_lines = [_][]const u8{
-        "zcode will NOT ask for your approval before running potentially",
-        "dangerous commands. This mode should only be used in a sandboxed",
-        "container or VM with no access to the broader internet or sensitive",
-        "data such as production credentials.",
+        "In this mode zcode runs every command, risky ones included, without",
+        "asking you first. Use it only inside a throwaway container or VM",
+        "that has no internet access and holds no sensitive data, such as",
+        "production credentials.",
         "",
         "Docs: https://code.claude.com/docs/en/security",
     };
 
     const choices = [_][]const u8{ "No, exit", "Yes, I accept" };
     const selected = repl_overlay_mod.runTrustGateOverlayLoop(
-        "WARNING: zcode running in Bypass Permissions mode",
+        "WARNING: permission checks are off for this zcode session",
         &body_lines,
         &choices,
         bottom_margin_rows,
@@ -7757,7 +7812,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     // `trust.allow`, so a trusted repo never re-prompts. Mirrors the trust-first
     // gate ordering in interactiveHelpers.tsx:131-144.
     if (use_fullscreen and options.status_workspace.len > 0) {
-        if (try runTrustGate(allocator, options.status_workspace, options.bottom_margin_rows)) {
+        if (try runTrustGate(allocator, handler, options.status_workspace, options.bottom_margin_rows)) {
             // Declined: exit the REPL cleanly. The terminal-cleanup defers above
             // restore the screen; returning here matches the reference's
             // gracefulShutdown on decline (no tool ever runs). The flag makes
@@ -9225,12 +9280,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         // unchanged (still reachable via `/mode <name>`).
                         if (permission_mode_active) {
                             const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
-                            permission_mode = permission_mode_cycle.getNext(permission_mode, options.yolo_mode);
+                            const change = cyclePermissionMode(handler, allocator, permission_mode, options.yolo_mode);
+                            permission_mode = change.mode;
                             options.live_permission_mode = permission_mode;
-                            pushPermissionModeToRuntime(handler, allocator, permission_mode);
                             // The brand status line leads with the mode chip,
                             // so only the legacy status row needs the notice.
-                            if (options.legacy_footer) {
+                            if (change.refusal) |text| {
+                                defer allocator.free(text);
+                                setHint(&input_hint_buf, &input_hint_len, text);
+                            } else if (options.legacy_footer) {
                                 var hint_buf: [128]u8 = undefined;
                                 const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
                                 setHint(&input_hint_buf, &input_hint_len, hint);
@@ -9254,12 +9312,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         // Shift+Tab inside the approval overlay itself. In-chat
                         // Shift+Tab still cycles SessionMode (deliberately unchanged).
                         const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
-                        permission_mode = permission_mode_cycle.getNext(permission_mode, options.yolo_mode);
                         // Push the new mode into the runtime so the gate decides
                         // under it AND transitionPermissionMode strips/restores
                         // dangerous rules on plan entry/exit (P3, PRD #534).
-                        pushPermissionModeToRuntime(handler, allocator, permission_mode);
-                        if (options.legacy_footer) {
+                        const change = cyclePermissionMode(handler, allocator, permission_mode, options.yolo_mode);
+                        permission_mode = change.mode;
+                        if (change.refusal) |text| {
+                            defer allocator.free(text);
+                            setHint(&input_hint_buf, &input_hint_len, text);
+                        } else if (options.legacy_footer) {
                             var hint_buf: [128]u8 = undefined;
                             const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
                             setHint(&input_hint_buf, &input_hint_len, hint);
@@ -9779,9 +9840,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             }
                         } else {
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            // Dupe before dropping the old stash: the `defer`
+                            // on `stashed_prompt` deinit-ed it again if this
+                            // allocation failed after the deinit.
+                            const stash_text = try allocator.dupe(u8, input_buf.items());
                             if (stashed_prompt) |*stash| stash.deinit(allocator);
                             stashed_prompt = .{
-                                .text = try allocator.dupe(u8, input_buf.items()),
+                                .text = stash_text,
                                 .cursor = input_cursor,
                             };
                             input_buf.clearRetainingCapacity();
@@ -10674,10 +10739,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
 
         // ui-render-03: leading `#` memory-capture mode. The remainder of the
         // line is appended to the project instruction file (ZCODE.md/CLAUDE.md)
-        // and acknowledged with a randomized "Got it." / "Good to know." /
-        // "Noted." message. No model query is started -- memory is read back
-        // from the instruction file on the next session. Mirrors the `!`
-        // bash-input fast-path above (early `continue`, no dispatch).
+        // and acknowledged with a randomized short message from
+        // `memory_messages` ("Saved." and similar). No model query is
+        // started -- memory is read back from the instruction file on the
+        // next session. Mirrors the `!` bash-input fast-path above (early
+        // `continue`, no dispatch).
         if (memory_mod.isMemoryCapture(line)) {
             const mem_line = memory_mod.memoryCaptureLine(line);
 
@@ -11458,7 +11524,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             if (!use_fullscreen) repl_inline_mod.endTurn();
             emitTurnProgressClear(writer);
             if (permission_mode_active and permission_mode != permission_mode_before_turn) {
-                pushPermissionModeToRuntime(handler, allocator, permission_mode);
+                const change = requestPermissionMode(handler, allocator, permission_mode, permission_mode_before_turn);
+                permission_mode = change.mode;
+                if (change.refusal) |text| allocator.free(text);
             }
             if (plan_approved_pending) {
                 _ = handler.command.?(handler.ctx, allocator, "__plan_approve_off") catch null;
@@ -11499,7 +11567,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         // mid-turn, push it into the runtime now so the next tool decision uses
         // the new mode and transitionPermissionMode strips/restores rules.
         if (permission_mode_active and permission_mode != permission_mode_before_turn) {
-            pushPermissionModeToRuntime(handler, allocator, permission_mode);
+            const change = requestPermissionMode(handler, allocator, permission_mode, permission_mode_before_turn);
+            permission_mode = change.mode;
+            options.live_permission_mode = permission_mode;
+            if (change.refusal) |text| {
+                defer allocator.free(text);
+                setHint(&input_hint_buf, &input_hint_len, text);
+            }
         }
         // Apply any scroll offset accumulated via arrow keys during thinking
         const scroll_delta = spinner_state.scroll_offset_delta.swap(0, .acquire);
@@ -11541,7 +11615,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         }
         {
-            spinner_state.mutex.lock(rt.io) catch {};
+            spinner_state.mutex.lockUncancelable(rt.io);
             defer spinner_state.mutex.unlock(rt.io);
             const qlen = spinner_state.queued_input_len;
             if (qlen > 0 and queued_prompt == null) {
@@ -11751,9 +11825,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     // answer named (the status line reads it every frame),
                     // and the plan runs under it. No `plan_approved`
                     // override: "ask before each edit" has to ask.
-                    permission_mode = next_mode;
+                    // A managed lock that refuses it leaves plan for the
+                    // locked baseline, which asks.
+                    const change = requestPermissionMode(handler, allocator, next_mode, .default);
+                    permission_mode = change.mode;
                     options.live_permission_mode = permission_mode;
-                    pushPermissionModeToRuntime(handler, allocator, permission_mode);
+                    if (change.refusal) |text| {
+                        defer allocator.free(text);
+                        setHint(&input_hint_buf, &input_hint_len, text);
+                    }
                     const generated = buildApprovedPlanExecutionPrompt(allocator, latest_plan_path.?) catch |err| switch (err) {
                         error.PlanFileNotFound => {
                             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
@@ -12120,7 +12200,7 @@ test "writeWelcomeHeader (default) is the mark and three rows, and still counts 
     try testing.expect(!onboarding_mod.shouldShowProjectOnboarding(testing.allocator, cwd));
 }
 
-test "trust gate copy matches the reference's Quick-safety-check framing and I-trust-this-folder option" {
+test "trust gate copy asks for trust, warns about unprompted effects, and offers the I-trust-this-folder option" {
     try testing.expectEqualStrings("Accessing workspace:", TRUST_GATE_TITLE);
     try testing.expectEqualStrings("No, exit", TRUST_GATE_CHOICES[0]);
     try testing.expectEqualStrings("Yes, I trust this folder", TRUST_GATE_CHOICES[1]);
@@ -12131,10 +12211,11 @@ test "trust gate copy matches the reference's Quick-safety-check framing and I-t
     buildTrustGateBodyLines(&list, &caps);
 
     try testing.expectEqualStrings(TRUST_GATE_INTRO, list.items[0]);
-    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "Quick safety check") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "trust this folder") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_INTRO, "look through what it contains") != null);
     try testing.expectEqualStrings("This folder pre-approves 2 tool permission(s)", list.items[2]);
     try testing.expectEqualStrings(TRUST_GATE_CLOSING, list.items[list.items.len - 1]);
-    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_CLOSING, "apply without asking") != null);
+    try testing.expect(std.mem.indexOf(u8, TRUST_GATE_CLOSING, "no further prompt") != null);
 }
 
 test "trust gate body falls back to a no-capabilities line when none are detected" {
@@ -13011,6 +13092,44 @@ test "bench-r14: Ctrl+C and Ctrl+D no longer share one event" {
     // the two keys have to resolve to different events.
     try testing.expectEqual(repl_input_mod.InputEvent.eof, repl_input_mod.fallbackEventForChordForTest("ctrl+d"));
     try testing.expectEqual(repl_input_mod.InputEvent.interrupt, repl_input_mod.fallbackEventForChordForTest("ctrl+c"));
+}
+
+test "Shift+Tab skips a mode the runtime refuses, and stays put with the reason when it refuses all" {
+    const Fake = struct {
+        refuse: []const []const u8,
+        accepted: ?permission_decision.Mode = null,
+
+        fn command(ctx: *anyopaque, allocator: std.mem.Allocator, cmd: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const name = cmd["__set_permission_mode ".len..];
+            for (self.refuse) |r| {
+                if (std.mem.eql(u8, r, name)) return try allocator.dupe(u8, "locked");
+            }
+            self.accepted = permission_decision.modeFromString(name);
+            return null;
+        }
+        fn call(_: *anyopaque, allocator: std.mem.Allocator, _: []const u8, _: anytype, _: anytype) anyerror![]u8 {
+            return allocator.dupe(u8, "");
+        }
+    };
+    var fake: Fake = .{ .refuse = &.{"acceptEdits"} };
+    var handler: Handler = undefined;
+    handler.ctx = &fake;
+    handler.command = Fake.command;
+    const skipped = cyclePermissionMode(handler, testing.allocator, .default, false);
+    try testing.expectEqual(permission_decision.Mode.plan, skipped.mode);
+    try testing.expect(skipped.refusal == null);
+
+    fake.refuse = &.{ "acceptEdits", "plan", "default" };
+    const stuck = cyclePermissionMode(handler, testing.allocator, .default, false);
+    defer testing.allocator.free(stuck.refusal.?);
+    try testing.expectEqual(permission_decision.Mode.default, stuck.mode);
+
+    fake.refuse = &.{"acceptEdits"};
+    const after_plan = requestPermissionMode(handler, testing.allocator, .acceptEdits, .default);
+    defer testing.allocator.free(after_plan.refusal.?);
+    try testing.expectEqual(permission_decision.Mode.default, after_plan.mode);
+    try testing.expectEqual(permission_decision.Mode.default, fake.accepted.?);
 }
 
 test "bench-r14: Shift+Tab cycles permission modes from the baseline default" {

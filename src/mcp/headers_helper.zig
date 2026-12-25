@@ -285,7 +285,7 @@ fn runHelper(
     // helper fail silently and fall back to static headers. `/bin/sh` is
     // POSIX-mandated.
     // `std.process.Child.init` is gone in 0.16; use the one-shot `run`.
-    const result = std.process.run(allocator, rt.io, .{
+    const result = @import("../core/child_stop.zig").run(allocator, .{
         .argv = &.{ "/bin/sh", "-c", helper },
         .environ_map = &env_map,
         .stdout_limit = .limited(HELPER_STDOUT_LIMIT),
@@ -317,7 +317,7 @@ fn parseHelperOutput(allocator: std.mem.Allocator, stdout: []const u8) !?Dynamic
     const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
     if (trimmed.len == 0) return error.HelperFailed;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
         return error.HelperFailed;
     };
     defer parsed.deinit();

@@ -890,7 +890,7 @@ const RESTRICTED_REMOVED_TOOL_NAMES = [_][]const u8{
     // The shell itself.
     "Bash",
     "shell",
-    // "Run a shell command that streams events."
+    // Runs a shell command in the background.
     "Monitor",
     // "Execute a batch of primitive tool calls (Read/Write/Edit/Glob/Grep/
     // Bash) in one round-trip" -- a shell by another name.
@@ -1951,12 +1951,22 @@ pub fn filterByToolRemoval(
 // --- Approval helpers ---
 
 pub fn approvalStateToString(state: types.ApprovalState) []const u8 {
+    return @tagName(state);
+}
+
+/// What the audit record says about an approval state, beside the state
+/// itself: who or what authorised the call.
+pub fn approvalReasonOf(state: types.ApprovalState) []const u8 {
     return switch (state) {
-        .auto_approved => "auto_approved",
-        .user_approved => "user_approved",
-        .session_approved => "session_approved",
+        .auto_approved => "allowed by the permission mode or risk tier without asking",
+        .user_approved => "a person approved it at the permission prompt",
+        .session_approved => "covered by an always-allow given earlier in this session",
+        .rule_approved => "a permission allow rule matched (for a compound Bash command: every part matched an allow rule or is a built-in read-only command)",
+        .hook_approved => "a PreToolUse or PermissionRequest hook allowed it",
+        .flag_approved => "allowed by --auto-approve-high or an approved plan, without asking",
+        .bypass_approved => "permission prompts were bypassed (--dangerously-skip-permissions or bypassPermissions mode)",
         .denied => "denied",
-        .blocked => "blocked",
+        .blocked => "blocked by policy or a hard gate",
     };
 }
 
@@ -3500,6 +3510,11 @@ fn askApprovalModeFor(mode: []const u8) []const u8 {
 ///   - Edit/Write/MultiEdit: allowed only when file_path/path is under the
 ///     auto-memory dir.
 ///   - anything else: denied.
+///
+/// Provenance: the gate's logic stays ported from createAutoMemCanUseTool.
+/// Its four refusal messages sat inside that port and may have carried the
+/// reference's wording, so on 2026-12-24 they were replaced with original
+/// zcode text written from a functional description; see PROVENANCE.md.
 fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
     const mem_dir = ctx.auto_mem_dir orelse return null;
 
@@ -3517,7 +3532,7 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
             name,
             args,
             start,
-            "auto-memory extraction context: only read-only shell commands are permitted (ls, find, grep, cat, stat, wc, head, tail, and similar). Mutating Bash commands are denied.",
+            "auto-memory extraction context: this command would change something, so it did not run. The shell here is for looking only: list, search and print files, nothing that writes or deletes.",
         );
     }
 
@@ -3525,11 +3540,11 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
     if (matchesToolName(name, &.{ "Edit", "edit", "file_edit", "Write", "write", "file_write", "MultiEdit", "multi_edit", "file_multi_edit" })) {
         const path = arg_parse.getArg(args, "file_path") orelse
             arg_parse.getArg(args, "path") orelse
-            return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: write tools require a file_path inside the memory directory.");
+            return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: give the write a file_path, and point it inside the memory directory.");
         if (pathWithin(mem_dir, path)) return null;
         const reason = try std.fmt.allocPrint(
             ctx.allocator,
-            "auto-memory extraction context: '{s}' is outside the memory directory '{s}'. Edit/Write/MultiEdit are only permitted for paths inside the memory directory.",
+            "auto-memory extraction context: '{s}' is not under the memory directory '{s}'. Files can be created or changed here only inside that directory.",
             .{ path, mem_dir },
         );
         defer ctx.allocator.free(reason);
@@ -3537,7 +3552,7 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
     }
 
     // Everything else (WebFetch, AgentRun, MCP, git, ...) is denied.
-    return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: only Read, Grep, Glob, read-only Bash, and Edit/Write within the memory directory are allowed.");
+    return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: this tool is not available here. You can read and search with Read, Grep, Glob and read-only Bash, and write with Edit, Write or MultiEdit inside the memory directory.");
 }
 
 /// Build a finished `deny` trace for an auto-mem-gated tool refusal.
@@ -3557,6 +3572,10 @@ fn autoMemDenyTrace(ctx: ToolExecContext, name: []const u8, args: []const u8, st
 ///   - Read: always allowed (Edit requires a prior Read of the same file).
 ///   - Edit: allowed only when file_path equals the exact notes file.
 ///   - anything else: denied.
+///
+/// Provenance: the gate's logic stays ported. Its refusal message sat inside
+/// that port, so on 2026-12-24 it was replaced with original zcode text
+/// written from a functional description; see PROVENANCE.md.
 fn sessionMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
     const notes = ctx.session_mem_file orelse return null;
     const session_memory = @import("core/session_memory.zig");
@@ -3565,7 +3584,7 @@ fn sessionMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, star
         .deny => {
             const reason = try std.fmt.allocPrint(
                 ctx.allocator,
-                "session-memory summarizer context: only Read and Edit on '{s}' are allowed; all other tools (and Edits to other paths) are denied.",
+                "session-memory summarizer context: this step may touch one file, '{s}', and only with Read or Edit. Any other tool, or an edit to any other path, is refused.",
                 .{notes},
             );
             defer ctx.allocator.free(reason);
@@ -3768,7 +3787,7 @@ fn segmentedBashPermission(
 
     switch (verdict.decision) {
         .allow => {
-            return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, null);
+            return try runApprovedToolTrace(ctx, name, args, risk, .rule_approved, start, pre_hook_done, tool_use_id, null);
         },
         .deny => {
             const output = try std.fmt.allocPrint(ctx.allocator, "denied by permission rule: {s}", .{verdict.reason});
@@ -3819,7 +3838,7 @@ fn segmentedBashPermission(
                 std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_PER_SEGMENT_ASK) and
                 !askRuleCoversCommand(ctx.allocator, rules, ctx.cwd, name, command))
             {
-                return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, null);
+                return try runApprovedToolTrace(ctx, name, args, risk, .hook_approved, start, pre_hook_done, tool_use_id, null);
             }
             if (ctx.session_approved_tools.contains(name)) {
                 return try runApprovedToolTrace(ctx, name, args, risk, .session_approved, start, pre_hook_done, tool_use_id, null);
@@ -3847,7 +3866,7 @@ fn segmentedBashPermission(
             var permreq = firePermissionRequestHook(ctx, name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
             switch (try permissionRequestVerdict(ctx, permreq, name, null, args)) {
-                .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, override),
+                .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .hook_approved, start, pre_hook_done, tool_use_id, override),
                 .deny => |reason| return try permissionRequestDenyTrace(ctx, name, args, risk, start, reason),
                 .proceed => {},
             }
@@ -3878,7 +3897,7 @@ fn segmentedBashPermission(
                 const key = try ctx.allocator.dupe(u8, name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
-                permission_grant_store.record(ctx.allocator, ctx.cwd, name, args);
+                recordPermissionGrant(ctx, name, args);
             }
             if (!approval.approved) {
                 const output = try std.fmt.allocPrint(ctx.allocator, "permission rule requires approval: {s}", .{verdict.reason});
@@ -4272,7 +4291,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
             var permreq = firePermissionRequestHook(ctx, effective_name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
             switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
-                .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+                .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, &pre_hook, tool_use_id, override),
                 .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
                 .proceed => {},
             }
@@ -4292,7 +4311,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
                 const key = try ctx.allocator.dupe(u8, effective_name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
-                permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
+                recordPermissionGrant(ctx, effective_name, args);
             }
             if (!approval.approved) {
                 const output = try ctx.allocator.dupe(u8, approval.reason);
@@ -4398,7 +4417,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // two of them fire on the way) have nothing left to decide.
     //
     if (hook_authorized) {
-        return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, null);
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, &pre_hook, tool_use_id, null);
     }
 
     // zcode's own answer-delivery channel is not an INTERACTIVE permission
@@ -4444,7 +4463,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         var permreq = firePermissionRequestHook(ctx, effective_name, args, answer_reason);
         defer if (permreq) |*r| r.deinit(ctx.allocator);
         switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
-            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, &pre_hook, tool_use_id, override),
             .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
             .proceed => {},
         }
@@ -4494,7 +4513,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         var permreq = firePermissionRequestHook(ctx, effective_name, args, sbx_reason);
         defer if (permreq) |*r| r.deinit(ctx.allocator);
         switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
-            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, &pre_hook, tool_use_id, override),
             .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
             .proceed => {},
         }
@@ -4531,7 +4550,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         var permreq = firePermissionRequestHook(ctx, effective_name, args, tool_description);
         defer if (permreq) |*r| r.deinit(ctx.allocator);
         switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
-            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, &pre_hook, tool_use_id, override),
             .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
             .proceed => {},
         }
@@ -4557,7 +4576,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         const key = try ctx.allocator.dupe(u8, effective_name);
         errdefer ctx.allocator.free(key);
         try ctx.session_approved_tools.put(key, {});
-        permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
+        recordPermissionGrant(ctx, effective_name, args);
     }
 
     if (!approval.approved) {
@@ -4684,7 +4703,7 @@ fn requiresUserInteractionGate(
     var permreq = firePermissionRequestHook(ctx, effective_name, args, message);
     defer if (permreq) |*r| r.deinit(ctx.allocator);
     switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
-        .allow => |override| return try runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, pre_hook, tool_use_id, override),
+        .allow => |override| return try runApprovedToolTrace(ctx, effective_name, args, risk, .hook_approved, start, pre_hook, tool_use_id, override),
         .deny => |reason| return try permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
         .proceed => {},
     }
@@ -4844,7 +4863,7 @@ fn permissionRuleGate(
     const matched_rule = decided.match;
     switch (decided.action) {
         .deny => return .{ .refused = try permissionRuleDenyTrace(ctx, effective_name, args, risk, start, matched_rule) },
-        .allow => return .{ .authorized = .{ .state = .user_approved } },
+        .allow => return .{ .authorized = .{ .state = .rule_approved } },
         .ask => {
             if (ctx.session_approved_tools.contains(effective_name)) {
                 return .{ .authorized = .{ .state = .session_approved } };
@@ -4870,7 +4889,7 @@ fn permissionRuleGate(
                 switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
                     .allow => |override| return .{
                         .authorized = .{
-                            .state = .user_approved,
+                            .state = .hook_approved,
                             // Owned: `permreq` is freed as this block exits.
                             .updated_args = if (override) |o| try ctx.allocator.dupe(u8, o) else null,
                         },
@@ -4887,7 +4906,7 @@ fn permissionRuleGate(
                 const key = try ctx.allocator.dupe(u8, effective_name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
-                permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
+                recordPermissionGrant(ctx, effective_name, args);
             }
             if (!approval.approved) {
                 const output = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
@@ -5367,11 +5386,15 @@ fn applyHookPermissionUpdates(ctx: ToolExecContext, result: hooks_mod.HookRunRes
     const sink = ctx.permission_updates orelse return;
     const applied = permission_updates_mod.apply(ctx.allocator, raw, sink);
     if (!applied.any()) return;
-    const note = std.fmt.allocPrint(
-        ctx.allocator,
-        "PermissionRequest hook updatedPermissions applied: {d} rule(s), {d} mode change(s), {d} directory(ies), {d} skipped",
-        .{ applied.rules, applied.modes, applied.directories, applied.skipped },
-    ) catch return;
+    // JSON like every other payload, so it survives privacy mode with its
+    // counts and parses in a SIEM.
+    const note = std.fmt.allocPrint(ctx.allocator, "{f}", .{std.json.fmt(.{
+        .source = "PermissionRequest hook updatedPermissions",
+        .rules = applied.rules,
+        .mode_changes = applied.modes,
+        .directories = applied.directories,
+        .skipped = applied.skipped,
+    }, .{})}) catch return;
     defer ctx.allocator.free(note);
     ctx.audit.log("permission_update", note) catch {};
 }
@@ -5938,6 +5961,14 @@ fn runApprovedToolTrace(
         // of `dispatch` (the parallel read-only batch, the API server), so
         // the floor still holds on those routes.
         .path_safety_approved = ctx.path_safety_approved,
+        // The same question `authorizeToolBounds` answered above, so the file
+        // tools hold the write itself to those directories: hooks and prompts
+        // run between that check and the write, long enough to swap a
+        // directory for a symlink.
+        .workspace_contained = !ctx.yolo_mode and
+            !sandbox_mod.isDangerProfile(ctx.cfg.sandbox) and
+            sandbox_mod.workspacePathRequired(name) and
+            !bareAllowRuleWidensTool(ctx, name, effective_args),
         .browser = ctx.browser,
         .shell_snapshot_path = ctx.shell_snapshot_path,
         // bench-r15: where a `ToolSearch` disclosure is recorded, and which
@@ -5972,6 +6003,17 @@ fn runApprovedToolTrace(
         // surface (theme, model, approval_mode, output_style).
         .config_ctx = @constCast(ctx.cfg),
     };
+    // The `tool_start` record, written once every gate has decided the call
+    // may run and immediately before it does: a call that never finishes
+    // (zcode killed or crashed while it ran) still leaves its name, argument
+    // digest, risk and approval. Under `audit_fail_closed` a call whose start
+    // cannot be recorded does not run.
+    if (recordToolStart(ctx.audit, ctx.allocator, name, effective_args, risk, approval_state)) |refusal| {
+        const trace = try buildToolTrace(ctx.allocator, name, effective_args, risk, .blocked, false, (clock.nowSeconds() - start) * 1000, refusal);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, clock.nowSeconds(), 1);
+        return trace;
+    }
+
     // repl-slash-01 / sessions-memory-06: take the turn's automatic
     // checkpoint, if this is the first tool of the turn that can change files
     // on disk. Placed here -- after every gate has decided the call may run,
@@ -6316,7 +6358,9 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
     // attributes. When nothing is configured (the default) the fast fixed-shape
     // path below runs unchanged.
     if (telemetry_attributes.active()) {
-        if (buildFilteredToolInvocationPayload(allocator, record, trace)) |payload| {
+        var filtered_digest_buf: [64]u8 = undefined;
+        const filtered_call_id = audit.endToolCall(trace.name, argsSha256Hex(trace.args, &filtered_digest_buf));
+        if (buildFilteredToolInvocationPayload(allocator, record, trace, filtered_call_id)) |payload| {
             defer allocator.free(payload);
             syncAuditDirect(audit, cloud_telemetry_opt_in, allocator, control_plane_url, control_plane_token, "tool_invocation", payload) catch {};
         } else |_| {
@@ -6327,12 +6371,21 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
 
     var args_digest_buf: [64]u8 = undefined;
     const args_digest = argsSha256Hex(trace.args, &args_digest_buf);
-    const audit_args = auditArgsAlloc(allocator, trace.args) catch {
+    // The `call_id` of this call's `tool_start`; null for a call that was
+    // refused before it could start.
+    const call_id = audit.endToolCall(trace.name, args_digest);
+    const raw_output = auditOutputOf(trace);
+    const output_digest = audit_logger.sha256Hex(raw_output);
+    // With bodies redacted (the default) the logger blanks `args` and
+    // `output` anyway; do not build what nobody will see. The digests and
+    // lengths below are what such a record carries instead.
+    const bodies = !audit.redactsPromptBodies();
+    const audit_args = (if (bodies) auditArgsAlloc(allocator, trace.args) else allocator.dupe(u8, "")) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
         return;
     };
     defer allocator.free(audit_args);
-    const audit_output = audit_logger.sanitizeUtf8Alloc(allocator, auditOutputOf(trace)) catch {
+    const audit_output = (if (bodies) audit_logger.sanitizeUtf8Alloc(allocator, raw_output) else allocator.dupe(u8, "")) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
         return;
     };
@@ -6341,6 +6394,7 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
         allocator,
         "{f}",
         .{std.json.fmt(.{
+            .call_id = call_id,
             .tool_name = record.tool_name,
             .args_hash = record.args_hash,
             // The arguments themselves: "which shell command ran, which
@@ -6351,16 +6405,22 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
             // the redactor's list).
             .args = audit_args,
             .args_truncated = trace.args.len > audit_args_cap,
+            .args_chars = trace.args.len,
             // SHA-256 over the full arguments, so the digest is a real
             // commitment an auditor can check a candidate string
             // against; args_hash stays for existing consumers.
             .args_sha256 = args_digest,
             .risk_tier = types.riskTierToString(record.risk_tier),
+            // Who authorised it: a person, a rule, a hook, a flag, or a
+            // bypass -- never "user_approved" for a call nobody saw.
             .approval_state = approvalStateToString(record.approval_state),
+            .approval_reason = approvalReasonOf(record.approval_state),
             .start_ts = record.start_ts,
             .end_ts = record.end_ts,
             .exit_status = record.exit_status,
             .output = audit_output,
+            .output_chars = raw_output.len,
+            .output_sha256 = output_digest,
         }, .{})},
     ) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
@@ -6371,6 +6431,45 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
     syncAuditDirect(audit, cloud_telemetry_opt_in, allocator, control_plane_url, control_plane_token, "tool_invocation", payload) catch {};
 }
 
+/// "Always allow" answered at a prompt: persist the derived allow rule (for
+/// the tools whose grants outlive the session) and record that the rule set
+/// changed. The four prompt paths that offer "always" all come through here.
+fn recordPermissionGrant(ctx: ToolExecContext, name: []const u8, args: []const u8) void {
+    permission_grant_store.record(ctx.allocator, ctx.cwd, name, args);
+    const persisted = permission_grant_store.persistsAcrossSessions(name);
+    const payload = std.fmt.allocPrint(ctx.allocator, "{f}", .{std.json.fmt(.{
+        .tool_name = name,
+        .scope = if (persisted) "local_settings" else "session",
+        .file = if (persisted) ".claude/settings.local.json" else "",
+        .cwd = ctx.cwd,
+    }, .{})}) catch return;
+    defer ctx.allocator.free(payload);
+    ctx.audit.log("permission_grant", payload) catch {};
+}
+
+/// Write the `tool_start` record for a call about to run, minting the
+/// `call_id` its `tool_invocation` repeats. Returns the refusal text (owned)
+/// when the record cannot be written and `audit_fail_closed = true`; null
+/// otherwise (the logger has warned). The parallel read-only batch calls it
+/// too, so every path that runs a tool records the start.
+pub fn recordToolStart(audit: *audit_logger.AuditLogger, allocator: std.mem.Allocator, name: []const u8, args: []const u8, risk: types.RiskTier, approval_state: types.ApprovalState) ?[]u8 {
+    var digest_buf: [64]u8 = undefined;
+    const digest = argsSha256Hex(args, &digest_buf);
+    const call_id = audit.beginToolCall(name, digest);
+    const payload = std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
+        .call_id = call_id,
+        .tool_name = name,
+        .args_sha256 = digest,
+        .args_chars = args.len,
+        .risk_tier = types.riskTierToString(risk),
+        .approval_state = approvalStateToString(approval_state),
+        .approval_reason = approvalReasonOf(approval_state),
+        .start_ts = clock.nowSeconds(),
+    }, .{})}) catch return null;
+    defer allocator.free(payload);
+    return audit.toolStartRefusal(allocator, name, payload);
+}
+
 /// Build a tool_invocation JSON payload after routing the record's string-valued
 /// attributes through the active per-attribute telemetry controls (allowlist +
 /// cardinality). Only consulted when telemetry_attributes.active() is true. The
@@ -6378,7 +6477,7 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
 /// not subject to the per-attribute key allowlist (they are not cardinality
 /// risks the reference targets); only the low-cardinality string labels
 /// (tool_name, risk_tier, approval_state) are filterable. Caller owns the result.
-fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: types.ToolInvocationRecord, trace: ToolTrace) ![]u8 {
+fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: types.ToolInvocationRecord, trace: ToolTrace, call_id: ?[16]u8) ![]u8 {
     const attrs = [_]telemetry_attributes.Attribute{
         .{ .key = "tool_name", .value = record.tool_name },
         .{ .key = "risk_tier", .value = types.riskTierToString(record.risk_tier) },
@@ -6394,6 +6493,10 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     var w = std.json.Stringify{ .writer = &out.writer };
 
     try w.beginObject();
+    if (call_id) |id| {
+        try w.objectField("call_id");
+        try w.write(id);
+    }
     for (filtered.items) |attr| {
         try w.objectField(attr.key);
         try w.write(attr.value);
@@ -6428,26 +6531,16 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
 }
 
 fn syncAuditDirect(audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, allocator: std.mem.Allocator, control_plane_url: []const u8, control_plane_token: []const u8, event: []const u8, payload: []const u8) !void {
-    // logEntry (not log) so the control-plane copy is the redacted,
-    // HMAC-carrying entry the local line holds: see syncAuditEntry.
-    var entry = try audit.logEntry(event, payload);
-    defer entry.deinit();
-    if (cloud_telemetry_opt_in and control_plane_url.len > 0) {
-        const control_plane = @import("core/control_plane.zig");
-        control_plane.syncAuditEntry(allocator, control_plane_url, control_plane_token, &entry) catch |err| {
-            std.log.warn("audit sync failed: {s}", .{@errorName(err)});
-            // Also record to the in-memory error ring so a future
-            // /errors slash command (or bug report attachment) can
-            // surface this without requiring the user to be running
-            // with --verbose. Failure to record is itself a soft
-            // error: never mask the original sync failure with the
-            // logging failure.
-            const error_log = @import("core/error_log.zig");
-            var msg_buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "control-plane audit sync failed: {s}", .{@errorName(err)}) catch "control-plane audit sync failed";
-            error_log.record(allocator, msg) catch {};
-        };
-    }
+    _ = allocator;
+    // The logger writes, redacts, chains and ships in one call, so the
+    // control-plane copy is the entry the local line holds (and the chain
+    // records written with it go too). A failed write has already warned.
+    const remote: ?audit_logger.Remote = if (cloud_telemetry_opt_in and control_plane_url.len > 0)
+        .{ .url = control_plane_url, .token = control_plane_token }
+    else
+        null;
+    var entry = try audit.logEntryVia(event, payload, remote);
+    entry.deinit();
 }
 
 pub const AskUserResult = struct {
@@ -6721,6 +6814,11 @@ pub const SpawnAgentFn = *const fn (opaque_self: *anyopaque, config: agent_tool.
 /// reached the model as an ordinary answer with `is_error` unset.
 pub fn handleAgentRunTool(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, name: []const u8, args: []const u8, reporter: ?@import("cli/repl.zig").ProgressReporter, spawn_fn: SpawnAgentFn, spawn_ctx: *anyopaque) !ToolTrace {
     const start = clock.nowSeconds();
+    // Sub-agent launches are dispatched here, not through
+    // `runApprovedToolTrace`, so they record their own start.
+    if (recordToolStart(audit, allocator, name, args, .MEDIUM, .auto_approved)) |refusal| {
+        return buildToolTrace(allocator, name, args, .MEDIUM, .blocked, false, 0, refusal);
+    }
     const emitProgressLocal = @import("agent_history.zig").emitProgress;
 
     const config = agent_tool.parseArgs(args) catch {
@@ -6823,7 +6921,7 @@ pub fn parseChoiceList(allocator: std.mem.Allocator, raw: []const u8) ![]const [
     // reference's structured format would see empty choices and the
     // user would be stuck with no selectable answers.
     if (trimmed[0] == '[') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
         defer parsed.deinit();
         if (parsed.value != .array) return parseChoiceListDelimited(allocator, trimmed);
 
@@ -6850,7 +6948,7 @@ pub fn parseChoiceList(allocator: std.mem.Allocator, raw: []const u8) ![]const [
     // field when they don't recognise the schema. Accept the fallback
     // by iterating the nested array's items directly (no re-serialize).
     if (trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
+        var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return parseChoiceListDelimited(allocator, trimmed);
         defer parsed.deinit();
         if (parsed.value == .object) {
             const obj = parsed.value.object;
@@ -9406,7 +9504,7 @@ test "AskUserQuestion reads a questions array that arrives as key=value args" {
         \\{"questions":[{"question":"Which library should we use?","header":"Library","multiSelect":false,
         \\"options":[{"label":"Alpha","description":"The first choice"},{"label":"Beta","description":"The second choice"}]}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, input_json, .{});
     defer parsed.deinit();
     const args = try parse_helpers.argsToKvText(alloc, parsed.value);
     defer alloc.free(args);
@@ -9476,7 +9574,7 @@ test "AskUserQuestion asks every question, marks multiSelect, and returns every 
         \\{"question":"Which features should ship?","header":"Features","multiSelect":true,
         \\"options":[{"label":"Auth"},{"label":"Billing"},{"label":"Search"}]}]}
     ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, input_json, .{});
     defer parsed.deinit();
     const args = try parse_helpers.argsToKvText(alloc, parsed.value);
     defer alloc.free(args);
@@ -12447,7 +12545,8 @@ test "hooks-20: PreToolUse allow auto-approves without asking the user" {
 
     try testing.expectEqual(@as(usize, 0), approver.asked); // never prompted
     try testing.expect(trace.executed);
-    try testing.expectEqual(types.ApprovalState.user_approved, trace.approval_state);
+    // DATA-05: a hook's allow is recorded as the hook's, never as a person's.
+    try testing.expectEqual(types.ApprovalState.hook_approved, trace.approval_state);
 }
 
 test "hooks-20: PreToolUse ask forces a prompt even when the mode would auto-allow" {
@@ -13418,7 +13517,8 @@ test "hooks-permissions-14: a PermissionRequest hook's allow runs a call nobody 
     defer trace.deinit(alloc);
 
     try testing.expect(trace.executed);
-    try testing.expectEqual(types.ApprovalState.user_approved, trace.approval_state);
+    // DATA-05: a hook's allow is recorded as the hook's, never as a person's.
+    try testing.expectEqual(types.ApprovalState.hook_approved, trace.approval_state);
     try expectFileInCwd(alloc, cwd, "approved.txt", true);
 }
 
@@ -13511,7 +13611,7 @@ test "bench-r17: a trace with no replacement audits its own output" {
     const allow = [_][]const u8{"tool_name"};
     telemetry_attributes.configure(alloc, &allow, null);
     defer telemetry_attributes.reset();
-    const payload = try buildFilteredToolInvocationPayload(alloc, record, trace);
+    const payload = try buildFilteredToolInvocationPayload(alloc, record, trace, null);
     defer alloc.free(payload);
     try testing.expect(std.mem.indexOf(u8, payload, "ORIGINAL") != null);
     try testing.expect(std.mem.indexOf(u8, payload, "[redacted]") == null);
@@ -14064,7 +14164,7 @@ test "hooks-permissions-01: PostToolUseFailure fires with an error field when th
     };
     defer alloc.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("PostToolUseFailure", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("Bash", parsed.value.object.get("tool_name").?.string);
@@ -14154,14 +14254,14 @@ test "hooks-permissions-09: a real successful call's PreToolUse and PostToolUse 
 
     const pre_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, pre_captured, alloc, .limited(16 * 1024));
     defer alloc.free(pre_bytes);
-    var pre_parsed = try std.json.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
+    var pre_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
     defer pre_parsed.deinit();
     const pre_id = pre_parsed.value.object.get("tool_use_id").?.string;
     try testing.expect(pre_id.len > 0);
 
     const post_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, post_captured, alloc, .limited(16 * 1024));
     defer alloc.free(post_bytes);
-    var post_parsed = try std.json.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
+    var post_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
     defer post_parsed.deinit();
     const post_id = post_parsed.value.object.get("tool_use_id").?.string;
 
@@ -14288,7 +14388,7 @@ test "a Bash command that ran and exited non-zero fires PostToolUseFailure, not 
         return error.PostToolUseFailureHookDidNotRun;
     };
     defer alloc.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+    var parsed = @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
         std.debug.print("PostToolUseFailure payload did not parse ({any}); {d} bytes captured:\n{s}\n", .{ err, bytes.len, bytes });
         return err;
     };
@@ -14395,14 +14495,14 @@ test "hooks-permissions-09: PreToolUse and PostToolUse carry agent_id/prompt_id 
 
     const pre_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, pre_captured, alloc, .limited(16 * 1024));
     defer alloc.free(pre_bytes);
-    var pre_parsed = try std.json.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
+    var pre_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, pre_bytes, .{});
     defer pre_parsed.deinit();
     try testing.expectEqualStrings("prompt_deadbeef", pre_parsed.value.object.get("prompt_id").?.string);
     try testing.expectEqualStrings("agent_cafef00d", pre_parsed.value.object.get("agent_id").?.string);
 
     const post_bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, post_captured, alloc, .limited(16 * 1024));
     defer alloc.free(post_bytes);
-    var post_parsed = try std.json.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
+    var post_parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, post_bytes, .{});
     defer post_parsed.deinit();
     try testing.expectEqualStrings("prompt_deadbeef", post_parsed.value.object.get("prompt_id").?.string);
     try testing.expectEqualStrings("agent_cafef00d", post_parsed.value.object.get("agent_id").?.string);
@@ -14486,7 +14586,7 @@ test "hooks-permissions-03: FileChanged fires with file_path and event=add after
         return error.FileChangedHookDidNotRun;
     };
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("FileChanged", parsed.value.object.get("hook_event_name").?.string);
     try testing.expectEqualStrings("out.txt", parsed.value.object.get("file_path").?.string);
@@ -14681,7 +14781,7 @@ test "analytics-10: telemetry attribute allowlist drops non-allowlisted string f
     };
     defer trace.deinit(alloc);
 
-    const payload = try buildFilteredToolInvocationPayload(alloc, record, trace);
+    const payload = try buildFilteredToolInvocationPayload(alloc, record, trace, null);
     defer alloc.free(payload);
 
     try testing.expect(std.mem.indexOf(u8, payload, "\"tool_name\"") != null);
@@ -14721,13 +14821,13 @@ test "analytics-10: cardinality limit collapses the overflow value to <other> in
     };
     defer trace.deinit(alloc);
 
-    const first = try buildFilteredToolInvocationPayload(alloc, base, trace);
+    const first = try buildFilteredToolInvocationPayload(alloc, base, trace, null);
     defer alloc.free(first);
     try testing.expect(std.mem.indexOf(u8, first, "\"tool_name\":\"Read\"") != null);
 
     var second_record = base;
     second_record.tool_name = "Write";
-    const second = try buildFilteredToolInvocationPayload(alloc, second_record, trace);
+    const second = try buildFilteredToolInvocationPayload(alloc, second_record, trace, null);
     defer alloc.free(second);
     // "Write" is the 2nd distinct tool_name value -> collapsed to "<other>".
     try testing.expect(std.mem.indexOf(u8, second, "\"tool_name\":\"<other>\"") != null);
@@ -16714,7 +16814,8 @@ test "bench-r19: a PreToolUse hook's allow does not outrank a deny rule, an ask 
     var allowed = try runPreToolAllowGateCase(alloc, &tmp, .{});
     defer allowed.deinit(alloc);
     try testing.expect(allowed.executed);
-    try testing.expectEqual(types.ApprovalState.user_approved, allowed.approval_state);
+    // DATA-05: a hook's allow is recorded as the hook's, never as a person's.
+    try testing.expectEqual(types.ApprovalState.hook_approved, allowed.approval_state);
 
     // Control: the identical unattended call with no hook is refused, so the
     // `executed` above is the hook's allow and not a permissive context.

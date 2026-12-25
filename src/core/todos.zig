@@ -176,7 +176,7 @@ fn parseItems(allocator: std.mem.Allocator, raw: []const u8) ![]TodoItem {
 }
 
 fn parseItemsJson(allocator: std.mem.Allocator, raw: []const u8) ![]TodoItem {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    var parsed = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
 
     if (parsed.value != .array) return error.InvalidTodoItems;

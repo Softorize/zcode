@@ -6,6 +6,7 @@ const clock = @import("../core/clock.zig");
 const paths = @import("../core/paths.zig");
 const types = @import("../core/types.zig");
 const store_mod = @import("store.zig");
+const at_rest = @import("at_rest.zig");
 
 const checkpoint_workspace_size_cap = 64 * 1024 * 1024;
 
@@ -92,6 +93,10 @@ const WorkspaceFileEntry = struct {
     kind: WorkspaceEntryKind,
     executable: bool = false,
     symlink_target: ?[]u8 = null,
+    /// The file's own permission bits at capture. Null in a state written by
+    /// 0.12.117 or earlier, whose plaintext copies carried the mode
+    /// themselves.
+    mode: ?u16 = null,
 
     fn deinit(self: *WorkspaceFileEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.relative_path);
@@ -189,7 +194,7 @@ pub fn importBundleFile(
     store: *store_mod.Store,
     bundle_path: []const u8,
 ) ![]u8 {
-    var bundle = try parseBundleFile(allocator, bundle_path);
+    var bundle = try parseBundleFile(allocator, store.keyring, bundle_path);
     defer bundle.deinit(allocator);
 
     const new_session_id = try store.createSessionId();
@@ -227,7 +232,7 @@ pub fn undoToCheckpoint(
     // conversation, but the caller is told the tree was untouched rather than
     // being left to assume otherwise.
     var workspace_restored = true;
-    restoreCheckpointWorkspace(allocator, cwd, chosen.path) catch |err| switch (err) {
+    restoreCheckpointWorkspace(allocator, store.keyring, cwd, chosen.path) catch |err| switch (err) {
         error.CheckpointWorkspaceMissing => workspace_restored = false,
         else => return err,
     };
@@ -395,7 +400,7 @@ fn listCheckpointsWithStoreRoot(
 
         const path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
         errdefer allocator.free(path);
-        const meta = try readBundleMetadata(allocator, path);
+        const meta = try readBundleMetadata(allocator, if (store) |st| st.keyring else null, path);
         errdefer {
             allocator.free(meta.id);
             allocator.free(meta.label);
@@ -443,8 +448,21 @@ fn writeBundle(
     const path = try std.fs.path.join(allocator, &.{ dir_path, file_name });
     errdefer allocator.free(path);
 
-    const bytes = try encodeBundle(allocator, session_id, final_label, kind, &loaded, history_index);
-    defer allocator.free(bytes);
+    const plain_bytes = try encodeBundle(allocator, session_id, final_label, kind, &loaded, history_index);
+    defer allocator.free(plain_bytes);
+
+    // A checkpoint is zcode's own restore point: it holds the whole
+    // conversation, so it is sealed with the session key like the
+    // transcript, bound to its place in the checkpoint tree. A share bundle
+    // is the deliberate exception -- a plaintext copy made to be handed to
+    // someone -- and is written 0600 and announced as such by the command.
+    const sealed: ?[]u8 = if (kind == .checkpoint) blk: {
+        const kr = store.keyring orelse break :blk null;
+        const binding = checkpointBinding(path);
+        break :blk try at_rest.sealBlob(allocator, kr, plain_bytes, .checkpoint, &.{binding});
+    } else null;
+    defer if (sealed) |b| allocator.free(b);
+    const bytes = sealed orelse plain_bytes;
 
     // Atomic write: stage the bundle in a sibling .tmp file, fsync it,
     // then rename over the target. A crash mid-write previously left
@@ -463,7 +481,7 @@ fn writeBundle(
         // silently, and the user was told the tree had been restored while it
         // was byte-identical. A checkpoint that cannot snapshot the workspace
         // must not exist.
-        captureCheckpointWorkspace(allocator, cwd.?, path) catch |err| {
+        captureCheckpointWorkspace(allocator, store.keyring, cwd.?, path) catch |err| {
             deleteCheckpointBundle(allocator, path) catch {};
             return err;
         };
@@ -525,7 +543,7 @@ fn encodeBundle(
     }, .{})});
 }
 
-fn captureCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bundle_path: []const u8) !void {
+fn captureCheckpointWorkspace(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, cwd: []const u8, bundle_path: []const u8) !void {
     const workspace_dir = try checkpointWorkspaceDir(allocator, bundle_path);
     defer allocator.free(workspace_dir);
     if (fileExists(workspace_dir)) try std.Io.Dir.cwd().deleteTree(rt.io, workspace_dir);
@@ -552,12 +570,12 @@ fn captureCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bun
         // capture walk and the restore's clear step already skip `.git`, so
         // the repository itself survives a restore untouched.
         if (try repoHasCommit(allocator, repo_root)) {
-            try captureGitWorkspace(allocator, cwd, repo_root, workspace_dir);
+            try captureGitWorkspace(allocator, kr, cwd, repo_root, workspace_dir);
         } else {
-            try captureFileWorkspace(allocator, cwd, workspace_dir);
+            try captureFileWorkspace(allocator, kr, cwd, workspace_dir);
         }
     } else {
-        try captureFileWorkspace(allocator, cwd, workspace_dir);
+        try captureFileWorkspace(allocator, kr, cwd, workspace_dir);
     }
 }
 
@@ -581,11 +599,11 @@ fn repoHasCommit(allocator: std.mem.Allocator, repo_root: []const u8) !bool {
 /// checkpoint carries no capture at all (a bundle written before workspace
 /// capture existed), instead of returning silently. A silent return let every
 /// caller report a code restore that never happened.
-fn restoreCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bundle_path: []const u8) !void {
+fn restoreCheckpointWorkspace(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, cwd: []const u8, bundle_path: []const u8) !void {
     const workspace_dir = try checkpointWorkspaceDir(allocator, bundle_path);
     defer allocator.free(workspace_dir);
 
-    var state = loadWorkspaceState(allocator, workspace_dir) catch |err| switch (err) {
+    var state = loadWorkspaceState(allocator, kr, workspace_dir) catch |err| switch (err) {
         error.FileNotFound => return error.CheckpointWorkspaceMissing,
         else => return err,
     };
@@ -593,13 +611,153 @@ fn restoreCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bun
 
     switch (state.mode) {
         .none => return error.CheckpointWorkspaceMissing,
-        .git => try restoreGitWorkspace(allocator, cwd, workspace_dir, &state),
-        .files => try restoreFileWorkspace(allocator, cwd, workspace_dir, &state),
+        .git => try restoreGitWorkspace(allocator, kr, cwd, workspace_dir, &state),
+        .files => try restoreFileWorkspace(allocator, kr, cwd, workspace_dir, &state),
+    }
+}
+
+/// Seal, in place, the checkpoints 0.12.117 and earlier wrote in plaintext:
+/// bundle JSON, workspace state, patches and file copies. The file copies'
+/// own modes (which a plaintext copy carried) are recorded in the state
+/// first, so a restore still gives each file its mode. Best-effort, run once
+/// by `Store.sealLegacyState`.
+pub fn sealLegacyCheckpoints(allocator: std.mem.Allocator, store: *store_mod.Store) void {
+    const kr = store.keyring orelse return;
+    const root = checkpointsRoot(allocator, store) catch return;
+    defer allocator.free(root);
+    var sessions = std.Io.Dir.cwd().openDir(rt.io, root, .{ .iterate = true }) catch return;
+    defer sessions.close(rt.io);
+    var sit = sessions.iterate();
+    while (sit.next(rt.io) catch null) |sentry| {
+        if (sentry.kind != .directory) continue;
+        store_mod.validateSessionId(sentry.name) catch continue;
+        const sdir = std.fs.path.join(allocator, &.{ root, sentry.name }) catch continue;
+        defer allocator.free(sdir);
+        var names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        {
+            var d = std.Io.Dir.cwd().openDir(rt.io, sdir, .{ .iterate = true }) catch continue;
+            defer d.close(rt.io);
+            var it = d.iterate();
+            while (it.next(rt.io) catch null) |e| {
+                if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".json")) continue;
+                const n = allocator.dupe(u8, e.name) catch continue;
+                names.append(allocator, n) catch allocator.free(n);
+            }
+        }
+        for (names.items) |name| {
+            const bundle_path = std.fs.path.join(allocator, &.{ sdir, name }) catch continue;
+            defer allocator.free(bundle_path);
+            sealFileInPlace(allocator, kr, bundle_path);
+            const ws = checkpointWorkspaceDir(allocator, bundle_path) catch continue;
+            defer allocator.free(ws);
+            sealLegacyWorkspace(allocator, kr, ws);
+        }
+    }
+}
+
+fn sealFileInPlace(allocator: std.mem.Allocator, kr: *at_rest.Keyring, path: []const u8) void {
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024 * 1024)) catch return;
+    defer allocator.free(raw);
+    if (at_rest.isSealedBlob(raw)) return;
+    writeCheckpointFile(allocator, kr, path, raw) catch {};
+}
+
+fn sealLegacyWorkspace(allocator: std.mem.Allocator, kr: *at_rest.Keyring, workspace_dir: []const u8) void {
+    var state = loadWorkspaceState(allocator, kr, workspace_dir) catch return;
+    defer state.deinit(allocator);
+    for ([_][]const u8{ "staged.patch", "unstaged.patch" }) |patch| {
+        const p = std.fs.path.join(allocator, &.{ workspace_dir, patch }) catch continue;
+        defer allocator.free(p);
+        if (fileExists(p)) sealFileInPlace(allocator, kr, p);
+    }
+    const Group = struct { dir: []const u8, entries: []WorkspaceFileEntry };
+    for ([_]Group{ .{ .dir = "untracked", .entries = state.untracked_files }, .{ .dir = "files", .entries = state.files } }) |g| {
+        for (g.entries) |*entry| {
+            if (entry.kind != .file) continue;
+            if (std.fs.path.isAbsolute(entry.relative_path) or std.mem.indexOf(u8, entry.relative_path, "..") != null) continue;
+            const copy = std.fs.path.join(allocator, &.{ workspace_dir, g.dir, entry.relative_path }) catch continue;
+            defer allocator.free(copy);
+            const f = std.Io.Dir.cwd().openFile(rt.io, copy, .{ .follow_symlinks = false }) catch continue;
+            const st = f.stat(rt.io) catch {
+                f.close(rt.io);
+                continue;
+            };
+            var head: [at_rest.stream_magic.len]u8 = undefined;
+            const hn = f.readPositionalAll(rt.io, &head, 0) catch 0;
+            f.close(rt.io);
+            if (at_rest.isSealedStreamHead(head[0..hn])) continue;
+            if (entry.mode == null) entry.mode = @intCast(st.permissions.toMode() & 0o7777);
+            copyFileInto(allocator, copy, copy, .{ .seal = kr, .mode = 0o600 }) catch {};
+        }
+    }
+    writeWorkspaceState(allocator, kr, workspace_dir, &state) catch {};
+}
+
+/// What binds a sealed checkpoint file to its place: its path below the
+/// `checkpoints/` root (`<session>/<bundle>.json`,
+/// `<session>/<bundle>.workspace/files/<path>`, ...). Stable when the zcode
+/// home itself moves; different for every file in the tree.
+fn checkpointBinding(path: []const u8) []const u8 {
+    const marker = "/checkpoints/";
+    if (std.mem.lastIndexOf(u8, path, marker)) |at| return path[at + marker.len ..];
+    return path;
+}
+
+/// Write a checkpoint-internal file (patch, state), sealed when there is a
+/// key.
+fn writeCheckpointFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path: []const u8, bytes: []const u8) !void {
+    if (kr) |k| {
+        const sealed = try at_rest.sealBlob(allocator, k, bytes, .checkpoint, &.{checkpointBinding(path)});
+        defer allocator.free(sealed);
+        return writeFileAtomic(allocator, path, sealed, 0o600);
+    }
+    return writeFileAtomic(allocator, path, bytes, 0o600);
+}
+
+/// Read a checkpoint-internal file, opening it if sealed (a checkpoint made
+/// by 0.12.117 or earlier is plaintext and reads as it is).
+fn readCheckpointFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path: []const u8, limit: usize) ![]u8 {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(limit + 64));
+    defer allocator.free(raw);
+    return at_rest.openBlobOrPlain(allocator, kr, raw, .checkpoint, &.{checkpointBinding(path)}, null);
+}
+
+/// `git apply` reads its patch from a path, so a sealed patch is opened
+/// into a private temp file next to it for the length of the apply.
+fn withPatchFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, patch_path: []const u8, repo_root: []const u8, index: bool) !void {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, patch_path, allocator, .limited(64 * 1024 * 1024));
+    defer allocator.free(raw);
+    if (!at_rest.isSealedBlob(raw)) {
+        if (index) {
+            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", "--index", patch_path }, 2 * 1024 * 1024);
+        } else {
+            try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", patch_path }, 2 * 1024 * 1024);
+        }
+        return;
+    }
+    const plain = try at_rest.openBlob(allocator, kr, raw, .checkpoint, &.{checkpointBinding(patch_path)});
+    defer {
+        std.crypto.secureZero(u8, plain);
+        allocator.free(plain);
+    }
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.open.{d}", .{ patch_path, clock.nowNanos() });
+    defer allocator.free(tmp);
+    defer std.Io.Dir.cwd().deleteFile(rt.io, tmp) catch {};
+    try writeFileAtomic(allocator, tmp, plain, 0o600);
+    if (index) {
+        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", "--index", tmp }, 2 * 1024 * 1024);
+    } else {
+        try runCommandChecked(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "apply", "--binary", tmp }, 2 * 1024 * 1024);
     }
 }
 
 fn captureGitWorkspace(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     cwd: []const u8,
     repo_root: []const u8,
     workspace_dir: []const u8,
@@ -609,9 +767,9 @@ fn captureGitWorkspace(
     const git_head = try runCaptureTrimmed(allocator, &.{ "git", "-C", repo_root, "rev-parse", "HEAD" });
     defer allocator.free(git_head);
 
-    const staged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "diff", "--cached", "--binary", "--no-color" }, 8 * 1024 * 1024);
+    const staged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color" }, 8 * 1024 * 1024);
     defer allocator.free(staged_patch);
-    const unstaged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "diff", "--binary", "--no-color" }, 8 * 1024 * 1024);
+    const unstaged_patch = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color" }, 8 * 1024 * 1024);
     defer allocator.free(unstaged_patch);
 
     if (staged_patch.len > 0) {
@@ -621,13 +779,13 @@ fn captureGitWorkspace(
         // written patch that `git apply` would fail on during
         // restore. 0o600 because these bytes are the user's staged
         // diff - potentially sensitive.
-        try writeFileAtomic(allocator, patch_path, staged_patch, 0o600);
+        try writeCheckpointFile(allocator, kr, patch_path, staged_patch);
     }
 
     if (unstaged_patch.len > 0) {
         const patch_path = try std.fs.path.join(allocator, &.{ workspace_dir, "unstaged.patch" });
         defer allocator.free(patch_path);
-        try writeFileAtomic(allocator, patch_path, unstaged_patch, 0o600);
+        try writeCheckpointFile(allocator, kr, patch_path, unstaged_patch);
     }
 
     const untracked_root = try std.fs.path.join(allocator, &.{ workspace_dir, "untracked" });
@@ -640,13 +798,13 @@ fn captureGitWorkspace(
         untracked.deinit();
     }
 
-    const untracked_list = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "ls-files", "--others", "--exclude-standard", "-z" }, 4 * 1024 * 1024);
+    const untracked_list = try runCaptureAllowEmpty(allocator, &.{ "git", "-C", repo_root, "-c", "core.fsmonitor=false", "ls-files", "--others", "--exclude-standard", "-z" }, 4 * 1024 * 1024);
     defer allocator.free(untracked_list);
     var it = std.mem.splitScalar(u8, untracked_list, 0);
     while (it.next()) |item| {
         const rel = std.mem.trim(u8, item, " \t\r\n");
         if (rel.len == 0) continue;
-        try captureWorkspaceEntry(allocator, repo_root, untracked_root, rel, &untracked, null);
+        try captureWorkspaceEntry(allocator, kr, repo_root, untracked_root, rel, &untracked, null);
     }
 
     var state = WorkspaceState{
@@ -658,10 +816,10 @@ fn captureGitWorkspace(
         .files = try allocator.alloc(WorkspaceFileEntry, 0),
     };
     defer state.deinit(allocator);
-    try writeWorkspaceState(allocator, workspace_dir, &state);
+    try writeWorkspaceState(allocator, kr, workspace_dir, &state);
 }
 
-fn captureFileWorkspace(allocator: std.mem.Allocator, cwd: []const u8, workspace_dir: []const u8) !void {
+fn captureFileWorkspace(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, cwd: []const u8, workspace_dir: []const u8) !void {
     const root_abs = try absolutePath(allocator, cwd);
     defer allocator.free(root_abs);
 
@@ -676,7 +834,7 @@ fn captureFileWorkspace(allocator: std.mem.Allocator, cwd: []const u8, workspace
     }
 
     var total_bytes: usize = 0;
-    try captureDirectoryEntries(allocator, root_abs, "", files_root, &files, &total_bytes);
+    try captureDirectoryEntries(allocator, kr, root_abs, "", files_root, &files, &total_bytes);
 
     var state = WorkspaceState{
         .mode = .files,
@@ -687,11 +845,12 @@ fn captureFileWorkspace(allocator: std.mem.Allocator, cwd: []const u8, workspace
         .files = try files.toOwnedSlice(),
     };
     defer state.deinit(allocator);
-    try writeWorkspaceState(allocator, workspace_dir, &state);
+    try writeWorkspaceState(allocator, kr, workspace_dir, &state);
 }
 
 fn restoreGitWorkspace(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     cwd: []const u8,
     workspace_dir: []const u8,
     state: *const WorkspaceState,
@@ -707,28 +866,29 @@ fn restoreGitWorkspace(
     defer allocator.free(current_head);
     if (!std.mem.eql(u8, current_head, expected_head)) return error.CheckpointHeadMismatch;
 
-    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "reset", "--hard", "HEAD" }, 1024 * 1024);
-    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "clean", "-fd" }, 1024 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "-c", "core.fsmonitor=false", "reset", "--hard", "HEAD" }, 1024 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", current_root, "-c", "core.fsmonitor=false", "clean", "-fd" }, 1024 * 1024);
 
     const staged_patch = try std.fs.path.join(allocator, &.{ workspace_dir, "staged.patch" });
     defer allocator.free(staged_patch);
     if (fileExists(staged_patch)) {
-        try runCommandChecked(allocator, &.{ "git", "-C", current_root, "apply", "--binary", "--index", staged_patch }, 2 * 1024 * 1024);
+        try withPatchFile(allocator, kr, staged_patch, current_root, true);
     }
 
     const unstaged_patch = try std.fs.path.join(allocator, &.{ workspace_dir, "unstaged.patch" });
     defer allocator.free(unstaged_patch);
     if (fileExists(unstaged_patch)) {
-        try runCommandChecked(allocator, &.{ "git", "-C", current_root, "apply", "--binary", unstaged_patch }, 2 * 1024 * 1024);
+        try withPatchFile(allocator, kr, unstaged_patch, current_root, false);
     }
 
     const untracked_root = try std.fs.path.join(allocator, &.{ workspace_dir, "untracked" });
     defer allocator.free(untracked_root);
-    try restoreWorkspaceEntries(allocator, untracked_root, current_root, state.untracked_files);
+    try restoreWorkspaceEntries(allocator, kr, untracked_root, current_root, state.untracked_files);
 }
 
 fn restoreFileWorkspace(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     cwd: []const u8,
     workspace_dir: []const u8,
     state: *const WorkspaceState,
@@ -742,11 +902,12 @@ fn restoreFileWorkspace(
 
     const files_root = try std.fs.path.join(allocator, &.{ workspace_dir, "files" });
     defer allocator.free(files_root);
-    try restoreWorkspaceEntries(allocator, files_root, current_root, state.files);
+    try restoreWorkspaceEntries(allocator, kr, files_root, current_root, state.files);
 }
 
 fn captureDirectoryEntries(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     root_abs: []const u8,
     rel_dir: []const u8,
     snapshot_root: []const u8,
@@ -772,8 +933,8 @@ fn captureDirectoryEntries(
         defer allocator.free(rel_path);
 
         switch (entry.kind) {
-            .directory => try captureDirectoryEntries(allocator, root_abs, rel_path, snapshot_root, out, total_bytes),
-            .file, .sym_link => try captureWorkspaceEntry(allocator, root_abs, snapshot_root, rel_path, out, total_bytes),
+            .directory => try captureDirectoryEntries(allocator, kr, root_abs, rel_path, snapshot_root, out, total_bytes),
+            .file, .sym_link => try captureWorkspaceEntry(allocator, kr, root_abs, snapshot_root, rel_path, out, total_bytes),
             else => {},
         }
     }
@@ -781,6 +942,7 @@ fn captureDirectoryEntries(
 
 fn captureWorkspaceEntry(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     root_abs: []const u8,
     snapshot_root: []const u8,
     rel_path: []const u8,
@@ -815,7 +977,9 @@ fn captureWorkspaceEntry(
 
     const destination = try std.fs.path.join(allocator, &.{ snapshot_root, rel_path });
     defer allocator.free(destination);
-    try copyFileWithMode(source_path, destination);
+    // The copy is zcode's, not the user's: 0600, and sealed when there is
+    // a key. The file's own mode is recorded in the state instead.
+    try copyFileInto(allocator, source_path, destination, .{ .seal = kr, .mode = 0o600 });
 
     try out.ensureUnusedCapacity(1);
     const rel_owned = try allocator.dupe(u8, rel_path);
@@ -824,11 +988,13 @@ fn captureWorkspaceEntry(
         .kind = .file,
         .executable = (stat.permissions.toMode() & 0o111) != 0,
         .symlink_target = null,
+        .mode = @intCast(stat.permissions.toMode() & 0o7777),
     });
 }
 
 fn restoreWorkspaceEntries(
     allocator: std.mem.Allocator,
+    kr: ?*at_rest.Keyring,
     snapshot_root: []const u8,
     destination_root: []const u8,
     entries: []const WorkspaceFileEntry,
@@ -851,7 +1017,11 @@ fn restoreWorkspaceEntries(
             .file => {
                 const source = try std.fs.path.join(allocator, &.{ snapshot_root, entry.relative_path });
                 defer allocator.free(source);
-                try copyFileWithMode(source, destination);
+                // A sealed copy is opened; a legacy plaintext copy carries the
+                // file's mode itself. The recorded mode wins when there is one;
+                // a sealed copy without one gets the ordinary 0644/0755.
+                const mode: ?u16 = entry.mode orelse null;
+                try copyFileInto(allocator, source, destination, .{ .open = kr, .mode = mode, .fallback_exec = entry.executable });
             },
             .symlink => {
                 const target = entry.symlink_target orelse return error.InvalidBundle;
@@ -890,11 +1060,11 @@ fn checkpointWorkspaceDir(allocator: std.mem.Allocator, bundle_path: []const u8)
     return std.fs.path.join(allocator, &.{ dir, name });
 }
 
-fn readBundleMetadata(allocator: std.mem.Allocator, path: []const u8) !BundleMetadata {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024));
+fn readBundleMetadata(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path: []const u8) !BundleMetadata {
+    const bytes = try readCheckpointFile(allocator, kr, path, 64 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -917,11 +1087,13 @@ fn readBundleMetadata(allocator: std.mem.Allocator, path: []const u8) !BundleMet
     };
 }
 
-fn parseBundleFile(allocator: std.mem.Allocator, path: []const u8) !ParsedBundle {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(8 * 1024 * 1024));
+fn parseBundleFile(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, path: []const u8) !ParsedBundle {
+    // A sealed checkpoint is opened bound to its own place in the tree; a
+    // share bundle or one from 0.12.117 and earlier is plaintext JSON.
+    const bytes = try readCheckpointFile(allocator, kr, path, 64 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -983,14 +1155,14 @@ fn parseBundleFile(allocator: std.mem.Allocator, path: []const u8) !ParsedBundle
     };
 }
 
-fn loadWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8) !WorkspaceState {
+fn loadWorkspaceState(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, workspace_dir: []const u8) !WorkspaceState {
     const state_path = try std.fs.path.join(allocator, &.{ workspace_dir, "state.json" });
     defer allocator.free(state_path);
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, state_path, allocator, .limited(1024 * 1024));
+    const bytes = try readCheckpointFile(allocator, kr, state_path, 16 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidBundle;
     const obj = parsed.value.object;
@@ -1005,7 +1177,7 @@ fn loadWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8) !
     };
 }
 
-fn writeWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8, state: *const WorkspaceState) !void {
+fn writeWorkspaceState(allocator: std.mem.Allocator, kr: ?*at_rest.Keyring, workspace_dir: []const u8, state: *const WorkspaceState) !void {
     const state_path = try std.fs.path.join(allocator, &.{ workspace_dir, "state.json" });
     defer allocator.free(state_path);
 
@@ -1014,6 +1186,7 @@ fn writeWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8, 
         kind: []const u8,
         executable: bool,
         symlink_target: ?[]const u8,
+        mode: ?u16,
     };
 
     const untracked = try allocator.alloc(JsonEntry, state.untracked_files.len);
@@ -1024,6 +1197,7 @@ fn writeWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8, 
             .kind = workspaceEntryKindName(entry.kind),
             .executable = entry.executable,
             .symlink_target = entry.symlink_target,
+            .mode = entry.mode,
         };
     }
 
@@ -1035,6 +1209,7 @@ fn writeWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8, 
             .kind = workspaceEntryKindName(entry.kind),
             .executable = entry.executable,
             .symlink_target = entry.symlink_target,
+            .mode = entry.mode,
         };
     }
 
@@ -1051,8 +1226,9 @@ fn writeWorkspaceState(allocator: std.mem.Allocator, workspace_dir: []const u8, 
     // Atomic: a SIGINT (or kill -9) mid-write used to leave a
     // partial state.json that any subsequent restore would reject.
     // writeFileAtomic writes a sibling .tmp and renames, so readers
-    // only ever see either the old content or the complete new one.
-    try writeFileAtomic(allocator, state_path, bytes, 0o600);
+    // only ever see either the old content or the complete new one. The
+    // state names every file of the workspace: sealed like the rest.
+    try writeCheckpointFile(allocator, kr, state_path, bytes);
 }
 
 fn copyWorkspaceEntries(allocator: std.mem.Allocator, value: ?std.json.Value) ![]WorkspaceFileEntry {
@@ -1086,11 +1262,17 @@ fn copyWorkspaceEntries(allocator: std.mem.Allocator, value: ?std.json.Value) ![
             try allocator.dupe(u8, target)
         else
             null;
+        const mode: ?u16 = blk: {
+            const raw = getInteger(item.object, "mode") orelse break :blk null;
+            if (raw < 0 or raw > 0o7777) break :blk null;
+            break :blk @intCast(raw);
+        };
         out.appendAssumeCapacity(.{
             .relative_path = rel_owned,
             .kind = kind,
             .executable = getBool(item.object, "executable") orelse false,
             .symlink_target = symlink_target,
+            .mode = mode,
         });
     }
     return out.toOwnedSlice();
@@ -1321,10 +1503,37 @@ fn runCommandChecked(allocator: std.mem.Allocator, argv: []const []const u8, max
     if (!(result.term == .exited and result.term.exited == 0)) return error.CommandFailed;
 }
 
+const CopyOptions = struct {
+    /// Seal the copy with this keyring (capture into a checkpoint).
+    seal: ?*at_rest.Keyring = null,
+    /// Open a sealed source with this keyring (restore from a checkpoint).
+    /// A source that is not sealed is copied as it is.
+    open: ?*at_rest.Keyring = null,
+    /// Mode for the destination. Null keeps the source's own mode -- what a
+    /// legacy plaintext checkpoint copy carries -- except for a sealed
+    /// source, whose own mode is zcode's 0600: that gets 0644, or 0755 when
+    /// `fallback_exec`.
+    mode: ?u16 = null,
+    fallback_exec: bool = false,
+};
+
 fn copyFileWithMode(source: []const u8, destination: []const u8) !void {
+    return copyFileInto(std.heap.page_allocator, source, destination, .{});
+}
+
+fn copyFileInto(allocator: std.mem.Allocator, source: []const u8, destination: []const u8, opts: CopyOptions) !void {
     const src_file = try std.Io.Dir.cwd().openFile(rt.io, source, .{});
     defer src_file.close(rt.io);
     const src_stat = try src_file.stat(rt.io);
+    var head: [at_rest.stream_magic.len]u8 = undefined;
+    const head_n = src_file.readPositionalAll(rt.io, &head, 0) catch 0;
+    const source_sealed = at_rest.isSealedStreamHead(head[0..head_n]);
+    const dest_mode: std.Io.File.Permissions = if (opts.mode) |m|
+        std.Io.File.Permissions.fromMode(m)
+    else if (source_sealed)
+        std.Io.File.Permissions.fromMode(if (opts.fallback_exec) 0o755 else 0o644)
+    else
+        src_stat.permissions;
 
     const parent = std.fs.path.dirname(destination) orelse return error.InvalidPath;
     try paths.ensureDir(parent);
@@ -1350,20 +1559,29 @@ fn copyFileWithMode(source: []const u8, destination: []const u8) !void {
     errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
 
     {
-        const dst_file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true });
+        // Created 0600 whatever its final mode: the bytes may be the
+        // plaintext of a sealed copy until the rename.
+        const dst_file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
         defer dst_file.close(rt.io);
 
-        var buf: [8192]u8 = undefined;
-        var offset: u64 = 0;
-        while (true) {
-            const n = try src_file.readPositionalAll(rt.io, &buf, offset);
-            if (n == 0) break;
-            try dst_file.writeStreamingAll(rt.io, buf[0..n]);
-            offset += n;
-            if (n < buf.len) break;
+        const binding = checkpointBinding(if (opts.seal != null) destination else source);
+        if (opts.seal) |kr| {
+            try at_rest.sealFileTo(allocator, kr, src_file, dst_file, .checkpoint, binding);
+        } else if (source_sealed) {
+            try at_rest.openFileTo(allocator, opts.open, src_file, dst_file, .checkpoint, binding);
+        } else {
+            var buf: [8192]u8 = undefined;
+            var offset: u64 = 0;
+            while (true) {
+                const n = try src_file.readPositionalAll(rt.io, &buf, offset);
+                if (n == 0) break;
+                try dst_file.writeStreamingAll(rt.io, buf[0..n]);
+                offset += n;
+                if (n < buf.len) break;
+            }
         }
         dst_file.sync(rt.io) catch {};
-        dst_file.setPermissions(rt.io, src_stat.permissions) catch {};
+        dst_file.setPermissions(rt.io, dest_mode) catch {};
     }
     try std.Io.Dir.renameAbsolute(tmp_path, destination, rt.io);
 }
@@ -1614,6 +1832,9 @@ test "checkpoint restore works for non-git workspace" {
 
     var store = try store_mod.Store.init(allocator, sessions_dir, false);
     defer store.deinit();
+    // This test reads the raw workspace copy; a key left in the host's
+    // keychain by another test would seal it.
+    store.dropKeyForTest();
 
     const session_id = try store.createSessionId();
     defer allocator.free(session_id);

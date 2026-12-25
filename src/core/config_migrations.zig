@@ -24,6 +24,7 @@
 //!   leaves a torn config.
 
 const std = @import("std");
+const state_file = @import("state_file.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("paths.zig");
 
@@ -45,15 +46,11 @@ pub const Migration = struct {
 
 /// The ordered list of startup migrations. Each is idempotent.
 ///
-/// Currently this carries a single example migration (`old_example_key` ->
-/// `new_example_key`). zcode has no historically-renamed config keys yet; the
-/// example exists so the framework is exercised end to end and so the next
-/// real rename is a one-line append here. The Claude-only key migrations
+/// Empty: zcode has no historically-renamed config keys yet, and the next
+/// real rename is a one-line append here (see `renameTomlKey`). The Claude-only key migrations
 /// (replBridgeEnabled, autoUpdates, etc.) are intentionally absent because no
 /// zcode key maps to them (see module doc and the phase plan Out-of-scope).
-pub const migrations = [_]Migration{
-    .{ .name = "old_example_key -> new_example_key", .run = migrateOldExampleKey },
-};
+pub const migrations = [_]Migration{};
 
 /// Run every migration once against the user config.toml resolved from
 /// `paths.resolve`. `cwd` is accepted for forward compatibility (a future
@@ -74,18 +71,17 @@ pub fn runAll(allocator: std.mem.Allocator, cwd: []const u8) void {
 /// `runAll` so tests can target a tmp config.toml without touching the real
 /// ~/.zcode.
 pub fn runAllAtPath(allocator: std.mem.Allocator, config_path: []const u8) void {
-    for (migrations) |m| {
+    run(allocator, config_path, &migrations);
+}
+
+fn run(allocator: std.mem.Allocator, config_path: []const u8, list: []const Migration) void {
+    for (list) |m| {
         const changed = m.run(allocator, config_path) catch |err| {
             log.warn("config migration '{s}' failed: {s}", .{ m.name, @errorName(err) });
             continue;
         };
         if (changed) log.info("applied config migration: {s}", .{m.name});
     }
-}
-
-/// Example migration: rename `old_example_key` to `new_example_key`.
-fn migrateOldExampleKey(allocator: std.mem.Allocator, config_path: []const u8) !bool {
-    return renameTomlKey(allocator, config_path, "old_example_key", "new_example_key");
 }
 
 /// Line-oriented TOML key rename. Idempotent:
@@ -105,14 +101,47 @@ pub fn renameTomlKey(
     old_key: []const u8,
     new_key: []const u8,
 ) !bool {
-    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, config_path, allocator, .limited(MAX_CONFIG_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => return false,
+    // Most starts have nothing to rename: find that out without a lock, which
+    // a read-only home cannot give.
+    {
+        const data = std.Io.Dir.cwd().readFileAlloc(rt.io, config_path, allocator, .limited(MAX_CONFIG_BYTES)) catch |err| switch (err) {
+            error.FileNotFound, error.StreamTooLong => return false,
+            else => return err,
+        };
+        defer allocator.free(data);
+        const next = try renamedKeyText(allocator, data, old_key, new_key) orelse return false;
+        allocator.free(next);
+    }
+
+    // Under config.toml's lock (`state_file.update`), the same one
+    // `config_parse.persistUserConfigField` takes, so a migration and a
+    // setting save in another zcode process cannot undo each other.
+    var changed = false;
+    const Edit = struct {
+        old_key: []const u8,
+        new_key: []const u8,
+        changed: *bool,
+        fn modify(e: @This(), a: std.mem.Allocator, current: ?[]const u8) anyerror!?[]u8 {
+            const data = current orelse return null;
+            const out = try renamedKeyText(a, data, e.old_key, e.new_key) orelse return null;
+            e.changed.* = true;
+            return out;
+        }
+    };
+    state_file.update(allocator, config_path, .{ .create_mode = 0o600, .max_bytes = MAX_CONFIG_BYTES }, Edit{
+        .old_key = old_key,
+        .new_key = new_key,
+        .changed = &changed,
+    }, Edit.modify) catch |err| switch (err) {
         // Treat an over-cap file as untouchable rather than failing startup.
-        error.StreamTooLong => return false,
+        error.StateFileTooLarge => return false,
         else => return err,
     };
-    defer allocator.free(data);
+    return changed;
+}
 
+/// `data` with `old_key` renamed to `new_key`, or null when nothing changed.
+fn renamedKeyText(allocator: std.mem.Allocator, data: []const u8, old_key: []const u8, new_key: []const u8) !?[]u8 {
     const new_key_present = tomlHasKey(data, new_key);
 
     var out: std.ArrayList(u8) = .empty;
@@ -141,10 +170,8 @@ pub fn renameTomlKey(
         }
     }
 
-    if (!changed) return false;
-
-    try writeFileAtomic(allocator, config_path, out.items);
-    return true;
+    if (!changed) return null;
+    return try out.toOwnedSlice(allocator);
 }
 
 /// True when `line` is a `<key> = ...` assignment for `key` (ignoring leading
@@ -183,23 +210,6 @@ fn rewriteKeyLine(
     // Everything after the old key token (the inter-token whitespace, the
     // `=`, the value, and any inline comment) is preserved verbatim.
     try out.appendSlice(allocator, line[lead + old_key.len ..]);
-}
-
-/// Atomic write: temp file + rename, mode 0600. Mirrors the helper in
-/// permission_rules.zig so a crash mid-write never tears the config.
-fn writeFileAtomic(allocator: std.mem.Allocator, target: []const u8, bytes: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{target});
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-
-    try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
 }
 
 const testing = std.testing;
@@ -343,7 +353,7 @@ test "lineDefinesKey does not match a key that is a prefix of another" {
     try testing.expect(!lineDefinesKey("[section]", "section"));
 }
 
-test "runAllAtPath applies the example migration end to end" {
+test "a listed migration is applied end to end" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTmpConfig(&tmp, "old_example_key = true\n");
@@ -351,7 +361,11 @@ test "runAllAtPath applies the example migration end to end" {
     const path = try test_helpers.tmpDirPath(testing.allocator, &tmp, "config.toml");
     defer testing.allocator.free(path);
 
-    runAllAtPath(testing.allocator, path);
+    run(testing.allocator, path, &.{.{ .name = "example", .run = struct {
+        fn rename(a: std.mem.Allocator, p: []const u8) !bool {
+            return renameTomlKey(a, p, "old_example_key", "new_example_key");
+        }
+    }.rename }});
 
     const out = try readTmpConfig(testing.allocator, path);
     defer testing.allocator.free(out);

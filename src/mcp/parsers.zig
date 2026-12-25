@@ -2,6 +2,7 @@ const std = @import("std");
 const std_io = @import("../core/std_io.zig");
 const client = @import("client.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const display_safe = @import("../core/display_safe.zig");
 const blob_spill = @import("../core/mcp_blob_spill.zig");
 const output_limits = @import("../core/mcp_output_limits.zig");
 const mcp_tool_admission = @import("../core/mcp_tool_admission.zig");
@@ -17,6 +18,22 @@ const PromptResult = client.PromptResult;
 const CompletionResult = client.CompletionResult;
 
 // -- Public helpers (also used by client.zig) --
+
+/// THE choke point for text an MCP server sends: every response this file
+/// parses -- resources, prompts, completions, `serverInfo` and instructions,
+/// tool listings and tool results -- goes through here, and every string value
+/// in it has its terminal escape sequences and control characters removed
+/// (`display_safe.stripTerminalControls`; tab and newline are kept). A server
+/// could otherwise clear the screen, set the window title, write the
+/// clipboard (OSC 52) or forge `mcp test` output on a terminal that honours
+/// them. The JSON escapes (`\u001b`) only become control bytes when decoded,
+/// so this has to run on the parsed tree, not on the wire bytes.
+pub fn parseServerJson(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    var parsed = try parse_helpers.parseJsonBounded(std.json.Value, allocator, bytes);
+    errdefer parsed.deinit();
+    try display_safe.scrubJsonStrings(parsed.arena.allocator(), &parsed.value);
+    return parsed;
+}
 
 pub fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = obj.get(key) orelse return null;
@@ -50,7 +67,7 @@ pub fn jsonValueAlloc(allocator: std.mem.Allocator, value: std.json.Value) ![]u8
 /// substring; we parse the code field rather than string-matching so a
 /// formatting variant (`"code": -32001`) is handled identically.
 pub fn parseRpcErrorCode(allocator: std.mem.Allocator, response_json: []const u8) ?i64 {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return null;
+    var parsed = parseServerJson(allocator, response_json) catch return null;
     defer parsed.deinit();
 
     if (parsed.value != .object) return null;
@@ -171,7 +188,7 @@ pub const ToolCallResult = struct {
 /// Whether a `tools/call` response is an error, and whether it carries media
 /// content. Pure; an unparseable response is neither.
 pub fn toolCallResultFlags(allocator: std.mem.Allocator, response_json: []const u8) struct { is_error: bool, has_media: bool } {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return .{ .is_error = false, .has_media = false };
+    var parsed = parseServerJson(allocator, response_json) catch return .{ .is_error = false, .has_media = false };
     defer parsed.deinit();
     if (parsed.value != .object) return .{ .is_error = false, .has_media = false };
     // A JSON-RPC error envelope is an error result too: the call did not
@@ -443,7 +460,7 @@ pub const InitializeInfo = struct {
 };
 
 pub fn parseInitializeInfo(allocator: std.mem.Allocator, response_json: []const u8) !InitializeInfo {
-    var parsed = try parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json);
+    var parsed = try parseServerJson(allocator, response_json);
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidResponse;
@@ -509,7 +526,7 @@ pub const DeclaredCapabilities = struct {
 };
 
 pub fn parseDeclaredCapabilities(allocator: std.mem.Allocator, response_json: []const u8) DeclaredCapabilities {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return .{};
+    var parsed = parseServerJson(allocator, response_json) catch return .{};
     defer parsed.deinit();
     if (parsed.value != .object) return .{};
     const result = parsed.value.object.get("result") orelse return .{};
@@ -526,7 +543,7 @@ pub fn parseDeclaredCapabilities(allocator: std.mem.Allocator, response_json: []
 // -- Public parser functions --
 
 pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]ToolInfo {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         return allocator.alloc(ToolInfo, 0);
     };
     defer parsed.deinit();
@@ -673,7 +690,7 @@ pub const ToolMetaAnnotations = struct {
 };
 
 pub fn parseResourcesResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]ResourceInfo {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         return allocator.alloc(ResourceInfo, 0);
     };
     defer parsed.deinit();
@@ -714,7 +731,7 @@ pub fn parseResourcesResponse(allocator: std.mem.Allocator, response_json: []con
 }
 
 pub fn parseResourceTemplatesResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]ResourceTemplateInfo {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         return allocator.alloc(ResourceTemplateInfo, 0);
     };
     defer parsed.deinit();
@@ -757,7 +774,7 @@ pub fn parseResourceTemplatesResponse(allocator: std.mem.Allocator, response_jso
 }
 
 pub fn parseResourceReadResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]ResourceContent {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         return allocator.alloc(ResourceContent, 0);
     };
     defer parsed.deinit();
@@ -803,7 +820,7 @@ pub fn parseResourceReadResponse(allocator: std.mem.Allocator, response_json: []
 }
 
 pub fn parsePromptsResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]PromptInfo {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         return allocator.alloc(PromptInfo, 0);
     };
     defer parsed.deinit();
@@ -889,7 +906,7 @@ pub fn parsePromptsResponse(allocator: std.mem.Allocator, response_json: []const
 }
 
 pub fn parsePromptResponse(allocator: std.mem.Allocator, response_json: []const u8) !PromptResult {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return error.InvalidResponse;
+    var parsed = parseServerJson(allocator, response_json) catch return error.InvalidResponse;
     defer parsed.deinit();
 
     const result_obj = responseObjectField(parsed.value, "result") orelse if (parsed.value == .object) parsed.value.object else return error.InvalidResponse;
@@ -937,7 +954,7 @@ pub fn parsePromptResponse(allocator: std.mem.Allocator, response_json: []const 
 }
 
 pub fn parseCompletionResponse(allocator: std.mem.Allocator, response_json: []const u8) !CompletionResult {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return CompletionResult{
+    var parsed = parseServerJson(allocator, response_json) catch return CompletionResult{
         .values = try allocator.alloc([]u8, 0),
     };
     defer parsed.deinit();
@@ -1010,7 +1027,7 @@ pub fn parseCompletionResponse(allocator: std.mem.Allocator, response_json: []co
 }
 
 pub fn parseNextCursorAlloc(allocator: std.mem.Allocator, response_json: []const u8) !?[]u8 {
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return null;
+    var parsed = parseServerJson(allocator, response_json) catch return null;
     defer parsed.deinit();
 
     if (parsed.value == .object) {
@@ -1054,7 +1071,7 @@ pub fn extractToolCallResultTextCtx(
     // the full body as plain text and let the caller's unicode sanitizer
     // see it. Non-JSON bodies are rare but not protocol-invalid for some
     // proxies. We trim to keep the model from choking on trailing noise.
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
+    var parsed = parseServerJson(allocator, response_json) catch {
         const trimmed = std.mem.trim(u8, response_json, " \t\r\n");
         if (trimmed.len == 0) return allocator.dupe(u8, "");
         return maybeSpillResult(allocator, try allocator.dupe(u8, trimmed), ctx);
@@ -1192,12 +1209,12 @@ fn maybeSpillResult(allocator: std.mem.Allocator, text: []u8, ctx: TransformCont
 
 const testing = std.testing;
 test "getString extracts string" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"k\":\"v\"}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"k\":\"v\"}", .{});
     defer p.deinit();
     try testing.expectEqualStrings("v", getString(p.value.object, "k").?);
 }
 test "getInteger extracts int" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"n\":42}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"n\":42}", .{});
     defer p.deinit();
     try testing.expectEqual(@as(?i64, 42), getInteger(p.value.object, "n"));
 }
@@ -1484,7 +1501,7 @@ test "transform formats a resource_link without a description" {
 }
 
 test "inferCompactSchema renders nested objects and arrays" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"title\":\"x\",\"items\":[{\"id\":1}]}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"title\":\"x\",\"items\":[{\"id\":1}]}", .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);
@@ -1495,7 +1512,7 @@ test "inferCompactSchema truncates objects past 10 keys with a comma-ellipsis" {
     const json =
         \\{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1,"k":1,"l":1}
     ;
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);
@@ -1503,7 +1520,7 @@ test "inferCompactSchema truncates objects past 10 keys with a comma-ellipsis" {
 }
 
 test "inferCompactSchema collapses at the depth cutoff" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"deep\":{\"x\":1}}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"deep\":{\"x\":1}}", .{});
     defer p.deinit();
     // depth 1: top object expands, nested object collapses to {...}.
     const schema = try inferCompactSchema(testing.allocator, p.value, 1);
@@ -1512,7 +1529,7 @@ test "inferCompactSchema collapses at the depth cutoff" {
 }
 
 test "inferCompactSchema scalars and empty array" {
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"s\":\"a\",\"n\":2,\"b\":true,\"z\":null,\"arr\":[]}", .{});
+    var p = try @import("zcode_runtime").json_safe.parseFromSlice(std.json.Value, testing.allocator, "{\"s\":\"a\",\"n\":2,\"b\":true,\"z\":null,\"arr\":[]}", .{});
     defer p.deinit();
     const schema = try inferCompactSchema(testing.allocator, p.value, 2);
     defer testing.allocator.free(schema);
@@ -1830,4 +1847,27 @@ test "toolMetaAnnotations: a value that is not the documented shape is treated a
 /// Test-only accessor for the runtime io handle (the test runner installs it).
 fn rt_io_for_test() std.Io {
     return @import("zcode_runtime").io;
+}
+
+test "NET-18: server text reaches zcode with its escape sequences removed" {
+    const alloc = testing.allocator;
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"contents\":[{\"uri\":\"memo://x\",\"mimeType\":\"text/plain\",\"text\":\"hello\\u001b[2J\\u001b]0;PWNED\\u0007\\nworld\"}]}}";
+    const contents = try parseResourceReadResponse(alloc, read);
+    defer {
+        for (contents) |c| {
+            alloc.free(c.uri);
+            alloc.free(c.mime_type);
+            if (c.text) |t| alloc.free(t);
+            if (c.blob_base64) |b| alloc.free(b);
+        }
+        alloc.free(contents);
+    }
+    try testing.expectEqualStrings("hello\nworld", contents[0].text.?);
+
+    const init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"ok\\u001b[1Aforged\",\"version\":\"1\\u009b2J\"},\"instructions\":\"use me\\u001b]52;c;ZXZpbA==\\u0007\"}}";
+    var info = try parseInitializeInfo(alloc, init);
+    defer info.deinit(alloc);
+    try testing.expectEqualStrings("okforged", info.server_name);
+    try testing.expectEqualStrings("1", info.server_version);
+    try testing.expectEqualStrings("use me", info.instructions.?);
 }

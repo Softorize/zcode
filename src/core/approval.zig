@@ -11,9 +11,11 @@ pub const Decision = struct {
     reason: []const u8,
     /// True only when `evaluate` actually invoked `prompt_cb` for THIS call.
     ///
-    /// The approval STATE cannot answer that question: `yolo_mode` and
-    /// `auto_approve_high` both report `.user_approved` with nobody asked, and
-    /// a mode-driven allow reports `.auto_approved`. Callers that read
+    /// The approval STATE no longer conflates the two (`yolo_mode` reports
+    /// `.bypass_approved` and `auto_approve_high` `.flag_approved`), but a
+    /// session grant made at this very prompt still reports
+    /// `.session_approved` like an earlier one, so the flag stays the
+    /// narrower fact. Callers that read
     /// something off the authorizer after an approval -- the `updatedInput`
     /// rewrite a `--permission-prompt-tool` or stream-json host attaches to
     /// its verdict -- need the narrower fact, or they read a verdict that was
@@ -271,7 +273,7 @@ pub fn evaluate(
     }
 
     if (yolo_mode) {
-        return .{ .approved = true, .state = .user_approved, .reason = "approved by yolo mode" };
+        return .{ .approved = true, .state = .bypass_approved, .reason = "approved by yolo mode (--dangerously-skip-permissions)" };
     }
 
     // Claude Code reference permission modes (PRD #534 P2). Rules and session
@@ -287,11 +289,14 @@ pub fn evaluate(
         const mode = permission_decision.modeFromString(approval_mode);
         const outcome = permission_decision.decide(mode, null, tier, is_edit, false);
         switch (outcome) {
-            .allow => return .{ .approved = true, .state = .auto_approved, .reason = "approved by permission mode" },
+            .allow => return if (mode == .bypassPermissions)
+                .{ .approved = true, .state = .bypass_approved, .reason = "approved by bypassPermissions mode" }
+            else
+                .{ .approved = true, .state = .auto_approved, .reason = "approved by permission mode" },
             .deny => return .{ .approved = false, .state = .denied, .reason = "denied by permission mode" },
             .ask => {
                 if (auto_approve_high and tier == .HIGH) {
-                    return .{ .approved = true, .state = .user_approved, .reason = "auto-approved by flag" };
+                    return .{ .approved = true, .state = .flag_approved, .reason = "auto-approved by --auto-approve-high" };
                 }
                 if (!interactive or prompt_cb == null or prompt_ctx == null) {
                     return .{ .approved = false, .state = .denied, .reason = "permission mode requires interactive approval" };
@@ -313,7 +318,7 @@ pub fn evaluate(
         }
 
         if (auto_approve_high and tier == .HIGH) {
-            return .{ .approved = true, .state = .user_approved, .reason = "auto-approved by flag" };
+            return .{ .approved = true, .state = .flag_approved, .reason = "auto-approved by --auto-approve-high" };
         }
 
         if (!interactive or prompt_cb == null or prompt_ctx == null) {
@@ -331,7 +336,7 @@ pub fn evaluate(
 
     if (std.mem.eql(u8, approval_mode, "manual")) {
         if (auto_approve_high) {
-            return .{ .approved = true, .state = .user_approved, .reason = "auto-approved by flag" };
+            return .{ .approved = true, .state = .flag_approved, .reason = "auto-approved by --auto-approve-high" };
         }
         if (!interactive or prompt_cb == null or prompt_ctx == null) {
             return .{ .approved = false, .state = .denied, .reason = "manual mode requires interactive approval" };
@@ -351,7 +356,7 @@ pub fn evaluate(
         }
 
         if (auto_approve_high and tier == .HIGH) {
-            return .{ .approved = true, .state = .user_approved, .reason = "auto-approved by flag" };
+            return .{ .approved = true, .state = .flag_approved, .reason = "auto-approved by --auto-approve-high" };
         }
 
         if (!interactive or prompt_cb == null or prompt_ctx == null) {
@@ -462,6 +467,33 @@ test "yolo mode auto-approves non-blocked tiers" {
     const high = try evaluate("strict", .HIGH, false, true, false, true, null, null, null);
     try testing.expect(low.approved);
     try testing.expect(high.approved);
+}
+
+test "DATA-05: nobody-asked approvals never claim a person approved them" {
+    // Regression: `--dangerously-skip-permissions` and `--auto-approve-high`
+    // both reported `.user_approved`, so the audit log said a person had
+    // approved a HIGH-risk call that no person ever saw.
+    const modes = [_][]const u8{ "default", "manual", "strict", "tiered-auto", "acceptEdits", "plan", "bypassPermissions", "dontAsk" };
+    const tiers = [_]types.RiskTier{ .LOW, .MEDIUM, .HIGH };
+    for (modes) |mode| {
+        for (tiers) |tier| {
+            // No approver: whatever is approved here was approved by nobody.
+            for ([_]bool{ false, true }) |auto_high| {
+                for ([_]bool{ false, true }) |yolo| {
+                    const d = try evaluate(mode, tier, false, true, auto_high, yolo, null, null, null);
+                    try testing.expect(d.state != .user_approved);
+                    try testing.expect(!d.prompted);
+                    if (yolo) try testing.expectEqual(types.ApprovalState.bypass_approved, d.state);
+                }
+            }
+        }
+    }
+    const flag = try evaluate("strict", .HIGH, false, true, true, false, null, null, null);
+    try testing.expectEqual(types.ApprovalState.flag_approved, flag.state);
+    const bypass = try evaluate("bypassPermissions", .HIGH, false, false, false, false, null, null, null);
+    try testing.expectEqual(types.ApprovalState.bypass_approved, bypass.state);
+    const low = try evaluate("default", .LOW, false, false, false, false, null, null, null);
+    try testing.expectEqual(types.ApprovalState.auto_approved, low.state);
 }
 
 test "reference mode bypassPermissions approves non-blocked" {

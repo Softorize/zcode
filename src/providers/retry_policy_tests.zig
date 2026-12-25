@@ -738,7 +738,7 @@ const BodyValidatingStandIn = struct {
     fn validate(body: []const u8) ?[]const u8 {
         if (body.len == 0) return "empty body";
         if (!std.unicode.utf8ValidateSlice(body)) return "body is not valid UTF-8";
-        var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{}) catch
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, testing.allocator, body, .{}) catch
             return "body is not valid JSON";
         defer parsed.deinit();
         if (parsed.value != .object) return "body is not a JSON object";

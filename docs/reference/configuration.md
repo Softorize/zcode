@@ -30,7 +30,14 @@ silently.
 | managed | `/Library/Application Support/zcode/managed.toml` (macOS) or the platform equivalent, then `managed.d/*.toml` sorted, later files winning |
 
 The managed layer is strict and highest precedence: a key set there cannot be
-overridden by a user, a workspace, a flag, or an environment variable. That is
+overridden by a user, a workspace, a flag, or an environment variable, at
+startup or later in the session. A flag that would widen a locked
+`approval_mode` or `sandbox` (`-y`, `--approve-high`, `--allowedTools`,
+`--add-dir`, a wider `--permission-mode` or `--sandbox`, a `--settings` value
+with a widening key) exits with code 2 and names the key; `/config set`,
+`/permissions`, `/yolo`, the `Config` tool and the SDK refuse the same change in
+a session. A narrower value, such as `--permission-mode plan` under `strict`, is
+allowed. That is
 the mechanism behind "managed-lock the critical fleet controls" in
 [enterprise readiness](../enterprise/READINESS.md).
 
@@ -100,7 +107,7 @@ not taking effect.
 | `model_context_window` | `200000` | Budget used for context selection. Written in a config file it is **kept as set**, in both directions, because an operator naming the window is usually naming a ceiling discovery cannot see. The `200000` default is not such a statement: it loses to a real window the provider reports for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which is the window the model is actually served with. A provider adapter's own fallback window never overrides either, and nor does a reported window far larger than any server serves. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` outranks all of them. See the providers guide. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
 | `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
-| `max_history_turns` | `24` | Conversation turns kept in the prompt. |
+| `max_history_turns` | `0` (no cap) | Most conversation turns kept in the prompt. At `0` the token budget alone decides. |
 | `max_tool_rounds` | `30` | Tool-call rounds allowed in one turn. |
 | `ui_*` | see `zcode config show` | Fullscreen, spinner, theme, transcript limits, status-line contents. |
 
@@ -112,13 +119,16 @@ or a user can override them.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
+| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: anything above the read-only tier needs approval, which an interactive session asks for and a headless run refuses. A refused call does not fail the run; add `--strict` for a non-zero exit. Under the lock, `-y`, `--approve-high`, wider modes and non-managed `allow` rules are refused. |
+| `workspace_trust` | unset (`store` on a managed machine) | Managed only. `store` keeps a headless run from executing an untrusted repository's project hooks and `.mcp.json` servers; `never` runs none, trust store or not. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
-| `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
-| `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
+| `privacy_redact_prompt_bodies` | `true` | Keeps prompt, response, tool-argument and tool-output bodies out of audit records; they keep lengths and SHA-256 digests. Set `false` to log bodies (in plaintext). |
+| `session_encryption_enabled` | `true` | Encrypts session records, prompt history, title and first-prompt sidecars and checkpoints at rest. The key is created on first use and kept in the OS keychain; `ZCODE_SESSION_KEY` overrides it. If no usable key can be loaded or stored, zcode stops rather than writing plaintext. |
+| `keychain_require_os_backend` | `false` | Refuses zcode's own file store for secrets when no OS keychain is usable. Set it on hosts where secrets must never sit beside their key. |
 | `session_retention_days` | `0` (keep) | Session retention window. |
 | `audit_retention_days` | `90` | Audit-log retention window. |
-| `update_require_signature` | `false` | Refuse an update whose signature cannot be verified. |
+| `audit_fail_closed` | `false` | Refuse to run tools while the audit log cannot be written, instead of warning once and recording the gap later. |
+| `update_require_signature` | `false` | Updates are verified either way. `true` also makes `ZCODE_ALLOW_UNSIGNED_UPDATE` ineffective; `false`, even when managed, does not turn verification off. |
 | `update_pinned_version` | empty | Pin the fleet to one version during a staged rollout. |
 | `egress_allowlist` | empty | Approved hosts for provider, update, marketplace, MCP and control-plane traffic. |
 | `egress_denylist` | empty | Explicit host blocks. |
@@ -126,7 +136,12 @@ or a user can override them.
 | `cloud_telemetry_opt_in` | `false` | Leave off unless remote audit shipping is actually deployed. |
 | `control_plane_url`, `control_plane_token` | empty | Audit sync and policy-bundle endpoint. |
 | `control_plane_policy_sync` | `false` | Pull policy bundles from the control plane. |
-| `control_plane_policy_verify_hash` | `true` | Require a SHA-256 match on a pulled bundle. |
+| `control_plane_policy_verify_hash` | `true` | Require a matching `sha256` on an unsigned bundle. It detects a damaged transfer, not a forged bundle; pin a key for that. |
+| `control_plane_managed_settings_sync` | `false` | Pull managed settings from the control plane. Like policy sync, it counts only when set in managed config. |
+| `control_plane_bundle_pubkey` | empty | ed25519 public key (base64 or hex) that bundles must be signed with. Managed config only. Without it, a bundle can only add restrictions. |
+| `control_plane_policy_sync_required` | `false` | Refuse to run when a freshly verified policy bundle cannot be fetched, instead of using the last verified one. |
+| `plugin_marketplace_allowlist`, `plugin_marketplace_blocklist` | empty | Source prefixes plugins may, or may never, come from. |
+| `plugin_marketplace_managed_only` | `false` | Ignore the user's own source list and allow only the managed one. |
 | `api_auth_required`, `api_bearer_token` | `false` / empty | Required only when exposing the API, IDE bridge or daemon surfaces beyond the local user. |
 | `api_oidc_issuer`, `api_oidc_audience`, `api_oidc_jwks_*` | empty | OIDC verification for those surfaces. |
 
@@ -150,6 +165,12 @@ control bytes all fail closed with a targeted startup error rather than being
 ignored. Inspect the effective policy with `zcode policy show` and check a file
 with `zcode policy validate`.
 
+Three tiers can supply policy, in this order: the administrator's `policy.toml`
+beside the managed config (`/etc/zcode/policy.toml` on Linux), a signed
+control-plane bundle, and the user's file above. The first two are a floor: the
+user's file can tighten them and never loosen them. See
+[fleet deployment](../fleet/README.md).
+
 ## Instruction files
 
 Instruction discovery walks from the current directory up to the repository
@@ -166,7 +187,7 @@ fifth is dropped with a warning. `instruction_import_max_depth` moves the cap.
 
 | Path | Contents |
 | --- | --- |
-| `~/.zcode/sessions/*.jsonl` | Session transcripts |
+| `~/.zcode/projects/<project>/<session_id>.jsonl` | Session transcripts |
 | `~/.zcode/checkpoints/<session_id>/*.json` | Checkpoints |
 | `~/.zcode/shares/*.json` | Share bundles |
 | `~/.zcode/logs/audit-*.jsonl` | HMAC-chained audit log |

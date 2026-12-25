@@ -811,7 +811,7 @@ pub fn runHeadlessResult(
     var errors: []const []const u8 = sdk_headless.terminalReasonErrors(result.terminal_reason);
 
     const usage = blk: {
-        runtime.token_status_lock.lock(rt.io) catch {};
+        runtime.token_status_lock.lockUncancelable(rt.io);
         defer runtime.token_status_lock.unlock(rt.io);
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
@@ -994,7 +994,7 @@ pub fn runHeadlessResumeResult(
     errdefer if (prior_texts_out) |out| freeHeadlessPriorTexts(allocator, out);
 
     const usage = blk: {
-        runtime.token_status_lock.lock(rt.io) catch {};
+        runtime.token_status_lock.lockUncancelable(rt.io);
         defer runtime.token_status_lock.unlock(rt.io);
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
@@ -1422,10 +1422,12 @@ const HeadlessCapsHarness = struct {
         // Point the runtime at the deterministic mock provider/model so the
         // turn runs offline. The default config uses anthropic, which needs a
         // key and network.
+        const reassigned_1 = try allocator.dupe(u8, "mock");
         allocator.free(self.cfg.default_provider);
-        self.cfg.default_provider = try allocator.dupe(u8, "mock");
+        self.cfg.default_provider = reassigned_1;
+        const reassigned_2 = try allocator.dupe(u8, "mock-agent");
         allocator.free(self.cfg.default_model);
-        self.cfg.default_model = try allocator.dupe(u8, "mock-agent");
+        self.cfg.default_model = reassigned_2;
 
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();
@@ -1575,7 +1577,7 @@ fn readSavedOutputStyle(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     defer allocator.free(path);
     const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024));
     defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     const found = parsed.value.object.get("outputStyle") orelse return error.NoOutputStyleKey;
     return allocator.dupe(u8, found.string);
@@ -2164,7 +2166,7 @@ test "sdk-headless-14: --json-schema sets pending_response_schema and surfaces s
     // and byte-identical to the turn's own text; when the turn produced no
     // JSON payload the field is omitted rather than filled with anything.
     if (result.structured_output_json.len > 0) {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.structured_output_json, .{});
+        var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, result.structured_output_json, .{});
         defer parsed.deinit();
         try testing_alloc.expectEqualStrings(
             std.mem.trim(u8, result.result_text, " \t\r\n"),

@@ -72,9 +72,10 @@ fn notifyMacos(allocator: std.mem.Allocator, title: []const u8, body: []const u8
 
 /// Linux backend: `notify-send <title> <body>`. argv elements are
 /// passed literally (no shell), so neither title nor body needs
-/// any escaping.
+/// any escaping; `--` keeps a title such as `--wait` from being read
+/// as an option.
 fn notifyLinux(allocator: std.mem.Allocator, title: []const u8, body: []const u8) void {
-    const argv = [_][]const u8{ "notify-send", title, body };
+    const argv = [_][]const u8{ "notify-send", "--", title, body };
     runBestEffort(allocator, &argv);
 }
 
@@ -87,6 +88,8 @@ fn runBestEffort(allocator: std.mem.Allocator, argv: []const []const u8) void {
         .argv = argv,
         .stdout_limit = .limited(4 * 1024),
         .stderr_limit = .limited(4 * 1024),
+        // A notifier that never returns must not hold the tool call.
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     }) catch return;
     allocator.free(result.stdout);
     allocator.free(result.stderr);

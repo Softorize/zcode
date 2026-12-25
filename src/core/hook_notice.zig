@@ -122,14 +122,14 @@ pub const Emitter = struct {
 
     /// Install (or clear, with null) the listener.
     pub fn setListener(self: *Emitter, listener: ?Listener) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.listener = listener;
     }
 
     /// Point the unsubscribed path somewhere other than stderr.
     pub fn setFallback(self: *Emitter, fallback: Listener) void {
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         self.fallback = fallback;
     }
@@ -142,7 +142,7 @@ pub const Emitter = struct {
     /// a blank line on the wire or on stderr.
     pub fn emit(self: *Emitter, notice: Notice) void {
         if (notice.message.len == 0) return;
-        self.mutex.lock(rt.io) catch {};
+        self.mutex.lockUncancelable(rt.io);
         const sink = self.listener orelse self.fallback;
         self.mutex.unlock(rt.io);
         sink(notice);

@@ -19,7 +19,6 @@ const env_mod = @import("core/env.zig");
 const types = @import("core/types.zig");
 const config_mod = @import("core/config.zig");
 const logger_mod = @import("core/logger.zig");
-const control_plane = @import("core/control_plane.zig");
 const compaction = @import("core/compaction.zig");
 const keep_window_compact = @import("core/keep_window_compact.zig");
 const tokenizer = @import("core/tokenizer.zig");
@@ -571,7 +570,7 @@ pub fn forceKeepWindowCompaction(
 // --- Token tracking ---
 
 pub fn recordPromptStats(token_status: *agent_runtime.TokenStatus, lock: *std.Io.Mutex, prompt_tokens: usize, cache_hints: usize, budget_input: usize) void {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     token_status.last_prompt_tokens = prompt_tokens;
     token_status.last_cache_hints = cache_hints;
@@ -586,17 +585,20 @@ pub fn recordResponseUsage(
     cache_read_tokens: usize,
     cache_creation_tokens: usize,
 ) void {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     token_status.last_input_tokens = input_tokens;
     token_status.last_output_tokens = output_tokens;
-    token_status.total_input_tokens += input_tokens;
-    token_status.total_output_tokens += output_tokens;
+    // Saturating: these counts come from the provider's reply, and a
+    // `"input_tokens": 18446744073709551615` must not overflow the session
+    // totals (a panic in ReleaseSafe).
+    token_status.total_input_tokens +|= input_tokens;
+    token_status.total_output_tokens +|= output_tokens;
     // Cache counters are tracked separately: `input_tokens` excludes them, and
     // a cache read bills at 0.1x while a cache write bills at 1.25x, so folding
     // them into the input total would both double-count and mis-price.
-    token_status.total_cache_read_tokens += cache_read_tokens;
-    token_status.total_cache_creation_tokens += cache_creation_tokens;
+    token_status.total_cache_read_tokens +|= cache_read_tokens;
+    token_status.total_cache_creation_tokens +|= cache_creation_tokens;
     // Keep the last response's split too. `last_input_tokens` stays the
     // billable tail (pricing reads it), while the context-window surfaces add
     // these back on to see the real prompt size -- with a warm cache the tail
@@ -615,7 +617,7 @@ pub fn statusMetrics(
     active_provider: []const u8,
     active_model: []const u8,
 ) repl.StatusMetrics {
-    lock.lock(rt.io) catch {};
+    lock.lockUncancelable(rt.io);
     defer lock.unlock(rt.io);
     const session_cost_dollars = cost_mod.estimateCostWithCache(
         active_provider,
@@ -1521,7 +1523,7 @@ fn debugLlmFile() ?std.Io.File {
     debug_llm_log_checked = true;
     const path = @import("core/env.zig").getenv("ZCODE_DEBUG_LLM") orelse return null;
     if (path.len == 0) return null;
-    debug_llm_log = std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = false }) catch return null;
+    debug_llm_log = std_io.openAppend(path, 0o600) catch return null;
     return debug_llm_log;
 }
 
@@ -1919,15 +1921,24 @@ pub fn providerAdapterOverrides(cfg: *const config_mod.Config, provider_name: []
 // --- Audit helper ---
 
 pub fn syncAudit(audit: *logger_mod.AuditLogger, cfg: *const config_mod.Config, allocator: std.mem.Allocator, event: []const u8, payload: []const u8) !void {
-    // Ship the entry the logger actually wrote (redacted payload, its
-    // ts, its hmac) rather than the raw payload: see syncAuditEntry.
-    var entry = try audit.logEntry(event, payload);
-    defer entry.deinit();
-    if (cfg.cloud_telemetry_opt_in and cfg.control_plane_url.len > 0) {
-        control_plane.syncAuditEntry(allocator, cfg.control_plane_url, cfg.control_plane_token, &entry) catch |err| {
-            std.log.warn("audit sync failed: {s}", .{@errorName(err)});
-        };
-    }
+    _ = allocator;
+    // The logger writes, redacts, chains and ships the entry in one call,
+    // so the control-plane copy is what the local line holds.
+    const remote: ?logger_mod.Remote = if (cfg.cloud_telemetry_opt_in and cfg.control_plane_url.len > 0)
+        .{ .url = cfg.control_plane_url, .token = cfg.control_plane_token }
+    else
+        null;
+    var entry = audit.logEntryVia(event, payload, remote) catch |err| {
+        // The logger has already warned (once) and will record the gap at
+        // its next successful write. Only `audit_fail_closed` turns a lost
+        // record into a failed turn.
+        if (audit.fail_closed) {
+            std.log.debug("audit write failed: {s}", .{@errorName(err)});
+            return error.AuditLogUnwritable;
+        }
+        return;
+    };
+    entry.deinit();
 }
 
 // --- Progress helpers ---
@@ -2259,7 +2270,7 @@ pub fn handleMcpSamplingRequest(ctx: McpContext, params_json: []const u8) ![]u8 
         if (!std.ascii.eqlIgnoreCase(approval, "allow")) return error.AccessDenied;
     }
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
 
@@ -2326,7 +2337,7 @@ pub fn handleMcpElicitationRequest(ctx: McpContext, params_json: []const u8) ![]
         return buildElicitationActionJson(allocator, "decline", null);
     }
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
 
@@ -2911,19 +2922,17 @@ pub fn activateAgentByNameImpl(
     var agent = (try agents_mod.findByName(allocator, cwd, requested)) orelse {
         return std.fmt.allocPrint(allocator, "agent not found: {s}", .{requested});
     };
-    errdefer agent.deinit(allocator);
+    // Owned here until it becomes `active_agent`. The errdefer used to stay
+    // armed after the explicit deinits below (freeing it twice) and after
+    // the hand-off (freeing the active agent if the final message failed).
+    var agent_owned = true;
+    errdefer if (agent_owned) agent.deinit(allocator);
 
     clearActiveAgentInternalImpl(allocator, active_agent, active_provider, active_model, agent_previous_provider, agent_previous_model);
     const model_applied = agent.model.len > 0 and apply_frontmatter_model;
     if (model_applied) {
-        captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model) catch |err| {
-            agent.deinit(allocator);
-            return err;
-        };
-        applyModelTokenImpl(allocator, agent.model, active_provider, active_model) catch |err| {
-            agent.deinit(allocator);
-            return err;
-        };
+        try captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model);
+        try applyModelTokenImpl(allocator, agent.model, active_provider, active_model);
     }
 
     const model_display = if (model_applied)
@@ -2937,6 +2946,7 @@ pub fn activateAgentByNameImpl(
         "<inherit>";
     const mode_display = agents_mod.modeName(agent.mode);
     active_agent.* = agent;
+    agent_owned = false;
     return std.fmt.allocPrint(allocator, "activated agent {s} mode={s} model={s}", .{ active_agent.*.?.name, mode_display, model_display });
 }
 
@@ -3188,7 +3198,7 @@ const ScriptedAsker = struct {
 };
 
 fn parsePropertySchema(allocator: std.mem.Allocator, json_text: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+    return rt.json_safe.parseFromSlice(std.json.Value, allocator, json_text, .{});
 }
 
 test "isIso8601DateTime accepts canonical timestamps and rejects garbage" {
@@ -3266,20 +3276,20 @@ test "ElicitationTracker notes, matches, and ignores unknown ids" {
 
 test "parseElicitationCompleteId extracts elicitationId" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"elicitationId\":\"e-7\"}", .{});
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"elicitationId\":\"e-7\"}", .{});
     defer parsed.deinit();
     const id = parseElicitationCompleteId(parsed.value.object);
     try testing.expect(id != null);
     try testing.expectEqualStrings("e-7", id.?);
 
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, "{\"other\":1}", .{});
+    var parsed2 = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"other\":1}", .{});
     defer parsed2.deinit();
     try testing.expect(parseElicitationCompleteId(parsed2.value.object) == null);
 }
 
 test "parseElicitationRequestFields reads the documented hook input and defaults mode to form" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"message":"Please provide your username","requestedSchema":{"type":"object","properties":{"username":{"type":"string"}}}}
     , .{});
     defer parsed.deinit();
@@ -3296,7 +3306,7 @@ test "parseElicitationRequestFields reads the documented hook input and defaults
 
 test "parseElicitationRequestFields carries a url-mode request's url and id" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"message":"Please authenticate","mode":"url","url":"https://auth.example.com/login","elicitationId":"e-9"}
     , .{});
     defer parsed.deinit();
@@ -3311,7 +3321,7 @@ test "parseElicitationRequestFields carries a url-mode request's url and id" {
 
 test "parseElicitationAnswerFields reads a resolved reply's action and content" {
     const alloc = testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+    var parsed = try rt.json_safe.parseFromSlice(std.json.Value, alloc,
         \\{"action":"accept","content":{"username":"alice"}}
     , .{});
     defer parsed.deinit();
@@ -3321,7 +3331,7 @@ test "parseElicitationAnswerFields reads a resolved reply's action and content" 
     try testing.expectEqualStrings("accept", fields.action);
     try testing.expect(std.mem.indexOf(u8, fields.content_json.?, "alice") != null);
 
-    var declined = try std.json.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
+    var declined = try rt.json_safe.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
     defer declined.deinit();
     var declined_fields = try parseElicitationAnswerFields(alloc, declined.value.object);
     defer declined_fields.deinit(alloc);
@@ -6196,4 +6206,16 @@ test "recordResponseUsage: per-response snapshot and totals are separate quantit
     try testing.expectEqual(@as(usize, 26), status.total_output_tokens);
     try testing.expectEqual(@as(usize, 1265), status.total_cache_read_tokens);
     try testing.expectEqual(@as(usize, 64), status.total_cache_creation_tokens);
+}
+
+test "provider-reported token counts near maxInt saturate the session totals" {
+    var status: agent_runtime.TokenStatus = .{};
+    var lock: std.Io.Mutex = .init;
+    const huge = std.math.maxInt(usize);
+    recordResponseUsage(&status, &lock, huge, 1, huge, 1);
+    recordResponseUsage(&status, &lock, huge, huge, 5, 5);
+    try std.testing.expectEqual(huge, status.total_input_tokens);
+    try std.testing.expectEqual(huge, status.total_output_tokens);
+    try std.testing.expectEqual(huge, status.total_cache_read_tokens);
+    _ = status.contextOccupiedTokens();
 }

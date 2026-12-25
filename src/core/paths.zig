@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const comptime_str = @import("comptime_str.zig");
 const rt = @import("zcode_runtime");
 
@@ -28,11 +29,43 @@ pub const PathSet = struct {
     }
 };
 
-pub fn resolve(allocator: std.mem.Allocator) !PathSet {
-    const home = @import("env.zig").getOwned(allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
-        else => return err,
+/// The current user's home directory, owned by the caller.
+///
+/// `$HOME` when it is set to an absolute path; otherwise the home directory
+/// the user database records for the real uid (`getpwuid_r`), which is what
+/// a login shell would have exported. When neither gives an answer this
+/// fails with `error.HomeDirectoryUnknown` and says so once on stderr.
+///
+/// It never falls back to a shared directory. It used to: an unset `HOME`
+/// became `/tmp`, so `zcode daemon start` (whose child had an empty
+/// environment) wrote its bearer token and a fresh audit HMAC key into
+/// `/tmp/.zcode` and then read its config from there. On a shared host
+/// whoever creates `/tmp/.zcode` first owns that directory. An empty or
+/// relative `HOME` was no better: it joined to a `.zcode` relative to the
+/// working directory, which is the checkout's own folder.
+pub fn homeDirAlloc(allocator: std.mem.Allocator) ![]u8 {
+    const env = @import("env.zig");
+    // `env.getenv("HOME")` already applies the rule (absolute HOME, else the
+    // account's home from the user database), so every other HOME reader in
+    // the tree agrees with this one.
+    const windows_profile: ?[]const u8 = if (builtin.target.os.tag == .windows) env.getenv("USERPROFILE") else null;
+    const chosen = env.getenv("HOME") orelse env.chooseHomeDir(windows_profile, null) orelse {
+        if (!home_unknown_reported.swap(true, .monotonic)) {
+            std.log.err(
+                "HOME is not set to an absolute path and the user database has no home directory for this user. " ++
+                    "Set HOME to your home directory; zcode will not fall back to a shared directory such as /tmp.",
+                .{},
+            );
+        }
+        return error.HomeDirectoryUnknown;
     };
+    return allocator.dupe(u8, chosen);
+}
+
+var home_unknown_reported = std.atomic.Value(bool).init(false);
+
+pub fn resolve(allocator: std.mem.Allocator) !PathSet {
+    const home = try homeDirAlloc(allocator);
     defer allocator.free(home);
 
     // Compat-friendly XDG precedence:
@@ -63,6 +96,10 @@ pub fn resolve(allocator: std.mem.Allocator) !PathSet {
         break :blk try allocator.dupe(u8, legacy_home);
     };
     errdefer allocator.free(zcode_home);
+    // Both inputs are absolute by construction (see `env.normalizeDirVar`);
+    // refuse anything else rather than resolve a relative home against the
+    // working directory, which is the checkout.
+    if (!std.fs.path.isAbsolute(zcode_home)) return error.HomeDirectoryUnknown;
     const user_config_path = try std.fs.path.join(allocator, &.{ zcode_home, "config.toml" });
     errdefer allocator.free(user_config_path);
     const policy_path = try std.fs.path.join(allocator, &.{ zcode_home, "policy", "policy.toml" });
@@ -96,10 +133,7 @@ pub fn resolve(allocator: std.mem.Allocator) !PathSet {
 /// configured for Claude Code works with zcode unchanged (see
 /// docs: the `wp5a-config-layout` package notes).
 pub fn claudeHomeDir(allocator: std.mem.Allocator) ![]u8 {
-    const home = @import("env.zig").getOwned(allocator, "HOME") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
-        else => return err,
-    };
+    const home = try homeDirAlloc(allocator);
     defer allocator.free(home);
     return std.fs.path.join(allocator, &.{ home, ".claude" });
 }
@@ -235,7 +269,6 @@ pub const mcpJsonName = ".mcp.json";
 /// path: `/Library/Application Support/zcode` on macOS, `/etc/zcode`
 /// elsewhere on POSIX. Returns an allocator-owned absolute path.
 pub fn enterpriseMcpPath(allocator: std.mem.Allocator) ![]u8 {
-    const builtin = @import("builtin");
     const base = switch (builtin.os.tag) {
         .macos => "/Library/Application Support/zcode",
         else => "/etc/zcode",
@@ -264,26 +297,66 @@ pub const MAX_SANITIZED_PROJECT_SLUG_LEN: usize = 200;
 /// rather than silently dropping them. Mirrors (in spirit, not literal
 /// implementation) the simpler per-project key `core/kairos_lock.projectKey`
 /// already uses for the KAIROS lock directory. Caller owns the result.
+///
+/// OPS-14: a path with any non-ASCII byte additionally gets a hash of the RAW
+/// path appended. Every byte outside `[a-zA-Z0-9]` maps to `-`, so before this
+/// `/w/проект` and `/w/данные` (or `Müller`/`Möller`, `café`/`cafè`) shared one
+/// bucket, and `--continue` in one resumed the other's conversation. A pure
+/// ASCII path keeps exactly the name it always had (and Claude Code gives it),
+/// so no existing ASCII bucket moves. A non-ASCII path's old bucket name is
+/// `legacyProjectSlug`; the session store still reads it, but only accepts the
+/// sessions in it whose recorded working directory is this project.
 pub fn projectSlug(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     if (cwd.len == 0) return allocator.dupe(u8, "unknown");
+    if (!needsRawPathHash(cwd)) return legacyProjectSlug(allocator, cwd);
 
-    const sanitized = try allocator.alloc(u8, cwd.len);
+    const sanitized = try sanitizeProjectBytes(allocator, cwd);
     defer allocator.free(sanitized);
-    for (cwd, 0..) |c, i| {
-        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
-        sanitized[i] = if (is_alnum) c else '-';
-    }
+    const base = sanitized[0..@min(sanitized.len, MAX_SANITIZED_PROJECT_SLUG_LEN)];
+    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ base, fnv1a64(cwd) });
+}
+
+/// The bucket name `projectSlug` produced before OPS-14, for every path. For
+/// an ASCII path it is still the current name; for a non-ASCII path it is the
+/// shared, possibly colliding bucket older builds wrote to. Caller owns it.
+pub fn legacyProjectSlug(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    if (cwd.len == 0) return allocator.dupe(u8, "unknown");
+
+    const sanitized = try sanitizeProjectBytes(allocator, cwd);
+    defer allocator.free(sanitized);
 
     if (sanitized.len <= MAX_SANITIZED_PROJECT_SLUG_LEN) {
         return allocator.dupe(u8, sanitized);
     }
+    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ sanitized[0..MAX_SANITIZED_PROJECT_SLUG_LEN], fnv1a64(sanitized) });
+}
 
+/// True when two different paths could produce the same `legacyProjectSlug`
+/// for a reason other than ASCII punctuation (which Claude Code shares, and
+/// which stays as it is): i.e. the path has a byte outside 7-bit ASCII.
+fn needsRawPathHash(cwd: []const u8) bool {
+    for (cwd) |c| {
+        if (c >= 0x80) return true;
+    }
+    return false;
+}
+
+fn sanitizeProjectBytes(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const sanitized = try allocator.alloc(u8, cwd.len);
+    for (cwd, 0..) |c, i| {
+        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
+        sanitized[i] = if (is_alnum) c else '-';
+    }
+    return sanitized;
+}
+
+fn fnv1a64(bytes: []const u8) u64 {
     var hash: u64 = 0xcbf29ce484222325; // FNV-1a offset basis
-    for (sanitized) |b| {
+    for (bytes) |b| {
         hash ^= b;
         hash *%= 0x100000001b3; // FNV-1a prime
     }
-    return std.fmt.allocPrint(allocator, "{s}-{x}", .{ sanitized[0..MAX_SANITIZED_PROJECT_SLUG_LEN], hash });
+    return hash;
 }
 
 /// `CLAUDE_CODE_PROJECT_DIR_NAME`: the operator's chosen name for the
@@ -347,8 +420,20 @@ fn projectDirNameIsSafe(name: []const u8) bool {
     return true;
 }
 
+/// Create `path` and any missing parents.
+///
+/// A directory inside zcode's own state -- any path with a `.zcode`
+/// component, or under `$XDG_CONFIG_HOME/zcode` -- is created owner-only
+/// (0700): it holds transcripts, prompt history, tool output and keys, and
+/// even its file NAMES say which repositories and sessions a user has. Every
+/// other directory keeps the process umask's default. An existing directory
+/// is never re-moded here; `tightenStateDirs` does that once per start.
 pub fn ensureDir(path: []const u8) !void {
-    std.Io.Dir.cwd().createDirPath(rt.io, path) catch |err| switch (err) {
+    const created = if (isPrivateStatePath(path))
+        std.Io.Dir.cwd().createDirPathStatus(rt.io, path, std.Io.File.Permissions.fromMode(0o700))
+    else
+        std.Io.Dir.cwd().createDirPathStatus(rt.io, path, .default_dir);
+    _ = created catch |err| switch (err) {
         error.PathAlreadyExists => {},
         // 0.16 std.Io.Dir.createDirPath returns NotDir when an existing
         // path component is a symlink, even when the symlink target IS
@@ -362,12 +447,182 @@ pub fn ensureDir(path: []const u8) !void {
     };
 }
 
+/// Does `path` lie inside zcode's private state? True for any path with a
+/// `.zcode` component (the home store and a workspace's own `.zcode/`), and
+/// for `$XDG_CONFIG_HOME/zcode` and below, which `resolve` uses as the home
+/// on XDG-first installs.
+pub fn isPrivateStatePath(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |component| {
+        if (std.mem.eql(u8, component, PRIMARY_HOME_DIR)) return true;
+    }
+    if (@import("env.zig").getenv("XDG_CONFIG_HOME")) |xdg_raw| {
+        const xdg = std.mem.trimEnd(u8, xdg_raw, "/");
+        if (xdg.len > 0 and std.mem.startsWith(u8, path, xdg)) {
+            const rest = path[xdg.len..];
+            if (std.mem.eql(u8, rest, "/zcode") or std.mem.startsWith(u8, rest, "/zcode/")) return true;
+        }
+    }
+    return false;
+}
+
+/// Make zcode's state directory owner-only, cheaply, on every start.
+///
+/// * `zcode_home` already 0700 (every start after the first): its direct
+///   children are checked -- one readdir, one stat each -- and any directory
+///   another module created with default permissions is tightened. Nothing
+///   deeper is walked: under an owner-only home nothing is reachable by
+///   anyone else anyway.
+/// * `zcode_home` group/world accessible (an install last run by 0.12.117 or
+///   earlier, or one someone loosened): the whole tree is tightened ONCE --
+///   directories to 0700, files to drop every group/world bit -- and the
+///   home itself last, so an interrupted pass simply runs again.
+///
+/// Never follows a symlink: every directory is opened `O_NOFOLLOW` relative
+/// to its already-open parent and every file is re-moded through its own
+/// descriptor, so a link planted in the tree cannot redirect a chmod outside
+/// it. A symlinked home is left alone. Best-effort: nothing here can fail a
+/// command.
+pub fn tightenStateDirs(zcode_home: []const u8) void {
+    if (@import("builtin").os.tag == .windows) return;
+    if (zcode_home.len == 0) return;
+    var home = std.Io.Dir.cwd().openDir(rt.io, zcode_home, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer home.close(rt.io);
+    const st = home.stat(rt.io) catch return;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o077) != 0) {
+        tightenTree(home, 0);
+        home.setPermissions(rt.io, std.Io.File.Permissions.fromMode((mode & 0o7700) | 0o700)) catch {};
+        return;
+    }
+    var it = home.iterate();
+    while (it.next(rt.io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        var child = home.openDir(rt.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer child.close(rt.io);
+        tightenOne(child);
+    }
+}
+
+const tighten_max_depth = 12;
+
+fn tightenOne(dir: std.Io.Dir) void {
+    const st = dir.stat(rt.io) catch return;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o077) == 0) return;
+    dir.setPermissions(rt.io, std.Io.File.Permissions.fromMode((mode & 0o7700) | 0o700)) catch {};
+}
+
+fn tightenTree(dir: std.Io.Dir, depth: usize) void {
+    if (depth > tighten_max_depth) return;
+    var it = dir.iterate();
+    while (it.next(rt.io) catch null) |entry| {
+        switch (entry.kind) {
+            .directory => {
+                var child = dir.openDir(rt.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+                defer child.close(rt.io);
+                tightenTree(child, depth + 1);
+                tightenOne(child);
+            },
+            .file => {
+                const f = dir.openFile(rt.io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                defer f.close(rt.io);
+                const st = f.stat(rt.io) catch continue;
+                if (st.kind != .file) continue;
+                const mode = st.permissions.toMode();
+                if ((mode & 0o077) == 0) continue;
+                // A file somebody else could WRITE keeps its mode: closing it
+                // here would erase the only sign that its content may not be
+                // the user's, which is what `doctor` and the readers that
+                // refuse such a file (HMAC key, JWKS cache, policy) look at.
+                // The directories above it are closed either way.
+                if ((mode & 0o022) != 0) continue;
+                f.setPermissions(rt.io, std.Io.File.Permissions.fromMode(mode & 0o7700)) catch {};
+            },
+            // Symlinks, sockets, FIFOs: never followed, never opened.
+            else => {},
+        }
+    }
+}
+
 const testing = std.testing;
 test "workspaceDirNameAlloc returns dir" {
     const alloc = testing.allocator;
     const name = try workspaceDirNameAlloc(alloc, "/p");
     defer alloc.free(name);
     try testing.expectEqualStrings(PRIMARY_WORKSPACE_DIR, name);
+}
+
+test "a missing HOME falls back to the account's home, never to a shared directory" {
+    // NET-07: an unset HOME used to become "/tmp", so the daemon child (which
+    // was started with an empty environment) kept its bearer token, audit HMAC
+    // key, sessions and config in a world-shared `/tmp/.zcode`. An empty or
+    // relative HOME joined to a `.zcode` next to the working directory.
+    const choose = @import("env.zig").chooseHomeDir;
+    try testing.expectEqualStrings("/home/a", choose("/home/a", "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose(null, "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose("", "/home/b").?);
+    try testing.expectEqualStrings("/home/b", choose("relative/home", "/home/b").?);
+    // Neither source has an answer: no directory at all, so callers stop.
+    try testing.expect(choose(null, null) == null);
+    try testing.expect(choose("", "") == null);
+    try testing.expect(choose(null, "not/absolute") == null);
+}
+
+test "an empty or relative HOME or XDG_CONFIG_HOME never puts the zcode home in the checkout" {
+    // OPS-09: HOME="" joined to the relative `.zcode`, so a run wrote its
+    // keychain seed, session key, audit HMAC key and transcripts into the
+    // current repo. A relative XDG_CONFIG_HOME did the same.
+    const alloc = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "", ".", "relative/home", "./x" }) |bad| {
+        try env_mod.setOverride("HOME", bad);
+        if (env_mod.getenv("HOME")) |home| {
+            try testing.expect(std.fs.path.isAbsolute(home));
+            try testing.expectEqualStrings(env_mod.accountHomeDir().?, home);
+        }
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    for ([_][]const u8{ "", "rel/config", "." }) |bad| {
+        try env_mod.setOverride("XDG_CONFIG_HOME", bad);
+        try testing.expect(env_mod.getenv("XDG_CONFIG_HOME") == null);
+        var set = try resolve(alloc);
+        defer set.deinit(alloc);
+        try testing.expect(std.fs.path.isAbsolute(set.zcode_home));
+        try testing.expect(std.mem.startsWith(u8, set.zcode_home, home));
+        try testing.expect(std.fs.path.isAbsolute(set.sessions_dir));
+    }
+    // An absolute XDG_CONFIG_HOME still relocates a fresh install.
+    const xdg = try std.fs.path.join(alloc, &.{ home, "xdg" });
+    defer alloc.free(xdg);
+    try env_mod.setOverride("XDG_CONFIG_HOME", xdg);
+    var set = try resolve(alloc);
+    defer set.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, set.zcode_home, xdg));
+}
+
+test "homeDirAlloc uses the user database when HOME is empty" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    const account_home = env_mod.accountHomeDir() orelse return error.SkipZigTest;
+
+    // An override shadows the real HOME for every getenv caller; empty is the
+    // closest a test can get to unset without touching the process env.
+    try env_mod.setOverride("HOME", "");
+    const home = try homeDirAlloc(alloc);
+    defer alloc.free(home);
+    try testing.expectEqualStrings(account_home, home);
+    try testing.expect(!std.mem.eql(u8, home, "/tmp"));
 }
 
 test "claudeHomePathAlloc joins onto HOME/.claude" {
@@ -490,6 +745,56 @@ test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
     defer alloc.free(b);
     try testing.expect(!std.mem.eql(u8, a, b));
     try testing.expect(a.len > MAX_SANITIZED_PROJECT_SLUG_LEN);
+}
+
+test "OPS-14: distinct non-ASCII project paths get distinct buckets; ASCII names do not move" {
+    const alloc = testing.allocator;
+    const pairs = [_][2][]const u8{
+        .{ "/w/\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb5\xd0\xba\xd1\x82", "/w/\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xbd\xd1\x8b\xd0\xb5" }, // проект / данные
+        .{ "/home/M\xc3\xbcller", "/home/M\xc3\xb6ller" }, // Müller / Möller
+        .{ "/srv/caf\xc3\xa9", "/srv/caf\xc3\xa8" }, // café / cafè
+    };
+    for (pairs) |pair| {
+        const a = try projectSlug(alloc, pair[0]);
+        defer alloc.free(a);
+        const b = try projectSlug(alloc, pair[1]);
+        defer alloc.free(b);
+        try testing.expect(!std.mem.eql(u8, a, b));
+        // Stable: the same path always maps to the same bucket.
+        const a2 = try projectSlug(alloc, pair[0]);
+        defer alloc.free(a2);
+        try testing.expectEqualStrings(a, a2);
+        // ...and the old, shared name is still derivable for the read-side
+        // fallback.
+        const la = try legacyProjectSlug(alloc, pair[0]);
+        defer alloc.free(la);
+        const lb = try legacyProjectSlug(alloc, pair[1]);
+        defer alloc.free(lb);
+        try testing.expectEqualStrings(la, lb);
+        try testing.expect(std.mem.startsWith(u8, a, la));
+    }
+
+    // A pure-ASCII path keeps its exact, Claude Code compatible name,
+    // punctuation collisions included (the reference shares them).
+    for ([_][]const u8{ "/Users/dev/zig-code", "/a.b", "/a_b", "/x/" ++ comptime_str.repeat("y", 300) }) |p| {
+        const now = try projectSlug(alloc, p);
+        defer alloc.free(now);
+        const old = try legacyProjectSlug(alloc, p);
+        defer alloc.free(old);
+        try testing.expectEqualStrings(old, now);
+    }
+    const ab = try projectSlug(alloc, "/a.b");
+    defer alloc.free(ab);
+    try testing.expectEqualStrings("-a-b", ab);
+
+    // A long non-ASCII path stays bounded and distinct.
+    const long_prefix = "/w/" ++ comptime_str.repeat("\xd0\xb6", 150);
+    const la = try projectSlug(alloc, long_prefix ++ "/a");
+    defer alloc.free(la);
+    const lb = try projectSlug(alloc, long_prefix ++ "/b");
+    defer alloc.free(lb);
+    try testing.expect(!std.mem.eql(u8, la, lb));
+    try testing.expect(la.len <= MAX_SANITIZED_PROJECT_SLUG_LEN + 17);
 }
 
 test "CLAUDE_CODE_PROJECT_DIR_NAME names the projects/ directory, under either spelling" {

@@ -53,6 +53,7 @@ pub const CommandKind = enum {
     session_undo,
     session_fork,
     session_rotate_key,
+    session_delete,
     daemon_start,
     daemon_status,
     daemon_stop,
@@ -299,6 +300,9 @@ pub const CliOptions = struct {
     /// `--print`/headless mode) skips writing this run's session file to
     /// disk. Threaded into sdk_headless.RunCaps.no_session_persistence.
     no_session_persistence: bool = false,
+    /// `audit verify --key <file>`: the HMAC key to verify with, for a log
+    /// whose key is kept apart from it. Default: `hmac.key` next to the log.
+    audit_key_path: ?[]const u8 = null,
     /// sdk-headless-14: `--thinking` / `--max-thinking-tokens N` sets the
     /// reserved reasoning-token budget for a headless run. `--thinking` with
     /// no value is a sentinel "on"; `--max-thinking-tokens N` (or
@@ -564,7 +568,8 @@ pub const CliOptions = struct {
     /// or .zip for this session only.
     plugin_dirs: []const []const u8 = &.{},
     _owned_plugin_dirs: bool = false,
-    /// `--plugin-url <url>` (repeatable): fetch a plugin .zip for this
+    /// `--plugin-url <url>`: refused at startup (use --plugin-dir). Parsed so
+    /// the refusal can name it. It was meant to fetch a plugin .zip for this
     /// session only.
     plugin_urls: []const []const u8 = &.{},
     _owned_plugin_urls: bool = false,
@@ -672,6 +677,15 @@ pub const CliOptions = struct {
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
     dry_run: bool = false,
+    /// `zcode session delete --older-than <days>`.
+    older_than_days: ?u32 = null,
+    /// `--allow-partial`: resume or export a session some of whose records
+    /// cannot be decrypted or placed, using only the readable ones. Without
+    /// it such a session refuses to load.
+    allow_partial: bool = false,
+    /// `zcode session rotate-key --replace-lost-key`: the explicit way past a
+    /// missing session key, abandoning what was sealed under it.
+    replace_lost_key: bool = false,
     /// `zcode install [target]`: optional pinned-version target
     /// (stable|latest|an exact version string). `options.subject` also
     /// carries it (dispatched as `.update`); this flag distinguishes
@@ -850,7 +864,7 @@ fn normalizeEffortValue(raw: []const u8) ![]const u8 {
 /// `source` names where the text came from, so the file arm's diagnostic
 /// says which file failed rather than blaming the argv value.
 fn validateAgentsJson(raw: []const u8, source: ?[]const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
         if (source) |path| {
             try std_io.stderrWriter().print(
                 "error: --agents: {s} does not contain valid JSON.\n  - Expected an object like '{{\"reviewer\":{{\"description\":\"...\",\"prompt\":\"...\"}}}}'.\n",
@@ -900,7 +914,7 @@ fn looksLikeInlineAgentsJson(value: []const u8) bool {
     // name -> definition") rather than reported as a missing file. Without
     // this arm `--agents '[1,2,3]'` would blame the filesystem for a value
     // the user plainly typed as JSON.
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
         return false;
     parsed.deinit();
     return true;
@@ -980,7 +994,7 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
 
     if (trimmed.len > 0 and trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch {
+        var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch {
             try std_io.stderrWriter().print("error: --mcp-config: inline value is not valid JSON: {s}\n", .{trimmed});
             return error.UsageErrorReported;
         };
@@ -993,7 +1007,7 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
         return error.UsageErrorReported;
     };
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, bytes, .{}) catch {
+    var parsed = rt.json_safe.parseFromSlice(std.json.Value, std.heap.page_allocator, bytes, .{}) catch {
         try std_io.stderrWriter().print("error: --mcp-config: {s} does not contain valid JSON.\n", .{trimmed});
         return error.UsageErrorReported;
     };
@@ -2311,6 +2325,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.brief = true;
             } else if (std.mem.eql(u8, arg, "--restricted")) {
                 options.restricted = true;
+            } else if (std.mem.eql(u8, arg, "--key") or std.mem.startsWith(u8, arg, "--key=")) {
+                options.audit_key_path = try parseFlagValue(argv, &i, arg, "--key");
             } else if (std.mem.eql(u8, arg, "--dry-run")) {
                 options.dry_run = true;
             } else if (std.mem.eql(u8, arg, "--yes")) {
@@ -2320,7 +2336,18 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 // scripts written against `claude project purge --yes` work.
                 options.yolo = true;
             } else if (std.mem.eql(u8, arg, "--all")) {
+                // `respawn --all`, and `session delete --all`.
                 options.respawn_all = true;
+            } else if (std.mem.eql(u8, arg, "--older-than") or std.mem.startsWith(u8, arg, "--older-than=")) {
+                const raw = try parseFlagValue(argv, &i, arg, "--older-than");
+                options.older_than_days = std.fmt.parseInt(u32, std.mem.trimEnd(u8, raw, "d"), 10) catch {
+                    try std_io.stderrWriter().print("error: invalid --older-than '{s}'. Expected a whole number of days, e.g. --older-than 30.\n", .{raw});
+                    return error.UsageErrorReported;
+                };
+            } else if (std.mem.eql(u8, arg, "--allow-partial")) {
+                options.allow_partial = true;
+            } else if (std.mem.eql(u8, arg, "--replace-lost-key")) {
+                options.replace_lost_key = true;
             } else if (std.mem.eql(u8, arg, "--ax-screen-reader")) {
                 // cli-flags-24: pure alias of --accessible.
                 options.accessible = true;
@@ -2576,7 +2603,20 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  import <bundle-json>                   Import a session bundle.
                 \\  undo <id> [count]                      Drop the last N turns.
                 \\  fork <id> [label]                      Copy <id> into a new session.
-                \\  rotate-key                             Rotate the session encryption key.
+                \\  delete <id> --yes                      Erase a session and every trace of it
+                \\                                         (sidecars, checkpoints, tool output,
+                \\                                         shares, prompt-history lines).
+                \\  delete --all --yes                     Erase every session.
+                \\  delete --older-than <days> --yes       Erase sessions older than <days>.
+                \\  rotate-key --yes                       New session encryption key; the old
+                \\                                         one is kept so old sessions still open.
+                \\
+                \\Options:
+                \\  --allow-partial                        Resume/export using only the records
+                \\                                         that decrypt; without it a damaged or
+                \\                                         key-less session refuses to load.
+                \\  --replace-lost-key                     With rotate-key: mint a key in place of
+                \\                                         a lost one (its sessions stay unreadable).
                 \\
                 \\Examples:
                 \\  zcode session list
@@ -2681,6 +2721,14 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             options.command = .session_rotate_key;
             return options;
         }
+        if (std.mem.eql(u8, positional.items[1], "delete")) {
+            options.command = .session_delete;
+            options.subject = if (positional.items.len > 2) positional.items[2] else null;
+            if (options.subject == null and !options.respawn_all and options.older_than_days == null) {
+                return reportUsageError("session delete", "<session-id> | --all | --older-than <days>", "session delete <session-id> --yes");
+            }
+            return options;
+        }
         return error.UnknownSubcommand;
     }
     if (std.mem.eql(u8, head, "agents")) {
@@ -2718,14 +2766,19 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\
                 \\Subcommands:
                 \\  start                           Spawn the daemon on 127.0.0.1:<ephemeral>.
-                \\                                  Prints pid, port, and a bearer token.
+                \\                                  Prints pid, port, and the state file that
+                \\                                  holds its bearer token (mode 0600).
                 \\  status                          Show running daemon pid, port, started time.
                 \\  stop                            SIGTERM the running daemon and clean up state.
-                \\  handoff <session-id> [label]    Publish a one-shot share URL for a session.
+                \\  handoff <session-id> [label]    Publish share URLs for a session that open
+                \\                                  that bundle only and expire in 15 minutes.
                 \\
-                \\The daemon is scoped to the current user, binds to loopback only, and
-                \\requires the printed bearer token on every request. It is session-only -
-                \\it dies with the zcode instance that started it. See docs/security/.
+                \\The daemon is scoped to the current user, binds to loopback only, answers
+                \\only requests addressed to 127.0.0.1, localhost or [::1] on its port, and
+                \\needs the bearer token in an Authorization header on every route except
+                \\/status (handoff links carry their own short-lived token instead). It runs
+                \\until `zcode daemon stop`. ZCODE_DAEMON_ROLE (none, viewer, auditor, editor,
+                \\owner; default owner) sets what that token may do; any other value stops it.
                 \\
             );
             options.command = .help;
@@ -3559,14 +3612,21 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\zcode audit - Inspect and verify the tamper-evident audit log.
                 \\
                 \\Subcommands:
-                \\  verify [path]   Walk the HMAC chain of an audit log file and report the
-                \\                  offending line on break. Default path is today's log in
-                \\                  ~/.zcode/logs/. Exit 0 when intact, 1 when broken, 2 when
-                \\                  the HMAC key is missing.
+                \\  verify [path] [--key <file>]
+                \\                  Check the HMAC chain of every retained day in ~/.zcode/logs
+                \\                  (or of the audit-NNNNN.jsonl file or directory given), the
+                \\                  links between days and the sealed head. Read-only. The key
+                \\                  is hmac.key next to the log unless --key names another.
+                \\                  Exit 0 intact; 1 an entry, the chain or the head was
+                \\                  altered; 2 could not verify (no log, no key, bad path);
+                \\                  3 verified, but part of it predates anchoring (zcode
+                \\                  0.12.117 or earlier); 4 entries, days or the head are
+                \\                  missing (cut, deleted, or the chain was reset).
                 \\
                 \\Examples:
                 \\  zcode audit verify
                 \\  zcode audit verify ~/.zcode/logs/audit-20566.jsonl
+                \\  zcode audit verify /evidence/host1/logs --key /evidence/host1/hmac.key
                 \\
                 \\See `docs/security/AUDIT_LOG.md` for the chain model.
                 \\
@@ -3627,7 +3687,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
     if (std.mem.eql(u8, head, "keychain")) {
         if (positional.items.len < 2) {
             try std_io.stdoutWriter().writeAll(
-                \\zcode keychain - Provision provider API keys in the OS keychain.
+                \\zcode keychain - Provision provider API keys in the OS keychain
+                \\(or zcode's file store when none is usable; see `zcode doctor enterprise`).
                 \\
                 \\Subcommands:
                 \\  set <provider> <secret>   Store a secret for <provider>. Overwrites.
@@ -3898,6 +3959,18 @@ const approval_mode_help =
     "                                  acceptEdits | plan | bypassPermissions | dontAsk |\n" ++
     "                                  auto (approximated: no cloud classifier)\n";
 
+/// Provenance: on 2026-12-24 the help text of 22 flags that zcode carries for
+/// Claude Code compatibility was replaced with original wording:
+/// --allow-dangerously-skip-permissions, --add-dir, --tools, --mcp-config,
+/// --strict-mcp-config, --plugin-dir, --exclude-dynamic-system-prompt-sections,
+/// --init-only, --init, --maintenance, --debug, --debug-file,
+/// --disable-slash-commands, --no-session-persistence, --betas,
+/// --fallback-model, --brief, --settings, --setting-sources,
+/// --permission-prompt-tool, --forward-subagent-text and --prompt-suggestions. Those lines had no port
+/// marker but were full descriptions that may have followed the reference
+/// CLI's help; flag names, value syntax and the short labels are unchanged.
+/// See PROVENANCE.md. `docs/reference/cli.md` carries the same lines;
+/// `docs/man/zcode.1` is regenerated separately.
 pub fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         \\zcode - Enterprise coding agent CLI
@@ -3974,49 +4047,49 @@ pub fn printUsage(writer: anytype) !void {
         \\
     ++ approval_mode_help ++
         \\      --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
-        \\      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
+        \\      --allow-dangerously-skip-permissions  Make bypassing permission checks available without turning it on
         \\      --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
         \\      --cwd <path>
         \\  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
         \\                                  (a WorktreeCreate hook replaces the default git logic)
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
-        \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
+        \\      --add-dir <dir>             Give tools access to one more directory (repeatable)
         \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
-        \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
+        \\      --tools <tools...>          Limit tools to the ones listed; "" means none, "default" means all
         \\      --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
         \\                                  Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
-        \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
-        \\      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
-        \\      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
-        \\      --plugin-url <url>          Fetch a plugin .zip for this session only (repeatable)
+        \\      --mcp-config <json-or-path> MCP servers to start, as a JSON file path or inline JSON (repeatable)
+        \\      --strict-mcp-config         Use only the --mcp-config servers; managed MCP config and policy still apply
+        \\      --plugin-dir <path>         Add a plugin directory for this session only (repeatable)
+        \\      --plugin-url <url>          Not supported: zcode refuses to start (use --plugin-dir)
         \\      --session-id <uuid>         Pin the session identifier for this run
         \\      --system-prompt <text>      Full replacement for the default system prompt
         \\      --system-prompt-file <path> Read --system-prompt from a file
         \\      --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
         \\      --exclude-dynamic-system-prompt-sections
-        \\                                  Move per-user context (auto-memory location, cwd, platform, date) out of the system prompt into the first user message, for prompt-cache reuse across users and machines
-        \\      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
-        \\      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
-        \\      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
-        \\  -d, --debug[=filter]            Enable debug-level logging, optionally with a category filter
-        \\      --debug-file <path>         Write debug logs to a file instead of stderr (implies --debug)
-        \\      --disable-slash-commands    Disable skills and custom slash commands for this run
-        \\      --no-session-persistence    Do not persist this session to disk (--print only)
-        \\      --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
+        \\                                  Send per-user context (auto-memory location, cwd, platform, date) in the first user message instead of the system prompt, so one prompt cache can serve many users and machines
+        \\      --init-only                 Run the Setup and SessionStart hooks, then exit; no conversation starts
+        \\      --init                      Before the session, run Setup hooks whose matcher is "init" (--print only)
+        \\      --maintenance               Before the session, run Setup hooks whose matcher is "maintenance" (--print only)
+        \\  -d, --debug[=filter]            Turn on debug logging; a filter limits it to some categories
+        \\      --debug-file <path>         Send debug logs to this file, not stderr (turns on --debug)
+        \\      --disable-slash-commands    Turn off skills and custom slash commands for this run
+        \\      --no-session-persistence    Keep this session off disk (--print only)
+        \\      --betas <betas...>          Anthropic beta header values to send with each request (repeatable)
         \\      --chrome | --no-chrome      Override the Chrome bridge for this process only
-        \\      --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
+        \\      --fallback-model <model[,model...]>  Model(s) to switch to when the main one is overloaded (--print only)
         \\      --effort <level>            low | medium | high | xhigh | max | ultracode
         \\      --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
         \\      --ax-screen-reader          Alias for --accessible
         \\      --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)
         \\      --permission-prompts <host|none>  Who answers permission prompts under --print (default host)
-        \\      --brief                     Enable the SendUserMessage agent-to-user-communication tool
-        \\      --settings <file-or-json>   Path to a settings JSON file, or inline JSON, loaded as the flag settings source
-        \\      --setting-sources <list>    Comma-separated: user,project,local -- restrict which config layers load
+        \\      --brief                     Turn on the SendUserMessage tool, so the agent can message you directly
+        \\      --settings <file-or-json>   Extra settings, as a JSON file path or inline JSON (the flag settings source)
+        \\      --setting-sources <list>    Which config layers to load, comma-separated from user, project and local
         \\      --scope <user|project|local>     Target scope for a settings-writing subcommand
         \\      --output-style <name>       Output style/persona to render responses with
-        \\      --permission-prompt-tool <name>  MCP tool name that answers permission prompts non-interactively
+        \\      --permission-prompt-tool <name>  MCP tool that decides permission prompts when nobody is there to ask
         \\  -j, --json                      Emit a single JSON object on stdout (machine-readable mode)
         \\      --print                     Run one prompt non-interactively and exit (headless).
         \\                                  No short alias: -p stays bound to --provider in zcode,
@@ -4031,8 +4104,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --include-partial-messages  Emit per-chunk stream_event messages (stream-json; headless)
         \\      --include-hook-events       Emit hook-lifecycle system events (stream-json; headless)
         \\      --replay-user-messages      Re-emit accepted user messages on stdout (stream-json; headless)
-        \\      --forward-subagent-text     Forward subagent text and thinking blocks as assistant/user messages with parent_tool_use_id set (only works with --print and --output-format=stream-json)
-        \\      --prompt-suggestions [value]  Enable prompt suggestions. In print/SDK mode, emits a prompt_suggestion message after each turn with a predicted next user prompt
+        \\      --forward-subagent-text     Also stream subagent text and thinking, as assistant/user messages carrying parent_tool_use_id (needs --print and --output-format=stream-json)
+        \\      --prompt-suggestions [value]  Predict the user's next prompt; in print/SDK mode a prompt_suggestion message follows each turn
         \\  -V, --version                   Print version and exit
         \\      --no-color                  Disable ANSI colors (also honors the NO_COLOR env var)
         \\      --no-fullscreen
