@@ -1166,7 +1166,7 @@ test "matches ignore patterns" {
     try testing.expect(!matchesIgnorePatterns("src/main.zig", patterns));
 }
 
-test "captureGitStatus emits Claude Code's rich format for a repo" {
+test "captureGitStatus describes branch, user, status and commits" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -1222,7 +1222,7 @@ test "captureGitStatus emits Claude Code's rich format for a repo" {
         return error.MissingGitStatus;
     defer testing.allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "This is the git status at the start of the conversation") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Git state when this session started") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Current branch: main") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Git user: Zcode CI") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "Status:") != null);
