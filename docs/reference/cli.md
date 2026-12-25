@@ -104,7 +104,7 @@ Flags:
       --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
                                   Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
       --mcp-config <json-or-path> MCP servers to start, as a JSON file path or inline JSON (repeatable)
-      --strict-mcp-config         Use only the --mcp-config servers; skip .mcp.json and managed MCP config
+      --strict-mcp-config         Use only the --mcp-config servers; managed MCP config and policy still apply
       --plugin-dir <path>         Add a plugin directory for this session only (repeatable)
       --plugin-url <url>          Not supported: zcode refuses to start (use --plugin-dir)
       --session-id <uuid>         Pin the session identifier for this run
