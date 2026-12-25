@@ -27,7 +27,13 @@ jobs:
         id: key
         shell: bash
         run: |
-          if [ -n "$OPENAI_API_KEY" ]; then echo "present=1"; else echo "OPENAI_API_KEY is not available (not configured, or a fork PR); skipping."; echo "present=0"; fi >> "$GITHUB_OUTPUT"
+          # Only key=value lines may go to GITHUB_OUTPUT; the note is for the log.
+          if [ -n "$OPENAI_API_KEY" ]; then
+            echo "present=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "OPENAI_API_KEY is not available (not configured, or a fork PR); skipping."
+            echo "present=0" >> "$GITHUB_OUTPUT"
+          fi
       - if: steps.key.outputs.present == '1'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

@@ -9,8 +9,8 @@ name: Release dry run
 # tag. Nothing here has id-token or write access.
 
 on:
+  # Every pull request, including one stacked on another branch.
   pull_request:
-    branches: [main]
     paths:
       - .github/workflows/release.yml
       - .github/workflows/release-build.yml
