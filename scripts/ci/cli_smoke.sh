@@ -2153,10 +2153,10 @@ sbx_probe() { # sbx_probe <background|foreground>: 0 = it ran, and it stopped
   ( cd "$ws" && exec env HOME="$ws/home" XDG_CONFIG_HOME="$ws/home/.config" \
       ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=2000 ZCODE_MOCK_RESPONSES="$resp" \
       "$BIN" --provider mock --model mock-agent --yolo --sandbox workspace-write \
-      --print "watch" >"$ws/out" 2>&1 ) &
+      --print --verbose --output-format stream-json "watch" >"$ws/out" 2>&1 ) &
   pid=$!
   for _ in $(seq 1 40); do [ -s "$ws/tick" ] && break; sleep 0.25; done
-  [ -s "$ws/tick" ] || { echo "the $kind command never started: $(cat "$ws/out")"; kill -9 "$pid" 2>/dev/null; return 1; }
+  [ -s "$ws/tick" ] || { echo "the $kind command never started: $(grep -o '"tool_result".*' "$ws/out" | cut -c1-900)"; kill -9 "$pid" 2>/dev/null; return 1; }
   [ "$kind" = foreground ] && kill -TERM "$pid"
   for _ in $(seq 1 80); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
   kill -9 "$pid" 2>/dev/null && { echo "zcode did not exit"; return 1; }

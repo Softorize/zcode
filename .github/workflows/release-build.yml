@@ -88,6 +88,12 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update -q && sudo apt-get install -yq ripgrep bubblewrap
+            # Ubuntu 24.04 lets AppArmor refuse the user namespaces bwrap needs,
+            # and then no sandboxed command runs at all. Say so, allow them, and
+            # stop here if that was not the reason.
+            bwrap --ro-bind / / --proc /proc --dev /dev --unshare-net true || echo "bwrap is blocked by default here"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+            bwrap --ro-bind / / --proc /proc --dev /dev --unshare-net --unshare-pid true
           elif [ "$RUNNER_ARCH" = "X64" ]; then
             # Homebrew no longer ships Intel builds; compiling ripgrep and its
             # dependencies there outlasts the job. Take the upstream binary.
