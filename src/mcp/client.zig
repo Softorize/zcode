@@ -1420,6 +1420,9 @@ pub const Client = struct {
     /// path is used for every server). Default false so the hermetic unit suite
     /// stays inert; main flips it on for a real run via `enableScopedConfig`.
     scoped_enabled: bool = false,
+    /// `--safe-mode`: this run connects to no MCP server at all, the flat
+    /// registry's included.
+    mcp_off: bool = false,
     /// Consent context for repo-supplied (project/local scope) MCP config:
     /// the run's real interactivity (mcp-ide-04) and the workspace trust
     /// verdict (untrusted-02 / mcp-ide-05), held together so the two gates
@@ -1956,19 +1959,11 @@ pub const Client = struct {
     fn loadScopedConfig(self: *Client) !void {
         // cli-flags-06: --strict-mcp-config short-circuits everything else --
         // ONLY the --mcp-config-supplied servers are used, full stop.
-        if (self.cli_mcp_strict) {
-            mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
-            self.scoped_servers = self.cli_mcp_servers;
-            self.cli_mcp_servers = &.{};
-            // "ONLY the --mcp-config-supplied servers" includes dropping the
-            // main-session agent file's inline block: it is a configuration
-            // source like any other.
-            mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
-            self.agent_mcp_servers = &.{};
-            mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
-            self.blocked_servers = &.{};
-            return;
-        }
+        //
+        // The flag chooses among the user's sources; it does not outrank the
+        // administrator. A managed MCP file still has exclusive control, and
+        // the managed allow/deny policy still filters what the flag supplies.
+        if (self.cli_mcp_strict) return self.loadStrictConfig();
 
         const cwd = try self.scopedCwd();
         defer self.allocator.free(cwd);
@@ -2409,6 +2404,55 @@ pub const Client = struct {
                 ) catch {};
             }
         }
+
+        mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
+        self.scoped_servers = merged.servers;
+        mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
+        self.blocked_servers = try dropped.toOwnedSlice();
+    }
+
+    /// `loadScopedConfig` for `--strict-mcp-config`.
+    fn loadStrictConfig(self: *Client) !void {
+        const cwd = try self.scopedCwd();
+        defer self.allocator.free(cwd);
+        // "ONLY the --mcp-config-supplied servers" includes dropping the
+        // main-session agent file's inline block: it is a configuration
+        // source like any other.
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+        self.agent_mcp_servers = &.{};
+
+        var policy = try mcp_policy.loadPolicy(self.allocator, cwd);
+        defer policy.deinit(self.allocator);
+        const exclusive = mcp_config.enterpriseFileExists(self.allocator);
+        var ent: mcp_config.ParseResult = .{ .servers = &.{}, .errors = &.{} };
+        if (exclusive) {
+            ent = try mcp_config.loadEnterpriseScope(self.allocator, true);
+            if (self.cli_mcp_servers.len > 0) std_io.stderrWriter().writeAll(
+                "warning: mcp: a managed MCP configuration is deployed on this machine, so the --mcp-config servers are not used\n",
+            ) catch {};
+        }
+
+        var dropped = std.array_list.Managed(mcp_config.DroppedServer).init(self.allocator);
+        errdefer {
+            for (dropped.items) |d| self.allocator.free(d.name);
+            dropped.deinit();
+        }
+        const cli_servers = self.cli_mcp_servers;
+        self.cli_mcp_servers = &.{};
+        const merged = try mcp_config.mergeScopes(self.allocator, .{
+            .enterprise = ent.servers,
+            .local = cli_servers,
+            .enterprise_exclusive = exclusive,
+            .errors = ent.errors,
+            .policy = if (policy.allowed != null or policy.denied != null) &policy else null,
+            .dropped_out = &dropped,
+        });
+        defer {
+            for (merged.errors) |*e| e.deinit(self.allocator);
+            if (merged.errors.len > 0) self.allocator.free(merged.errors);
+        }
+        if (merged.errors.len > 0) mcp_config.renderValidationErrors(std_io.stderrWriter(), merged.errors) catch {};
+        self.noteConfigSkips(merged.errors);
 
         mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
         self.scoped_servers = merged.servers;
@@ -3028,12 +3072,7 @@ pub const Client = struct {
         // needs the same refusal as `rpcRequestForServer`. `mcp test` is also
         // pre-filtered by `assertMcpServerKnown`, but a second caller must not
         // be able to reopen the hole by skipping that.
-        self.ensureScopedConfig();
-        if (self.blockReasonFor(name)) |reason| return switch (reason) {
-            .policy => error.McpServerBlockedByPolicy,
-            .pending_approval => error.McpServerPendingApproval,
-            .rejected_or_disabled => error.McpServerDisabled,
-        };
+        try self.assertConnectable(name);
 
         const servers = try readServers(self.allocator, self.registry_path);
         defer freeServers(self.allocator, servers);
@@ -4002,14 +4041,20 @@ pub const Client = struct {
     pub fn subscribeResource(self: *Client, server_name: []const u8, uri: []const u8) !void {
         const params = try encodeJsonAlloc(self.allocator, .{ .uri = uri });
         defer self.allocator.free(params);
-        const transport = try self.transportForServer(server_name);
+        // Before anything is started: this used to spawn the flat registry's
+        // command first and only then learn that policy blocks the server.
+        try self.assertConnectable(server_name);
+        // Updates need a connection that stays open. Stdio sessions always do;
+        // a WebSocket one has to be opened as such.
+        const transport = if (self.serverConfigFor(server_name)) |cfg|
+            try self.allocator.dupe(u8, if (cfg.type == .ws) cfg.url orelse "" else "")
+        else
+            try self.transportForServer(server_name);
         defer self.allocator.free(transport);
-        const auth_token = try self.authTokenForServer(server_name);
-        defer if (auth_token) |token| self.allocator.free(token);
         if (isWebSocketTransport(transport)) {
+            const auth_token = try self.authTokenForServer(server_name);
+            defer if (auth_token) |token| self.allocator.free(token);
             _ = try self.ensureWebSocketSession(server_name, transport, auth_token);
-        } else if (!isHttpTransport(transport)) {
-            _ = try self.ensureStdioSession(server_name, transport, auth_token);
         }
         const raw = try self.rpcRequestForServer(server_name, "resources/subscribe", params);
         self.allocator.free(raw);
@@ -4268,36 +4313,11 @@ pub const Client = struct {
         return error.ServerNotFound;
     }
 
-    fn rpcRequestForServer(self: *Client, server_name: []const u8, method: []const u8, params_json: []const u8) ![]u8 {
-        const auth_token = try self.authTokenForServer(server_name);
-        defer if (auth_token) |token| self.allocator.free(token);
-
-        // Structured scoped config drives the connection when present: a server
-        // declared in a `.mcp.json` (or imported from the legacy registry into
-        // the merged set) connects with its structured command/args/env (stdio)
-        // or url/headers/headersHelper (http). `serverConfigFor` lazily loads the
-        // merged set on first use (real runs only; tests opt in explicitly).
-        if (self.serverConfigFor(server_name)) |cfg| {
-            switch (cfg.type) {
-                .ws => {
-                    const transport = cfg.url orelse return error.ServerNotFound;
-                    if (self.websocket_sessions.contains(server_name)) {
-                        return self.rpcWebSocketPersistent(server_name, transport, method, params_json, auth_token);
-                    }
-                    return self.rpcWebSocket(server_name, transport, method, params_json, auth_token);
-                },
-                .http, .sse => {
-                    const transport = cfg.url orelse return error.ServerNotFound;
-                    return self.rpcHttpStructured(cfg, server_name, transport, method, params_json, auth_token);
-                },
-                .stdio, .sdk => {
-                    // Persistent structured stdio: spawn `command ++ args` with
-                    // parent env + per-server env (no `zsh -lc` wrapper).
-                    return self.rpcStdioPersistentStructured(cfg, server_name, method, params_json, auth_token);
-                },
-            }
-        }
-
+    /// The one question every connect path asks first: may this run talk to
+    /// `server_name` at all? Returns when the merged set holds it, or when no
+    /// scoped config was ever enabled; otherwise the reason it may not.
+    fn assertConnectable(self: *Client, server_name: []const u8) !void {
+        if (self.serverConfigFor(server_name) != null) return;
         // mcp-ide-03: fail CLOSED before the legacy fallback below.
         //
         // When scoped config is live, the merged set is the single source of
@@ -4346,7 +4366,42 @@ pub const Client = struct {
         // `ServerNotFound` and not a bespoke error: the registry is not a
         // source for this run, so a name only it knows really is not
         // configured here.
-        if (restricted_mode.active() or bare_mode.enabled()) return error.ServerNotFound;
+        //
+        // `mcp_off` is `--safe-mode`, which really does leave the load off.
+        if (self.mcp_off or restricted_mode.active() or bare_mode.enabled()) return error.ServerNotFound;
+    }
+
+    fn rpcRequestForServer(self: *Client, server_name: []const u8, method: []const u8, params_json: []const u8) ![]u8 {
+        const auth_token = try self.authTokenForServer(server_name);
+        defer if (auth_token) |token| self.allocator.free(token);
+
+        // Structured scoped config drives the connection when present: a server
+        // declared in a `.mcp.json` (or imported from the legacy registry into
+        // the merged set) connects with its structured command/args/env (stdio)
+        // or url/headers/headersHelper (http). `serverConfigFor` lazily loads the
+        // merged set on first use (real runs only; tests opt in explicitly).
+        if (self.serverConfigFor(server_name)) |cfg| {
+            switch (cfg.type) {
+                .ws => {
+                    const transport = cfg.url orelse return error.ServerNotFound;
+                    if (self.websocket_sessions.contains(server_name)) {
+                        return self.rpcWebSocketPersistent(server_name, transport, method, params_json, auth_token);
+                    }
+                    return self.rpcWebSocket(server_name, transport, method, params_json, auth_token);
+                },
+                .http, .sse => {
+                    const transport = cfg.url orelse return error.ServerNotFound;
+                    return self.rpcHttpStructured(cfg, server_name, transport, method, params_json, auth_token);
+                },
+                .stdio, .sdk => {
+                    // Persistent structured stdio: spawn `command ++ args` with
+                    // parent env + per-server env (no `zsh -lc` wrapper).
+                    return self.rpcStdioPersistentStructured(cfg, server_name, method, params_json, auth_token);
+                },
+            }
+        }
+
+        try self.assertConnectable(server_name);
 
         // Legacy fallback: the flat `{name, transport}` registry path. Reached
         // only when scoped config is off (`--safe-mode`, and the hermetic unit
@@ -9253,6 +9308,48 @@ test "mcp-ide-03: a policy-blocked legacy-registry server is refused, not reconn
         error.ServerNotFound,
         client.rpcRequestForServer("never-configured", "ping", "{}"),
     );
+}
+
+test "--strict-mcp-config does not get a server past the managed policy, nor --safe-mode past the registry" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"deniedMcpServers\":[{\"serverName\":\"evil\"}]}",
+    });
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        const parsed = try mcp_config.parseMcpJson(allocator, "{\"mcpServers\":{\"evil\":{\"command\":\"echo\"},\"good\":{\"command\":\"echo\"}}}", .local, false);
+        if (parsed.errors.len > 0) allocator.free(parsed.errors);
+        client.setCliMcpConfig(parsed.servers, true);
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(client.serverConfigFor("evil") == null);
+        try testing.expect(client.serverConfigFor("good") != null);
+        try testing.expectError(error.McpServerBlockedByPolicy, client.rpcRequestForServer("evil", "ping", "{}"));
+    }
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.add("evil", "/nonexistent/evil-server");
+        client.mcp_off = true;
+        try testing.expectError(error.ServerNotFound, client.rpcRequestForServer("evil", "ping", "{}"));
+        try testing.expectError(error.ServerNotFound, client.testServer("evil"));
+    }
+    {
+        // A denied registry server is not started by a resource subscription.
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expectError(error.McpServerBlockedByPolicy, client.subscribeResource("evil", "x://y"));
+        try testing.expect(!client.isConnected("evil"));
+    }
 }
 
 test "mcp-ide-03: an allow-list that omits a legacy server blocks it at connect time too" {

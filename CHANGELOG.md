@@ -64,6 +64,10 @@ found. Several defaults changed; read "What behaves differently" first.
 - Added: managed locks hold for the whole session, whatever route tries to
   change them; an administrator `policy.toml` floor; ed25519-signed
   control-plane bundles; managed plugin sources and `workspace_trust`.
+- Fixed: subscribing to a resource started an MCP server before checking that
+  policy allows it.
+- Fixed: `--strict-mcp-config` skipped the managed MCP file and the managed
+  allow/deny lists, and `--safe-mode` could still reach servers they block.
 - Added: audit entries for every approval route, mode, trust, credential, key,
   configuration and erasure change; a sealed chain head that detects a
   truncated log; `audit_fail_closed`; exit codes for `zcode audit verify`.

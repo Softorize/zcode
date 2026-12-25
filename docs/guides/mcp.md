@@ -34,8 +34,9 @@ zcode --mcp-config ./servers.json --strict-mcp-config --print "..."
 ```
 
 `--mcp-config` is repeatable and takes a path or inline JSON.
-`--strict-mcp-config` uses *only* those servers, ignoring `.mcp.json` and
-managed config. `--safe-mode` disables scoped MCP config entirely for the run.
+`--strict-mcp-config` uses *only* those servers and ignores `.mcp.json` and your
+own servers. A managed MCP file still takes over completely, and the managed
+allow/deny lists still apply. `--safe-mode` connects to no MCP server at all.
 
 ## WebSocket servers
 

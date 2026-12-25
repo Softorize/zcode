@@ -3318,7 +3318,7 @@ pub fn main(init: std.process.Init) !void {
     // unpoliced legacy registry. The lockdown therefore narrows the SOURCES
     // inside `Client.loadScopedConfig` (which reads `restricted_mode.active()`
     // directly, so the env spelling is covered too) and the switch stays on.
-    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig();
+    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig() else mcp.mcp_off = true;
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
