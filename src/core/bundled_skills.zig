@@ -74,17 +74,24 @@ fn loopEnabled() bool {
 /// All bundled skills available out of the box.
 pub const skills = [_]BundledSkill{
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "simplify",
-        .description = "Review changed code for reuse, quality, and efficiency, then fix issues found",
+        .description = "Review changed code for duplication, quality and waste, then fix what you find",
         .prompt_template =
-        \\Review all changed files for reuse, quality, and efficiency. Fix any issues found.
+        \\Go through every file this change touches and clean it up.
         \\
-        \\Run git diff to see what changed. Then review for:
-        \\1. Code reuse: existing utilities that could replace new code
-        \\2. Code quality: redundant state, copy-paste, leaky abstractions, unnecessary comments
-        \\3. Efficiency: unnecessary work, missed concurrency, memory leaks, overly broad operations
+        \\Start with git diff to see the change. Then check three things:
+        \\1. Reuse: new code doing what an existing helper or utility already does
+        \\2. Quality: duplicated state, copy-pasted blocks, abstractions that leak, comments that add nothing
+        \\3. Efficiency: work that need not happen, missed chances for concurrency, leaks, operations broader than needed
         \\
-        \\Fix each issue directly. Skip false positives. Summarize what was fixed.
+        \\Fix each real problem in place and ignore false alarms. Finish with a short list of what you fixed.
         ,
     },
     .{
@@ -94,35 +101,46 @@ pub const skills = [_]BundledSkill{
         // connecting, a tool erroring), NOT fixing a bug in the user's code.
         // The old zcode "debug" content (root-cause-and-fix-the-code) survives
         // under the distinct name "fix-bug" below.
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "debug",
-        .description = "Turn on debug logging and investigate problems",
-        .when_to_use = "hooks aren't firing, an MCP server won't connect, a tool call errors unexpectedly, or something about the session itself (not the user's code) is misbehaving",
+        .description = "Switch on debug logs and find the fault",
+        .when_to_use = "a hook does not fire, an MCP server fails to connect, a tool call fails for no clear reason, or the session itself (not the user's code) behaves wrongly",
         .allowed_tools = &.{ "Read", "Grep", "Glob" },
         .prompt_template =
-        \\Diagnose a problem with THIS session/harness (not the user's application code). Follow this process:
+        \\The problem to diagnose is in this session or the harness, not in the user's application code. Work through it like this:
         \\
-        \\1. Turn on verbose/debug logging for the session (the -d/--debug flag or ZCODE_DEBUG env var; check /doctor and the CLI --help output for the exact switch this build exposes) so the next reproduction captures detail.
-        \\2. Reproduce the reported problem and capture the resulting debug log or error output.
-        \\3. Read the log with Read/Grep and trace which component misbehaved: hook dispatch, MCP server connection, tool-call plumbing, permission resolution, config loading, etc.
-        \\4. Identify the root cause from the evidence in the log -- do not guess.
-        \\5. Report the root cause and where in the log it is visible; this skill is read-only, so hand the actual fix to the user or a follow-up turn rather than editing files here.
+        \\1. Switch on debug logging for the session so the next attempt records detail. Use the -d/--debug flag or the ZCODE_DEBUG variable; /doctor and the CLI --help output show which switch this build has.
+        \\2. Make the problem happen again and keep the debug log or error output it produces.
+        \\3. Read the log with Read and Grep and find the part that failed: hook dispatch, the MCP connection, tool-call handling, permission checks, config loading, or something else.
+        \\4. Settle on the root cause from what the log shows, not from a guess.
+        \\5. Report the cause and where it shows in the log. This skill only reads, so leave the fix to the user or a later turn instead of editing files.
         ,
     },
     .{
         // Renamed from the old bundled "debug" skill so the name "debug" is
         // free for the reference's session/log-diagnosis meaning above.
+        //
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "fix-bug",
-        .description = "Debug a failing test, build error, or runtime issue",
+        .description = "Find and fix the root cause of a failing test, build error or runtime fault",
         .when_to_use = "a test, build, or runtime error needs a root-cause fix in the code",
         .prompt_template =
-        \\Help debug the current issue. Follow this process:
-        \\1. Read the error message or failing test output
-        \\2. Trace the code path that produces the error
-        \\3. Identify the root cause (not just symptoms)
-        \\4. Propose and implement a fix
-        \\5. Verify the fix resolves the issue
+        \\Track down the cause of this failure and fix it in the code.
+        \\1. Start from the evidence: the error message, stack trace or failing test output.
+        \\2. Follow the code path that leads there until you reach the real cause, not just the place it shows up.
+        \\3. Fix it at the cause, then rerun what failed to show that it passes now.
         \\
-        \\Focus on the root cause. Do not apply band-aid fixes.
+        \\A patch that only hides the symptom is not a fix.
         ,
     },
     .{
@@ -135,87 +153,113 @@ pub const skills = [_]BundledSkill{
         // <pr#>|<branch>|<path> target ARE parsed, by `parseCodeReviewArgs`
         // below, and skills.zig's renderRun special-cases this skill's name to
         // use the parsed result instead of the generic opaque-args path.
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "code-review",
-        .description = "Review the current diff or a PR for bugs and cleanups",
-        .when_to_use = "changes need a review pass before landing -- bugs, cleanups, or a second opinion on a diff, PR, branch, or path",
+        .description = "Check a diff, PR, branch or path for bugs and cleanups",
+        .when_to_use = "a change needs looking over before it lands: bugs, cleanups, or a second opinion on a diff, PR, branch or path",
         .argument_hint = "[--fix] [--comment] [<pr#>|<branch>|<path>]",
         .aliases = &.{"review"},
         .prompt_template =
-        \\Review the current diff (or the given PR/branch/path target) for:
-        \\1. Bugs and logic errors
-        \\2. Security vulnerabilities (injection, traversal, leaks)
-        \\3. Memory safety issues
-        \\4. Error handling gaps
-        \\5. Performance concerns
-        \\6. Missing tests
+        \\Review the current diff, or the PR, branch or path given as the target. Look for:
+        \\1. Bugs and logic mistakes
+        \\2. Security holes (injection, path traversal, leaks)
+        \\3. Memory-safety problems
+        \\4. Missing or wrong error handling
+        \\5. Performance problems
+        \\6. Tests that should exist and do not
         \\
-        \\For each finding: file, line, severity, description, and suggested fix.
-        \\Focus on real bugs, not style issues.
+        \\Give each finding a file, a line, a severity, what is wrong and how to fix it. Stick to real defects and leave style alone.
         \\
-        \\If the parsed task context below says fix: true, apply the findings to the working tree after reviewing (skip false positives). If it says comment: true and the target is a PR, post the findings as inline PR review comments (e.g. via `gh pr comment` / `gh pr review --comment`) instead of only printing them.
+        \\The additional task context below may set two flags. With fix: true, apply your findings to the working tree once the review is done, skipping false alarms. With comment: true and a PR as the target, post the findings as inline review comments on the PR (for example with `gh pr comment` or `gh pr review --comment`) rather than only printing them.
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "commit",
-        .description = "Generate a commit message and create a git commit",
+        .description = "Write a commit message for the current changes and commit them",
         .prompt_template =
-        \\Look at the git diff and create a good commit:
-        \\1. Run git status and git diff to understand changes
-        \\2. Generate a concise, descriptive commit message
-        \\3. Stage relevant files (not everything blindly)
-        \\4. Create the commit
-        \\5. Show the result
+        \\Commit the current work with a clear message.
+        \\1. Check git status and git diff to see exactly what changed.
+        \\2. Stage only the files that belong to this change, never everything by default.
+        \\3. Write a short message that says what the change does and why, then commit.
+        \\4. Show the commit you made.
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "test",
-        .description = "Run tests and fix any failures",
+        .description = "Run the test suite and fix what fails",
         .prompt_template =
-        \\Run the project's test suite and fix any failures:
-        \\1. Detect the test command (look for Makefile, package.json, build.zig, Cargo.toml, etc.)
-        \\2. Run the tests
-        \\3. If tests fail, read the failure output
-        \\4. Trace to root cause and fix
-        \\5. Re-run tests to verify
+        \\Run this project's tests and get them passing.
+        \\1. Work out how the project runs its tests, from files such as build.zig, Makefile, package.json or Cargo.toml.
+        \\2. Run them and read the output of anything that fails.
+        \\3. Find the cause of each failure and fix it.
+        \\4. Run the suite again to confirm it passes.
         ,
     },
     .{
+        // Provenance: no port marker, and the text predates the public history
+        // (the 2026-08-20 initial import is squashed), so its origin could not
+        // be checked. Description and body were replaced on 2026-12-24 with
+        // original zcode text written from a functional description, as a
+        // precaution; see PROVENANCE.md.
         .name = "plan",
-        .description = "Create a detailed implementation plan for a task",
+        .description = "Write a step-by-step implementation plan for a task",
         .prompt_template =
-        \\Create a comprehensive implementation plan:
-        \\1. INVESTIGATE: Read all relevant code to understand current state
-        \\2. ANALYZE: Identify dependencies, risks, edge cases
-        \\3. DESIGN: Consider approaches, pick the best with reasoning
-        \\4. PLAN: Step-by-step with specific files, changes, test strategy
-        \\5. VERIFY: Check plan for completeness
+        \\Produce an implementation plan for this task.
+        \\1. Read the code involved until you understand how it works today.
+        \\2. Note what the change depends on, what could go wrong, and the edge cases.
+        \\3. Weigh more than one approach and say why you chose yours.
+        \\4. Lay out the steps: the files to change, the changes themselves, and how they will be tested.
+        \\5. Check the plan for gaps before handing it over.
         \\
-        \\Use explore agents for parallel investigation.
+        \\Explore agents can investigate several areas in parallel.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "skillify",
-        .description = "Capture the repeatable process from this session as a reusable skill (SKILL.md)",
+        .description = "Turn the repeatable process from this session into a reusable skill (SKILL.md)",
         .enabled = skillifyEnabled,
         .prompt_template =
-        \\Turn the repeatable process demonstrated in this session into a reusable skill, saved as a SKILL.md file. Work through these steps:
+        \\Capture the process this session repeated as a skill the user can reuse, stored as a SKILL.md file. Go step by step:
         \\
-        \\1. ANALYZE: Review this session -- the user's messages, the skills already invoked, and the tool calls made -- and summarize the repeatable process in two or three sentences. Identify the discrete steps that make it reproducible.
+        \\1. ANALYZE: Look back over the session: what the user asked, which skills ran, which tool calls were made. Sum up the repeatable process in two or three sentences and break it into distinct steps that make it reproducible.
         \\
-        \\2. INTERVIEW: Use the AskUserQuestion tool to ask, ONE question at a time, for:
-        \\   - the skill name (a short, lowercase, hyphenated identifier) and a one-line description
-        \\   - when-to-use: the situation that should trigger this skill
-        \\   - the ordered list of steps the skill should perform
-        \\   - inline vs fork: should the skill run inline in this conversation, or as an isolated forked sub-agent?
-        \\   - save location: user-wide (~/.zcode/skills) or this workspace (.zcode/skills)
-        \\   - per-step success criteria so the skill is verifiable
-        \\   Recommend an answer for each question and let the user confirm or override.
+        \\2. INTERVIEW: Ask the user with the AskUserQuestion tool, ONE question at a time, about:
+        \\   - a name for the skill (short, lowercase, words joined by hyphens) and a one-line description
+        \\   - when-to-use: the situation that should set this skill off
+        \\   - the steps the skill performs, in order
+        \\   - inline or fork: run inside this conversation, or as a separate forked sub-agent?
+        \\   - where to save it: for this user everywhere (~/.zcode/skills) or for this workspace (.zcode/skills)
+        \\   - how each step can be checked, so the skill is verifiable
+        \\   Suggest an answer to each question and let the user accept or change it.
         \\
-        \\3. ASSEMBLE: Build a valid SKILL.md. The frontmatter is a `---`-delimited block with: name, description, when-to-use, allowed-tools (only the tools the steps actually need), context (inline or fork), and paths (only if the skill should auto-activate on certain files). Keep every frontmatter value on a single line. The body is the numbered step list with the success criteria.
+        \\3. ASSEMBLE: Put together a valid SKILL.md. Its frontmatter is a block between `---` lines holding name, description, when-to-use, allowed-tools (just the tools the steps need), context (inline or fork) and paths (only when the skill should switch on for certain files). Every frontmatter value stays on one line. The body is the numbered list of steps with their checks.
         \\
-        \\4. WRITE: Use the Write tool to create the file at <chosen-location>/<name>/SKILL.md. Create the directory tree if it does not exist.
+        \\4. WRITE: Create the file with the Write tool at <chosen-location>/<name>/SKILL.md, making any missing directories.
         \\
-        \\5. CONFIRM: Tell the user the file path, then verify the new skill is discoverable (it appears in /skills on the next listing).
+        \\5. CONFIRM: Give the user the path, then check that the new skill can be found (it shows up in /skills the next time skills are listed).
         ,
     },
     .{
@@ -224,191 +268,268 @@ pub const skills = [_]BundledSkill{
         // renderRun) -- registering it here makes it Skill-tool-discoverable
         // and gives it a real allowed-tools restriction the REPL command never
         // had (no Write/Edit: this is a read-only review).
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "security-review",
-        .description = "Complete a security review of the pending changes on the current branch",
-        .when_to_use = "changes on this branch need a focused, high-confidence security pass before merging",
+        .description = "Run a security review of the changes waiting on the current branch",
+        .when_to_use = "the branch's changes need a careful, high-confidence security pass before merge",
         .allowed_tools = &.{ "Bash", "Read", "Glob", "Grep", "LS", "Task" },
         .prompt_template =
-        \\Perform a security review of the changes on the current branch (diff it against the branch's merge base / origin HEAD). Only report issues newly introduced by this branch -- do not comment on pre-existing security posture. Use a phased sub-task process so false positives get filtered before they reach the user:
+        \\Check the changes on the current branch for security problems, diffing the branch against its merge base (origin HEAD). Only issues this branch introduces count; say nothing about the security of code it leaves alone. Work in phases so false positives are weeded out before the user sees them:
         \\
-        \\PHASE 1 -- SURVEY: Launch one sub-task (via the Agent/Task tool) that reads the branch's diff and reports every plausible vulnerability it can find, each with a file:line reference, a one-sentence description, and a confidence score from 0-10.
+        \\PHASE 1 (survey): Start one sub-task with the Agent/Task tool that reads the branch's diff and lists every vulnerability that looks possible. Each entry needs a file:line, one sentence on the problem, and a confidence score from 0 to 10.
         \\
-        \\PHASE 2 -- FILTER: For every vulnerability Phase 1 reported, launch a separate sub-task (these can run in parallel) that looks at that single finding in isolation and either confirms it with its own exploit scenario or rejects it as a false positive, again with a 0-10 confidence score.
+        \\PHASE 2 (filter): Give each Phase 1 entry a sub-task of its own; these may run in parallel. Each one looks at its single finding in isolation and either backs it with an exploit scenario of its own or throws it out as a false positive, again with a confidence score from 0 to 10.
         \\
-        \\PHASE 3 -- REPORT: Keep only findings whose Phase 2 confidence is 8 or higher. Report each surviving finding with: file:line, a one-sentence description, a one-sentence exploitation scenario, and a one-sentence recommended fix, ordered by severity.
+        \\PHASE 3 (report): Keep only the findings that scored 8 or more in Phase 2. List them by severity, each with its file:line, a sentence describing it, a sentence on how it could be exploited, and a sentence on the fix.
         \\
-        \\HARD EXCLUSIONS -- never report any of the following as a finding:
-        \\  - Denial of service / resource exhaustion from unbounded loops or large inputs
-        \\  - Secrets or credentials already committed to disk elsewhere in the repo (not introduced by this diff)
-        \\  - Missing rate limiting
-        \\  - Memory or CPU exhaustion under adversarial input sizes
-        \\  - Changes confined to documentation, comments, or test fixtures
-        \\  - Purely theoretical issues with no concrete, in-repo exploitation path
-        \\  - Missing input validation on values that are already trusted/internal by the surrounding code's own contract
-        \\  - Style, lint, or code-quality concerns with no security implication
-        \\  - Missing tests (track separately from a security finding)
-        \\  - Third-party dependency vulnerabilities not newly introduced by this diff
+        \\HARD EXCLUSIONS: none of these is ever a finding.
+        \\  - Denial of service or resource exhaustion from unbounded loops or big inputs
+        \\  - Secrets or credentials already sitting elsewhere in the repo that this diff did not add
+        \\  - Absence of rate limiting
+        \\  - Memory or CPU exhaustion caused by hostile input sizes
+        \\  - Changes that only touch documentation, comments or test fixtures
+        \\  - Theoretical issues with no concrete way to exploit them in this repo
+        \\  - Missing validation of values the surrounding code already treats as trusted or internal
+        \\  - Style, lint or code-quality points that carry no security risk
+        \\  - Missing tests (a separate matter from a security finding)
+        \\  - Vulnerabilities in third-party dependencies that this diff did not bring in
         \\  - Verbose logging that does not itself leak secrets or PII
         \\
-        \\If there are no qualifying findings, say so explicitly and note any category you could not fully verify.
+        \\If nothing qualifies, say so plainly and name any category you could not check fully.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "update-config",
-        .menu_description = "Change settings: hooks, permissions, environment variables",
-        .description = "Use this skill to configure the zcode harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not the model, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files.",
-        .when_to_use = "the user wants a recurring/automated behavior, a permission rule changed, an environment variable set, or a hook debugged -- anything that lives in settings.json rather than in a prompt",
+        .menu_description = "Settings changes: hooks, permissions, env vars",
+        .description = "Changes zcode's settings.json. Use it when the user wants something to happen automatically (\"from now on, whenever X\", \"each time X happens\", \"always do Y after X\"): only a hook can do that, since the harness runs hooks and memory or preferences cannot. Also for allowing or denying tools (\"allow X\", \"add a permission\", \"move this permission\"), setting environment variables (\"set X=Y\"), troubleshooting hooks, and any other edit to settings.json or settings.local.json.",
+        .when_to_use = "the user wants an automatic or recurring behaviour, a permission rule changed, an environment variable set, or a hook fixed: anything that belongs in settings.json and not in a prompt",
         .prompt_template =
-        \\Configure zcode's settings.json / settings.local.json to satisfy the request:
+        \\Make the change the user asked for in zcode's settings.json or settings.local.json:
         \\
-        \\1. LOCATE: decide user scope (~/.zcode/settings.json, or ~/.claude/settings.json for cross-tool compatibility) vs project scope (.zcode/settings.json or .claude/settings.json) vs local/untracked (settings.local.json). Prefer project scope for anything the whole team should share, local scope for a single machine's overrides.
-        \\2. READ the existing file (if any) so the edit merges rather than clobbers.
-        \\3. EDIT the relevant section:
-        \\   - Automated behavior ("whenever X, do Y") -> a `hooks` entry (PreToolUse/PostToolUse/Stop/etc. matcher + command).
-        \\   - "allow/deny X" -> the `permissions.allow` / `permissions.deny` list.
-        \\   - "set VAR=value" -> the `env` map.
-        \\4. VALIDATE the file is still well-formed JSON before writing.
-        \\5. CONFIRM what changed and where, and mention the file needs a new session (or /reload-skills / restart) to take effect if the harness does not hot-reload it.
+        \\1. PICK THE FILE. User scope is ~/.zcode/settings.json (or ~/.claude/settings.json, which zcode also reads). Project scope is .zcode/settings.json or .claude/settings.json. Local, untracked overrides go in settings.local.json. Settings the whole team should get belong in project scope; settings for one machine belong in local scope.
+        \\2. READ the file first, if it exists, so your edit merges with what is there instead of replacing it.
+        \\3. EDIT the right part:
+        \\   - "whenever X, do Y" and other automatic behaviour: a `hooks` entry (an event such as PreToolUse, PostToolUse or Stop, a matcher and a command).
+        \\   - "allow X" or "deny X": the `permissions.allow` or `permissions.deny` list.
+        \\   - "set VAR=value": the `env` map.
+        \\4. CHECK that the file is still valid JSON before you write it.
+        \\5. REPORT what changed and in which file. If the harness does not reload that file by itself, say the change needs a new session (or /reload-skills, or a restart).
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "keybindings-help",
-        .description = "Customize keyboard shortcuts, rebind keys, or add chord bindings",
-        .when_to_use = "the user wants to rebind a key, add a chord shortcut, change the submit key, or otherwise customize ~/.zcode/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".",
+        .description = "Rebind keys, add chord shortcuts, or otherwise change keyboard shortcuts",
+        .when_to_use = "the user wants another key for an action, a chord shortcut, a new submit key, or other changes to ~/.zcode/keybindings.json. For example: \"put this on ctrl+s\", \"make a chord for this\", \"use another submit key\", \"change my shortcuts\".",
         .allowed_tools = &.{ "Read", "Write", "Edit" },
         .prompt_template =
-        \\Help the user customize their keybindings:
+        \\Help the user change their keybindings:
         \\
-        \\1. READ ~/.zcode/keybindings.json (create it with an empty binding set if absent).
-        \\2. Confirm the exact action, the desired key combination, and whether it should be a single chord (e.g. `ctrl+x h`) or a plain shortcut.
-        \\3. Check the requested key is not one of zcode's non-rebindable or terminal-reserved keys (see src/cli/keybindings.zig for the exact reserved list; common terminal-reserved keys include ctrl+c, ctrl+z, ctrl+d) -- warn the user and suggest an alternative if it collides.
-        \\4. WRITE the updated binding into keybindings.json, preserving existing bindings.
-        \\5. CONFIRM the new binding and mention it takes effect on the next REPL start.
+        \\1. READ ~/.zcode/keybindings.json. If it does not exist, create it with no bindings.
+        \\2. Pin down the action, the key combination, and whether it is a chord (such as `ctrl+x h`) or a single shortcut.
+        \\3. Make sure the key is not one zcode reserves or the terminal takes for itself. The full reserved list is in src/cli/keybindings.zig; ctrl+c, ctrl+z and ctrl+d are the usual terminal ones. On a clash, tell the user and offer another key.
+        \\4. WRITE the new binding into keybindings.json and keep every existing binding.
+        \\5. CONFIRM the binding and say it applies from the next REPL start.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "fewer-permission-prompts",
-        .description = "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts.",
-        .menu_description = "Pre-approve safe read-only commands based on your usage",
-        .when_to_use = "the user is tired of repeatedly approving the same safe, read-only commands and wants zcode to pre-approve them",
+        .description = "Find the read-only Bash and MCP calls you approve most in your transcripts and add them, ranked, to the project .claude/settings.json allowlist to cut prompts.",
+        .menu_description = "Allow safe read-only commands you use often",
+        .when_to_use = "the user keeps approving the same harmless read-only commands and wants zcode to stop asking",
         .allowed_tools = &.{ "Read", "Grep", "Glob", "Write", "Edit" },
         .prompt_template =
-        \\Reduce permission prompts by allowlisting the read-only commands this session (or this project's history) actually uses:
+        \\Cut down permission prompts by allowlisting the read-only commands that actually get used here:
         \\
-        \\1. SCAN recent session transcripts / tool-call logs for repeated Bash invocations and MCP tool calls that are read-only (git status/diff/log, ls, cat, grep, find, package-manager list/info commands, read-only MCP resource fetches -- never anything that writes, deletes, or calls out to a paid API).
-        \\2. RANK them by frequency; keep the ones seen more than once or twice.
-        \\3. READ the project's .claude/settings.json (or .zcode/settings.json) to see the existing permissions.allow list.
-        \\4. MERGE the new read-only patterns into permissions.allow without duplicating or removing existing entries.
-        \\5. CONFIRM the list you added and remind the user they can edit settings.json directly to prune it later.
+        \\1. SCAN recent session transcripts and tool-call logs for Bash and MCP calls that repeat and only read: git status/diff/log, ls, cat, grep, find, package-manager list or info commands, MCP resource fetches that only read. Never include anything that writes, deletes or calls a paid API.
+        \\2. RANK them by how often they occur and keep the ones seen more than once or twice.
+        \\3. READ the project's .claude/settings.json (or .zcode/settings.json) to see the current permissions.allow list.
+        \\4. MERGE the new read-only patterns into permissions.allow without duplicating or dropping existing entries.
+        \\5. CONFIRM what you added and remind the user they can trim the list in settings.json later.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "loop",
         .enabled = loopEnabled,
-        .description = "Run a prompt or slash command on a recurring interval",
+        .description = "Repeat a prompt or slash command at a set interval",
         .argument_hint = "[interval] <prompt or /command>",
-        .when_to_use = "the user wants a recurring task, wants to poll for status repeatedly, or asks for a delayed one-time run (\"check the deploy every 5 minutes\", \"remind me to check X in an hour\") -- not for a single one-off task",
+        .when_to_use = "the user wants something repeated, a status polled again and again, or one run after a delay (\"look at the build every 10 minutes\", \"nudge me about X in two hours\"); not for a task that runs once now",
         .prompt_template =
-        \\Set up a recurring (or one-time delayed) prompt using zcode's `/loop` command: `/loop [interval] <prompt or /command>`.
+        \\Use zcode's `/loop` command to repeat a prompt, or to run it once after a delay: `/loop [interval] <prompt or /command>`.
         \\
-        \\- interval is Ns/Nm/Nh/Nd (e.g. `5m`, `2h`); omit it to fire the prompt once immediately with no recurrence.
-        \\- Under the hood `/loop` calls CronCreate to schedule the prompt and fires it once right away so the user sees it work without waiting for the first tick.
-        \\- Use CronList to show the user their current loops/schedules, and CronDelete to cancel one they no longer want.
-        \\- For a genuinely one-time delayed run rather than a repeating loop, prefer scheduling a single cron entry (or ScheduleWakeup, if available) instead of a recurring interval.
+        \\- The interval is a number followed by s, m, h or d (`5m`, `2h`). Leave it out and the prompt fires once, right away, with no repeat.
+        \\- `/loop` schedules the prompt with CronCreate and also fires it once immediately, so the user sees it work without waiting for the first tick.
+        \\- CronList shows the user's current loops and schedules; CronDelete cancels one.
+        \\- For one delayed run rather than a repeating loop, schedule a single cron entry (or use ScheduleWakeup, if it is available) instead of an interval.
         \\
-        \\Confirm the interval and the exact prompt/command with the user before creating the loop if either is ambiguous.
+        \\If the interval or the prompt is unclear, agree on it with the user before you create the loop.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "schedule",
-        .description = "Create, update, list, or run scheduled agents that execute on a cron schedule",
+        .description = "Create, change, list or run agents that run on a cron schedule",
         .aliases = &.{"routines"},
-        .when_to_use = "the user wants to schedule a recurring background task, set up a cron job, or manage their existing scheduled jobs. Also for a one-time scheduled run (\"run this once at 3pm\").",
+        .when_to_use = "the user wants background work on a schedule, a cron job set up, or their existing scheduled jobs managed; also a single run at a set time (\"do this once at 3pm\")",
         .prompt_template =
-        \\Manage the user's scheduled work using zcode's cron primitives:
+        \\Handle the user's scheduled work with zcode's cron tools:
         \\
-        \\- CronCreate: schedule a new recurring (cron expression) or one-shot job with a prompt/command to run.
-        \\- CronList: show the user's current scheduled jobs.
-        \\- CronDelete: cancel a job the user no longer wants (they may know it by id or description -- use CronList first if unsure).
+        \\- CronCreate makes a new job, repeating on a cron expression or running once, with the prompt or command it should run.
+        \\- CronList shows the jobs that exist.
+        \\- CronDelete removes a job the user no longer wants. They may name it by id or by what it does; run CronList first when you are unsure which one they mean.
         \\
-        \\Confirm the exact schedule (cron expression or plain-language interval translated to one) and the prompt/command to run before creating anything. For a single one-time run at a specific time, create a job that fires once rather than a recurring cron expression.
+        \\Before creating anything, agree on the exact schedule (a cron expression, or a plain-language interval turned into one) and the prompt or command. For a single run at a given time, create a job that fires once rather than a repeating expression.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "claude-api",
-        .menu_description = "Build and debug apps that use the Claude API",
-        .description = "Build and debug apps that use the Claude API",
-        .when_to_use = "the user is building or debugging code that calls the Claude API or Anthropic SDK, or asks an LLM-shaped question (model choice, pricing, limits, caching, streaming, tool use, MCP) without naming a specific provider. Skip when another provider (OpenAI/GPT, Gemini, Llama, Mistral, Cohere, Ollama) is already in use for the task.",
+        .menu_description = "Help with apps built on the Claude API",
+        .description = "Help with apps built on the Claude API",
+        .when_to_use = "the user is writing or debugging code that calls the Claude API or an Anthropic SDK, or asks an LLM question (which model, pricing, limits, caching, streaming, tool use, MCP) without saying which provider. Not when the task already uses another provider such as OpenAI/GPT, Gemini, Llama, Mistral, Cohere or Ollama.",
         .allowed_tools = &.{"WebFetch(domain:platform.claude.com)"},
         .prompt_template =
-        \\Help the user build or debug an application that calls the Claude API. Do not answer model/pricing/limits questions from memory -- fetch current details from platform.claude.com (via WebFetch) when the answer is time-sensitive (model ids, pricing, context windows, rate limits). Cover, as relevant to the question:
+        \\Help the user build or fix an application that calls the Claude API. Facts that change over time (model ids, pricing, context windows, rate limits) come from platform.claude.com through WebFetch, never from memory. Cover whichever of these the question needs:
         \\
-        \\1. Model selection: current model ids and when to pick each one for the task's latency/cost/quality tradeoff.
-        \\2. Request shape: messages format, system prompts, streaming vs non-streaming responses.
-        \\3. Tool use: tool/function-calling definitions, multi-turn tool-result handling.
-        \\4. MCP: connecting Model Context Protocol servers as an alternative to hand-rolled tool definitions.
-        \\5. Prompt caching and token counting, when the user is optimizing cost or latency.
+        \\1. Which model to use: the current model ids and how each trades off speed, cost and quality for this task.
+        \\2. How requests look: the messages format, system prompts, and streamed versus complete responses.
+        \\3. Tool use: defining tools and handling tool results over several turns.
+        \\4. MCP: connecting Model Context Protocol servers instead of writing tool definitions by hand.
+        \\5. Prompt caching and token counting, when the user is working on cost or speed.
         \\
-        \\If another LLM provider is already in use for this task (OpenAI, Gemini, Llama, Mistral, Cohere, Ollama), defer to that provider's own docs instead of assuming Claude.
+        \\If the task already uses another LLM provider (OpenAI, Gemini, Llama, Mistral, Cohere, Ollama), point to that provider's documentation rather than assuming Claude.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "run",
-        .menu_description = "Launch this project's app to see your change working",
-        .description = "Launch and drive this project's app to see a change working",
-        .when_to_use = "asked to run, start, or screenshot the app, or to confirm a change works in the real running app rather than only in its test suite",
+        .menu_description = "Start this project's app and watch your change work",
+        .description = "Start this project's app and use it to show a change working",
+        .when_to_use = "asked to run, start or screenshot the app, or to show a change working in the running app and not only in its tests",
         .prompt_template =
-        \\Launch and exercise this project's actual running app so the user (or you) can see the change working, rather than stopping at the test suite:
+        \\Start the project's real app and exercise it so the change can be seen working, instead of stopping once the tests pass:
         \\
-        \\1. LOOK FIRST for a project-specific "run" skill (e.g. one authored by run-skill-generator) that already documents how to build, launch, and verify this app -- follow it if present.
-        \\2. Otherwise fall back to per-project-type heuristics: `zig build run` / `npm start` / `python -m <pkg>` / `cargo run` / a server's documented dev command / opening a TUI or Electron shell / a browser-driven flow, as appropriate to what this project actually is.
-        \\3. LAUNCH it and drive the specific change (open the affected screen, hit the affected endpoint, run the affected CLI path).
-        \\4. OBSERVE the actual behavior (output, screenshot, logs, response body) rather than only reporting that the process started.
-        \\5. REPORT what you saw, and stop the process if you started a long-running one.
+        \\1. FIRST look for a project "run" skill (one written by run-skill-generator, for instance) that already explains how to build, start and check this app. If there is one, follow it.
+        \\2. Without one, go by what kind of project this is: `zig build run`, `npm start`, `python -m <pkg>`, `cargo run`, the server's documented dev command, a TUI or Electron shell, or a browser flow.
+        \\3. START it and go straight to the change: open the screen it affects, call the endpoint, run the CLI path.
+        \\4. LOOK at what really happens (output, a screenshot, logs, the response body), not just at whether the process started.
+        \\5. REPORT what you saw, and stop anything long-running you started.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "explain-usage",
-        .description = "See where this session's tokens went, in plain words",
-        .when_to_use = "the user asks why a session is expensive, wants a token-usage breakdown, or asks where the context budget went",
+        .description = "See in plain words what used up this session's tokens",
+        .when_to_use = "the user asks why the session costs so much, wants token use broken down, or asks where the context budget went",
         .allowed_tools = &.{ "Read", "Grep" },
         .prompt_template =
-        \\Explain, in plain language, where this session's tokens went:
+        \\Explain in plain language what this session spent its tokens on:
         \\
-        \\1. Read zcode's own session cost/usage accounting (the running total the session already tracks, and /cost's breakdown) for this session.
-        \\2. Identify the biggest contributors: large tool outputs (file reads, command output), the system prompt and its dynamic sections, long conversation history, repeated large file reads of the same file.
-        \\3. Summarize in a few plain-English sentences, ranked biggest-to-smallest, rather than a bare table of numbers.
-        \\4. If something stands out as wasteful (e.g. the same large file read many times), suggest a concrete fix (e.g. read it once, or use Grep to narrow it).
+        \\1. Read zcode's own cost and usage accounting for the session: the running total it keeps and the breakdown /cost shows.
+        \\2. Find the biggest consumers: large tool output (file reads, command output), the system prompt with its dynamic sections, a long conversation history, the same large file read again and again.
+        \\3. Write a few plain sentences, largest consumer first, instead of a bare table of figures.
+        \\4. Where something looks wasteful (one big file read many times, say), suggest a concrete fix such as reading it once or narrowing it with Grep.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "batch",
-        .description = "Plan a large change; background agents each open a PR",
-        .when_to_use = "a sweeping, mechanical change (migration, refactor, bulk rename) spans many files and can be decomposed into independent parallel units",
+        .description = "Plan a big change, then let background agents each open a PR",
+        .when_to_use = "a broad mechanical change (migration, refactor, mass rename) spans many files and splits into independent pieces that can run in parallel",
         .prompt_template =
-        \\Orchestrate a large, parallelizable change as a two-phase batch:
+        \\Carry out a large change that splits into parallel pieces, in two phases:
         \\
         \\## Phase 1: Research and plan (plan mode)
-        \\Investigate the codebase, identify every independent unit of work the change decomposes into (e.g. one unit per package, per file group, per migration target), and draft a plan naming each unit and the change it needs. Call ExitPlanMode to present the plan for approval before spawning anything.
+        \\Study the codebase and find every independent piece the change breaks into (one per package, file group or migration target, for example). Write a plan that names each piece and what it needs. Call ExitPlanMode so the user can approve the plan before anything is started.
         \\
-        \\## Phase 2: Spawn workers (after plan approval)
-        \\Once the plan is approved, spawn one background agent per work unit (via the Agent tool), each scoped to its own unit with clear instructions and acceptance criteria. Have each worker open its own PR (`gh pr create`) for its unit rather than one shared PR, so units can be reviewed and merged independently. Track and report each worker's outcome back to the user.
+        \\## Phase 2: Start the workers (once the plan is approved)
+        \\Start one background agent per piece with the Agent tool. Give each one only its piece, clear instructions and acceptance criteria. Each worker opens its own PR for its piece (`gh pr create`), never one shared PR, so the pieces can be reviewed and merged separately. Keep track of every worker and tell the user how each one ended.
         ,
     },
     .{
+        // Provenance: this skill's name and listing text came from Claude
+        // Code's bundled skill of the same name (the description, menu label
+        // and when-to-use were ported, some verbatim; the body followed the
+        // reference's steps). On 2026-12-24 the description, menu label,
+        // when-to-use and body were replaced with original zcode text written
+        // from a functional description; see PROVENANCE.md. The name,
+        // aliases, argument hint, allowed tools and gates are unchanged.
         .name = "run-skill-generator",
-        .menu_description = "Create a skill that knows how to run this project's app",
-        .description = "Author or improve the run-<unit> skill - a per-project skill that tells agents how to build, launch, and drive this project's app",
-        .when_to_use = "the user asks to set up the project, get it running, write run instructions, or verify build/run steps work from a clean environment",
+        .menu_description = "Write a skill that knows how to run this project's app",
+        .description = "Write or improve the run-<unit> skill: a project skill that tells agents how to build, start and drive this project's app",
+        .when_to_use = "the user asks to set up the project, get it running, document how to run it, or check the build and run steps from a clean environment",
         .disable_model_invocation = true,
         .prompt_template =
-        \\Author (or improve) a project-specific "run-<unit>" skill that documents exactly how to build, launch, and verify this project's app is running:
+        \\Write, or improve, a project skill named "run-<unit>" that records exactly how to build this project's app, start it, and confirm it is running:
         \\
-        \\1. INVESTIGATE how this project is actually built and run today: build files, package manifests, dev scripts, README run instructions, CI config.
-        \\2. VERIFY the steps work from a clean checkout (build, then launch, then a concrete way to confirm it is actually running -- a health check, a smoke test, an expected log line).
-        \\3. WRITE a SKILL.md at .zcode/skills/run-<unit>/SKILL.md (name the unit after the app/service, e.g. run-server, run-cli) with the frontmatter name/description/when-to-use and a numbered body: build command, launch command, verification step, and how to stop it.
-        \\4. If a run-<unit> skill already exists, read it first and improve it rather than overwriting good content.
-        \\5. CONFIRM the file path so the "run" skill (bundled-skills-13) can find and use it on future invocations.
+        \\1. FIND OUT how the project is built and run today: build files, package manifests, dev scripts, the README's run instructions, CI config.
+        \\2. PROVE the steps work from a clean checkout: build, start, then confirm it is really running with something concrete (a health check, a smoke test, a log line you expect).
+        \\3. WRITE .zcode/skills/run-<unit>/SKILL.md, naming the unit after the app or service (run-server, run-cli). Give it frontmatter with name, description and when-to-use, and a numbered body: the build command, the start command, the check, and how to stop it.
+        \\4. If a run-<unit> skill is already there, read it first and improve it rather than overwriting good content.
+        \\5. TELL the user the file path, so the bundled "run" skill can find it next time.
         ,
     },
 };
@@ -495,15 +616,18 @@ test "skillify is gated: present in the array, default-disabled, others always o
 
 test "bundled-skills-19: debug is session/log diagnosis, read-only; fix-bug carries the old code-fixing content" {
     const dbg = findByName("debug").?;
-    try testing.expectEqualStrings("Turn on debug logging and investigate problems", dbg.description);
+    try testing.expect(std.mem.indexOf(u8, dbg.description, "debug logs") != null);
+    // Read-only diagnosis of the session itself, not of the user's code.
+    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "not in the user's application code") != null);
+    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "This skill only reads") != null);
     try testing.expectEqual(@as(usize, 3), dbg.allowed_tools.len);
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[0], "Read"));
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[1], "Grep"));
     try testing.expect(std.mem.eql(u8, dbg.allowed_tools[2], "Glob"));
-    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "Help debug the current issue") == null);
+    try testing.expect(std.mem.indexOf(u8, dbg.prompt_template, "Track down the cause of this failure") == null);
 
     const fix = findByName("fix-bug").?;
-    try testing.expect(std.mem.indexOf(u8, fix.prompt_template, "Help debug the current issue") != null);
+    try testing.expect(std.mem.indexOf(u8, fix.prompt_template, "Track down the cause of this failure") != null);
 }
 
 test "bundled-skills-05: code-review replaces review; parseCodeReviewArgs recognizes --fix/--comment and a target" {
@@ -542,19 +666,29 @@ test "bundled-skills-04: security-review excludes Write/Edit and covers the phas
     try testing.expect(std.mem.indexOf(u8, sr.prompt_template, "PHASE 2") != null);
 }
 
-test "bundled-skills-07/09/14: verbatim descriptions for update-config, fewer-permission-prompts, explain-usage" {
-    try testing.expectEqualStrings(
-        "Use this skill to configure the zcode harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not the model, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files.",
-        findByName("update-config").?.description,
-    );
-    try testing.expectEqualStrings(
-        "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts.",
-        findByName("fewer-permission-prompts").?.description,
-    );
-    try testing.expectEqualStrings(
-        "See where this session's tokens went, in plain words",
-        findByName("explain-usage").?.description,
-    );
+test "bundled-skills-07/09/14: update-config, fewer-permission-prompts and explain-usage descriptions route the right requests" {
+    // These descriptions were once the reference's verbatim and were replaced
+    // with original text on 2026-12-24 (see PROVENANCE.md). What they must
+    // still tell the model is pinned here, not their wording.
+    const uc = findByName("update-config").?.description;
+    // Automation needs a hook, because the harness runs hooks and memory cannot.
+    try testing.expect(std.mem.indexOf(u8, uc, "settings.json") != null);
+    try testing.expect(std.mem.indexOf(u8, uc, "only a hook") != null);
+    try testing.expect(std.mem.indexOf(u8, uc, "memory or preferences cannot") != null);
+    // Permissions, env vars, hook troubleshooting and the local file.
+    try testing.expect(std.mem.indexOf(u8, uc, "allowing or denying tools") != null);
+    try testing.expect(std.mem.indexOf(u8, uc, "environment variables") != null);
+    try testing.expect(std.mem.indexOf(u8, uc, "troubleshooting hooks") != null);
+    try testing.expect(std.mem.indexOf(u8, uc, "settings.local.json") != null);
+
+    const fpp = findByName("fewer-permission-prompts").?.description;
+    try testing.expect(std.mem.indexOf(u8, fpp, "read-only Bash and MCP") != null);
+    try testing.expect(std.mem.indexOf(u8, fpp, ".claude/settings.json") != null);
+    try testing.expect(std.mem.indexOf(u8, fpp, "allowlist") != null);
+
+    const eu = findByName("explain-usage").?.description;
+    try testing.expect(std.mem.indexOf(u8, eu, "tokens") != null);
+    try testing.expect(std.mem.indexOf(u8, eu, "plain words") != null);
 }
 
 test "bundled-skills-08/10/11/12/13/15: the rest of the new bundled skills resolve" {

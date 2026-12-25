@@ -1411,7 +1411,7 @@ test "renderRun returns builtin prompt with extra args" {
     const rendered = try renderRun(testing.allocator, cwd, "fix-bug", "focus on provider auth", "");
     defer testing.allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "Help debug the current issue") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Track down the cause of this failure") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "focus on provider auth") != null);
 }
 
@@ -2132,7 +2132,7 @@ test "skills-03 builtin skill renders unchanged with no base-dir header" {
     const rendered = try renderRun(testing.allocator, cwd, "fix-bug", "", "sess-xyz");
     defer testing.allocator.free(rendered);
     try testing.expect(std.mem.indexOf(u8, rendered, "Base directory for this skill:") == null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "Help debug the current issue") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Track down the cause of this failure") != null);
 }
 
 test "skills-07 skillify is absent from list() when the authoring gate is off" {

@@ -2014,12 +2014,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // commands-30: reference /explain-usage -- "See where this session's
     // tokens went, in plain words". Narrates the exact structured data
     // /usage already computes, rather than a second accounting engine.
+    // The prompt wording below is zcode's own (rewritten 2026-12-24 so it no
+    // longer echoes the reference's command description; see PROVENANCE.md).
     if (std.mem.eql(u8, command, "/explain-usage")) {
         const summary = try renderUsageSummary(allocator, runtime);
         defer allocator.free(summary);
         const prompt = try std.fmt.allocPrint(
             allocator,
-            "Explain in plain, simple language where this session's tokens went, based on this structured usage summary. Include one simple text/ASCII chart (e.g. a bar made of repeated characters) proportioned to the numbers below -- do not just repeat the numbers verbatim.\n\n{s}",
+            "Using the usage summary below, tell the user in plain words what used up this session's tokens. Draw one small text chart, such as a bar of repeated characters per item sized to its share, instead of restating the figures.\n\n{s}",
             .{summary},
         );
         defer allocator.free(prompt);
@@ -2635,17 +2637,19 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     // commands-22: reference /recap -- "Generate a one-line session recap
-    // now". Exact reference copy for the empty-session and failure
-    // fallbacks (cc_strings.txt: "Nothing to recap yet — send a message
-    // first." / "Couldn't generate a recap. Run with --debug for details.").
+    // now". Provenance: the empty-session and failure fallbacks were
+    // originally exact reference copies (cc_strings.txt: "Nothing to recap
+    // yet — send a message first." / "Couldn't generate a recap. Run with
+    // --debug for details."). Replaced on 2026-12-24 with original zcode
+    // wording; see PROVENANCE.md.
     if (std.mem.eql(u8, command, "/recap")) {
         if (runtime.history.len() == 0) {
-            return @as(?[]u8, try allocator.dupe(u8, "Nothing to recap yet \xe2\x80\x94 send a message first."));
+            return @as(?[]u8, try allocator.dupe(u8, "There is nothing to recap: no messages have been sent yet."));
         }
         const result = runtime.handlePrompt(
             "In exactly one line (one sentence, no more), recap what has happened in this session so far.",
         ) catch {
-            return @as(?[]u8, try allocator.dupe(u8, "Couldn't generate a recap. Run with --debug for details."));
+            return @as(?[]u8, try allocator.dupe(u8, "The recap failed. Run zcode with --debug to see why."));
         };
         return @as(?[]u8, result);
     }
@@ -3161,26 +3165,30 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         var prompt_buf = std_io.StringBuilder.init(allocator);
         defer prompt_buf.deinit();
         const w = prompt_buf.writer();
+        // Provenance: no comment recorded it, but this prompt's steps and
+        // several phrases closely tracked Claude Code's pull-request guidance.
+        // Replaced on 2026-12-24 with original zcode text written from a
+        // functional description of the prompt; see PROVENANCE.md.
         try w.writeAll(
-            \\Create a pull request for the current branch.
+            \\Open a pull request for the branch that is checked out.
             \\
-            \\1. First, gather context by running these commands:
-            \\   - git status (check for uncommitted changes)
-            \\   - git branch --show-current (get current branch name)
-            \\   - git log --oneline main..HEAD (see all commits on this branch)
-            \\   - git diff main...HEAD (see the full diff against main)
+            \\1. Collect the facts first:
+            \\   - git status, to spot uncommitted work
+            \\   - git branch --show-current, for the branch name
+            \\   - git log --oneline main..HEAD, for every commit on the branch
+            \\   - git diff main...HEAD, for the whole change against main
             \\
-            \\2. If there are uncommitted changes, commit them first.
+            \\2. Commit any uncommitted work before going on.
             \\
-            \\3. Push the branch to origin with: git push -u origin <branch>
+            \\3. Push with: git push -u origin <branch>
             \\
-            \\4. Create the PR using gh pr create:
-            \\   - Keep the PR title short (under 70 characters)
-            \\   - Write a clear description with a Summary section (1-3 bullet points)
-            \\   - Use HEREDOC for the body to preserve formatting:
+            \\4. Open the PR with gh pr create:
+            \\   - Give it a title shorter than 70 characters.
+            \\   - Start the body with a "## Summary" section of one to three bullets.
+            \\   - Pass the body through a heredoc so its formatting survives:
             \\     gh pr create --title "title" --body "$(cat <<'EOF'
             \\     ## Summary
-            \\     - bullet points of changes
+            \\     - what changed and why
             \\     EOF
             \\     )"
             \\
@@ -4123,37 +4131,41 @@ fn runGitCommand(allocator: std.mem.Allocator, cwd: []const u8, argv: []const []
     return result.stdout;
 }
 
-/// Ported from Claude Code's OLD_INIT_PROMPT
-/// (claude-code-main/src/commands/init.ts). The reference's wording is
-/// load-bearing: the exclude-list ("do not repeat yourself", "do not
-/// make up `Common Development Tasks`") keeps the model from
-/// hallucinating generic boilerplate, and the "pick up existing AI
-/// configs" clause is how Cursor/Copilot rules get mirrored into the
-/// zcode context instead of being silently ignored. Adapted: CLAUDE.md
-/// -> ZCODE.md so the one-shot prompt targets the right file for this
-/// project without breaking the reference's guidance structure.
+/// The one-shot prompt `/init` sends to the model. It asks for a
+/// ZCODE.md built from the actual repository, steers away from generic
+/// boilerplate and invented sections, and has existing assistant config
+/// files (Cursor, Copilot, Windsurf, Cline, AGENTS.md, CLAUDE.md) folded
+/// in instead of silently ignored.
+///
+/// Provenance: originally ported from Claude Code's OLD_INIT_PROMPT
+/// (claude-code-main/src/commands/init.ts), adapted CLAUDE.md -> ZCODE.md.
+/// Replaced on 2026-12-24 with original zcode text written from a
+/// functional description of the prompt; see PROVENANCE.md.
 const INIT_PROMPT =
-    "Please analyze this codebase and create a ZCODE.md file, which will be given to future instances of zcode to operate in this repository.\n" ++
+    "Read through this repository and write a ZCODE.md file at its root. Future zcode sessions load that file as standing context, so it should hold what a newcomer could not learn from one quick look.\n" ++
     "\n" ++
-    "What to add:\n" ++
-    "1. Commands that will be commonly used, such as how to build, lint, and run tests. Include the necessary commands to develop in this codebase, such as how to run a single test.\n" ++
-    "2. High-level code architecture and structure so that future instances can be productive more quickly. Focus on the \"big picture\" architecture that requires reading multiple files to understand.\n" ++
+    "Put in:\n" ++
+    "1. The commands people actually run here: build, lint or format, the full test suite, and how to run one single test.\n" ++
+    "2. The architecture at a high level: the main parts, how they fit together, and anything you only understand after reading several files.\n" ++
     "\n" ++
-    "Usage notes:\n" ++
-    "- If there's already a ZCODE.md, suggest improvements to it. Do not silently overwrite it.\n" ++
-    "- When you make the initial ZCODE.md, do not repeat yourself and do not include obvious instructions like \"Provide helpful error messages to users\", \"Write unit tests for all new utilities\", \"Never include sensitive information (API keys, tokens) in code or commits\".\n" ++
-    "- Avoid listing every component or file structure that can be easily discovered.\n" ++
-    "- Don't include generic development practices.\n" ++
-    "- If there are Cursor rules (in .cursor/rules/ or .cursorrules), Copilot rules (in .github/copilot-instructions.md), Windsurf rules (.windsurfrules), Cline rules (.clinerules), or AGENTS.md, make sure to include the important parts.\n" ++
-    "- If there is a README.md, make sure to include the important parts.\n" ++
-    "- If there is a CLAUDE.md, lift over anything still relevant so a zcode-only contributor gets the same context.\n" ++
-    "- Do not make up information such as \"Common Development Tasks\", \"Tips for Development\", \"Support and Documentation\" unless this is expressly included in other files that you read.\n" ++
-    "- Be sure to prefix the file with the following text:\n" ++
+    "Pull in what already exists:\n" ++
+    "- The important rules from other assistant config files: AGENTS.md, CLAUDE.md (keep whatever still applies), .cursorrules or .cursor/rules/, .github/copilot-instructions.md, .windsurfrules and .clinerules.\n" ++
+    "- The important parts of README.md.\n" ++
+    "\n" ++
+    "Leave out:\n" ++
+    "- Generic advice that fits any project, such as \"write tests\" or \"keep secrets out of commits\".\n" ++
+    "- Lists of files or components that a directory listing already shows.\n" ++
+    "- Sections you would have to invent, such as tips, FAQs or support links, unless a file you read actually contains them.\n" ++
+    "- Saying the same thing twice.\n" ++
+    "\n" ++
+    "If ZCODE.md already exists, do not overwrite it silently. Propose concrete improvements to it instead.\n" ++
+    "\n" ++
+    "Start the file with exactly this header:\n" ++
     "\n" ++
     "```\n" ++
     "# ZCODE.md\n" ++
     "\n" ++
-    "This file provides guidance to zcode when working with code in this repository.\n" ++
+    "Guidance for zcode sessions working in this repository.\n" ++
     "```\n";
 
 fn runInitCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -6756,14 +6768,17 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     return try msg_out.toOwnedSlice();
 }
 
+// Provenance: the description line and the examples were originally ported
+// from Claude Code's /loop usage text. Replaced on 2026-12-24 with original
+// zcode text; the usage syntax and the interval grammar are unchanged.
 const LOOP_USAGE =
     "Usage: /loop [interval] <prompt>\n\n" ++
-    "Run a prompt or slash command on a recurring interval.\n" ++
-    "Intervals: Ns, Nm, Nh, Nd (e.g. 5m, 30m, 2h, 1d). Default 10m.\n\n" ++
+    "Repeats the prompt, or a slash command, once per interval.\n" ++
+    "An interval is a number plus s, m, h or d (45s, 15m, 3h, 1d); 10m if omitted.\n\n" ++
     "Examples:\n" ++
-    "  /loop 5m /babysit-prs\n" ++
-    "  /loop 30m check the deploy\n" ++
-    "  /loop check the deploy every 20m\n";
+    "  /loop 15m /review\n" ++
+    "  /loop 1h triage new issues\n" ++
+    "  /loop rerun tests every 30m\n";
 
 const LoopArgs = struct { interval: []const u8, prompt: []const u8 };
 
@@ -9110,34 +9125,38 @@ fn contextWindowForModel(provider: []const u8, model: []const u8) usize {
 /// zcode <noreply@zcode.dev>" trailer instruction -- `false` tells the model
 /// to leave it out entirely, mirroring the reference's `includeCoAuthoredBy
 /// === false -> attribution = {commit: "", pr: ""}` (kJo() in the bundle).
+///
+/// Provenance: no comment recorded it, but the prompt's git safety rules
+/// and several phrases closely tracked Claude Code's commit guidance.
+/// Replaced on 2026-12-24 with original zcode text written from a
+/// functional description of the prompt; see PROVENANCE.md.
 fn buildCommitPrompt(allocator: std.mem.Allocator, cfg: *const config_mod.Config, extra: []const u8) ![]u8 {
     var prompt_buf = std_io.StringBuilder.init(allocator);
     defer prompt_buf.deinit();
     const w = prompt_buf.writer();
     try w.writeAll(
-        \\Review the current git changes and create a single commit.
+        \\Turn the current git changes into one new commit.
         \\
-        \\1. First, gather context by running these commands:
+        \\1. Start by looking:
         \\   - git status
-        \\   - git diff HEAD (to see staged and unstaged changes)
-        \\   - git log --oneline -10 (to match the repo's commit message style)
+        \\   - git diff HEAD, which shows staged and unstaged changes together
+        \\   - git log --oneline -10, to see how this repository words its commit messages
         \\
-        \\2. Git safety rules:
-        \\   - NEVER update git config
-        \\   - NEVER skip hooks (no --no-verify or --no-gpg-sign)
-        \\   - ALWAYS create NEW commits, never use git commit --amend
-        \\   - Do NOT commit files that likely contain secrets (.env, credentials, etc.)
-        \\   - Never use interactive flags (-i) as they are not supported
-        \\   - If there are no changes, do not create an empty commit
+        \\2. Rules:
+        \\   - Leave git config alone.
+        \\   - Let hooks and signing run: no --no-verify, no --no-gpg-sign.
+        \\   - Make a new commit. Do not amend an existing one.
+        \\   - Skip files that look like they hold secrets, such as .env or credential files.
+        \\   - Interactive flags such as -i do not work here, so do not use them.
+        \\   - If nothing has changed, stop without making an empty commit.
         \\
-        \\3. Analyze all changes and draft a commit message:
-        \\   - Look at recent commits to follow the repo's commit message style
-        \\   - Summarize the nature of the changes (new feature, enhancement, bug fix, refactoring, etc.)
-        \\   - Draft a concise (1-2 sentences) commit message focusing on "why" not "what"
-        \\   - "add" = wholly new feature, "update" = enhancement, "fix" = bug fix
+        \\3. Write the message:
+        \\   - Match the style of the recent commits.
+        \\   - In one or two sentences, say what kind of change this is (new feature, improvement, bug fix, refactor) and why it was made.
+        \\   - Use "add" only for something wholly new, "update" for an improvement to something that exists, and "fix" for a bug fix.
         \\
-        \\4. Stage relevant files with git add (prefer specific files over git add -A)
-        \\   and commit using HEREDOC syntax:
+        \\4. Stage the files that belong to the change by name (not git add -A), then
+        \\   commit with a heredoc so the message keeps its line breaks:
         \\   git commit -m "$(cat <<'EOF'
         \\   Your commit message here.
         \\
@@ -12023,8 +12042,10 @@ test "config-layout-17: buildCommitPrompt includes the Co-Authored-By trailer on
     const without_trailer = try buildCommitPrompt(allocator, &cfg, "");
     defer allocator.free(without_trailer);
     try testing.expect(std.mem.indexOf(u8, without_trailer, "Co-Authored-By") == null);
-    // The rest of the template is unaffected.
+    // The rest of the template is unaffected, safety rules included.
     try testing.expect(std.mem.indexOf(u8, without_trailer, "git commit -m") != null);
+    try testing.expect(std.mem.indexOf(u8, without_trailer, "--no-verify") != null);
+    try testing.expect(std.mem.indexOf(u8, without_trailer, "git diff HEAD") != null);
 }
 
 test "commands-03: /security-review and /security_review both reach the surviving handler" {
@@ -12719,7 +12740,7 @@ test "commands-22: /recap with no prior turns returns the exact empty-session st
     const out = try replCommandCallback(runtime, allocator, "/recap");
     try testing.expect(out != null);
     defer allocator.free(out.?);
-    try testing.expectEqualStrings("Nothing to recap yet \xe2\x80\x94 send a message first.", out.?);
+    try testing.expectEqualStrings("There is nothing to recap: no messages have been sent yet.", out.?);
 }
 
 test "commands-22: /recap with prior turns attempts a model call (does not early-return the empty-session string)" {
@@ -12738,10 +12759,10 @@ test "commands-22: /recap with prior turns attempts a model call (does not early
     const out = try replCommandCallback(runtime, allocator, "/recap");
     try testing.expect(out != null);
     defer allocator.free(out.?);
-    // Whatever handlePrompt returns (a real recap, or the reference's own
-    // "Couldn't generate a recap" fallback on a provider error) is fine here
+    // Whatever handlePrompt returns (a real recap, or the "The recap
+    // failed" fallback on a provider error) is fine here
     // -- the point proven is that the guard did NOT fire.
-    try testing.expect(!std.mem.eql(u8, out.?, "Nothing to recap yet \xe2\x80\x94 send a message first."));
+    try testing.expect(!std.mem.eql(u8, out.?, "There is nothing to recap: no messages have been sent yet."));
 }
 
 // ============================================================================

@@ -23,17 +23,17 @@ const rt = @import("zcode_runtime");
 
 /// Phase 8 (compaction-16): wrap a compaction summary in a post-compact
 /// continuation directive. The wrapper tells the model the session is being
-/// continued from a conversation that ran out of context, points it at the
+/// continued from a conversation that reached the context limit, points it at the
 /// transcript for exact details when one is available, and (when
 /// `suppress_questions` is set) instructs it to resume the last task directly
 /// without re-acknowledging the summary or asking redundant questions.
 ///
-/// Ported from claude-code-main/src/services/compact/prompt.ts:337-374
-/// (`getCompactUserSummaryMessage`). The reference's proactive/autonomous-mode
-/// variant is intentionally omitted: zcode has no proactive mode (see the
-/// out-of-scope notes in the phase plan). The reference uses an em dash in
-/// "Resume directly -"; per the project's no-long-dash rule we use a plain
-/// space-hyphen-space here.
+/// Provenance: originally ported from
+/// claude-code-main/src/services/compact/prompt.ts:337-374
+/// (`getCompactUserSummaryMessage`), without the reference's
+/// proactive/autonomous-mode variant (zcode has no proactive mode). Replaced
+/// on 2026-12-24 with original zcode text written from a functional
+/// description of the passage; see PROVENANCE.md.
 ///
 /// Caller owns the returned slice.
 pub fn buildContinuationDirective(
@@ -46,22 +46,22 @@ pub fn buildContinuationDirective(
     defer out.deinit();
 
     try out.writer().print(
-        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{s}",
+        "This conversation continues an earlier session that reached the context limit. What came before is summarized below.\n\n{s}",
         .{summary},
     );
 
     if (transcript_path) |path| {
         try out.writer().print(
-            "\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: {s}",
+            "\n\nExact details from before the summary, such as code snippets, error messages, or text you wrote, are in the full transcript at {s}. Read it when you need them.",
             .{path},
         );
     }
 
     if (suppress_questions) {
         try out.writer().writeAll(
-            "\nContinue the conversation from where it left off without asking the user any further questions. " ++
-                "Resume directly - do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. " ++
-                "Pick up the last task as if the break never happened.",
+            "\nCarry on from where the conversation stopped and ask the user nothing further. " ++
+                "Do not acknowledge the summary, recap it, or open with \"I'll continue\" or anything like it. " ++
+                "Resume the last task as if there had been no break.",
         );
     }
 
@@ -341,8 +341,9 @@ pub fn renderDynamicSystemPolicy(
     prompt_mode: types.PromptMode,
     /// system-prompt-missed-74: true when this turn is running
     /// non-interactively (headless / `--print`, no user watching in real
-    /// time). Mirrors Claude Code 2.1.261, which only emits the "You are
-    /// operating autonomously" paragraph in that case -- an interactive REPL
+    /// time). Mirrors Claude Code 2.1.261, which only emits its autonomy
+    /// paragraph in that case (zcode's own wording now opens "This run is
+    /// autonomous") -- an interactive REPL
     /// session already has a human present to ask, so injecting the
     /// autonomy paragraph there would just tell the model to stop asking a
     /// user who is, in fact, available. The "before ending your turn" and
@@ -542,23 +543,27 @@ pub fn renderDynamicSystemPolicy(
             "Important facts from tool results may be compacted or budgeted away later. Preserve decisions, blockers, file paths, and verification outcomes in your assistant message or task state.\n",
     );
 
-    // system-prompt-missed-74: ported from cc_system_prompt_2.1.261.md's
+    // system-prompt-missed-74: originally ported from cc_system_prompt_2.1.261.md's
     // autonomy paragraph (only when running non-interactively -- see the
     // is_headless doc comment above), plus the always-on "before ending
     // your turn" self-check and "before running a state-changing command"
     // evidence check. These are distinct from -- and layered on top of --
     // the narrower "Execution continuity" guidance above, which only
     // covers continuing after explicit user approval.
+    //
+    // Provenance: all three paragraphs were replaced on 2026-12-24 with
+    // original zcode text written from a functional description of the
+    // passage; see PROVENANCE.md.
     if (is_headless) {
         try out.writer().writeAll(
-            "\nYou are operating autonomously. The user is not watching in real time and cannot answer questions mid-task, so asking 'Want me to...?' or 'Shall I...?' will block the work. For reversible actions that follow from the original request, proceed without asking. Stop only for destructive actions or genuine scope changes the user must decide. Offering follow-ups after the task is done is fine; asking permission before doing the work is not.\n\n" ++
-                "Exception: when the user is describing a problem, asking a question, or thinking out loud rather than requesting a change, the deliverable is your assessment. Report your findings and stop. Don't apply a fix until they ask for one.\n",
+            "\nThis run is autonomous. Nobody is watching it, and nobody can answer a question before it ends, so a 'Want me to...?' or 'Shall I...?' stalls the work. Go ahead with reversible steps that follow from the request. Stop only for a destructive action or for a change of scope that is the user's to decide. Suggesting follow-ups once the task is finished is fine. Asking permission before doing it is not.\n\n" ++
+                "One exception: when the user is describing a problem, asking a question, or thinking aloud instead of asking for a change, your assessment is the deliverable. Report what you found and stop. Make no fix until they ask for one.\n",
         );
     }
 
     try out.writer().writeAll(
-        "\nBefore ending your turn, check your last paragraph. If it is a plan, an analysis, a question, a list of next steps, or a promise about work you have not done ('I'll...', 'let me know when...'), do that work now with tool calls. That includes retrying after errors and gathering missing information yourself. Do not stop because the context or session is long. End your turn only when the task is complete or you are blocked on input only the user can provide.\n\n" ++
-            "Before running a command that changes system state (such as restarts, deletes, or config edits), check that the evidence actually supports that specific action. A signal that pattern-matches to a known failure may have a different cause.\n",
+        "\nBefore you end a turn, reread your final paragraph. A plan, an analysis, a question, a list of next steps, or a promise about work not yet done ('I'll...', 'let me know when...') means the work is still yours: do it now with tool calls, including retrying after an error and finding missing information yourself. A long context or a long session is no reason to stop. End the turn only when the task is done or when you need input that only the user can give.\n\n" ++
+            "Before a command that changes system state, such as a restart, a delete, or a config edit, make sure the evidence supports that exact action. A symptom that looks like a familiar failure can have a different cause.\n",
     );
 
     if (cfg.append_system_prompt.len > 0) {
@@ -572,10 +577,15 @@ pub fn renderDynamicSystemPolicy(
         preferred_language
     else
         cfg.preferred_language;
+    // Provenance: the `# Language` text was originally ported from
+    // claude-code-main/src/constants/prompts.ts getLanguageSection (see the
+    // `preferred_language` field in prompt_engine.zig). Replaced on 2026-12-24
+    // with original zcode text written from a functional description of the
+    // passage; see PROVENANCE.md.
     if (effective_language.len > 0) {
         try out.writer().print(
-            "\n# Language\nAlways respond in {s}. Use {s} for all explanations, comments, and communications with the user. Technical terms and code identifiers should remain in their original form.\n",
-            .{ effective_language, effective_language },
+            "\n# Language\nWrite your replies in {s}: explanations, code comments, and every message to the user. Keep technical terms and code identifiers in their original form.\n",
+            .{effective_language},
         );
     }
 
@@ -808,10 +818,14 @@ pub fn renderPerUserMemoryContext(
 
 /// Read `<auto_mem_dir>/MEMORY.md`, apply the dual line/byte cap
 /// (memory_prompt.truncateEntrypoint), and emit a `## MEMORY.md` section into
-/// `out`. When the file is absent or empty, emit the "currently empty"
+/// `out`. When the file is absent or empty, emit the "has no entries yet"
 /// fallback so the model knows the index exists and where new memories land.
 ///
 /// memory-04 + memory-11. Best-effort: the caller swallows any error.
+///
+/// Provenance: the empty-index sentence was originally ported with the
+/// memdir index loader; replaced on 2026-12-24 with original zcode text
+/// written from a functional description; see PROVENANCE.md.
 fn renderMemoryIndex(
     allocator: std.mem.Allocator,
     out: *std_io.StringBuilder,
@@ -838,7 +852,7 @@ fn renderMemoryIndex(
     const trimmed_len = if (raw) |r| std.mem.trim(u8, r, " \t\r\n").len else 0;
     if (raw == null or trimmed_len == 0) {
         try out.writer().print(
-            "\n## {s}\n\nYour {s} is currently empty. When you save new memories, they will appear here.\n",
+            "\n## {s}\n\n{s} has no entries yet. Memories you save will be listed here.\n",
             .{ memory_prompt.ENTRYPOINT_NAME, memory_prompt.ENTRYPOINT_NAME },
         );
         return;
@@ -1461,13 +1475,14 @@ test "renderSystemPolicy keeps dynamic session fields out of static policy" {
     );
     defer allocator.free(rendered);
 
-    // PRD #533: static policy is now the Claude Code verbatim sections.
-    try testing.expect(std.mem.indexOf(u8, rendered, "# System") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Doing tasks") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Executing actions with care") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Using your tools") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Tone and style") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "use Read instead of cat") != null);
+    // PRD #533: static policy is the shared sections from system_prompt.zig
+    // (originally ported verbatim, replaced with original text on 2026-12-24).
+    try testing.expect(std.mem.indexOf(u8, rendered, "# How this session works") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Working on tasks") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Actions with consequences") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Choosing tools") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Style\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Read files with Read, not cat") != null);
     // The point of this test: per-turn dynamic fields must NOT be in the
     // cacheable static policy.
     try testing.expect(std.mem.indexOf(u8, rendered, "cwd=") == null);
@@ -1500,7 +1515,7 @@ test "renderSystemPolicy keeps the Doing tasks section for the default style" {
     );
     defer allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Doing tasks") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Working on tasks") != null);
 }
 
 test "renderSystemPolicy keeps the Doing tasks section for the explanatory builtin" {
@@ -1527,7 +1542,7 @@ test "renderSystemPolicy keeps the Doing tasks section for the explanatory built
     );
     defer allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Doing tasks") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Working on tasks") != null);
 }
 
 test "renderSystemPolicy omits the Doing tasks section for a replacing custom style" {
@@ -1569,11 +1584,11 @@ test "renderSystemPolicy omits the Doing tasks section for a replacing custom st
     );
     defer allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Doing tasks") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Working on tasks") == null);
     // The rest of the cacheable prefix is unaffected.
-    try testing.expect(std.mem.indexOf(u8, rendered, "# System") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Executing actions with care") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "# Tone and style") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# How this session works") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Actions with consequences") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "# Style\n") != null);
 }
 
 test "bench-r12 (r2): --exclude-dynamic-system-prompt-sections empties the system block of per-machine bytes" {
@@ -2082,8 +2097,8 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     // The guidance the bullet carried survives the rewrite in both shapes:
     // only the escalation channel differs, not the advice around it.
     for ([_][]const u8{ static_prefix, headless_static_prefix }) |prefix| {
-        try testing.expect(std.mem.indexOf(u8, prefix, "diagnose why before switching tactics") != null);
-        try testing.expect(std.mem.indexOf(u8, prefix, "not as a first response to friction") != null);
+        try testing.expect(std.mem.indexOf(u8, prefix, "work out why before changing tactics") != null);
+        try testing.expect(std.mem.indexOf(u8, prefix, "not at the first problem") != null);
     }
 
     // bench-r17: the THIRD shape -- a `-p` run on a model the docs exclude
@@ -2218,9 +2233,9 @@ test "renderDynamicSystemPolicy loads MEMORY.md index under its header" {
     try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "- [foo](foo.md) - the foo memory") != null);
     // Small index: no truncation warning.
-    try testing.expect(std.mem.indexOf(u8, rendered, "> WARNING: MEMORY.md is") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "> WARNING: MEMORY.md") == null);
     // Not the empty fallback.
-    try testing.expect(std.mem.indexOf(u8, rendered, "is currently empty") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "has no entries yet") == null);
 }
 
 test "renderDynamicSystemPolicy emits the empty-index fallback when MEMORY.md is absent" {
@@ -2256,7 +2271,7 @@ test "renderDynamicSystemPolicy emits the empty-index fallback when MEMORY.md is
     defer allocator.free(rendered);
 
     try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "is currently empty") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "has no entries yet") != null);
 }
 
 test "renderDynamicSystemPolicy injects Language section when session override is set" {
@@ -2285,7 +2300,7 @@ test "renderDynamicSystemPolicy injects Language section when session override i
     defer allocator.free(rendered);
 
     try testing.expect(std.mem.indexOf(u8, rendered, "# Language\n") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "Always respond in Spanish") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Write your replies in Spanish") != null);
 }
 
 test "renderDynamicSystemPolicy falls back to cfg.preferred_language when session override is empty" {
@@ -2316,7 +2331,7 @@ test "renderDynamicSystemPolicy falls back to cfg.preferred_language when sessio
     );
     defer allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "Always respond in Japanese") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Write your replies in Japanese") != null);
 }
 
 test "renderDynamicSystemPolicy omits Language section when no preference is set" {
@@ -2343,10 +2358,10 @@ test "renderDynamicSystemPolicy omits Language section when no preference is set
     );
     defer allocator.free(rendered);
 
-    // Neither the heading nor the "Always respond in" block should
+    // Neither the heading nor the "Write your replies in" block should
     // appear -- zcode defaults to English unless the user opts in.
     try testing.expect(std.mem.indexOf(u8, rendered, "# Language\n") == null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "Always respond in") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Write your replies in") == null);
 }
 
 test "renderDynamicSystemPolicy includes the memory taxonomy when the gate is on and omits it when off" {
@@ -2375,9 +2390,9 @@ test "renderDynamicSystemPolicy includes the memory taxonomy when the gate is on
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Saving a memory is a two-step process") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Searching past context") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Saving a memory") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Finding older context") != null);
     }
 
     // Gate OFF (auto_memory_enabled = false, env unset): the taxonomy is gone.
@@ -2401,8 +2416,8 @@ test "renderDynamicSystemPolicy includes the memory taxonomy when the gate is on
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") == null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Saving a memory is a two-step process") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Saving a memory") == null);
     }
 }
 
@@ -2442,8 +2457,8 @@ test "renderDynamicSystemPolicy omits the memory taxonomy while /pause-memory is
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") == null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Saving a memory is a two-step process") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Saving a memory") == null);
     }
 
     // Simulate /pause-memory again (toggle-back, clears the override): the
@@ -2465,7 +2480,7 @@ test "renderDynamicSystemPolicy omits the memory taxonomy while /pause-memory is
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") != null);
     }
 }
 
@@ -2487,7 +2502,7 @@ test "renderDynamicSystemPolicy omits every auto-memory surface under CLAUDE_COD
 
     // Baseline: both surfaces are present, so the assertions below are not
     // vacuous. The MEMORY.md index is rendered even when the file is missing
-    // (as the "currently empty" placeholder), which is exactly the always-on
+    // (as the "has no entries yet" placeholder), which is exactly the always-on
     // surface the switch has to remove.
     {
         const rendered = try renderDynamicSystemPolicy(
@@ -2505,7 +2520,7 @@ test "renderDynamicSystemPolicy omits every auto-memory surface under CLAUDE_COD
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") != null);
         try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") != null);
     }
 
@@ -2526,8 +2541,8 @@ test "renderDynamicSystemPolicy omits every auto-memory surface under CLAUDE_COD
         );
         defer allocator.free(rendered);
 
-        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") == null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Saving a memory is a two-step process") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Memory types") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Saving a memory") == null);
         try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") == null);
     }
 }
@@ -2784,12 +2799,12 @@ test "buildContinuationDirective with suppress includes resume-without-asking di
     defer allocator.free(out);
 
     // Base wrapper is always present.
-    try testing.expect(std.mem.indexOf(u8, out, "ran out of context") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "reached the context limit") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Summary:\n1. did X") != null);
     // The suppress branch contributes the resume directive.
-    try testing.expect(std.mem.indexOf(u8, out, "without asking") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Resume directly") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "do not acknowledge the summary") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "ask the user nothing further") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Resume the last task") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Do not acknowledge the summary") != null);
     // No long dashes leaked in (project rule).
     try testing.expect(std.mem.indexOf(u8, out, "\u{2014}") == null);
     try testing.expect(std.mem.indexOf(u8, out, "\u{2013}") == null);
@@ -2800,11 +2815,11 @@ test "buildContinuationDirective without suppress omits the resume directive" {
     const out = try buildContinuationDirective(allocator, "Summary:\n1. did X", null, false);
     defer allocator.free(out);
 
-    try testing.expect(std.mem.indexOf(u8, out, "ran out of context") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "reached the context limit") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Summary:\n1. did X") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "without asking") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "Resume directly") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "do not acknowledge the summary") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "ask the user nothing further") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "Resume the last task") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "Do not acknowledge the summary") == null);
 }
 
 test "buildContinuationDirective includes transcript pointer only when path supplied" {
@@ -2812,11 +2827,11 @@ test "buildContinuationDirective includes transcript pointer only when path supp
 
     const with_path = try buildContinuationDirective(allocator, "S", "/tmp/transcript.jsonl", true);
     defer allocator.free(with_path);
-    try testing.expect(std.mem.indexOf(u8, with_path, "read the full transcript at: /tmp/transcript.jsonl") != null);
+    try testing.expect(std.mem.indexOf(u8, with_path, "full transcript at /tmp/transcript.jsonl") != null);
 
     const without_path = try buildContinuationDirective(allocator, "S", null, true);
     defer allocator.free(without_path);
-    try testing.expect(std.mem.indexOf(u8, without_path, "read the full transcript at") == null);
+    try testing.expect(std.mem.indexOf(u8, without_path, "full transcript at") == null);
 }
 
 test "historyWindowStart: a flat turn count no longer drops a conversation that fits the budget" {
@@ -2880,8 +2895,8 @@ test "buildCompactedHistory wraps the summary in the continuation directive" {
     }
     try testing.expectEqual(types.HistoryRole.system, out[0].role);
     // The summary turn is now a continuation directive, not the bare prefix.
-    try testing.expect(std.mem.indexOf(u8, out[0].content, "ran out of context") != null);
-    try testing.expect(std.mem.indexOf(u8, out[0].content, "Resume directly") != null);
+    try testing.expect(std.mem.indexOf(u8, out[0].content, "reached the context limit") != null);
+    try testing.expect(std.mem.indexOf(u8, out[0].content, "Resume the last task") != null);
     try testing.expect(std.mem.indexOf(u8, out[0].content, "Summary:\n1. did X") != null);
     // The tail is preserved verbatim after the directive.
     try testing.expectEqualStrings("do the thing", out[1].content);
@@ -2910,10 +2925,10 @@ test "renderDynamicSystemPolicy always includes the before-ending-turn and syste
     );
     defer allocator.free(rendered);
 
-    try testing.expect(std.mem.indexOf(u8, rendered, "Before ending your turn") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Before you end a turn") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "changes system state") != null);
     // Not headless: the autonomy paragraph must NOT be present.
-    try testing.expect(std.mem.indexOf(u8, rendered, "operating autonomously") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "This run is autonomous") == null);
 }
 
 test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_headless is true (system-prompt-missed-74)" {
@@ -2938,10 +2953,10 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
     );
     defer allocator.free(headless_rendered);
 
-    try testing.expect(std.mem.indexOf(u8, headless_rendered, "operating autonomously") != null);
+    try testing.expect(std.mem.indexOf(u8, headless_rendered, "This run is autonomous") != null);
     try testing.expect(std.mem.indexOf(u8, headless_rendered, "Want me to") != null);
     // Still unconditional even when headless.
-    try testing.expect(std.mem.indexOf(u8, headless_rendered, "Before ending your turn") != null);
+    try testing.expect(std.mem.indexOf(u8, headless_rendered, "Before you end a turn") != null);
 
     const interactive_rendered = try renderDynamicSystemPolicy(
         allocator,
@@ -2958,7 +2973,7 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
     );
     defer allocator.free(interactive_rendered);
 
-    try testing.expect(std.mem.indexOf(u8, interactive_rendered, "operating autonomously") == null);
+    try testing.expect(std.mem.indexOf(u8, interactive_rendered, "This run is autonomous") == null);
 }
 
 test "bench-r10: a headless turn drops the prefill a headless turn cannot act on" {
@@ -3018,10 +3033,10 @@ test "bench-r10: a headless turn drops the prefill a headless turn cannot act on
     try testing.expect(std.mem.indexOf(u8, headless, "**Available commands (") == null);
 
     // The memory tutorial's bulk: interactive only.
-    try testing.expect(std.mem.indexOf(u8, interactive, "## Types of memory") != null);
-    try testing.expect(std.mem.indexOf(u8, headless, "## Types of memory") == null);
-    try testing.expect(std.mem.indexOf(u8, headless, "<name>feedback</name>") == null);
-    try testing.expect(std.mem.indexOf(u8, headless, "## Searching past context") == null);
+    try testing.expect(std.mem.indexOf(u8, interactive, "## Memory types") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "## Memory types") == null);
+    try testing.expect(std.mem.indexOf(u8, headless, "### `feedback`") == null);
+    try testing.expect(std.mem.indexOf(u8, headless, "## Finding older context") == null);
 
     // ...but the memory block itself, and everything needed to write a
     // well-formed memory, is still there.
@@ -3043,7 +3058,7 @@ test "bench-r10: a headless turn drops the prefill a headless turn cannot act on
 
     // The autonomy paragraph is the headless-only ADDITION, so the two arms
     // differ in both directions and neither is a subset by accident.
-    try testing.expect(std.mem.indexOf(u8, headless, "operating autonomously") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "This run is autonomous") != null);
 }
 
 test "bench-r23: disableBundledSkills hides the built-in command catalogue from the model" {
@@ -3249,7 +3264,7 @@ test "bench-r12: --exclude-dynamic-system-prompt-sections lifts the auto-memory 
     try testing.expect(std.mem.indexOf(u8, excluded, mem_dir) == null);
     // Everything else is untouched: the flag relocates one region, it is not
     // a switch for the rest of the session guidance.
-    try testing.expect(std.mem.indexOf(u8, excluded, "Before ending your turn") != null);
+    try testing.expect(std.mem.indexOf(u8, excluded, "Before you end a turn") != null);
 
     // And the region itself is still produced -- the flag moves it, it never
     // drops it, so a run with the flag still knows where to read and write

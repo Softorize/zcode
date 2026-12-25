@@ -2043,10 +2043,11 @@ pub const AgentRuntime = struct {
     output_style: []u8,
     /// Per-session override for cfg.preferred_language -- set via
     /// /lang in the REPL. When non-empty the prompt engine pins
-    /// a "Always respond in <lang>" section at the tail of the
+    /// a `# Language` section (reply in <lang>) at the tail of the
     /// system prompt so the user doesn't have to repeat it every
-    /// turn. Ported from claude-code-main/src/constants/prompts.ts
-    /// getLanguageSection.
+    /// turn. Originally ported from claude-code-main/src/constants/
+    /// prompts.ts getLanguageSection; the section's wording was
+    /// replaced with original text on 2026-12-24 (see PROVENANCE.md).
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
     /// Per-run USD ceiling from `--max-budget-usd`, when the driver passed one.
@@ -6574,7 +6575,13 @@ pub const AgentRuntime = struct {
                         if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                             truncation_continuations += 1;
                             emitProgress(reporter, "response truncated, continuing");
-                            try self.appendRoundDirective("Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
+                            // Provenance: this nudge and the longer one below
+                            // had no port marker but may have followed Claude
+                            // Code's output-limit recovery message; both were
+                            // replaced on 2026-12-24 with original zcode text
+                            // written from a functional description; see
+                            // PROVENANCE.md.
+                            try self.appendRoundDirective("Your last reply stopped partway. Pick it up at the exact point where it ended, without starting over or setting the topic up again.");
                             continue;
                         }
                         // Question-stall recovery: model announced clarifying
@@ -6678,7 +6685,7 @@ pub const AgentRuntime = struct {
                         truncation_continuations += 1;
                         emitProgress(reporter, "response truncated, continuing");
                         try self.appendRoundDirective(
-                            "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart, do NOT apologize, do NOT re-introduce the topic. Resume on the next character that should follow your last output. If the cut-off was in the middle of work that requires tool_calls, emit the next tool_call now; if it was in the middle of an explanation, continue the sentence naturally.",
+                            "Your last reply stopped partway. Pick it up at the exact point where it ended: the first thing you write is whatever should have come next. No apology, no fresh start, no new introduction. If the cut came during work that needs tool_calls, send the next tool_call now. If it came mid-explanation, finish the sentence as if nothing happened.",
                         );
                         continue;
                     }
@@ -7854,7 +7861,7 @@ pub const AgentRuntime = struct {
         }
 
         // Compute turn duration so we can emit a Claude-Code-style
-        // completion message ("Brewed for 12s") instead of a bland
+        // completion message ("Whittled for 12s") instead of a bland
         // "done". Uses the turn_start_ns sampled at function entry.
         const turn_elapsed_ns: i128 = clock.nowNanos() - turn_start_ns;
         const turn_elapsed_secs: u64 = blk: {

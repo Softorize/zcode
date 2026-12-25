@@ -103,14 +103,19 @@ pub fn worktreePathAlloc(
 }
 
 /// Render the "working in worktree" notice prepended to a spawned agent's
-/// opening context. Mirrors forkSubagent.ts buildWorktreeNotice. Caller owns
-/// the returned slice.
+/// opening context. Plays the role of forkSubagent.ts buildWorktreeNotice.
+/// Caller owns the returned slice.
+///
+/// Provenance: the notice text was written to mirror that reference notice.
+/// Replaced on 2026-12-24 with original zcode text written from a functional
+/// description (where the worktree is, that edits land only there, use
+/// absolute paths inside it); see PROVENANCE.md.
 pub fn buildWorktreeNotice(allocator: std.mem.Allocator, worktree_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "You are working in an isolated git worktree at {s}. " ++
-            "All file changes you make are scoped to this worktree, not the parent checkout. " ++
-            "Use absolute paths under this directory.\n\n",
+        "Your working directory is a separate git worktree at {s}. " ++
+            "Every file you change stays in that worktree and leaves the parent checkout untouched. " ++
+            "Give paths as absolute paths under that directory.\n\n",
         .{worktree_path},
     );
 }
@@ -184,5 +189,6 @@ test "buildWorktreeNotice mentions the path" {
     const notice = try buildWorktreeNotice(testing.allocator, "/repo/.zcode/worktrees/agent-x");
     defer testing.allocator.free(notice);
     try testing.expect(std.mem.indexOf(u8, notice, "/repo/.zcode/worktrees/agent-x") != null);
-    try testing.expect(std.mem.indexOf(u8, notice, "isolated git worktree") != null);
+    try testing.expect(std.mem.indexOf(u8, notice, "separate git worktree") != null);
+    try testing.expect(std.mem.indexOf(u8, notice, "parent checkout untouched") != null);
 }

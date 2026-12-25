@@ -306,15 +306,22 @@ fn freeAllowlist(allocator: std.mem.Allocator, list: *std.array_list.Managed([]c
 // Self-check + pre-gate
 // ===========================================================================
 
+/// Provenance: the self-check prompt has no port marker and predates the
+/// public history (the 2026-08-20 initial import is squashed), and the KAIROS
+/// name is also a Claude Code feature name (see core/dream.zig's gate note),
+/// so its origin could not be ruled out. It
+/// was replaced on 2026-12-24 with original zcode text written from a
+/// functional description, as a precaution; see PROVENANCE.md. The KAIROS name
+/// and the "Curated backlog:" label are unchanged.
 fn buildSelfCheckPrompt(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     const w = out.writer();
     try w.print(
-        "You are KAIROS, an autonomous background agent running while the user is away from the project at {s}.\n" ++
-            "Survey the project with READ-ONLY tools (e.g. git status, recent diffs, the curated backlog below) and decide if there is anything worth doing right now.\n" ++
-            "Do only safe, allowlisted work autonomously. For anything that would need approval, attempt it -- it will be queued as a proposal for the user, not executed.\n" ++
-            "Be conservative and brief. If nothing is worth doing, say so in one line.\n",
+        "You are KAIROS, zcode's background agent. The user is away, and you are looking after the project at {s}.\n" ++
+            "Look around first with read-only tools (git status, recent diffs, the curated backlog below) and decide whether anything deserves doing now.\n" ++
+            "On your own you may only do safe work that the allowlist permits. Work that would need the user's approval can still be attempted: it is saved as a proposal for the user and not run.\n" ++
+            "Lean towards doing less, and keep it short. When nothing needs doing, say so in a single line.\n",
         .{cwd},
     );
     if (readBacklog(allocator, cwd)) |backlog| {

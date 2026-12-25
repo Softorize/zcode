@@ -14,11 +14,15 @@ const std_io = @import("std_io.zig");
 
 /// System prompt for the title generator. Keep it terse: the fast model just
 /// needs to emit a single short, descriptive title line and nothing else.
+///
+/// Provenance: the header names the reference's title prompt as this
+/// module's model. On 2026-12-24 this prompt and the request's lead line were
+/// replaced with original zcode text written from a functional description;
+/// see PROVENANCE.md.
 pub const SYSTEM_PROMPT =
-    "You name coding sessions. Given the first user request (and an optional " ++
-    "summary), reply with a single short title of 3 to 6 words that captures " ++
-    "the task. Reply with ONLY the title, no quotes, no punctuation at the end, " ++
-    "no preamble.";
+    "Give a coding session a title of 3 to 6 words that says what the task is. " ++
+    "You get the user's first request and sometimes a summary. Output the " ++
+    "title alone: no quotes, no closing punctuation, nothing before or after it.";
 
 /// Maximum number of characters a stored/displayed title may have. Titles
 /// longer than this are truncated by `parseTitle` so they never blow out a
@@ -46,7 +50,7 @@ pub fn buildPrompt(
     errdefer out.deinit();
     const w = out.writer();
 
-    try w.writeAll("Write a 3-6 word title for this coding session.\n\n");
+    try w.writeAll("Title this coding session in 3 to 6 words.\n\n");
     try w.writeAll("First user request:\n");
     if (fp_capped.len > 0) {
         try w.writeAll(fp_capped);

@@ -27,42 +27,40 @@ pub const max_sessions_to_search: usize = 100;
 /// First-message preview cap in the prompt (ref `firstPrompt.slice(0, 300)`).
 pub const max_first_message_chars: usize = 300;
 
-/// The reference inclusive-bias system prompt verbatim (sans em/en dashes).
-/// Mirrors `SESSION_SEARCH_SYSTEM_PROMPT` (agenticSessionSearch.ts:15-48).
+/// The inclusive-bias system prompt for the session picker.
+///
+/// Provenance: originally the reference's `SESSION_SEARCH_SYSTEM_PROMPT`
+/// (agenticSessionSearch.ts:15-48) verbatim, minus em/en dashes. Replaced on
+/// 2026-12-24 with original zcode text written from a functional description
+/// of the prompt; see PROVENANCE.md. The `[tag: ...]` / `[branch: ...]` field
+/// spellings and the `{"relevant_indices": [...]}` reply shape are what
+/// `buildPrompt` and `parseIndices` use, and are unchanged.
 pub const system_prompt =
-    \\Your goal is to find relevant sessions based on a user's search query.
+    \\You pick out the past sessions that match a user's search query.
     \\
-    \\You will be given a list of sessions with their metadata and a search query. Identify which sessions are most relevant to the query.
+    \\The user message lists numbered sessions, then the query. A session can carry any of these fields:
+    \\- a title (its display name or a custom title)
+    \\- a tag, written [tag: name], which the user set with the /tag command to file the session under a topic
+    \\- the git branch, written [branch: name]
+    \\- a generated summary
+    \\- the first message of the conversation
+    \\- a transcript excerpt
     \\
-    \\Each session may include:
-    \\- Title (display name or custom title)
-    \\- Tag (user-assigned category, shown as [tag: name] - users tag sessions with /tag command to categorize them)
-    \\- Branch (git branch name, shown as [branch: name])
-    \\- Summary (AI-generated summary)
-    \\- First message (beginning of the conversation)
-    \\- Transcript (excerpt of conversation content)
+    \\Tags matter most, because the user chose them. A query that equals or partly matches a tag puts that session near the top.
     \\
-    \\IMPORTANT: Tags are user-assigned labels that indicate the session's topic or category. If the query matches a tag exactly or partially, those sessions should be highly prioritized.
+    \\Rank by these signals, strongest first:
+    \\1. the query equals a tag
+    \\2. the query partly matches a tag, or names something close to it
+    \\3. the query matches the title or the first message
+    \\4. the query matches the branch name
+    \\5. the query appears in the summary or transcript
+    \\6. the session is about a related idea
     \\
-    \\For each session, consider (in order of priority):
-    \\1. Exact tag matches (highest priority - user explicitly categorized this session)
-    \\2. Partial tag matches or tag-related terms
-    \\3. Title matches (custom titles or first message content)
-    \\4. Branch name matches
-    \\5. Summary and transcript content matches
-    \\6. Semantic similarity and related concepts
+    \\Cast a wide net. Count a session as a match when the query term shows up in any field, when the session covers a related subject (a query for "testing" also fits sessions about tests, unit tests or QA), or when its transcript touches the idea even briefly. If you are unsure, include it: an extra result costs the user a glance, a missing one costs them the session.
     \\
-    \\CRITICAL: Be VERY inclusive in your matching. Include sessions that:
-    \\- Contain the query term anywhere in any field
-    \\- Are semantically related to the query (e.g., "testing" matches sessions about "tests", "unit tests", "QA", etc.)
-    \\- Discuss topics that could be related to the query
-    \\- Have transcripts that mention the concept even in passing
+    \\List matches from most to least relevant. Return an empty list only when not one session has any link to the query, which should almost never happen.
     \\
-    \\When in doubt, INCLUDE the session. It's better to return too many results than too few. The user can easily scan through results, but missing relevant sessions is frustrating.
-    \\
-    \\Return sessions ordered by relevance (most relevant first). If truly no sessions have ANY connection to the query, return an empty array - but this should be rare.
-    \\
-    \\Respond with ONLY the JSON object, no markdown formatting:
+    \\Reply with the JSON object alone, without markdown or code fences:
     \\{"relevant_indices": [2, 5, 0]}
 ;
 
@@ -216,7 +214,7 @@ pub fn buildPrompt(allocator: std.mem.Allocator, metas: []const SessionMeta, que
         \\
         \\Search query: "{s}"
         \\
-        \\Find the sessions that are most relevant to this query.
+        \\Which of these sessions fit the query best?
     , .{query});
 
     return sb.toOwnedSlice();
@@ -486,7 +484,7 @@ test "run feeds the prompt to the searcher and parses the reply" {
         fn call(ctx: *anyopaque, allocator: std.mem.Allocator, system: []const u8, user_message: []const u8) ?[]u8 {
             const saw = @as(*bool, @ptrCast(ctx));
             // The system prompt is the inclusive-bias instruction.
-            std.debug.assert(std.mem.indexOf(u8, system, "VERY inclusive") != null);
+            std.debug.assert(std.mem.indexOf(u8, system, "Cast a wide net") != null);
             // The user message carries the numbered session list + query.
             if (std.mem.indexOf(u8, user_message, "1: second") != null and
                 std.mem.indexOf(u8, user_message, "Search query: \"x\"") != null)
@@ -503,4 +501,17 @@ test "run feeds the prompt to the searcher and parses the reply" {
     defer testing.allocator.free(res);
     try testing.expect(saw);
     try testing.expectEqualSlices(usize, &[_]usize{ 1, 0 }, res);
+}
+
+test "system_prompt keeps the ranking rules and the reply shape parseIndices reads" {
+    // Field spellings that buildPrompt emits.
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "[tag: name]") != null);
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "[branch: name]") != null);
+    // Tags rank first, and the bias is towards including a session.
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "1. the query equals a tag") != null);
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "If you are unsure, include it") != null);
+    // The reply is the bare JSON object.
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "{\"relevant_indices\": [2, 5, 0]}") != null);
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "\u{2014}") == null);
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "\u{2013}") == null);
 }

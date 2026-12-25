@@ -1606,8 +1606,8 @@ fn readTokenCap() usize {
 /// page.
 ///
 /// The Read tool's own advertised description has promised this all along --
-/// "Reads up to 2000 lines per call ... Page with `offset` + `limit` (max
-/// lines)" (`tools/tool_descriptions.zig` FILE_READ) -- and so does the
+/// at most 2000 lines per call, paged with `offset` and `limit`
+/// (`tools/tool_descriptions.zig` FILE_READ) -- and so does the
 /// over-256-KB refusal, which tells the model to "Read with offset=1,
 /// limit=2000 ... and walk forward". Nothing enforced it: a whole-file read
 /// numbered the entire text and stopped only at the 256 KB byte cap or the
@@ -2533,10 +2533,10 @@ fn contentHasShebang(content: []const u8) bool {
 /// The read-before-edit refusal -- with the file's current contents attached
 /// and the file recorded as read, so re-sending the SAME edit succeeds.
 ///
-/// The precondition itself is documented behaviour and does not move: "You
-/// MUST have Read the file at least once in this conversation before
-/// editing; the edit is rejected otherwise" (FILE_EDIT's first bullet in
-/// `tool_descriptions.zig`). What was wrong was the RECOVERY.
+/// The precondition itself is documented behaviour and does not move: an
+/// edit to a file not Read in this conversation is refused (FILE_EDIT's
+/// read-first bullet in `tool_descriptions.zig`). What was wrong was the
+/// RECOVERY.
 ///
 /// The refusal used to be prose only -- "call Read(X) first" -- and left the
 /// tracker untouched, so the guard was still unsatisfied afterwards and the

@@ -21,7 +21,7 @@ pub const MemoryEntry = struct {
     /// Nanoseconds since Unix epoch; captured from the file's mtime
     /// at load time so the render pass can prepend a freshness
     /// caveat to memories that are stale enough the model should
-    /// verify them before quoting ("this memory is 47 days old...").
+    /// verify them before quoting ("this memory was saved 47 days ago...").
     /// Ported in spirit from claude-code-main/src/memdir/memoryAge.ts.
     mtime_ns: i128 = 0,
 
@@ -66,17 +66,22 @@ pub fn memoryAgeString(buf: []u8, days: u32) []const u8 {
 }
 
 /// Freshness caveat text for memories strictly older than one day.
-/// Ported from memoryFreshnessText: the motivation is that models
-/// cite stale `file:line` references from old memories as if they
-/// were current code, so an explicit "verify before asserting"
-/// note tempers the confidence. Empty string for fresh entries.
+/// The motivation is that models cite stale `file:line` references
+/// from old memories as if they were current code, so an explicit
+/// "check before stating it" note tempers the confidence. Empty
+/// string for fresh entries.
+///
+/// Provenance: the function and its caveat text were originally
+/// ported from the reference's memoryFreshnessText. The text was
+/// replaced on 2026-12-24 with original zcode wording written from a
+/// functional description; see PROVENANCE.md.
 /// Returns a slice of `buf`; caller must size the buffer for
 /// the worst-case message (~256 bytes).
 pub fn memoryFreshnessText(buf: []u8, days: u32) []const u8 {
     if (days <= 1) return "";
     return std.fmt.bufPrint(
         buf,
-        "This memory is {d} days old. Memories are point-in-time observations, not live state -- claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.",
+        "This memory was saved {d} days ago and records what was true then, not now. Code behaviour and file:line references in it may have changed, so check the current code before you state them as fact.",
         .{days},
     ) catch "";
 }
@@ -1039,9 +1044,9 @@ test "memoryFreshnessText stays empty for fresh memories" {
 test "memoryFreshnessText warns for older-than-1-day memories" {
     var buf: [320]u8 = undefined;
     const out = memoryFreshnessText(&buf, 47);
-    try testing.expect(std.mem.indexOf(u8, out, "47 days old") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "point-in-time observations") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Verify against current code") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "saved 47 days ago") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "what was true then, not now") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "check the current code") != null);
 }
 
 const test_helpers = @import("test_helpers.zig");

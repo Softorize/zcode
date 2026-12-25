@@ -890,7 +890,7 @@ const RESTRICTED_REMOVED_TOOL_NAMES = [_][]const u8{
     // The shell itself.
     "Bash",
     "shell",
-    // "Run a shell command that streams events."
+    // Runs a shell command in the background.
     "Monitor",
     // "Execute a batch of primitive tool calls (Read/Write/Edit/Glob/Grep/
     // Bash) in one round-trip" -- a shell by another name.
@@ -3510,6 +3510,11 @@ fn askApprovalModeFor(mode: []const u8) []const u8 {
 ///   - Edit/Write/MultiEdit: allowed only when file_path/path is under the
 ///     auto-memory dir.
 ///   - anything else: denied.
+///
+/// Provenance: the gate's logic stays ported from createAutoMemCanUseTool.
+/// Its four refusal messages sat inside that port and may have carried the
+/// reference's wording, so on 2026-12-24 they were replaced with original
+/// zcode text written from a functional description; see PROVENANCE.md.
 fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
     const mem_dir = ctx.auto_mem_dir orelse return null;
 
@@ -3527,7 +3532,7 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
             name,
             args,
             start,
-            "auto-memory extraction context: only read-only shell commands are permitted (ls, find, grep, cat, stat, wc, head, tail, and similar). Mutating Bash commands are denied.",
+            "auto-memory extraction context: this command would change something, so it did not run. The shell here is for looking only: list, search and print files, nothing that writes or deletes.",
         );
     }
 
@@ -3535,11 +3540,11 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
     if (matchesToolName(name, &.{ "Edit", "edit", "file_edit", "Write", "write", "file_write", "MultiEdit", "multi_edit", "file_multi_edit" })) {
         const path = arg_parse.getArg(args, "file_path") orelse
             arg_parse.getArg(args, "path") orelse
-            return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: write tools require a file_path inside the memory directory.");
+            return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: give the write a file_path, and point it inside the memory directory.");
         if (pathWithin(mem_dir, path)) return null;
         const reason = try std.fmt.allocPrint(
             ctx.allocator,
-            "auto-memory extraction context: '{s}' is outside the memory directory '{s}'. Edit/Write/MultiEdit are only permitted for paths inside the memory directory.",
+            "auto-memory extraction context: '{s}' is not under the memory directory '{s}'. Files can be created or changed here only inside that directory.",
             .{ path, mem_dir },
         );
         defer ctx.allocator.free(reason);
@@ -3547,7 +3552,7 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
     }
 
     // Everything else (WebFetch, AgentRun, MCP, git, ...) is denied.
-    return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: only Read, Grep, Glob, read-only Bash, and Edit/Write within the memory directory are allowed.");
+    return try autoMemDenyTrace(ctx, name, args, start, "auto-memory extraction context: this tool is not available here. You can read and search with Read, Grep, Glob and read-only Bash, and write with Edit, Write or MultiEdit inside the memory directory.");
 }
 
 /// Build a finished `deny` trace for an auto-mem-gated tool refusal.
@@ -3567,6 +3572,10 @@ fn autoMemDenyTrace(ctx: ToolExecContext, name: []const u8, args: []const u8, st
 ///   - Read: always allowed (Edit requires a prior Read of the same file).
 ///   - Edit: allowed only when file_path equals the exact notes file.
 ///   - anything else: denied.
+///
+/// Provenance: the gate's logic stays ported. Its refusal message sat inside
+/// that port, so on 2026-12-24 it was replaced with original zcode text
+/// written from a functional description; see PROVENANCE.md.
 fn sessionMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
     const notes = ctx.session_mem_file orelse return null;
     const session_memory = @import("core/session_memory.zig");
@@ -3575,7 +3584,7 @@ fn sessionMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, star
         .deny => {
             const reason = try std.fmt.allocPrint(
                 ctx.allocator,
-                "session-memory summarizer context: only Read and Edit on '{s}' are allowed; all other tools (and Edits to other paths) are denied.",
+                "session-memory summarizer context: this step may touch one file, '{s}', and only with Read or Edit. Any other tool, or an edit to any other path, is refused.",
                 .{notes},
             );
             defer ctx.allocator.free(reason);

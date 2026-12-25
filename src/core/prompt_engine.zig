@@ -295,8 +295,10 @@ pub fn build(
     /// Session override for cfg.preferred_language. Empty string
     /// means "use cfg value" (which may itself be empty). Passed
     /// through to prompt_helpers.renderPromptPacket for the
-    /// Language section. Ported from claude-code-main/src/
-    /// constants/prompts.ts getLanguageSection (see pass 143).
+    /// Language section. The section text was originally ported from
+    /// claude-code-main/src/constants/prompts.ts getLanguageSection (see
+    /// pass 143) and was replaced on 2026-12-24 with original zcode text;
+    /// see PROVENANCE.md.
     preferred_language: []const u8,
     /// Optional cross-turn cache for instruction-file discovery.
     /// See `instructions.DiscoveryCache`. When supplied, the
@@ -1001,19 +1003,20 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
     // Content above this marker is stable across turns and can be cached.
     // Content below changes per turn (context, history, tools).
     //
-    // Security advisory: ported verbatim from Claude Code's
-    // src/constants/cyberRiskInstruction.ts CYBER_RISK_INSTRUCTION.
-    // That text is owned by Anthropic's Safeguards team and is
-    // carefully calibrated to balance security-research utility with
-    // safety guarantees -- we use it unchanged so zcode's guardrail
-    // behavior lines up with Claude Code's on penetration-testing,
-    // CTF, and dual-use tool requests. If you are tempted to edit
-    // the wording: DON'T. Keep it in sync with the reference file
-    // and route any substantive changes through the Safeguards team
-    // on the upstream project.
+    // Security advisory.
+    //
+    // Provenance: originally ported verbatim from Claude Code's
+    // src/constants/cyberRiskInstruction.ts CYBER_RISK_INSTRUCTION, with a
+    // note to keep it unchanged and in sync with that file. Replaced on
+    // 2026-12-24 with original zcode text written from a functional
+    // description of the passage; see PROVENANCE.md. The rules are the same
+    // three: what security work to help with, what to refuse when the aim is
+    // malicious, and that dual-use tooling needs a stated authorized context.
+    // Treat any change to those rules as a safety-policy change, not a copy
+    // edit.
     try buf.writer().writeAll(
         "<system-reminder name=\"zcode-security-advisory\">\n" ++
-            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n" ++
+            "IMPORTANT: Security work is welcome when it is defensive, authorized testing, a CTF challenge, or teaching. Do not help with destructive techniques, denial-of-service attacks, mass targeting, supply chain compromise, or evading detection when the goal is malicious. Dual-use tools such as C2 frameworks, credential testing, and exploit development need a clear authorized context first: a penetration test engagement, a CTF, security research, or defensive use.\n" ++
             "</system-reminder>\n\n",
     );
 
@@ -1051,15 +1054,19 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
         try buf.writer().writeAll("\n</system-reminder>\n\n");
     }
 
-    // system-prompt-missed-75: ported from cc_system_prompt_2.1.261.md's
+    // system-prompt-missed-75: originally ported from cc_system_prompt_2.1.261.md's
     // "# Session-specific guidance" section. Only the two bullets that map
-    // 1:1 onto features zcode actually has are ported: the shell-passthrough
+    // 1:1 onto features zcode actually has were ported: the shell-passthrough
     // hint (phrased for zcode's own `/!` interactive-shell syntax, verified
     // in src/cli/repl.zig, rather than the reference's bare `! <command>`)
     // and the /<skill-name>-invokes-via-Skill rule. The reference's third
-    // bullet (an "ultrareview" explainer for /code-review ultra) is omitted:
+    // bullet (an "ultrareview" explainer for /code-review ultra) was omitted:
     // zcode has no such command, and claiming one exists would violate the
     // "never make zcode claim features it doesn't have" rule.
+    //
+    // Provenance: the two bullets were replaced on 2026-12-24 with original
+    // zcode text written from a functional description of the passage; see
+    // PROVENANCE.md.
     //
     // bench-r10 (a): both bullets are about something the USER TYPES AT THE
     // PROMPT -- "suggest they type `/! <command>`", "when the user types
@@ -1069,8 +1076,8 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
     if (!env.headless) {
         try buf.writer().writeAll(
             "<system-reminder name=\"zcode-session-tips\">\n" ++
-                " - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `/! <command>` in the prompt -- the `/!` prefix runs the command in this session so its output lands directly in the conversation.\n" ++
-                " - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section -- don't guess.\n" ++
+                " - Some commands only the user can run, such as an interactive login (`gcloud auth login`). Ask them to type `/! <command>` at the prompt. It runs in this session and its output appears in the conversation.\n" ++
+                " - A user message of the form `/<skill-name>` asks for that skill: run it with the Skill tool. Valid names are the ones in the user-invocable skills listing. Never make one up.\n" ++
                 "</system-reminder>\n\n",
         );
     }
@@ -1492,14 +1499,17 @@ fn renderOrchestrationReminder(allocator: std.mem.Allocator, env: *const types.P
                 "ORCHESTRATION GUIDANCE:\n" ++
                     "This task is complex enough to benefit from delegation. Use AgentRun to spawn focused sub-agents.\n\n" ++
                     "AVAILABLE SPECIALIST AGENTS:\n" ++
-                    "- explore: Read-only codebase investigation. Use for: finding patterns, tracing call chains, gathering evidence across files. " ++
-                    "Do NOT use for: making changes, running tests, or tasks requiring mutation.\n" ++
-                    "- plan: Planning and design. Use for: breaking work into steps, identifying risks, creating implementation checklists. " ++
-                    "Do NOT use for: executing the plan itself or running tests.\n" ++
-                    "- verify: Validation and testing. Use for: running tests, checking build status, confirming changes work. " ++
-                    "Do NOT use for: exploration or making additional code changes.\n" ++
-                    "- reviewer: Code review. Use for: reviewing diffs for bugs, regressions, missing tests. " ++
-                    "Do NOT use for: making fixes or running tests.\n\n" ++
+                    // The four lines mirror the agent descriptions in
+                    // core/agents.zig, which were replaced with original text
+                    // on 2026-12-24 (see PROVENANCE.md); kept in step here.
+                    "- explore: looks through the code without changing it (finding usages, following calls, collecting evidence). " ++
+                    "Not for edits, test runs or other changes.\n" ++
+                    "- plan: turns a task into steps, risks and a checklist. " ++
+                    "Not for carrying out the plan or running tests.\n" ++
+                    "- verify: runs tests and builds to confirm a change works. " ++
+                    "Not for exploring or further code changes.\n" ++
+                    "- reviewer: reviews diffs for bugs, regressions and missing tests. " ++
+                    "Not for fixing or running tests.\n\n" ++
                     "DELEGATION RULES:\n" ++
                     "1. Only delegate when a subtask is CLEARLY independent and would benefit from isolated focus.\n" ++
                     "2. Give each sub-agent a specific, self-contained prompt with relevant file paths and context.\n" ++
@@ -2960,7 +2970,11 @@ test "renderSystemPromptPacket includes the session-specific guidance tips (syst
     // reference's bare `!` -- zcode reserves bare `!` for a different,
     // non-interactive fast path (see src/cli/repl.zig).
     try testing.expect(std.mem.indexOf(u8, rendered, "/! <command>") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "invoke it via Skill") != null);
+    // The skill-routing bullet: a typed `/<skill-name>` goes to the Skill
+    // tool, restricted to the user-invocable listing.
+    try testing.expect(std.mem.indexOf(u8, rendered, "`/<skill-name>`") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "with the Skill tool") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "user-invocable skills listing") != null);
     // Never claim the ultrareview command exists -- zcode has no such
     // command yet.
     try testing.expect(std.mem.indexOf(u8, rendered, "ultrareview") == null);
@@ -3992,7 +4006,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         .{ .role = .user, .content = "UNIQUE_LAST_TURN_MARKER", .timestamp = 3 },
     };
 
-    const compacted_marker = "ran out of context";
+    const compacted_marker = "reached the context limit";
 
     {
         var cfg = try config_mod.Config.init(allocator);
@@ -4469,7 +4483,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         false,
     );
     defer headless_built.envelope.deinit();
-    try testing.expect(std.mem.indexOf(u8, headless_built.envelope.envelope.dynamic_policy, "operating autonomously") != null);
+    try testing.expect(std.mem.indexOf(u8, headless_built.envelope.envelope.dynamic_policy, "This run is autonomous") != null);
 
     var interactive_built = try build(
         allocator,
@@ -4496,7 +4510,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         false,
     );
     defer interactive_built.envelope.deinit();
-    try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "operating autonomously") == null);
+    try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "This run is autonomous") == null);
 }
 
 test "bench-r16: a --agent session with its own prompt is a replaced prompt for the git gate" {

@@ -1041,13 +1041,16 @@ pub fn scopeName(scope: EntryScope) []const u8 {
 /// that plugins run code locally, can contribute MCP servers, and that zcode does not
 /// vet third-party plugin behavior, so the user is responsible for trusting the
 /// source. Plain hyphens only - no em/en dashes (CLAUDE.md rule).
+///
+/// Provenance: the earlier body opened with a sentence taken from the
+/// reference PluginTrustWarning copy. Replaced on 2026-12-24 with original
+/// zcode text written from a functional description; see PROVENANCE.md.
 pub const TRUST_WARNING_BODY =
     "Plugin trust warning:\n" ++
-    "  Make sure you trust this plugin before installing it. Plugins run code\n" ++
-    "  on your machine with your permissions and can contribute hooks, agents,\n" ++
-    "  and MCP servers to your session. zcode does not control or vet what a\n" ++
-    "  third-party plugin or the MCP servers it ships will do. Only install\n" ++
-    "  plugins from sources you trust.";
+    "  A plugin runs code on this machine with your permissions, and it can\n" ++
+    "  add hooks, agents and MCP servers to your sessions. zcode cannot check\n" ++
+    "  what a third-party plugin, or any MCP server it brings, will actually\n" ++
+    "  do, so install it only if you trust where it comes from.";
 
 /// Build the trust disclaimer text. When `custom` is non-null and non-empty
 /// (for example a policy-supplied org message), it is appended on its own line.

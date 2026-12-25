@@ -523,11 +523,14 @@ pub fn writeKeysScreen(writer: anytype, use_color: bool) !void {
 /// composes safely into the scrollable transcript or into pipes. Excludes
 /// `is_hidden` entries (commands-37); use `writeHelpScreenAll` to include them.
 /// repl-ux-06: zcode's own rendering of the reference's General tab body
-/// ("Claude understands your codebase, makes edits with your permission,
-/// and executes commands -- right from your terminal.", cc_strings.txt,
-/// immediately followed by a bold "Shortcuts" heading) -- reworded to say
-/// zcode instead of pasting the Anthropic-authored sentence verbatim.
-const HELP_INTRO = "zcode reads your codebase, edits files with your permission and runs commands in your terminal.";
+/// (cc_strings.txt: a one-sentence product summary immediately followed by
+/// a bold "Shortcuts" heading) -- reworded to say zcode instead of pasting
+/// the Anthropic-authored sentence verbatim.
+/// Provenance: that rewording still tracked the reference sentence clause by
+/// clause, and this comment quoted the reference sentence until 2026-12-24
+/// (see Git history). On 2026-12-24 it was replaced with an original zcode
+/// sentence (see PROVENANCE.md).
+const HELP_INTRO = "Describe a task and zcode does it in this project, with your approval for edits and commands.";
 
 /// repl-ux-06: mirrors the reference's closing "For more help:" + docs
 /// link row (cc_strings.txt: "For more help:" -> Link to
@@ -1295,7 +1298,7 @@ test "help plaintext opens with the app description and closes with a docs link"
     const plaintext = try buildPlaintext(testing.allocator);
     defer testing.allocator.free(plaintext);
 
-    try testing.expect(std.mem.indexOf(u8, plaintext, "reads your codebase, edits files with your permission") != null);
+    try testing.expect(std.mem.indexOf(u8, plaintext, "with your approval for edits and commands") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "For more help:") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "https://github.com/Softorize/zcode") != null);
     // The description names zcode, never Claude Code / Anthropic.
