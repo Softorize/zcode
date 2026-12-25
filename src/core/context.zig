@@ -166,8 +166,8 @@ fn appendBlock(
 // to inject only `git status --short --branch`, which left the model
 // guessing about the main branch and recent commits. We now capture
 // the same six fields (header, current branch, main branch, git user,
-// status, recent commits) and format them to match context.ts line
-// 96-103 so prompts read identically between the two tools.
+// status, recent commits). The wording was originally ported from
+// context.ts and was replaced on 2026-12-24; see PROVENANCE.md.
 //
 // The 2_000-char cap on the short-status output matches
 // MAX_STATUS_CHARS in context.ts:21. Recent commits are capped at
@@ -198,10 +198,10 @@ fn captureGitStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
     errdefer out.deinit();
     const w = out.writer();
 
-    try w.writeAll("This is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\n");
+    try w.writeAll("Git state when this session started. It is not refreshed, so run git yourself when you need the current state.\n\n");
     try w.print("Current branch: {s}\n", .{branch.?});
     if (main_branch) |m| {
-        try w.print("Main branch (you will usually use this for PRs): {s}\n", .{m});
+        try w.print("Main branch (the usual pull request target): {s}\n", .{m});
     }
     if (user_name) |n| {
         try w.print("Git user: {s}\n", .{n});
@@ -212,7 +212,7 @@ fn captureGitStatus(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
             try w.writeAll("(clean)\n");
         } else if (s.len > MAX_GIT_STATUS_CHARS) {
             try w.writeAll(s[0..MAX_GIT_STATUS_CHARS]);
-            try w.writeAll("\n... (truncated because it exceeds 2k characters. If you need more information, run \"git status\" using the shell tool)\n");
+            try w.writeAll("\n... (cut at 2,000 characters; run \"git status\" in the shell for the rest)\n");
         } else {
             try w.writeAll(s);
             if (!std.mem.endsWith(u8, s, "\n")) try w.writeByte('\n');

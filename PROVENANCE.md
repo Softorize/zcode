@@ -102,6 +102,8 @@ handled as follows.
   - the KAIROS self-check prompt in `src/kairos.zig` (KAIROS is also a Claude
     Code feature name; the name is kept);
   - the two truncation-recovery nudges in `src/agent_runtime.zig`;
+  - the git-status block at the start of the model's context in
+    `src/core/context.zig`;
   - the help text of 22 compatibility flags in `src/cli/args.zig`, which were
     full descriptions that may have followed the reference CLI's help
     (`--add-dir`, `--tools`, `--mcp-config`, `--strict-mcp-config`,
@@ -109,8 +111,7 @@ handled as follows.
     `--debug-file`, `--brief`, `--forward-subagent-text`,
     `--prompt-suggestions` and ten more, listed in the comment above
     `printUsage`). `docs/reference/cli.md` carries the same new lines.
-    `docs/man/zcode.1` still has the old lines until it is regenerated from
-    `zcode --help`.
+    `docs/man/zcode.1` is generated from the same text.
 - **Left as they are**:
   - the one-line slash-command descriptions in `src/cli/repl_help.zig`. They
     are short labels written in zcode's own terms (ZCODE.md, fullscreen, leader
@@ -168,7 +169,8 @@ and an AI model can reproduce phrasing it has seen elsewhere.
   reference strings: status and spinner labels such as "esc to interrupt",
   dialog titles and choice labels, the one-line slash-command descriptions in
   `src/cli/repl_help.zig`, the CLI flag help lines in `src/cli/args.zig`, short
-  tool-result labels, the output-style insight banner line and `TODO(human)`,
+  tool-result labels, the output-style insight banner line, the one-line
+  descriptions of the built-in output styles, and `TODO(human)`,
   and the `/statusline` default directive.
 - **Strings kept because tests, benches or SDK clients match on them**: the MCP
   requires-user-interaction refusal (`agent_tools.zig`), the Skill-tool refusal
@@ -177,8 +179,7 @@ and an AI model can reproduce phrasing it has seen elsewhere.
   marker, the `--print` gate errors in `src/sdk/output.zig`, and the
   retry-status line.
 - **Unmarked short labels** in `src/cli/repl_help.zig` and `src/cli/args.zig`,
-  checked as described above but not compared against the reference, and the
-  old flag help lines still in `docs/man/zcode.1` until it is regenerated.
+  checked as described above but not compared against the reference.
 - **Records of the port**: comments across `src/` that cite or quote Claude Code
   sources, the `docs/parity-audit-2026-05-29/` corpus and other planning
   documents, `CHANGELOG.md` entries, and the captured reference fixtures under

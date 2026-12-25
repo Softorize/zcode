@@ -50,7 +50,10 @@ compact_json_line() { # one JSON document -> one line, for JSON-lines files
 case "$phase" in
   sign)
     cp "$repo_root/install.sh" "$dist/install.sh"
-    cp "$repo_root/docs/man/zcode.1" "$dist/zcode.1"
+    # The committed page's header carries whatever version it was generated
+    # at; the released one names this release.
+    sed -E "1s/^(\.TH ZCODE 1 \"[^\"]*\") \"[^\"]*\"/\1 \"zcode $version\"/" "$repo_root/docs/man/zcode.1" >"$dist/zcode.1"
+    head -n 1 "$dist/zcode.1" | grep -qF "\"zcode $version\"" || { echo "FAIL: could not stamp the man page with $version" >&2; exit 1; }
     files=()
     for t in $targets; do
       files+=("$dist/zcode-$t" "$dist/zcode-$t.cdx.json")

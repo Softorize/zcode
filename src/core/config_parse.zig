@@ -545,6 +545,15 @@ fn applyManagedSettingsSync(
     const settings = control_plane.settingsFromConfig(cfg, cfg.control_plane_managed_settings_verify_hash);
     const cache_path = try control_plane.cachePathFor(allocator, zcode_home, .managed_settings);
     defer allocator.free(cache_path);
+    // This request leaves before `main` installs the session's egress policy,
+    // so the lists the managed layer just merged are put in force for it.
+    const egress = @import("egress.zig");
+    const previous = egress.swapRuntimePolicy(.{
+        .allowlist_csv = cfg.egress_allowlist,
+        .denylist_csv = cfg.egress_denylist,
+        .allow_private_network_plaintext = cfg.egress_allow_private_network_plaintext,
+    });
+    defer _ = egress.swapRuntimePolicy(previous);
     var outcome = control_plane.syncBundle(allocator, .managed_settings, settings, cache_path, validateManagedSettingsPayload);
     defer outcome.deinit(allocator);
     report.record(&outcome);

@@ -196,6 +196,24 @@ pub fn configureRuntimePolicy(
     runtime_allow_private_network_plaintext = allow_private_network_plaintext;
 }
 
+pub const RuntimePolicy = struct {
+    allowlist_csv: []const u8,
+    denylist_csv: []const u8,
+    allow_private_network_plaintext: bool,
+};
+
+/// Put `next` in force and return what was, for a request made before the
+/// session's own policy is configured. The caller puts the old one back.
+pub fn swapRuntimePolicy(next: RuntimePolicy) RuntimePolicy {
+    const previous: RuntimePolicy = .{
+        .allowlist_csv = runtime_allowlist_csv,
+        .denylist_csv = runtime_denylist_csv,
+        .allow_private_network_plaintext = runtime_allow_private_network_plaintext,
+    };
+    configureRuntimePolicy(next.allowlist_csv, next.denylist_csv, next.allow_private_network_plaintext);
+    return previous;
+}
+
 pub fn resetRuntimePolicyForTesting() void {
     runtime_allowlist_csv = "";
     runtime_denylist_csv = "";

@@ -680,6 +680,11 @@ fn parseCosignVersion(json_text: []const u8) ?CosignVersion {
 /// A cosign failure that is about reaching the Sigstore trust root (TUF) or
 /// the network is not evidence of tampering; everything else is.
 fn classifyCosignFailure(stderr: []const u8) SignatureResult {
+    // An identity mismatch quotes the certificate's own names, which whoever
+    // signed the file chose: no word in them may excuse it.
+    for ([_][]const u8{ "expected SAN", "expected identities", "certificate identity", "no matching signatures" }) |m| {
+        if (parse_helpers.containsIgnoreCase(stderr, m)) return .mismatch;
+    }
     const markers = [_][]const u8{ "tuf", "dial tcp", "no such host", "connection refused", "i/o timeout", "tls handshake timeout" };
     for (markers) |m| {
         if (parse_helpers.containsIgnoreCase(stderr, m)) return .verifier_unavailable;
@@ -1269,6 +1274,9 @@ test "a cosign trust-root failure is not reported as tampering" {
     ));
     try testing.expectEqual(SignatureResult.mismatch, classifyCosignFailure(
         "Error: failed to verify certificate identity: expected SAN value \"...@refs/tags/v99.0.0\", got \"...@refs/tags/v0.12.1\"",
+    ));
+    try testing.expectEqual(SignatureResult.mismatch, classifyCosignFailure(
+        "Error: none of the expected identities matched what was in the certificate, got subjects [https://github.com/evil/tuf/connection refused]",
     ));
 }
 

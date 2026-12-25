@@ -1071,10 +1071,13 @@ pub fn writeLoadErrorHelp(writer: anytype, err: anyerror) !void {
         ),
         error.SessionKeyUnavailable => try writer.print(
             "error: the keychain could not be read for the session encryption key ({s}).\n" ++
-                "  - Fix the keychain backend (Keychain on macOS, libsecret/secret-tool on Linux, or ZCODE_KEYCHAIN_BACKEND=file),\n" ++
+                "  - Fix the keychain backend (Keychain on macOS, libsecret/secret-tool on Linux{s}),\n" ++
                 "  - or export ZCODE_SESSION_KEY=hex:<64 hex chars> to supply the key explicitly.\n" ++
                 "  zcode will not create a replacement key while the existing one may still be there.\n",
-            .{if (last_load_detail.len > 0) last_load_detail else "unknown error"},
+            .{
+                if (last_load_detail.len > 0) last_load_detail else "unknown error",
+                if (keychain.require_os_backend) "" else ", or ZCODE_KEYCHAIN_BACKEND=file",
+            },
         ),
         error.StateFileLocked => try writer.writeAll(
             "error: another zcode process has held the session key lock (~/.zcode/session-keys.lock) for too long.\n" ++
