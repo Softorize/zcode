@@ -71,7 +71,12 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `control_plane_policy_verify_hash` | boolean | any |
 | `control_plane_managed_settings_sync` | boolean | any |
 | `control_plane_managed_settings_verify_hash` | boolean | any |
+| `control_plane_bundle_pubkey` | string | any |
+| `control_plane_policy_sync_required` | boolean | any |
 | `cloud_telemetry_opt_in` | boolean | any |
+| `plugin_marketplace_allowlist` | string | any |
+| `plugin_marketplace_blocklist` | string | any |
+| `plugin_marketplace_managed_only` | boolean | any |
 | `egress_allowlist` | string | any |
 | `egress_denylist` | string | any |
 | `egress_allow_private_network_plaintext` | boolean | any |
@@ -113,10 +118,15 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `update_require_signature` | boolean | any |
 | `update_pinned_version` | string | any |
 | `session_encryption_enabled` | boolean | any |
+| `keychain_require_os_backend` | boolean | any |
 | `privacy_redact_prompt_bodies` | boolean | any |
 | `audit_fail_closed` | boolean | any |
 | `session_retention_days` | integer | any |
 | `audit_retention_days` | integer | any |
+| `tool_limit_cpu_seconds` | integer | any |
+| `tool_limit_memory_mb` | integer | any |
+| `tool_limit_processes` | integer | any |
+| `tool_limit_open_files` | integer | any |
 | `preprocessor_enabled` | boolean | any |
 | `preprocessor_provider` | string | any |
 | `preprocessor_model` | string | any |
@@ -136,4 +146,4 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` |
 | `max_effort_level` | string | `low`, `medium`, `high`, `xhigh`, `max` |
 
-123 keys accepted.
+134 keys accepted.

@@ -1,7 +1,7 @@
 # Threat Model -- zcode
 
-**Last updated:** 2026-04-01
-**Version:** 0.6.37
+**Last updated:** 2026-12-24
+**Version:** 0.12.118
 
 ---
 
@@ -20,7 +20,7 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 | **CLI -> MCP Server** | Network/stdio call to external tools. Responses are untrusted input. |
 | **CLI -> Local Filesystem** | File reads/writes within workspace. Sandbox-enforced boundary. |
 | **CLI -> Shell** | Subprocess execution. Highest-risk boundary. |
-| **CLI -> Remote Daemon** | HTTP server for session handoff. Network-exposed boundary. |
+| **CLI -> Remote Daemon** | HTTP server for session handoff, on loopback only. Other local users and web pages can reach it. |
 | **CLI -> Control Plane** | Policy sync and audit event upload. Network-exposed boundary. |
 | **Plugin/Hook -> CLI** | Third-party code executes in the CLI lifecycle. Partially trusted. |
 
@@ -72,25 +72,29 @@ zcode is a terminal-first AI coding agent that executes tool calls (file I/O, sh
 - Secret scanning before file write, edit, and git commit operations
 - Secret redaction in audit logs (known prefixes + high-entropy detection)
 - Gitleaks configuration for repository-level scanning
-- Session encryption (AES-256-GCM) for at-rest protection
+- Transcripts, prompt history, titles and checkpoints are encrypted at rest by default (AES-256-GCM), each record bound to its session and position. The key is in the OS keychain, or in a file under `~/.zcode` where there is none
+- Audit records leave out prompt, response, argument and output text by default
+- Stored MCP credentials are tied to the server's scope and address, so a repository's server of the same name does not receive them
 
 **Residual risk:** Secret detection is pattern-based. Novel token formats or low-entropy secrets may not be detected. Base64-encoded secrets without mixed case may bypass the high-entropy heuristic.
 
 ### 4. Remote Daemon Exposure
 
 **Threat:** The remote session daemon is an HTTP server that could be:
-- Accessed by unauthorized users on the same network
+- Reached by other users of the same machine, or by a web page through the browser (DNS rebinding)
 - Subject to denial-of-service attacks
 - Used for session hijacking if tokens are compromised
 
 **Mitigations:**
-- Binds to 127.0.0.1 only (localhost) by default
+- Binds to loopback only; there is no option to listen on another address
+- Checks `Host` and `Origin`, so a web page cannot drive it
+- Roles limit what a principal may do; creating a session that skips permission prompts needs the owner role
 - Bearer token authentication required for all requests
 - Rate limiting per IP and globally
 - 128-bit cryptographically random tokens
 - Security headers (CSP, X-Content-Type-Options, Referrer-Policy)
 
-**Residual risk:** No TLS - traffic is plaintext on localhost. For non-localhost deployment, a reverse proxy with TLS termination is required (documented in daemon help).
+**Residual risk:** No TLS: traffic is plaintext on loopback. Reaching the daemon from another machine means running your own TLS-terminating proxy in front of it.
 
 ### 5. Plugin and Hook Supply Chain
 
@@ -162,8 +166,8 @@ User Input --> CLI Parser --> Config/Policy Loading --> Provider Selection
 ## Recommendations for Enterprise Deployment
 
 1. **Turn the OS shell sandbox on and name a profile** for untrusted or experimental models -- it is opt-in, so set `sandbox.enabled` to `true` in settings.json (optionally with `allowUnsandboxedCommands: false`) or pass `--sandbox workspace-write` / `--sandbox no-network`. A profile on its own selects the in-process boundary; one of those two switches is what also wraps Bash children in the kernel sandbox
-2. **Enable session encryption** via `ZCODE_SESSION_KEY` for sensitive workspaces
-3. **Configure control plane policy sync** for centralized security policy management
+2. **Keep session encryption on and lock it** (`session_encryption_enabled = true`), and set `keychain_require_os_backend = true` so the key is never kept in a file next to the data
+3. **Pin a bundle key when using control plane sync** (`control_plane_bundle_pubkey`), so only bundles you signed can loosen anything
 4. **Deploy remote daemon behind a TLS-terminating reverse proxy** if exposing beyond localhost
 5. **Require bearer/OIDC auth only for API, IDE bridge, or daemon deployments that cross the local user boundary**
 6. **Review and trust hooks explicitly** before allowing workspace-level hooks

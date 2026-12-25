@@ -162,6 +162,13 @@ These checks fail:
 | `api_auth`, `api_oidc_jwks*` | API auth is required without credentials, or a JWKS source is invalid or not trusted |
 | `telemetry` | `cloud_telemetry_opt_in = true` with a `control_plane_url` that is not `https://` or loopback |
 | `audit_log_dir_permissions`, `audit_hmac_permissions`, `session_dir_permissions` | the audit or session directory is group- or world-writable, or the HMAC key is readable by others |
+| `state_dir_permissions`, `session_output_dir_permissions` | zcode's home or its tool-output directory is group- or world-writable |
+| `audit_log` | the audit log cannot be written, so nothing is being recorded |
+| `keychain`, `session_encryption` | `keychain_require_os_backend = true` and secrets, or the session key, would be kept in zcode's file store (a warning when the setting is off) |
+| `admin_policy`, `admin_policy_hash`, `user_policy` | the administrator's or the user's tool policy cannot be applied, or a sidecar does not match |
+| `plugin_policy` | the managed plugin block-list is unreadable; every plugin loads disabled |
+| `policy_sync` | `control_plane_policy_sync_required = true` and there is no verified bundle to use |
+| `provider_base_url`, `config_valid`, `workspace_settings`, `api_role` | a provider address is invalid or outside the egress lists, or the named setting does not validate |
 | `policy_settings_tier` | the policy settings tier is the user-writable `~/.zcode/policy/settings.json` |
 | `policy_*` | the tool policy file or its sidecar is group- or world-writable, or the sidecar does not match |
 

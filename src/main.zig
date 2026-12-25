@@ -3471,6 +3471,15 @@ fn localErrorDescription(err: anyerror) []const u8 {
         error.StateFileTooLarge, error.FileTooBig, error.StreamTooLong => "A file zcode had to read is larger than its size limit.",
         error.FileNotFound, error.NotDir, error.IsDir => "A file or directory zcode needed is missing, or is not the kind of entry expected.",
         error.OutOfMemory => "zcode ran out of memory.",
+        error.MarketplaceEntryNotFound, error.PluginDependencyNotFound => "No configured marketplace lists that plugin (or a plugin it depends on).\n" ++
+            "  - Run `zcode plugins marketplace` to see what is available.",
+        error.MarketplaceNameAmbiguous => "More than one marketplace lists that name. Install it as <plugin>@<marketplace>.",
+        error.MarketplaceIntegrityMismatch => "The download does not match the SHA-256 its marketplace pins, so it was not installed.",
+        error.MarketplaceIntegrityRequired => "A remote plugin needs a pinned SHA-256 (`source_sha256`) in its marketplace entry; this one has none, so it was not installed.",
+        error.MarketplaceUnsafeEntryName, error.InvalidMarketplacePackage, error.MarketplaceArchiveTooLarge => "The plugin package is malformed, unsafe to unpack or too large, so it was not installed.",
+        error.InvalidMarketplaceSource, error.UnsupportedMarketplaceSource => "The marketplace entry names a source zcode cannot install from.",
+        error.PluginBlockedByPolicy, error.PluginPolicyInvalid => "Policy does not allow this plugin. Ask whoever manages this machine's zcode configuration.",
+        error.PluginDependencyCycle, error.PluginCrossMarketplaceDependency => "The plugin's dependencies are not valid: they form a cycle or reach into another marketplace.",
         error.JsonTooDeep => "A JSON document was nested deeper than zcode accepts (256 levels), so it was refused.",
         else => "An internal error stopped zcode. This is not a model or provider failure.\n" ++
             "  - Run with --verbose for details, and report it at https://github.com/Softorize/zcode/issues",
